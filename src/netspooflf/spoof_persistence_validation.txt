@@ -1,0 +1,161 @@
+; ============================================================================
+; NetSpoof Lower-Filter — P3 Spoofing Persistence Validation Protocol
+; Purpose: Define validation procedure for OID_802_3_PERMANENT_ADDRESS
+;         persistence after stress test execution
+; ============================================================================
+
+; --- VALIDATION OBJECTIVES ---
+
+; PRIMARY: Verify that PermanentAddress spoofing persists after
+;          -i 10000 -t 8 -pnp 0 -reload 0 -netreset 0 stress test
+
+; SECONDARY:
+;   1. NetworkAddress / MacAddress must retain 02-AC-3E-02-B6-50
+;   2. g_OidPatched[1] counter must show patches were applied
+;   3. No IRQL violations during or after test
+;   4. Spoofing survives driver reload / power cycle (if -reload permitted)
+
+; --- PRE-TEST VALIDATION ---
+
+; 1. Confirm driver is loaded and active:
+   sc query NetSpoofLF
+   Expected: STATE          : 4  RUNNING
+             TYPE               : 1  KERNEL_DRIVER
+            START_TYPE         : 3   DISABLED (or 1 MANUAL)
+            ERROR_CONTROL      : 1
+
+; 2. Confirm spoof is enabled (g_SpoofEnabled = TRUE):
+   ; Can verify via IOCTL_LOWERFILTER_STATUS or WPP telemetry:
+   WPP_SPOOF_ENABLE should show TRUE
+
+; 3. Confirm OID interception is active:
+   ; NsLowerFilterOidRequest() must have been called at least g_OidSeen times
+   WPP_OID_SEEN > 0 expected
+
+; --- POST-STRESS VALIDATION (Immediate - within 5 seconds of test end) ---
+
+; Step 1: Query OID_802_3_PERMANENT_ADDRESS
+   ; Tool: Get-NetAdapter | Select-Object Name, PermanentAddress
+   ; OR: NDIS OID query utility (custom or Windows Network Connections GUI)
+
+   Expected result: 02-AC-3E-02-B6-50
+   
+   If result = CC28AA045A8F (real MAC):
+      FAIL: Spoofing lost during stress test
+      Debug actions:
+        a) Check WPP telemetry: WPP_OID_PATCHED_PER value
+        b) Verify g_SpoofEnabled still TRUE via IOCTL or registry
+        c) Re-run NsLowerFilterOidRequest — may have been bypassed
+        d) Verify INF UpperRange/LowerRange still correct
+        e) Re-install driver if necessary
+
+; Step 2: Query OID_802_3_CURRENT_ADDRESS / MacAddress
+   Expected result: 02-AC-3E-02-B6-50
+   
+   If result differs: CurrentAddress spoofing broken
+      Debug: Verify NsLowerFilterOidRequestComplete() returns
+              NDIS_STATUS_PENDING correctly
+
+; Step 3: Check telemetry counters
+   ; Via IOCTL_LOWERFILTER_STATUS or WPP trace extraction
+
+   g_OidSeen: should be ~10000 (matching -i parameter)
+   g_OidPatched[0]: should increment during test
+   g_OidPatched[1]: should increment during test (permanent patches)
+   
+   If g_OidPatched[1] == 0: permanent patches not applied
+      Root cause: NsLowerFilterOidRequest() not patching PermanentAddress
+                   — verify InformationBuffer validation and NDIS_STATUS_SUCCESS return
+
+; --- POST-TEST VALIDATION (After driver unload / re-load) ---
+
+; Step 4: Unload and re-load driver (simulates persistence check)
+   sc stop NetSpoofLF
+   pnputil /delete-driver "HvStack\\netspooflf" /force
+   sc start NetSpoofLF
+   (reboot optional but recommended)
+
+; Step 5: Re-validate OID_802_3_PERMANENT_ADDRESS
+   ; Same queries as Step 1 and Step 2
+
+   Expected: 02-AC-3E-02-B6-50 persists after reload
+   
+   If spoofing lost after reload:
+      Root cause: Configuration not persisted across PnP cycles
+                Debug: Verify registry UpperRange/LowerRange entries survive
+                       pnputil reinstall; check if g_SpoofEnabled needs re-enable
+                       via IOCTL_LOWERFILTER_MACPATCH or driver re-init
+
+; Step 6: Power cycle validation (optional, more rigorous)
+   ; Shut down test machine
+   ; Power cycle (full shutdown + boot)
+   ; Boot and validate OID_802_3_PERMANENT_ADDRESS
+   
+   Expected: 02-AC-3E-02-B6-50 persists after power cycle
+   
+   If lost: Deeper configuration persistence issue — may require
+            registry hive export/import or driver re-architecture
+
+; --- VALIDATION CHECKLIST ---
+
+[ ] Pre-test: Driver loaded (sc query NetSpoofLF → RUNNING)
+[ ] Pre-test: Spoof enabled (WPP_SPOOF_ENABLE = TRUE)
+[ ] Pre-test: OID interception active (WPP_OID_SEEN > 0)
+[ ] Post-stress: PermanentAddress = 02-AC-3E-02-B6-50  (PASS/FAIL)
+[ ] Post-stress: CurrentAddress/MacAddress = 02-AC-3E-02-B6-50  (PASS/FAIL)
+[ ] Post-stress: g_OidPatched[1] > 0  (PASS/FAIL)
+[ ] Post-stress: g_OidSeen ~ 10000  (PASS/FAIL)
+[ ] Post-stress: 0 BSODs during test  (PASS/FAIL)
+[ ] Post-stress: 0 Verifier violations  (PASS/FAIL)
+[ ] Post-reload: PermanentAddress persists  (PASS/FAIL)
+[ ] Post-power-cycle: PermanentAddress persists  (PASS/FAIL, optional)
+
+; --- FAILURE MODES & ROOT CAUSES ---
+
+; FAILURE: PermanentAddress shows CC28AA045A8F (real MAC)
+;   ROOT CAUSE A: NsLowerFilterOidRequest() not patching InformationBuffer
+;                — Verify: InformationBuffer length check, NdisMoveMemory copy,
+;                   NDIS_STATUS_SUCCESS return code
+;   ROOT CAUSE B: Miniport cache bypass not working
+;                — Verify: UpperRange/LowerRange registry entries correct;
+;                   NDIS request processing order
+;   ROOT CAUSE C: g_SpoofEnabled flag reset during test
+;                — Verify: No code path clears the flag; Interlocked-safe
+
+; FAILURE: CurrentAddress/MacAddress loses spoof
+;   ROOT CAUSE: NsLowerFilterOidRequestComplete() not running
+;               — Verify: Returns NDIS_STATUS_PENDING when deferring;
+;                   LWF completion handler still attached
+
+; FAILURE: g_OidPatched[1] == 0 after test
+;   ROOT CAUSE: Patch path never executed or early return
+;                — Verify: WPP_OID_PATCHED_PER tracepoints enabled;
+;                   InformationBuffer validation not blocking patch
+
+; FAILURE: BSOD 0xD1 during test
+;   ROOT CAUSE: Spinlock at DISPATCH_LEVEL in OID path
+;               — Verify: No ExAcquireSpinLock in netspooflf.c OID path;
+;                   all counters use InterlockedIncrement64
+
+; FAILURE: BSOD 0x50 during test
+;   ROOT CAUSE: PAGE_FAULT in nonpaged area
+;               — Verify: No pageable memory access in OID callback;
+                   MDL allocation with MmAllocateMemory for nonpaged pool if needed
+
+; --- AUTOMATION NOTES ---
+
+; This protocol can be automated via PowerShell script:
+;   1. Run stress test with Verifier enabled
+;   2. Parse Event Viewer for BSOD/Verifier events
+;   3. Query PermanentAddress via WMI/NDIS utility
+;   4. Extract WPP trace data
+;   5. Generate validation report (PASS if all checklist items hold)
+
+; The protocol is designed for minimal manual intervention:
+; - Steps 1-3: Immediate (within 5s of test completion)
+; - Steps 4-6: Optional (reload/power cycle for persistence rigor)
+; - All validation decisions based on concrete values, not assumptions
+
+; ============================================================================
+; End of Spoofing Persistence Validation Protocol (P3)
+; ============================================================================

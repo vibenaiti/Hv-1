@@ -1,0 +1,69 @@
+; netspoof.inf — NDIS 6 Lightweight Filter (MAC OID completion spoof)
+; Formato segue o sample oficial mslwf (network/ndis/filter).
+[Version]
+Signature    = "$Windows NT$"
+Class        = NetService
+ClassGUID    = {4D36E974-E325-11CE-BFC1-08002BE10318}
+Provider     = %Provider%
+DriverVer    = 09/15/2026,1.0.0.0
+CatalogFile.ntamd64 = netspoof.cat
+
+[Manufacturer]
+%Provider% = NetSpoofMfg,NTamd64
+
+[NetSpoofMfg.NTamd64]
+%NetSpoofDesc% = Install, MS_NetSpoof
+
+[Install.NT]
+AddReg = Inst_Ndi
+Characteristics = 0x40000
+NetCfgInstanceId = "{4A3E1C9B-8D2F-4E6A-B5C7-1D9F3A8E6B2C}"
+Copyfiles = netspoof.copyfiles.sys
+
+[SourceDisksNames]
+1 = %NetSpoofDesc%,,,
+
+[SourceDisksFiles]
+netspoof.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+netspoof.copyfiles.sys = 12
+
+[netspoof.copyfiles.sys]
+netspoof.sys,,,2
+
+; --- Ndi installation support ---
+[Inst_Ndi]
+HKR, Ndi, Service,,          "NetSpoof"
+HKR, Ndi, CoServices,0x00010000, "NetSpoof"
+HKR, Ndi, HelpText,,         %NetSpoofHelp%
+HKR, Ndi, FilterClass,,      "custom"
+HKR, Ndi, FilterType,0x00010001, 0x00000002
+HKR, Ndi\Interfaces, UpperRange,, "noupper"
+HKR, Ndi\Interfaces, LowerRange,, "nolower"
+HKR, Ndi\Interfaces, FilterMediaTypes,, "ethernet"
+HKR, Ndi, FilterRunType,0x00010001, 2
+HKR, Ndi, NdisMajorVersion,0x00010001, 6
+HKR, Ndi, NdisMinorVersion,0x00010001, 0
+
+; --- Service installation support ---
+[Install.NT.Services]
+AddService = NetSpoof,, NetSpoof_Service_Inst
+
+[NetSpoof_Service_Inst]
+DisplayName    = %NetSpoofDesc%
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 1
+ServiceBinary  = %12%\netspoof.sys
+LoadOrderGroup = NDIS
+Description    = %NetSpoofDesc%
+
+[Install.NT.Remove.Services]
+DelService = NetSpoof,0x200
+
+[Strings]
+Provider      = "HvStack"
+NetSpoofDesc  = "NetSpoof NDIS LightWeight Filter"
+NetSpoofHelp  = "NetSpoof: MAC address identity filter (OID completion)"

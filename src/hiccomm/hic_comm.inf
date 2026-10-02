@@ -1,0 +1,54 @@
+; ============================================================================
+; hic_comm.inf — HicCommunicationDriver Installation
+; Minimal KMDF driver bridging User-mode ↔ Hypervisor (Ring -1)
+; ============================================================================
+
+[Version]
+Signature    = "$Windows NT$"
+Class        = System
+ClassGUID    = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider     = %Provider%
+DriverVer    = 09/18/2026,1.0.0.0
+CatalogFile.ntamd64 = hic_comm.cat
+
+[Manufacturer]
+%Provider% = HicCommMfg,NTamd64
+
+[HicCommMfg.NTamd64]
+%HicCommDesc% = Install, Root\HicComm
+
+[Install.NT]
+CopyFiles = DriverCopyFiles
+AddReg    = Device.Reg
+
+[Install.NT.Services]
+AddService = HicComm, HicComm_Service_Inst
+
+[DriverCopyFiles]
+hic_comm.sys
+
+[DestinationDirs]
+DriverCopyFiles = 12          ; drivers
+DefaultDestDir  = 12
+
+[Device.Reg]
+HKR,,DeviceInterfaceGUIDs,0x00010000,%HIC_DEVICE_INTERFACE_GUID%
+
+; --- Service installation support ---
+[HicComm_Service_Inst]
+DisplayName    = %HicCommDesc%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START (manual)
+ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\hic_comm.sys
+LoadOrderGroup = Base
+Description    = %HicCommDesc%
+
+[Install.NT.Remove.Services]
+DelService = HicComm,0x200
+
+; --- Strings ---
+[Strings]
+Provider           = "HvStack"
+HicCommDesc        = "HicCommunicationDriver - Hypervisor Communication Bridge"
+HIC_DEVICE_INTERFACE_GUID = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"

@@ -1,0 +1,2442 @@
+// ============================================================================
+// svm_phaseC.c — SVM backend for Phase C (minimal, SafeLab-only).
+// Uses existing HAL interface + svm_arch.asm + npt.c via runtime API.
+// Uses types from hv_svm.h (SVM_VCPU, PSVM_VMCB, etc.)
+// ============================================================================
+#include <ntddk.h>
+#include <intrin.h>
+#include "hardware/hv_hal.h"
+#include "hv_svm.h"
+#include "svm/svm_runtime_api.h"
+#include "npt/npt_runtime_api.h"
+#include "ept.h"
+
+#define HV_TAG_VMCB  'BMSH'
+#define HV_TAG_HSAVE 'SMSH'
+#define HV_TAG_SVM   'CVSH'
+#define HV_TAG_PROFILE 'PVSH'
+
+#define SVM_EFER_NXE              (1ULL << 11)
+#define SVM_MSR_STAR              0xC0000081UL
+#define SVM_MSR_LSTAR             0xC0000082UL
+#define SVM_MSR_CSTAR             0xC0000083UL
+#define SVM_MSR_SFMASK            0xC0000084UL
+#define SVM_MSR_KERNEL_GS_BASE    0xC0000102UL
+#define SVM_MSR_SYSENTER_CS       0x00000174UL
+#define SVM_MSR_SYSENTER_ESP      0x00000175UL
+#define SVM_MSR_SYSENTER_EIP      0x00000176UL
+
+static volatile LONG64 g_PhaseDMsrReadCount;
+static volatile LONG64 g_PhaseDMsrWriteCount;
+static volatile LONG64 g_PhaseDTscWriteCount;
+static volatile LONG64 g_PhaseDVcpuPrepareCount;
+static volatile LONG64 g_PhaseDLastVmcbTscOffset;
+static volatile LONG64 g_PhaseDLastShadowEfer;
+static volatile LONG64 g_PhaseDLastShadowApicBase;
+static volatile LONG g_PhaseDInterceptMask;
+static volatile LONG g_PhaseDValidationMask;
+static volatile LONG g_PhaseDActiveCpuCount;
+static volatile LONG g_PhaseDSampleCount;
+static UINT64 g_PhaseDProgramCycles[HVLAB_MSR_TSC_MAX_SAMPLES];
+
+#define SVM_PHASEG_COUNTER_VERSION 1U
+
+#pragma warning(push)
+#pragma warning(disable:4324)
+#pragma pack(push, 1)
+typedef __declspec(align(64)) struct _SVM_PHASEG_PATH_COUNTERS {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 Path;
+    UINT32 Flags;
+    volatile LONG64 SampleCount;
+    volatile LONG64 MinimumCycles;
+    volatile LONG64 MaximumCycles;
+    volatile LONG64 TotalCycles;
+    volatile LONG64 Buckets[HVLAB_PHASEG_BUCKET_COUNT];
+    UINT8 CacheLinePadding[80];
+} SVM_PHASEG_PATH_COUNTERS, *PSVM_PHASEG_PATH_COUNTERS;
+#pragma pack(pop)
+#pragma warning(pop)
+
+C_ASSERT(sizeof(SVM_PHASEG_PATH_COUNTERS) == 384);
+C_ASSERT(__alignof(SVM_PHASEG_PATH_COUNTERS) == 64);
+C_ASSERT(sizeof(HVLAB_SECURE_BOOT_STATUS) == HVLAB_SECURE_BOOT_STATUS_SIZE);
+C_ASSERT(sizeof(HVLAB_FIRMWARE_PCR_STATE) == HVLAB_FIRMWARE_PCR_STATE_SIZE);
+C_ASSERT(__alignof(HVLAB_SECURE_BOOT_STATUS) == 64);
+C_ASSERT(__alignof(HVLAB_FIRMWARE_PCR_STATE) == 64);
+
+__declspec(align(64)) static SVM_PHASEG_PATH_COUNTERS
+    g_PhaseGPathCounters[HVLAB_PHASEG_PATH_COUNT];
+__declspec(align(64)) static volatile LONG64 g_PhaseGSequence;
+
+static const UINT64 g_PhaseGBucketUpperBounds[HVLAB_PHASEG_BUCKET_COUNT] = {
+    32ULL, 40ULL, 48ULL, 56ULL, 64ULL, 72ULL, 80ULL, 96ULL,
+    112ULL, 128ULL, 160ULL, 192ULL, 256ULL, 384ULL, 512ULL, 768ULL,
+    1024ULL, 1536ULL, 2048ULL, 3072ULL, 4096ULL, 8192ULL, 16384ULL,
+    32768ULL, 65536ULL, 98304ULL, 131072ULL, 163840ULL, 196608ULL,
+    262144ULL, 393216ULL, ~0ULL
+};
+
+static __forceinline UINT64 SvmPhaseGReadTsc(VOID)
+{
+    _mm_lfence();
+    return __rdtsc();
+}
+static __declspec(noinline) VOID SvmPhaseGRecordPath(
+    _In_ ULONG path,
+    _In_ UINT64 cycles);
+
+// SVM_DTR is local to svm.c - duplicate here for Phase C
+#pragma pack(push, 1)
+typedef struct _SVM_DTR {
+    UINT16 Limit;
+    UINT64 Base;
+} SVM_DTR;
+#pragma pack(pop)
+
+// Assembly entry points (svm_arch.asm)
+BOOLEAN SvmAsmLaunchGuest(PVCPU vcpu);
+BOOLEAN SvmAsmEject(PVCPU vcpu);
+VOID SvmAsmProbeGuest(VOID);
+ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu);
+ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu);
+UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip);
+BOOLEAN SvmPrepareNativeReturn(PVCPU vcpu);
+__declspec(noreturn) VOID SvmRestorePanic(PVCPU vcpu, UINT64 hostRflags);
+BOOLEAN SvmShadowHandleNpf(PVCPU vcpu, UINT64 gpa, UINT64 errCode);
+static VOID SvmNptDisarmSlot(ULONG cpuIndex);
+static VOID SvmNptDisarmTpmSlot(ULONG cpuIndex);
+
+// HAL NPT page manager.  Runtime NPF handling only restores entries that were
+// prepared during vCPU allocation and performs no memory allocation.
+PEPT_STATE HvHalNptCreate(VOID);
+VOID HvHalNptDestroy(PEPT_STATE publicState);
+BOOLEAN HvHalNptPrepareValidationPage(
+    PEPT_STATE publicState,
+    UINT64 gpa,
+    volatile LONG64** pteOut,
+    UINT64* entryOut);
+BOOLEAN HvHalTpmMonitoringEnabled(VOID);
+UINT64 HvHalTpmControlAreaPa(VOID);
+UINT32 HvHalTpmProbeRead(VOID);
+BOOLEAN HvHalTpmClassifyCrbAccess(UINT64 gpa, PUINT32 registerId);
+VOID HvHalTpmObserveCrbAccess(
+    UINT64 gpa,
+    BOOLEAN write,
+    UINT32 cpuIndex,
+    UINT64 timestamp);
+VOID HvSha256Buffer(
+    _In_reads_bytes_(length) const UINT8* input,
+    _In_ ULONG length,
+    _Out_writes_(HVLAB_AUDIT_INTEGRITY_HASH_SIZE) UINT8* digest);
+
+#define SVM_NPF_SAMPLE_COUNT 256UL
+#define SVM_NPF_WRITE        (1ULL << 1)
+#define SVM_NPF_EXECUTE      (1ULL << 4)
+#define SVM_NPT_PRESENT      (1ULL << 0)
+
+typedef struct _SVM_NPT_VALIDATION_SLOT {
+    PVOID volatile Pte;
+    volatile LONG64 Entry;
+    volatile LONG64 Gpa;
+    volatile LONG Armed;
+} SVM_NPT_VALIDATION_SLOT, *PSVM_NPT_VALIDATION_SLOT;
+
+static SVM_NPT_VALIDATION_SLOT g_NptValidation[HV_MAX_CPUS];
+static SVM_NPT_VALIDATION_SLOT g_TpmMonitoring[HV_MAX_CPUS];
+__declspec(align(64)) static volatile LONG g_TpmValidationMode;
+static volatile LONG64 g_NpfInterceptCount;
+static volatile LONG64 g_NpfResumeCount;
+static volatile LONG64 g_NpfFailureCount;
+static volatile LONG64 g_NpfReadCount;
+static volatile LONG64 g_NpfWriteCount;
+static volatile LONG64 g_NpfExecuteCount;
+static volatile LONG64 g_NpfLatencyMinCycles;
+static volatile LONG64 g_NpfLatencyMaxCycles;
+static volatile LONG64 g_NpfLatencyTotalCycles;
+static volatile LONG64 g_NpfLastGpa;
+static volatile LONG64 g_NpfLastErrorCode;
+static volatile LONG g_NpfLastCpu;
+static volatile LONG g_NpfLastAction;
+static volatile LONG g_NpfSampleSequence;
+static volatile LONG g_NpfValidationMode;
+static volatile LONG64 g_NpfLatencySamples[SVM_NPF_SAMPLE_COUNT];
+
+static __declspec(noreturn) VOID SvmTpmProbeGuest(VOID)
+{
+    (VOID)HvHalTpmProbeRead();
+    SvmAsmProbeGuest();
+    __assume(0);
+}
+
+VOID SvmTpmSetValidationMode(BOOLEAN enabled)
+{
+    InterlockedExchange(&g_TpmValidationMode, enabled ? 1 : 0);
+}
+
+#define SVM_PHASEF_EVENT_CAPACITY 128UL
+#define SVM_PHASEF_EVENT_MASK (SVM_PHASEF_EVENT_CAPACITY - 1UL)
+
+#pragma pack(push, 1)
+typedef struct _SVM_PHASEF_CONFIG {
+    UINT32 Version;
+    UINT32 Size;
+    UINT64 Generation;
+    UINT32 Profile;
+    UINT32 LogLevel;
+    UINT32 AnomalyWindowUs;
+    UINT32 RepeatThreshold;
+    UINT32 RateThreshold;
+    UINT32 Reserved;
+} SVM_PHASEF_CONFIG, *PSVM_PHASEF_CONFIG;
+
+typedef struct _SVM_PHASEF_ACCESS_STATE {
+    UINT32 Version;
+    UINT32 Size;
+    volatile LONG64 LastGpa;
+    volatile LONG64 LastTsc;
+    volatile LONG64 WindowStartTsc;
+    volatile LONG WindowAccessCount;
+    volatile LONG RepeatCount;
+} SVM_PHASEF_ACCESS_STATE, *PSVM_PHASEF_ACCESS_STATE;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(SVM_PHASEF_CONFIG) == 40);
+C_ASSERT(sizeof(SVM_PHASEF_ACCESS_STATE) == 40);
+
+__declspec(align(64)) static SVM_PHASEF_CONFIG g_PhaseFConfigs[2];
+static volatile LONG g_PhaseFActiveConfigSlot;
+__declspec(align(64)) static SVM_PHASEF_ACCESS_STATE g_PhaseFAccess[HV_MAX_CPUS];
+__declspec(align(64)) static HVLAB_PHASEF_EVENT g_PhaseFEvents[SVM_PHASEF_EVENT_CAPACITY];
+static volatile LONG64 g_PhaseFEventSequence;
+static volatile LONG64 g_PhaseFEventsWritten;
+static volatile LONG64 g_PhaseFEventsDropped;
+static volatile LONG64 g_PhaseFSequentialAccessCount;
+static volatile LONG64 g_PhaseFRepeatedAccessCount;
+static volatile LONG64 g_PhaseFRateAnomalyCount;
+static volatile LONG64 g_PhaseFPermissionAnomalyCount;
+static volatile LONG64 g_PhaseFTotalAnomalyCount;
+static volatile LONG64 g_PhaseFConfigSwitchCount;
+static volatile LONG64 g_PhaseFBarrierGeneration;
+static volatile LONG64 g_PhaseFBarrierAckMask;
+static volatile LONG64 g_PhaseFBarrierFailureCount;
+static volatile LONG64 g_PhaseFHealthQueryCount;
+static volatile LONG64 g_PhaseFTeardownAttemptCount;
+static volatile LONG64 g_PhaseFTeardownSuccessCount;
+static volatile LONG64 g_PhaseFTeardownFailureCount;
+static volatile LONG64 g_PhaseFLastHeartbeatTsc;
+
+static VOID SvmPhaseFReadConfig(_Out_ PSVM_PHASEF_CONFIG config)
+{
+    LONG slot;
+    UINT64 generation;
+
+    for (;;) {
+        slot = ReadNoFence(&g_PhaseFActiveConfigSlot) & 1;
+        generation = g_PhaseFConfigs[slot].Generation;
+        KeMemoryBarrier();
+        RtlCopyMemory(config, &g_PhaseFConfigs[slot], sizeof(*config));
+        KeMemoryBarrier();
+        if (slot == (ReadNoFence(&g_PhaseFActiveConfigSlot) & 1) &&
+            generation == config->Generation &&
+            generation == g_PhaseFConfigs[slot].Generation)
+            return;
+    }
+}
+
+static VOID SvmPhaseFWriteEvent(
+    UINT32 type,
+    UINT32 cpuIndex,
+    UINT64 gpa,
+    UINT64 errorCode,
+    UINT32 action,
+    UINT64 configGeneration)
+{
+    LONG64 sequence = InterlockedIncrement64(&g_PhaseFEventSequence);
+    ULONG index = (ULONG)(sequence - 1) & SVM_PHASEF_EVENT_MASK;
+    PHVLAB_PHASEF_EVENT event = &g_PhaseFEvents[index];
+
+    InterlockedExchange64((volatile LONG64*)&event->Sequence, 0);
+    event->Version = HVLAB_PHASEF_VERSION;
+    event->Size = sizeof(*event);
+    event->Tsc = HvTelemetryNow();
+    event->Gpa = gpa;
+    event->ErrorCode = errorCode;
+    event->ConfigGeneration = configGeneration;
+    event->CpuIndex = cpuIndex;
+    event->Type = type;
+    event->Action = action;
+    event->Flags = 0;
+    KeMemoryBarrier();
+    InterlockedExchange64((volatile LONG64*)&event->Sequence, sequence);
+    InterlockedIncrement64(&g_PhaseFEventsWritten);
+    if ((UINT64)sequence > SVM_PHASEF_EVENT_CAPACITY)
+        InterlockedIncrement64(&g_PhaseFEventsDropped);
+}
+
+static __forceinline VOID SvmPhaseFObserveNpf(
+    PVCPU vcpu,
+    UINT64 gpa,
+    UINT64 errorCode)
+{
+    SVM_PHASEF_CONFIG config;
+    PSVM_PHASEF_ACCESS_STATE state;
+    UINT64 now;
+    UINT64 previousGpa;
+    UINT64 previousTsc;
+    UINT64 windowStart;
+    UINT64 windowCycles;
+    LONG repeatCount;
+    LONG windowCount;
+    UINT32 eventType = HVLAB_PHASEF_EVENT_NPF_ACCESS;
+    BOOLEAN anomaly = FALSE;
+
+    if (!vcpu || vcpu->CpuIndex >= HV_MAX_CPUS)
+        return;
+    SvmPhaseFReadConfig(&config);
+    state = &g_PhaseFAccess[vcpu->CpuIndex];
+    now = HvTelemetryNow();
+    previousGpa = (UINT64)InterlockedExchange64(&state->LastGpa,
+                                                (LONG64)(gpa & ~0xFFFULL));
+    previousTsc = (UINT64)InterlockedExchange64(&state->LastTsc, (LONG64)now);
+
+    if (previousGpa != 0 && (gpa & ~0xFFFULL) == previousGpa + 0x1000ULL)
+        InterlockedIncrement64(&g_PhaseFSequentialAccessCount);
+
+    if (previousGpa != 0 && (gpa & ~0xFFFULL) == previousGpa) {
+        InterlockedIncrement64(&g_PhaseFRepeatedAccessCount);
+        repeatCount = InterlockedIncrement(&state->RepeatCount);
+        if ((UINT32)repeatCount >= config.RepeatThreshold) {
+            anomaly = TRUE;
+            eventType = HVLAB_PHASEF_EVENT_REPEAT_ANOMALY;
+        }
+    } else {
+        InterlockedExchange(&state->RepeatCount, 1);
+    }
+
+    windowCycles = ((UINT64)config.AnomalyWindowUs * g_Hv.TscFrequencyHz) /
+                   1000000ULL;
+    windowStart = (UINT64)InterlockedCompareExchange64(&state->WindowStartTsc,
+                                                       0, 0);
+    if (windowStart == 0 || now < windowStart || now - windowStart > windowCycles) {
+        InterlockedExchange64(&state->WindowStartTsc, (LONG64)now);
+        InterlockedExchange(&state->WindowAccessCount, 1);
+    } else {
+        windowCount = InterlockedIncrement(&state->WindowAccessCount);
+        if ((UINT32)windowCount >= config.RateThreshold) {
+            InterlockedIncrement64(&g_PhaseFRateAnomalyCount);
+            anomaly = TRUE;
+            eventType = HVLAB_PHASEF_EVENT_RATE_ANOMALY;
+        }
+    }
+
+    if (anomaly)
+        InterlockedIncrement64(&g_PhaseFTotalAnomalyCount);
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)now);
+    if (config.LogLevel == HVLAB_PHASEF_LOG_ALL_NPF ||
+        (config.LogLevel == HVLAB_PHASEF_LOG_ANOMALIES && anomaly)) {
+        SvmPhaseFWriteEvent(eventType, vcpu->CpuIndex, gpa, errorCode,
+                            HVLAB_NPT_ACTION_NONE, config.Generation);
+    }
+    UNREFERENCED_PARAMETER(previousTsc);
+}
+
+VOID SvmPhaseFInitialize(VOID)
+{
+    ULONG i;
+
+    RtlZeroMemory(g_PhaseFConfigs, sizeof(g_PhaseFConfigs));
+    g_PhaseFConfigs[0].Version = HVLAB_PHASEF_VERSION;
+    g_PhaseFConfigs[0].Size = sizeof(SVM_PHASEF_CONFIG);
+    g_PhaseFConfigs[0].Generation = 1;
+    g_PhaseFConfigs[0].Profile = HVLAB_PHASEF_PROFILE_BALANCED;
+    g_PhaseFConfigs[0].LogLevel = HVLAB_PHASEF_LOG_ANOMALIES;
+    g_PhaseFConfigs[0].AnomalyWindowUs = 1000;
+    g_PhaseFConfigs[0].RepeatThreshold = 64;
+    g_PhaseFConfigs[0].RateThreshold = 4096;
+    InterlockedExchange(&g_PhaseFActiveConfigSlot, 0);
+    RtlZeroMemory(g_PhaseFAccess, sizeof(g_PhaseFAccess));
+    for (i = 0; i < HV_MAX_CPUS; ++i) {
+        g_PhaseFAccess[i].Version = HVLAB_PHASEF_VERSION;
+        g_PhaseFAccess[i].Size = sizeof(SVM_PHASEF_ACCESS_STATE);
+    }
+    RtlZeroMemory(g_PhaseFEvents, sizeof(g_PhaseFEvents));
+    InterlockedExchange64(&g_PhaseFEventSequence, 0);
+    InterlockedExchange64(&g_PhaseFEventsWritten, 0);
+    InterlockedExchange64(&g_PhaseFEventsDropped, 0);
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)HvTelemetryNow());
+}
+
+NTSTATUS SvmPhaseFApplyConfig(_In_ const HVLAB_PHASEF_REQUEST* request)
+{
+    SVM_PHASEF_CONFIG candidate;
+    SVM_PHASEF_CONFIG active;
+    LONG activeSlot;
+    LONG nextSlot;
+
+    if (!request || request->ConfigGeneration == 0 ||
+        request->Profile > HVLAB_PHASEF_PROFILE_DIAGNOSTIC ||
+        request->LogLevel > HVLAB_PHASEF_LOG_ALL_NPF ||
+        request->AnomalyWindowUs < HVLAB_PHASEF_MIN_WINDOW_US ||
+        request->AnomalyWindowUs > HVLAB_PHASEF_MAX_WINDOW_US ||
+        request->RepeatThreshold < HVLAB_PHASEF_MIN_REPEAT_THRESHOLD ||
+        request->RepeatThreshold > HVLAB_PHASEF_MAX_REPEAT_THRESHOLD ||
+        request->RateThreshold < HVLAB_PHASEF_MIN_RATE_THRESHOLD ||
+        request->RateThreshold > HVLAB_PHASEF_MAX_RATE_THRESHOLD)
+        return STATUS_INVALID_PARAMETER;
+
+    SvmPhaseFReadConfig(&active);
+    if (request->ConfigGeneration <= active.Generation)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(&candidate, sizeof(candidate));
+    candidate.Version = HVLAB_PHASEF_VERSION;
+    candidate.Size = sizeof(candidate);
+    candidate.Generation = request->ConfigGeneration;
+    candidate.Profile = request->Profile;
+    candidate.LogLevel = request->LogLevel;
+    candidate.AnomalyWindowUs = request->AnomalyWindowUs;
+    candidate.RepeatThreshold = request->RepeatThreshold;
+    candidate.RateThreshold = request->RateThreshold;
+    activeSlot = ReadNoFence(&g_PhaseFActiveConfigSlot) & 1;
+    nextSlot = activeSlot ^ 1;
+    RtlCopyMemory(&g_PhaseFConfigs[nextSlot], &candidate, sizeof(candidate));
+    KeMemoryBarrier();
+    InterlockedExchange(&g_PhaseFActiveConfigSlot, nextSlot);
+    InterlockedIncrement64(&g_PhaseFConfigSwitchCount);
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)HvTelemetryNow());
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SvmPhaseFRestoreConfig(
+    _In_ const HVLAB_PHASEF_REQUEST* persistedConfig)
+{
+    SVM_PHASEF_CONFIG candidate;
+    LONG activeSlot;
+    LONG nextSlot;
+
+    if (!persistedConfig ||
+        persistedConfig->Version != HVLAB_PHASEF_VERSION ||
+        persistedConfig->Size != sizeof(*persistedConfig) ||
+        persistedConfig->Operation != HVLAB_PHASEF_OPERATION_APPLY_CONFIG ||
+        persistedConfig->Flags != 0 ||
+        persistedConfig->ConfigGeneration == 0 ||
+        persistedConfig->Profile > HVLAB_PHASEF_PROFILE_DIAGNOSTIC ||
+        persistedConfig->LogLevel > HVLAB_PHASEF_LOG_ALL_NPF ||
+        persistedConfig->AnomalyWindowUs < HVLAB_PHASEF_MIN_WINDOW_US ||
+        persistedConfig->AnomalyWindowUs > HVLAB_PHASEF_MAX_WINDOW_US ||
+        persistedConfig->RepeatThreshold < HVLAB_PHASEF_MIN_REPEAT_THRESHOLD ||
+        persistedConfig->RepeatThreshold > HVLAB_PHASEF_MAX_REPEAT_THRESHOLD ||
+        persistedConfig->RateThreshold < HVLAB_PHASEF_MIN_RATE_THRESHOLD ||
+        persistedConfig->RateThreshold > HVLAB_PHASEF_MAX_RATE_THRESHOLD ||
+        persistedConfig->MaxEvents != 0 ||
+        persistedConfig->Reserved[0] != 0 ||
+        persistedConfig->Reserved[1] != 0)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(&candidate, sizeof(candidate));
+    candidate.Version = HVLAB_PHASEF_VERSION;
+    candidate.Size = sizeof(candidate);
+    candidate.Generation = persistedConfig->ConfigGeneration;
+    candidate.Profile = persistedConfig->Profile;
+    candidate.LogLevel = persistedConfig->LogLevel;
+    candidate.AnomalyWindowUs = persistedConfig->AnomalyWindowUs;
+    candidate.RepeatThreshold = persistedConfig->RepeatThreshold;
+    candidate.RateThreshold = persistedConfig->RateThreshold;
+    activeSlot = ReadNoFence(&g_PhaseFActiveConfigSlot) & 1;
+    nextSlot = activeSlot ^ 1;
+    RtlCopyMemory(&g_PhaseFConfigs[nextSlot], &candidate, sizeof(candidate));
+    KeMemoryBarrier();
+    InterlockedExchange(&g_PhaseFActiveConfigSlot, nextSlot);
+    InterlockedIncrement64(&g_PhaseFConfigSwitchCount);
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)HvTelemetryNow());
+    return STATUS_SUCCESS;
+}
+
+static ULONG_PTR SvmPhaseFBarrierCallback(ULONG_PTR context)
+{
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL);
+    UNREFERENCED_PARAMETER(context);
+    if (cpu < 64)
+        InterlockedOr64(&g_PhaseFBarrierAckMask, (LONG64)(1ULL << cpu));
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)HvTelemetryNow());
+    return 0;
+}
+
+NTSTATUS SvmPhaseFSynchronize(VOID)
+{
+    ULONG count = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    UINT64 expectedMask;
+    UINT64 ackMask;
+    LONG64 generation;
+
+    if (count == 0 || count > 64)
+        return STATUS_NOT_SUPPORTED;
+    expectedMask = count == 64 ? ~0ULL : ((1ULL << count) - 1ULL);
+    InterlockedExchange64(&g_PhaseFBarrierAckMask, 0);
+    generation = InterlockedIncrement64(&g_PhaseFBarrierGeneration);
+    KeMemoryBarrier();
+    (VOID)KeIpiGenericCall(SvmPhaseFBarrierCallback, (ULONG_PTR)generation);
+    KeMemoryBarrier();
+    ackMask = (UINT64)InterlockedCompareExchange64(&g_PhaseFBarrierAckMask, 0, 0);
+    if ((ackMask & expectedMask) != expectedMask) {
+        InterlockedIncrement64(&g_PhaseFBarrierFailureCount);
+        return STATUS_UNSUCCESSFUL;
+    }
+    SvmPhaseFWriteEvent(HVLAB_PHASEF_EVENT_SYNCHRONIZATION, 0, 0, 0,
+                        HVLAB_NPT_ACTION_NONE, (UINT64)generation);
+    return STATUS_SUCCESS;
+}
+
+VOID SvmPhaseFQuery(_Inout_ PHVLAB_PHASEF_REPORT result)
+{
+    SVM_PHASEF_CONFIG config;
+
+    if (!result)
+        return;
+    SvmPhaseFReadConfig(&config);
+    result->ConfigGeneration = config.Generation;
+    result->Profile = config.Profile;
+    result->LogLevel = config.LogLevel;
+    result->AnomalyWindowUs = config.AnomalyWindowUs;
+    result->RepeatThreshold = config.RepeatThreshold;
+    result->RateThreshold = config.RateThreshold;
+    result->NpfReadCount = (UINT64)InterlockedCompareExchange64(&g_NpfReadCount, 0, 0);
+    result->NpfWriteCount = (UINT64)InterlockedCompareExchange64(&g_NpfWriteCount, 0, 0);
+    result->NpfExecuteCount = (UINT64)InterlockedCompareExchange64(&g_NpfExecuteCount, 0, 0);
+    result->SequentialAccessCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFSequentialAccessCount, 0, 0);
+    result->RepeatedAccessCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFRepeatedAccessCount, 0, 0);
+    result->RateAnomalyCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFRateAnomalyCount, 0, 0);
+    result->PermissionAnomalyCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFPermissionAnomalyCount, 0, 0);
+    result->TotalAnomalyCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFTotalAnomalyCount, 0, 0);
+    result->StructuredEventsWritten = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFEventsWritten, 0, 0);
+    result->StructuredEventsDropped = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFEventsDropped, 0, 0);
+    result->ConfigSwitchCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFConfigSwitchCount, 0, 0);
+    result->BarrierGeneration = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFBarrierGeneration, 0, 0);
+    result->BarrierAckMask = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFBarrierAckMask, 0, 0);
+    result->BarrierFailureCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFBarrierFailureCount, 0, 0);
+    result->HealthQueryCount = (UINT64)InterlockedIncrement64(
+        &g_PhaseFHealthQueryCount);
+    result->TeardownAttemptCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFTeardownAttemptCount, 0, 0);
+    result->TeardownSuccessCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFTeardownSuccessCount, 0, 0);
+    result->TeardownFailureCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFTeardownFailureCount, 0, 0);
+    result->LastHeartbeatTsc = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFLastHeartbeatTsc, 0, 0);
+    result->LastEventSequence = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseFEventSequence, 0, 0);
+    result->ActiveVcpuCount = (UINT32)InterlockedCompareExchange(
+        &g_PhaseDActiveCpuCount, 0, 0);
+}
+
+NTSTATUS SvmPhaseFQueryLog(
+    _In_ const HVLAB_PHASEF_REQUEST* request,
+    _Out_ PHVLAB_PHASEF_LOG_RESULT result)
+{
+    UINT64 newest;
+    UINT64 first;
+    UINT64 cursor;
+    UINT32 count = 0;
+    UINT32 maximum;
+
+    if (!request || !result)
+        return STATUS_INVALID_PARAMETER;
+    maximum = request->MaxEvents == 0 ? HVLAB_PHASEF_MAX_EVENTS : request->MaxEvents;
+    if (maximum > HVLAB_PHASEF_MAX_EVENTS)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(result, sizeof(*result));
+    result->Version = HVLAB_PHASEF_VERSION;
+    result->Size = sizeof(*result);
+    newest = (UINT64)InterlockedCompareExchange64(&g_PhaseFEventSequence, 0, 0);
+    cursor = request->ConfigGeneration;
+    first = newest > SVM_PHASEF_EVENT_CAPACITY
+        ? newest - SVM_PHASEF_EVENT_CAPACITY + 1ULL : 1ULL;
+    if (cursor >= first)
+        first = cursor + 1ULL;
+    if (newest >= first && newest - first + 1ULL > maximum)
+        first = newest - maximum + 1ULL;
+
+    while (first <= newest && count < maximum) {
+        PHVLAB_PHASEF_EVENT source =
+            &g_PhaseFEvents[(ULONG)(first - 1ULL) & SVM_PHASEF_EVENT_MASK];
+        UINT64 published = (UINT64)InterlockedCompareExchange64(
+            (volatile LONG64*)&source->Sequence, 0, 0);
+        if (published == first) {
+            RtlCopyMemory(&result->Events[count], source, sizeof(*source));
+            KeMemoryBarrier();
+            if ((UINT64)InterlockedCompareExchange64(
+                    (volatile LONG64*)&source->Sequence, 0, 0) == published &&
+                result->Events[count].Sequence == published)
+                ++count;
+        }
+        ++first;
+    }
+    result->Count = count;
+    result->NextSequence = newest;
+    result->Status = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
+
+VOID SvmPhaseFReset(VOID)
+{
+    ULONG i;
+
+    InterlockedExchange64(&g_PhaseFEventsWritten, 0);
+    InterlockedExchange64(&g_PhaseFEventsDropped, 0);
+    InterlockedExchange64(&g_PhaseFSequentialAccessCount, 0);
+    InterlockedExchange64(&g_PhaseFRepeatedAccessCount, 0);
+    InterlockedExchange64(&g_PhaseFRateAnomalyCount, 0);
+    InterlockedExchange64(&g_PhaseFPermissionAnomalyCount, 0);
+    InterlockedExchange64(&g_PhaseFTotalAnomalyCount, 0);
+    InterlockedExchange64(&g_PhaseFBarrierFailureCount, 0);
+    InterlockedExchange64(&g_PhaseFHealthQueryCount, 0);
+    InterlockedExchange64(&g_PhaseFEventSequence, 0);
+    RtlZeroMemory(g_PhaseFEvents, sizeof(g_PhaseFEvents));
+    for (i = 0; i < HV_MAX_CPUS; ++i) {
+        InterlockedExchange64(&g_PhaseFAccess[i].LastGpa, 0);
+        InterlockedExchange64(&g_PhaseFAccess[i].LastTsc, 0);
+        InterlockedExchange64(&g_PhaseFAccess[i].WindowStartTsc, 0);
+        InterlockedExchange(&g_PhaseFAccess[i].WindowAccessCount, 0);
+        InterlockedExchange(&g_PhaseFAccess[i].RepeatCount, 0);
+    }
+    InterlockedExchange64(&g_PhaseFLastHeartbeatTsc, (LONG64)HvTelemetryNow());
+}
+
+NTSTATUS SvmPhaseFSecureTeardown(VOID)
+{
+    ULONG i;
+    BOOLEAN clean = TRUE;
+    SVM_PHASEF_CONFIG config;
+
+    InterlockedIncrement64(&g_PhaseFTeardownAttemptCount);
+    for (i = 0; i < HV_MAX_CPUS; ++i) {
+        SvmNptDisarmSlot(i);
+        if (InterlockedCompareExchangePointer(&g_NptValidation[i].Pte, NULL, NULL) ||
+            InterlockedCompareExchange(&g_NptValidation[i].Armed, 0, 0) != 0)
+            clean = FALSE;
+    }
+    if (InterlockedCompareExchange(&g_PhaseDActiveCpuCount, 0, 0) != 0)
+        clean = FALSE;
+    SvmPhaseFReadConfig(&config);
+    SvmPhaseFWriteEvent(HVLAB_PHASEF_EVENT_TEARDOWN, 0, 0, 0,
+                        clean ? HVLAB_NPT_ACTION_RESUMED : HVLAB_NPT_ACTION_FAILED,
+                        config.Generation);
+    if (clean) {
+        InterlockedIncrement64(&g_PhaseFTeardownSuccessCount);
+        return STATUS_SUCCESS;
+    }
+    InterlockedIncrement64(&g_PhaseFTeardownFailureCount);
+    return STATUS_UNSUCCESSFUL;
+}
+
+static VOID SvmNpfUpdateMinimum(LONG64 value)
+{
+    LONG64 observed = InterlockedCompareExchange64(&g_NpfLatencyMinCycles,
+                                                   0, 0);
+    while (observed == 0 || value < observed) {
+        LONG64 previous = InterlockedCompareExchange64(
+            &g_NpfLatencyMinCycles, value, observed);
+        if (previous == observed)
+            break;
+        observed = previous;
+    }
+}
+
+static VOID SvmNpfUpdateMaximum(LONG64 value)
+{
+    LONG64 observed = InterlockedCompareExchange64(&g_NpfLatencyMaxCycles,
+                                                   0, 0);
+    while (value > observed) {
+        LONG64 previous = InterlockedCompareExchange64(
+            &g_NpfLatencyMaxCycles, value, observed);
+        if (previous == observed)
+            break;
+        observed = previous;
+    }
+}
+
+static VOID SvmNpfRecordLatency(UINT64 cycles)
+{
+    LONG sequence;
+    ULONG index;
+    LONG64 value = (LONG64)(cycles == 0 ? 1 : cycles);
+
+    SvmNpfUpdateMinimum(value);
+    SvmNpfUpdateMaximum(value);
+    InterlockedExchangeAdd64(&g_NpfLatencyTotalCycles, value);
+    sequence = InterlockedIncrement(&g_NpfSampleSequence) - 1;
+    index = (ULONG)sequence & (SVM_NPF_SAMPLE_COUNT - 1UL);
+    InterlockedExchange64(&g_NpfLatencySamples[index], value);
+}
+
+static VOID SvmNptDisarmSpecificSlot(_Inout_ PSVM_NPT_VALIDATION_SLOT slot)
+{
+    volatile LONG64* pte;
+    LONG64 entry;
+
+    pte = (volatile LONG64*)InterlockedCompareExchangePointer(
+        &slot->Pte, NULL, NULL);
+    entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+    if (pte && InterlockedExchange(&slot->Armed, 0) != 0)
+        InterlockedExchange64(pte, entry);
+    InterlockedExchangePointer(&slot->Pte, NULL);
+    InterlockedExchange64(&slot->Entry, 0);
+    InterlockedExchange64(&slot->Gpa, 0);
+}
+
+static VOID SvmNptDisarmSlot(ULONG cpuIndex)
+{
+    if (cpuIndex < HV_MAX_CPUS)
+        SvmNptDisarmSpecificSlot(&g_NptValidation[cpuIndex]);
+}
+
+static VOID SvmNptDisarmTpmSlot(ULONG cpuIndex)
+{
+    if (cpuIndex < HV_MAX_CPUS)
+        SvmNptDisarmSpecificSlot(&g_TpmMonitoring[cpuIndex]);
+}
+
+// VMCB helper functions (duplicated from svm.c for Phase C)
+#define SVM_ATTR_CODE64_L          0x0200
+
+static UINT16 SvmAttributes(UINT16 selector)
+{
+    if (!selector)
+        return 0;
+
+    UINT64 lar = SvmAsmLar(selector);
+    return lar == ~0ULL ? 0 : (UINT16)SVM_LAR_TO_ATTR(lar);
+}
+
+static UINT32 SvmLimit(UINT16 selector)
+{
+    if (!selector)
+        return 0;
+
+    UINT64 limit = SvmAsmLsl(selector);
+    return limit == ~0ULL ? 0 : (UINT32)limit;
+}
+
+static BOOLEAN SvmIsValidAttr(UINT16 attr)
+{
+    return attr != 0 && attr != 0xF0FF && (attr & 0x80) != 0;
+}
+
+static VOID SvmFillFlatSegment(PSVM_SEGMENT seg, UINT16 selector, BOOLEAN isStack)
+{
+    RtlZeroMemory(seg, sizeof(*seg));
+
+    UINT16 attr = SvmAttributes(selector);
+    if (isStack && !SvmIsValidAttr(attr)) {
+        // Windows x64 commonly uses a null SS in long mode.  SVM still needs
+        // a valid stack descriptor, so use the conventional kernel data
+        // selector only when that descriptor is actually present and writable.
+        UINT16 kernelData = SvmAttributes(0x18);
+        if (SvmIsValidAttr(kernelData) &&
+            (kernelData & 0x1A) == 0x12) {
+            seg->Selector = 0x18;
+            seg->Attributes = kernelData;
+            seg->Limit = SvmLimit(0x18);
+            seg->Base = 0;
+        }
+        return;
+    }
+
+    if (!SvmIsValidAttr(attr))
+        return;
+
+    seg->Selector = selector;
+    seg->Attributes = attr;
+    seg->Limit = SvmLimit(selector);
+    seg->Base = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Capability probe (read-only, CPUID only) — for HAL.IsSupported
+// ---------------------------------------------------------------------------
+BOOLEAN SvmIsSupported(VOID)
+{
+    KdPrint(("HvCore/SVM: IsSupported called\n"));
+    int info[4] = {0};
+    __cpuidex(info, 0x80000000, 0);
+    if ((UINT32)info[0] < 0x8000000A) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL maxExtended=0x%x < 0x8000000A (CPUID.80000000 EAX)\n", info[0]));
+        return FALSE;
+    }
+
+    __cpuidex(info, 0x80000001, 0);
+    if (!((UINT32)info[2] & (1U << 2))) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL SVM bit=0 (CPUID.80000001 ECX=0x%08X bit 2)\n", info[2]));
+        return FALSE;  // SVM bit
+    }
+
+    __cpuidex(info, 0x8000000A, 0);
+    UINT32 svmFeatures = (UINT32)info[3];
+    KdPrint(("HvCore/SVM: CPUID.8000000A revision=%u ASID=%u EDX=0x%08X\n",
+             (UINT32)info[0], (UINT32)info[1], svmFeatures));
+    if ((info[0] & 0xFF) == 0) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL revision=0 (CPUID.8000000A EAX=0x%08X)\n", info[0]));
+        return FALSE;           // revision
+    }
+    if ((UINT32)info[1] < 2) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL ASID count=%u < 2 (CPUID.8000000A EBX)\n", info[1]));
+        return FALSE;             // ASID count
+    }
+    if ((svmFeatures & (1U << 0)) == 0) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL NPT bit=0 (CPUID.8000000A EDX=0x%08X bit 0)\n", svmFeatures));
+        return FALSE;  // CPUID.8000000A EDX bit 0: nested paging
+    }
+
+    // Check VM_CR (MSR 0xC0010114) - SVMDIS bit means BIOS disabled SVM
+    // VM_CR is an SVM MSR and can only be read when EFER.SVME=1
+    UINT64 originalEfer = __readmsr(MSR_AMD_EFER);
+    __writemsr(MSR_AMD_EFER, originalEfer | EFER_SVME);
+    UINT64 vmcr = __readmsr(MSR_AMD_VM_CR);
+    __writemsr(MSR_AMD_EFER, originalEfer);
+    KdPrint(("HvCore/SVM: IsSupported VM_CR=0x%llx\n", vmcr));
+    if (vmcr & VM_CR_SVME_DISABLE) {
+        KdPrint(("HvCore/SVM: IsSupported FAIL VM_CR.SVME_DISABLE=1 (MSR 0xC0010114 bit 4 set)\n"));
+        return FALSE;  // VM_CR.SVME_DISABLE = 1 (bit 4)
+    }
+
+    KdPrint(("HvCore/SVM: IsSupported OK\n"));
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------
+// Profile-controlled MSRPM (PASSIVE/stopped-state construction only)
+// ---------------------------------------------------------------------------
+static LONG SvmMsrpmByteOffsetPhaseC(UINT32 msr)
+{
+    if (msr <= 0x1FFFU)
+        return (LONG)(msr / 4U);
+    if (msr >= 0xC0000000U && msr <= 0xC0001FFFU)
+        return 0x800L + (LONG)((msr - 0xC0000000U) / 4U);
+    if (msr >= 0xC0010000U && msr <= 0xC0011FFFU)
+        return 0x1000L + (LONG)((msr - 0xC0010000U) / 4U);
+    if (msr >= 0xC0020000U && msr <= 0xC0021FFFU)
+        return 0x1800L + (LONG)((msr - 0xC0020000U) / 4U);
+    return -1;
+}
+
+// Set/clear read/write intercept bits for a given MSR in the MSRPM bitmap
+// Returns TRUE on success, FALSE if MSR not in supported range
+BOOLEAN SvmSetMsrIntercept(
+    _Inout_ PUCHAR bitmap,
+    _In_ UINT32 msr,
+    _In_ BOOLEAN interceptRead,
+    _In_ BOOLEAN interceptWrite)
+{
+    LONG byteOff = SvmMsrpmByteOffsetPhaseC(msr);
+    if (byteOff < 0)
+        return FALSE;
+    UINT32 bit = (msr % 4U) * 2U;  // bit 0 = read, bit 1 = write
+    if (interceptRead)
+        bitmap[byteOff] |= (UCHAR)(1U << bit);
+    else
+        bitmap[byteOff] &= (UCHAR)~(1U << bit);
+    if (interceptWrite)
+        bitmap[byteOff] |= (UCHAR)(1U << (bit + 1));
+    else
+        bitmap[byteOff] &= (UCHAR)~(1U << (bit + 1));
+    return TRUE;
+}
+
+static VOID SvmBuildFastPolicy(
+    _Out_ PSVM_FAST_POLICY policy,
+    _In_opt_ const HVLAB_CONFIG_PROFILE* profile)
+{
+    RtlZeroMemory(policy, sizeof(*policy));
+    if (!profile) {
+        policy->Mode = HVLAB_CONFIG_MODE_EMULATED_STRICT;
+        return;
+    }
+
+    policy->Mode = profile->Mode;
+    policy->MsrRuleCount = profile->MsrRuleCount <= HVLAB_CONFIG_MAX_MSR_RULES
+        ? profile->MsrRuleCount : HVLAB_CONFIG_MAX_MSR_RULES;
+    policy->CpuidRuleCount = profile->CpuidRuleCount <= HVLAB_CONFIG_MAX_CPUID_RULES
+        ? profile->CpuidRuleCount : HVLAB_CONFIG_MAX_CPUID_RULES;
+    RtlCopyMemory(policy->MsrRules, profile->MsrRules,
+                  policy->MsrRuleCount * sizeof(policy->MsrRules[0]));
+    RtlCopyMemory(policy->CpuidRules, profile->CpuidRules,
+                  policy->CpuidRuleCount * sizeof(policy->CpuidRules[0]));
+}
+
+static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
+{
+    ULONG bitCount = 0;
+    ULONG mask = 0;
+    LONG offset;
+    ULONG shift;
+
+    for (ULONG i = 0; i < 0x4000U; ++i) {
+        UCHAR value = bitmap[i];
+        while (value != 0U) {
+            bitCount += value & 1U;
+            value >>= 1;
+        }
+    }
+
+    offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_TSC);
+    shift = (MSR_IA32_TSC & 3U) * 2U;
+    if (offset >= 0 && (bitmap[offset] & (UCHAR)(3U << shift)) ==
+                       (UCHAR)(3U << shift))
+        mask |= HVLAB_MSR_TSC_INTERCEPT_TSC;
+
+    offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_APIC_BASE);
+    shift = (MSR_IA32_APIC_BASE & 3U) * 2U;
+    if (offset >= 0 && (bitmap[offset] & (UCHAR)(3U << shift)) ==
+                       (UCHAR)(3U << shift))
+        mask |= HVLAB_MSR_TSC_INTERCEPT_APIC_BASE;
+
+    offset = SvmMsrpmByteOffsetPhaseC(MSR_AMD_EFER);
+    shift = (MSR_AMD_EFER & 3U) * 2U;
+    if (offset >= 0 && (bitmap[offset] & (UCHAR)(3U << shift)) ==
+                       (UCHAR)(3U << shift))
+        mask |= HVLAB_MSR_TSC_INTERCEPT_EFER;
+
+    if (bitCount == 6U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+        mask |= HVLAB_MSR_TSC_VALIDATE_ONLY_REQUIRED;
+    return mask;
+}
+
+VOID SvmBuildMsrpm(
+    _Out_writes_bytes_(0x4000) PVOID msrpm,
+    _In_ const HVLAB_CONFIG_PROFILE* profile)
+{
+    PUCHAR bitmap = (PUCHAR)msrpm;
+    UNREFERENCED_PARAMETER(profile);
+
+    RtlZeroMemory(bitmap, 0x4000);
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, TRUE);
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_APIC_BASE, TRUE, TRUE);
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_EFER, TRUE, TRUE);
+
+    {
+        ULONG validation = SvmValidateMsrpm(bitmap);
+        InterlockedExchange(&g_PhaseDInterceptMask,
+                            (LONG)(validation & HVLAB_MSR_TSC_REQUIRED_INTERCEPTS));
+        InterlockedExchange(&g_PhaseDValidationMask, (LONG)validation);
+    }
+}
+
+NTSTATUS SvmRebuildMsrpmForAllVcpus(
+    _In_ const HVLAB_CONFIG_PROFILE* profile)
+{
+    for (ULONG i = 0; i < HV_MAX_CPUS; i++) {
+        PVCPU vcpu = g_Hv.Vcpus[i];
+        PSVM_VCPU p;
+        if (!vcpu)
+            continue;
+        p = SVM_PRIV(vcpu);
+        if (!p || !p->Msrpm)
+            return STATUS_INVALID_DEVICE_STATE;
+    }
+    for (ULONG i = 0; i < HV_MAX_CPUS; i++) {
+        PVCPU vcpu = g_Hv.Vcpus[i];
+        if (vcpu) {
+            PSVM_VCPU p = SVM_PRIV(vcpu);
+            SvmBuildMsrpm(p->Msrpm, profile);
+            SvmBuildFastPolicy(&p->FastPolicy, profile);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// vCPU alloc/free (PASSIVE only)
+// Uses SVM_VCPU from hv_svm.h
+// ---------------------------------------------------------------------------
+NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
+{
+    PSVM_VCPU p = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*p), HV_TAG_SVM);
+    PHYSICAL_ADDRESS pa;
+    PHYSICAL_ADDRESS maxPa;
+    PHYSICAL_ADDRESS validationPa;
+    volatile LONG64* validationPte = NULL;
+    UINT64 validationEntry = 0;
+    volatile LONG64* tpmPte = NULL;
+    UINT64 tpmEntry = 0;
+    UINT64 tpmControlArea;
+    HV_MSR_TSC_POLICY msrTscPolicy;
+    int svmInfo[4] = {0};
+
+    if (!p)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    RtlZeroMemory(p, sizeof(*p));
+    RtlZeroMemory(&msrTscPolicy, sizeof(msrTscPolicy));
+    HvPhaseDReadMsrTscPolicy(&msrTscPolicy);
+    p->DynamicTscOffset = msrTscPolicy.TscOffset;
+    p->MsrTscGeneration = msrTscPolicy.Generation;
+    __cpuidex(svmInfo, 0x8000000A, 0);
+    p->Nrips = (((UINT32)svmInfo[3] & CPUID_AMD_EDX_NRIPS) != 0U);
+
+    // ExAllocatePool2 guarantees natural alignment, not a cache-line boundary.
+    // Keep the raw allocation so the exposed profile buffer can be 64B aligned.
+    p->ProfileAllocation = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(SVM_PROFILE_BUFFER) + 63U, HV_TAG_PROFILE);
+    if (!p->ProfileAllocation)
+        goto fail;
+    p->Profile = (PSVM_PROFILE_BUFFER)
+        (((ULONG_PTR)p->ProfileAllocation + 63U) & ~(ULONG_PTR)63U);
+    RtlZeroMemory(p->Profile, sizeof(*p->Profile));
+    p->Profile->Capacity = SVM_PROFILE_SAMPLE_LIMIT;
+    SvmBuildFastPolicy(&p->FastPolicy, HvActiveConfigProfile());
+
+    // VMCB (1 page, 4KB aligned)
+    p->Vmcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, HV_TAG_VMCB);
+    if (!p->Vmcb)
+        goto fail;
+    RtlZeroMemory(p->Vmcb, PAGE_SIZE);
+    pa = MmGetPhysicalAddress(p->Vmcb);
+    p->VmcbPa = (UINT64)pa.QuadPart;
+
+    // HSAVE area (1 page)
+    p->HostSave = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, HV_TAG_HSAVE);
+    if (!p->HostSave)
+        goto fail;
+    RtlZeroMemory(p->HostSave, PAGE_SIZE);
+    pa = MmGetPhysicalAddress(p->HostSave);
+    p->HostSavePa = (UINT64)pa.QuadPart;
+
+    // Build the complete NPT from a pre-allocated page-table pool.
+    p->Npt = HvHalNptCreate();
+    if (!p->Npt)
+        goto fail;
+
+    // Pre-split one controlled guest-code page only during an explicit NPF
+    // validation run. Runtime handling restores it without allocating.
+    if (vcpu->CpuIndex >= HV_MAX_CPUS)
+        goto fail;
+    SvmNptDisarmSlot(vcpu->CpuIndex);
+    SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+    if (InterlockedCompareExchange(&g_NpfValidationMode, 0, 0) != 0) {
+        validationPa = MmGetPhysicalAddress((PVOID)SvmAsmProbeGuest);
+        if (!HvHalNptPrepareValidationPage(p->Npt,
+                                           (UINT64)validationPa.QuadPart,
+                                           &validationPte,
+                                           &validationEntry))
+            goto fail;
+        InterlockedExchangePointer(&g_NptValidation[vcpu->CpuIndex].Pte,
+                                   (PVOID)validationPte);
+        InterlockedExchange64(&g_NptValidation[vcpu->CpuIndex].Entry,
+                              (LONG64)validationEntry);
+        InterlockedExchange64(
+            &g_NptValidation[vcpu->CpuIndex].Gpa,
+            (LONG64)((UINT64)validationPa.QuadPart & ~0xFFFULL));
+    }
+    if (HvHalTpmMonitoringEnabled()) {
+        tpmControlArea = HvHalTpmControlAreaPa();
+        if (!HvHalNptPrepareValidationPage(p->Npt, tpmControlArea,
+                                           &tpmPte, &tpmEntry))
+            goto fail;
+        InterlockedExchangePointer(&g_TpmMonitoring[vcpu->CpuIndex].Pte,
+                                   (PVOID)tpmPte);
+        InterlockedExchange64(&g_TpmMonitoring[vcpu->CpuIndex].Entry,
+                              (LONG64)tpmEntry);
+        InterlockedExchange64(&g_TpmMonitoring[vcpu->CpuIndex].Gpa,
+                              (LONG64)(tpmControlArea & ~0xFFFULL));
+    }
+
+    maxPa.QuadPart = -1;
+    p->Msrpm = MmAllocateContiguousMemory(0x4000, maxPa);
+    if (!p->Msrpm)
+        goto fail;
+    SvmBuildMsrpm(p->Msrpm, HvActiveConfigProfile());
+    p->MsrpmPa = (UINT64)MmGetPhysicalAddress(p->Msrpm).QuadPart;
+
+    p->RootActive = FALSE;
+    vcpu->BackendPrivate = p;
+    InterlockedIncrement(&g_PhaseDActiveCpuCount);
+    return STATUS_SUCCESS;
+
+fail:
+    SvmNptDisarmSlot(vcpu->CpuIndex);
+    SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+    if (p->Msrpm)
+        MmFreeContiguousMemory(p->Msrpm);
+    if (p->Npt)
+        HvHalNptDestroy(p->Npt);
+    if (p->HostSave)
+        ExFreePoolWithTag(p->HostSave, HV_TAG_HSAVE);
+    if (p->Vmcb)
+        ExFreePoolWithTag(p->Vmcb, HV_TAG_VMCB);
+    if (p->ProfileAllocation)
+        ExFreePoolWithTag(p->ProfileAllocation, HV_TAG_PROFILE);
+    ExFreePoolWithTag(p, HV_TAG_SVM);
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
+VOID SvmVcpuFree(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p) return;
+
+    SvmNptDisarmSlot(vcpu->CpuIndex);
+    SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+    if (p->Msrpm) MmFreeContiguousMemory(p->Msrpm);
+    if (p->Npt) HvHalNptDestroy(p->Npt);
+    if (p->HostSave) ExFreePoolWithTag(p->HostSave, HV_TAG_HSAVE);
+    if (p->Vmcb) ExFreePoolWithTag(p->Vmcb, HV_TAG_VMCB);
+    if (p->ProfileAllocation)
+        ExFreePoolWithTag(p->ProfileAllocation, HV_TAG_PROFILE);
+    ExFreePoolWithTag(p, HV_TAG_SVM);
+    vcpu->BackendPrivate = NULL;
+    InterlockedDecrement(&g_PhaseDActiveCpuCount);
+}
+
+// ---------------------------------------------------------------------------
+// Root mode entry/exit (run on target CPU via IPI)
+// ---------------------------------------------------------------------------
+UINT32 SvmRootEnter(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    UINT64 enabledEfer;
+    if (!p)
+        return SVM_WORKER_NO_PRIVATE;
+    if (p->RootActive)
+        return SVM_WORKER_ROOT_VERIFY;
+
+    if ((p->VmcbPa & (PAGE_SIZE - 1)) ||
+        (p->HostSavePa & (PAGE_SIZE - 1)) ||
+        (p->MsrpmPa & (PAGE_SIZE - 1))) {
+        vcpu->LaunchError = SVM_LAUNCH_BAD_ALIGNMENT;
+        return SVM_WORKER_BAD_PAGE;
+    }
+
+    // RootEnter owns only the per-CPU SVM state.  VMCB construction is done
+    // once by SvmAsmLaunchGuest immediately before VMRUN; doing it here too
+    // was the old double-initialization/zero return bug.
+    p->OriginalEfer = __readmsr(MSR_AMD_EFER);
+    p->OriginalHsavePa = __readmsr(MSR_AMD_VM_HSAVE_PA);
+    p->ShadowEfer = p->OriginalEfer;
+    p->ShadowApicBase = __readmsr(MSR_IA32_APIC_BASE);
+    InterlockedExchange64(&g_PhaseDLastShadowEfer, (LONG64)p->ShadowEfer);
+    InterlockedExchange64(&g_PhaseDLastShadowApicBase,
+                          (LONG64)p->ShadowApicBase);
+    __writemsr(MSR_AMD_VM_HSAVE_PA, p->HostSavePa);
+    if (__readmsr(MSR_AMD_VM_HSAVE_PA) != p->HostSavePa) {
+        __writemsr(MSR_AMD_VM_HSAVE_PA, p->OriginalHsavePa);
+        vcpu->LaunchError = SVM_LAUNCH_ROOT_MISMATCH;
+        return SVM_WORKER_ROOT_VERIFY;
+    }
+    InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
+                        HVLAB_PHASEC_STAGE_HSAVE_INSTALLED);
+
+    enabledEfer = p->OriginalEfer | EFER_SVME;
+    __writemsr(MSR_AMD_EFER, enabledEfer);
+    if (__readmsr(MSR_AMD_EFER) != enabledEfer) {
+        __writemsr(MSR_AMD_EFER, p->OriginalEfer);
+        __writemsr(MSR_AMD_VM_HSAVE_PA, p->OriginalHsavePa);
+        vcpu->LaunchError = SVM_LAUNCH_ROOT_MISMATCH;
+        return SVM_WORKER_ROOT_VERIFY;
+    }
+    InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
+                        HVLAB_PHASEC_STAGE_SVME_ENABLED);
+    p->RootActive = TRUE;
+    return 0;
+}
+
+UINT32 SvmLaunch(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p || !p->RootActive)
+        return SVM_WORKER_ROOT_VERIFY;
+
+    // SvmAsmLaunchGuest returns only after the guest has ejected cleanly or
+    // the initial VMRUN was rejected.  Its C preparation callback returns the
+    // dedicated host stack, not a status code.
+    if (SvmAsmLaunchGuest(vcpu))
+        return 0;
+
+    if (!vcpu->LaunchError)
+        vcpu->LaunchError = SVM_WORKER_VMRUN_INVALID;
+    return SVM_WORKER_VMRUN_INVALID;
+}
+
+VOID SvmEject(PVCPU vcpu)
+{
+    // Phase C is probe-only.  Persistent/asynchronous guest ejection is not a
+    // supported lifecycle operation and must remain unreachable.
+    // Stub retained for HAL vtable compatibility; must never be called.
+    UNREFERENCED_PARAMETER(vcpu);
+    __assume(0);
+}
+
+VOID SvmRootLeave(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p || !p->RootActive) return;
+
+    __writemsr(0xC0000117, p->OriginalHsavePa);
+    __writemsr(0xC0000080, p->OriginalEfer);
+    p->RootActive = FALSE;
+}
+
+// ---------------------------------------------------------------------------
+// NPT page table management
+// ---------------------------------------------------------------------------
+static PVOID SvmNpBuildIdentity(VOID) { return (PVOID)HvHalNptCreate(); }
+static VOID  SvmNpDestroy(PVOID np)   { HvHalNptDestroy((PEPT_STATE)np); }
+static VOID  SvmNpInvalidate(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (p) p->Vmcb->Control.TlbControl = 0x03; // TLB_FLUSH_GUEST
+}
+static PEPT_STATE SvmGetEptState(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    return p ? p->Npt : NULL;
+}
+
+// ---------------------------------------------------------------------------
+// VMCB preparation (from svm.c, simplified for Phase C)
+// ---------------------------------------------------------------------------
+C_ASSERT(FIELD_OFFSET(SVM_VMCB, Control.NpEnable) == 0x090);
+C_ASSERT(FIELD_OFFSET(SVM_VMCB, Control.NestedCr3) == 0x0B0);
+C_ASSERT(FIELD_OFFSET(SVM_VMCB, State.Star) == 0x600);
+C_ASSERT(FIELD_OFFSET(SVM_VMCB, State.Lstar) == 0x608);
+C_ASSERT(FIELD_OFFSET(SVM_VMCB, State.Cstar) == 0x610);
+
+static BOOLEAN SvmConfigureGuestTranslationControl(
+    _Inout_ PSVM_VMCB vmcb,
+    _In_ PSVM_VCPU privateState,
+    _In_ PVCPU vcpu)
+{
+    vmcb->Control.GuestAsid = vcpu->VcpuId + 1;
+    vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+    vmcb->Control.NpEnable = 1ULL;
+    vmcb->Control.NestedCr3 = privateState->Npt->Pml4Pa;
+
+    return vmcb->Control.NpEnable == 1ULL &&
+           vmcb->Control.NestedCr3 == privateState->Npt->Pml4Pa &&
+           (vmcb->Control.NestedCr3 & (PAGE_SIZE - 1ULL)) == 0;
+}
+
+static VOID SvmConfigureGuestSystemCallState(
+    _Inout_ PSVM_VMCB vmcb,
+    _In_ UINT64 originalEfer)
+{
+    vmcb->State.Efer = originalEfer | EFER_SVME | SVM_EFER_NXE;
+    vmcb->State.Star = __readmsr(SVM_MSR_STAR);
+    vmcb->State.Lstar = __readmsr(SVM_MSR_LSTAR);
+    vmcb->State.Cstar = __readmsr(SVM_MSR_CSTAR);
+    vmcb->State.Sfmask = __readmsr(SVM_MSR_SFMASK);
+    vmcb->State.KernelGsBase = __readmsr(SVM_MSR_KERNEL_GS_BASE);
+    vmcb->State.SysenterCs = __readmsr(SVM_MSR_SYSENTER_CS);
+    vmcb->State.SysenterEsp = __readmsr(SVM_MSR_SYSENTER_ESP);
+    vmcb->State.SysenterEip = __readmsr(SVM_MSR_SYSENTER_EIP);
+}
+
+UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p || !p->RootActive || !p->Npt ||
+        p->Npt->Pml4Pa == 0 ||
+        (p->Npt->Pml4Pa & (PAGE_SIZE - 1ULL)) != 0) {
+        if (vcpu)
+            vcpu->LaunchError = SVM_LAUNCH_BAD_ALIGNMENT;
+        return 0;
+    }
+
+    RtlZeroMemory(p->Vmcb, PAGE_SIZE);
+    SvmAsmVmSave(p->VmcbPa);
+
+    PSVM_VMCB vmcb = p->Vmcb;
+    UNREFERENCED_PARAMETER(guestRip);
+
+    // CPUID uses the existing root handler. MSR protection is restricted to
+    // EFER, IA32_APIC_BASE, and IA32_TSC; every other MSRPM bit remains clear.
+    vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_CPUID |
+                                   SVM_INTERCEPT1_MSR_PROT;
+    vmcb->Control.InterceptMisc2 = SVM_INTERCEPT2_VMRUN |
+                                   SVM_INTERCEPT2_VMMCALL;
+    vmcb->Control.InterceptExceptions = 0;
+    if (!SvmConfigureGuestTranslationControl(vmcb, p, vcpu)) {
+        vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
+        return 0;
+    }
+    vmcb->Control.CleanBits = 0;
+    vmcb->Control.MsrpmBasePa = p->MsrpmPa;
+    {
+        UINT64 programBegin = __rdtsc();
+        UINT64 programEnd;
+        LONG sampleIndex;
+
+        vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+        _mm_lfence();
+        programEnd = __rdtsc();
+        InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
+                              (LONG64)vmcb->Control.TscOffset);
+        InterlockedIncrement64(&g_PhaseDVcpuPrepareCount);
+        if ((INT64)vmcb->Control.TscOffset == p->DynamicTscOffset) {
+            InterlockedOr(&g_PhaseDValidationMask,
+                          HVLAB_MSR_TSC_VALIDATE_VMCB_OFFSET);
+        }
+        sampleIndex = InterlockedIncrement(&g_PhaseDSampleCount) - 1;
+        g_PhaseDProgramCycles[(ULONG)sampleIndex % HVLAB_MSR_TSC_MAX_SAMPLES] =
+            programEnd - programBegin;
+    }
+
+    SVM_DTR gdtr = {0}, idtr = {0};
+    _sgdt(&gdtr);
+    __sidt(&idtr);
+    SvmFillFlatSegment(&vmcb->State.Cs, SvmAsmReadCs(), FALSE);
+    SvmFillFlatSegment(&vmcb->State.Ss, SvmAsmReadSs(), TRUE);
+    SvmFillFlatSegment(&vmcb->State.Ds, SvmAsmReadDs(), FALSE);
+    SvmFillFlatSegment(&vmcb->State.Es, SvmAsmReadEs(), FALSE);
+
+    if (!SvmIsValidAttr(vmcb->State.Cs.Attributes) ||
+        !(vmcb->State.Cs.Attributes & SVM_ATTR_CODE64_L)) {
+        vcpu->LaunchError = 0xB105;
+        return 0;
+    }
+    if (!SvmIsValidAttr(vmcb->State.Ss.Attributes)) {
+        vcpu->LaunchError = 0xB106;
+        return 0;
+    }
+    vmcb->State.Gdtr.Limit = gdtr.Limit;
+    vmcb->State.Gdtr.Base = gdtr.Base;
+    vmcb->State.Idtr.Limit = idtr.Limit;
+    vmcb->State.Idtr.Base = idtr.Base;
+    vmcb->State.Cpl = 0;
+
+    SvmConfigureGuestSystemCallState(vmcb, p->OriginalEfer);
+    vmcb->State.Cr4 = __readcr4();
+    p->HostCr3 = __readcr3();
+    if (p->HostCr3 == 0) {
+        vcpu->LaunchError = SVM_LAUNCH_RESTORE_CR3_INVALID;
+        return 0;
+    }
+    vmcb->State.Cr3 = p->HostCr3;
+    vmcb->State.Cr0 = __readcr0();
+    vmcb->State.Dr7 = __readdr(7);
+    vmcb->State.Dr6 = __readdr(6);
+    vmcb->State.Rflags = __readeflags() | 2ULL;
+
+    vmcb->State.Rip = InterlockedCompareExchange(&g_TpmValidationMode, 0, 0) != 0
+        ? (UINT64)SvmTpmProbeGuest
+        : (UINT64)SvmAsmProbeGuest;
+    vmcb->State.Rsp = guestRsp;
+    vmcb->State.Rax = 0;
+    vmcb->State.Cr2 = __readcr2();
+    vmcb->State.GPat = __readmsr(0x277);
+
+    p->InitialRip = vmcb->State.Rip;
+    p->InitialRsp = vmcb->State.Rsp;
+    p->InitialEfer = vmcb->State.Efer;
+    p->InitialCsAttrib = vmcb->State.Cs.Attributes;
+    vmcb->State.DbgCtl = 0;
+
+    // guestRsp is the saved native register frame prepared by the asm stub.
+    // It is used by both launch-fail and normal native-return paths.
+    vcpu->EjectRsp = guestRsp;
+    vcpu->EjectRip = 0;
+
+    // Keep an immutable descriptor at the aligned top of the dedicated host
+    // stack.  The VMEXIT stub never follows SVM_VCPU layout offsets.
+    UINT64 hostTop = (UINT64)vcpu->HostStack + HV_HOST_STACK_SIZE;
+    UINT64 hostRsp = (hostTop & ~0xFULL) - sizeof(SVM_HOST_DESCRIPTOR);
+    PSVM_HOST_DESCRIPTOR host = (PSVM_HOST_DESCRIPTOR)hostRsp;
+    host->VmcbPa = p->VmcbPa;
+    host->Vcpu = vcpu;
+    host->Profile = p->Profile;
+    host->Reserved = 0;
+
+    // Arm one precomputed PTE only for an explicit NPF validation run.  Normal
+    // guest processing does not incur the controlled validation intercept.
+    if (InterlockedCompareExchange(&g_NpfValidationMode, 0, 0) != 0) {
+        PSVM_NPT_VALIDATION_SLOT slot = &g_NptValidation[vcpu->CpuIndex];
+        volatile LONG64* pte = (volatile LONG64*)
+            InterlockedCompareExchangePointer(&slot->Pte, NULL, NULL);
+        LONG64 entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+        LONG64 disabled = entry & ~(LONG64)SVM_NPT_PRESENT;
+
+        if (!pte || (entry & (LONG64)SVM_NPT_PRESENT) == 0 ||
+            InterlockedCompareExchange64(pte, disabled, entry) != entry) {
+            vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
+            return 0;
+        }
+        InterlockedExchange(&slot->Armed, 1);
+    }
+    if (InterlockedCompareExchange(&g_TpmValidationMode, 0, 0) != 0) {
+        PSVM_NPT_VALIDATION_SLOT slot = &g_TpmMonitoring[vcpu->CpuIndex];
+        volatile LONG64* pte = (volatile LONG64*)
+            InterlockedCompareExchangePointer(&slot->Pte, NULL, NULL);
+        LONG64 entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+        LONG64 disabled = entry & ~(LONG64)SVM_NPT_PRESENT;
+
+        if (!pte || (entry & (LONG64)SVM_NPT_PRESENT) == 0 ||
+            InterlockedCompareExchange64(pte, disabled, entry) != entry) {
+            vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
+            return 0;
+        }
+        InterlockedExchange(&slot->Armed, 1);
+    }
+
+    p->VmrunCount++;
+    InterlockedIncrement64(&g_Hv.VmEntryCount);
+    InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
+                        HVLAB_PHASEC_STAGE_PRE_VMRUN);
+    return hostRsp;
+}
+
+static VOID SvmRecordRestoreLatency(ULONG cpu, UINT64 startTsc)
+{
+    if (cpu >= HV_MAX_CPUS)
+        return;
+
+    UINT64 latency = HvTelemetryNow() - startTsc;
+    if (g_Hv.PerCpuRestoreLatencyMinCycles[cpu] == 0 ||
+        latency < g_Hv.PerCpuRestoreLatencyMinCycles[cpu])
+        g_Hv.PerCpuRestoreLatencyMinCycles[cpu] = latency;
+    if (latency > g_Hv.PerCpuRestoreLatencyMaxCycles[cpu])
+        g_Hv.PerCpuRestoreLatencyMaxCycles[cpu] = latency;
+    g_Hv.PerCpuRestoreLatencySumCycles[cpu] += latency;
+}
+
+BOOLEAN SvmPrepareNativeReturn(PVCPU vcpu)
+{
+    PSVM_VCPU p = vcpu ? SVM_PRIV(vcpu) : NULL;
+    UINT64 restoreStartTsc = HvTelemetryNow();
+    UINT32 cpu = vcpu ? vcpu->CpuIndex : HV_MAX_CPUS;
+    SVM_RESTORE_STATUS restoreStatus = SvmRestoreInvalidArgument;
+
+    if (cpu < HV_MAX_CPUS)
+        InterlockedIncrement64(&g_Hv.PerCpuRestoreAttemptCount[cpu]);
+
+    if (!p || !p->Vmcb || cpu >= HV_MAX_CPUS)
+        goto fail;
+
+    InterlockedExchange(&g_Hv.ProbeStage[cpu],
+                        HVLAB_PHASEC_STAGE_RESTORE_BEGIN);
+    p->LastRestoreStatus = SvmRestoreSuccess;
+
+    // VMEXIT already restored host state from HSAVE.  Loading the VMCB here
+    // would load guest state back into the native context, including guest CR3.
+    if (p->HostCr3 == 0) {
+        restoreStatus = SvmRestoreInvalidHostCr3;
+        vcpu->LaunchError = SVM_LAUNCH_RESTORE_CR3_INVALID;
+        goto fail;
+    }
+
+    if (__readcr3() != p->HostCr3) {
+        restoreStatus = SvmRestoreCr3Mismatch;
+        InterlockedIncrement64(&g_Hv.PerCpuCr3MismatchCount[cpu]);
+        __writecr3(p->HostCr3);
+        InterlockedIncrement64(&g_Hv.PerCpuCr3RepairCount[cpu]);
+        if (__readcr3() != p->HostCr3) {
+            restoreStatus = SvmRestoreCr3RepairFailed;
+            vcpu->LaunchError = SVM_LAUNCH_RESTORE_CR3_FAILED;
+            goto fail;
+        }
+    }
+
+    // Keep HSAVE installed until GIF is enabled and EFER is restored.  IF is
+    // forced low across this narrow window; a failure never returns normally.
+    __writemsr(MSR_AMD_VM_HSAVE_PA, p->OriginalHsavePa);
+    if (__readmsr(MSR_AMD_VM_HSAVE_PA) != p->OriginalHsavePa) {
+        restoreStatus = SvmRestoreHsaveFailed;
+        vcpu->LaunchError = SVM_LAUNCH_RESTORE_HSAVE_FAILED;
+        goto fail;
+    }
+
+    _disable();
+    SvmAsmStgi();
+
+    __writemsr(MSR_AMD_EFER, p->OriginalEfer);
+    if (__readmsr(MSR_AMD_EFER) != p->OriginalEfer) {
+        restoreStatus = SvmRestoreEferFailed;
+        vcpu->LaunchError = SVM_LAUNCH_RESTORE_EFER_FAILED;
+        goto fail;
+    }
+
+    p->LastRestoreStatus = SvmRestoreSuccess;
+    p->RootActive = FALSE;
+    InterlockedIncrement64(&g_Hv.PerCpuRestoreSuccessCount[cpu]);
+    SvmRecordRestoreLatency(cpu, restoreStartTsc);
+    InterlockedExchange(&g_Hv.ProbeStage[cpu],
+                        HVLAB_PHASEC_STAGE_RESTORE_DONE);
+    return TRUE;
+
+fail:
+    if (p) {
+        p->LastRestoreStatus = restoreStatus;
+        if (!vcpu->LaunchError)
+            vcpu->LaunchError = (UINT32)restoreStatus;
+    }
+    if (cpu < HV_MAX_CPUS) {
+        InterlockedIncrement64(&g_Hv.PerCpuRestoreFailureCount[cpu]);
+        SvmRecordRestoreLatency(cpu, restoreStartTsc);
+        InterlockedExchange(&g_Hv.ProbeStage[cpu],
+                            HVLAB_PHASEC_STAGE_FAILED);
+    }
+    return FALSE;
+}
+
+__declspec(noreturn)
+VOID SvmRestorePanic(PVCPU vcpu, UINT64 hostRflags)
+{
+    PSVM_VCPU p = vcpu ? SVM_PRIV(vcpu) : NULL;
+
+    UINT64 currentCr3 = __readcr3();
+    UINT64 currentEfer = __readmsr(MSR_AMD_EFER);
+    UINT64 currentHsave = __readmsr(MSR_AMD_VM_HSAVE_PA);
+    UINT32 status = p ? p->LastRestoreStatus : SvmRestoreInvalidArgument;
+
+    UNREFERENCED_PARAMETER(hostRflags);
+    UNREFERENCED_PARAMETER(currentEfer);
+    UNREFERENCED_PARAMETER(currentHsave);
+
+    KdPrint(("HvCore/SVM PANIC: restore failed cpu=%lu status=%u "
+             "cr3=%llx hostcr3=%llx hostrflags=%llx efer=%llx hsave=%llx\\n",
+             vcpu ? vcpu->CpuIndex : HV_MAX_CPUS, status, currentCr3,
+             p ? p->HostCr3 : 0, hostRflags, currentEfer, currentHsave));
+    if (p && p->Vmcb) {
+        KdPrint(("HvCore/SVM PANIC: VMCB rip=%llx rsp=%llx rflags=%llx "
+                 "cr0=%llx cr3=%llx cr4=%llx exit=%llx info1=%llx info2=%llx\\n",
+                 p->Vmcb->State.Rip, p->Vmcb->State.Rsp,
+                 p->Vmcb->State.Rflags, p->Vmcb->State.Cr0,
+                 p->Vmcb->State.Cr3, p->Vmcb->State.Cr4,
+                 p->Vmcb->Control.ExitCode, p->Vmcb->Control.ExitInfo1,
+                 p->Vmcb->Control.ExitInfo2));
+    }
+
+    KeBugCheckEx(MANUALLY_INITIATED_CRASH, 0x53564D52, status,
+                 currentCr3, p ? p->HostCr3 : 0);
+    __assume(0);
+}
+
+// ---------------------------------------------------------------------------
+// Phase C fast/fail VMEXIT split
+// ---------------------------------------------------------------------------
+typedef enum _SVM_FAST_ACTION {
+    SvmFastResume = 1,
+    SvmFastSlow = 2
+} SVM_FAST_ACTION;
+
+#define SVM_FAILURE_REASON_PROBE_RETURN  1U
+#define SVM_FAILURE_REASON_DENIED_EXIT   2U
+#define SVM_FAILURE_REASON_UNKNOWN_EXIT  3U
+#define SVM_FAILURE_REASON_BAD_CONTEXT   4U
+
+static __forceinline VOID SvmAdvanceGuestRip(PSVM_VCPU p)
+{
+    PSVM_VMCB vmcb = p->Vmcb;
+    vmcb->State.Rip = (p->Nrips && vmcb->Control.NextRip)
+                    ? vmcb->Control.NextRip : vmcb->State.Rip + 2;
+}
+
+static __forceinline VOID SvmApplyCpuidRule(
+    const HVLAB_CPUID_RULE* rule, int info[4])
+{
+    info[0] = (int)(((UINT32)info[0] & ~rule->EaxClear) | rule->EaxSet);
+    info[1] = (int)(((UINT32)info[1] & ~rule->EbxClear) | rule->EbxSet);
+    info[2] = (int)(((UINT32)info[2] & ~rule->EcxClear) | rule->EcxSet);
+    info[3] = (int)(((UINT32)info[3] & ~rule->EdxClear) | rule->EdxSet);
+}
+
+static __forceinline BOOLEAN SvmHandleCpuidEmulatedActive(
+    PSVM_VCPU p, PGUEST_REGS regs)
+{
+    const SVM_FAST_POLICY* policy = &p->FastPolicy;
+    int info[4] = {0};
+
+    if (policy->Mode != HVLAB_CONFIG_MODE_EMULATED_ACTIVE)
+        return FALSE;
+
+    __cpuidex(info, (int)regs->Rax, (int)regs->Rcx);
+    for (ULONG i = 0; i < policy->CpuidRuleCount; i++) {
+        const HVLAB_CPUID_RULE* rule = &policy->CpuidRules[i];
+        if (rule->Leaf == (UINT32)regs->Rax &&
+            (rule->Subleaf == HVLAB_CPUID_ANY_SUBLEAF ||
+             rule->Subleaf == (UINT32)regs->Rcx)) {
+            SvmApplyCpuidRule(rule, info);
+            break;
+        }
+    }
+
+    regs->Rax = (UINT32)info[0];
+    regs->Rbx = (UINT32)info[1];
+    regs->Rcx = (UINT32)info[2];
+    regs->Rdx = (UINT32)info[3];
+    p->Vmcb->State.Rax = regs->Rax;
+    SvmAdvanceGuestRip(p);
+    return TRUE;
+}
+
+static __forceinline BOOLEAN SvmHandleCpuidPassThrough(
+    PSVM_VCPU p, PGUEST_REGS regs)
+{
+    const SVM_FAST_POLICY* policy = &p->FastPolicy;
+    int info[4] = {0};
+
+    if (policy->Mode != HVLAB_CONFIG_MODE_NATIVE_PASSTHROUGH &&
+        policy->Mode != HVLAB_CONFIG_MODE_STRICT_NATIVE)
+        return FALSE;
+
+    __cpuidex(info, (int)regs->Rax, (int)regs->Rcx);
+    regs->Rax = (UINT32)info[0];
+    regs->Rbx = (UINT32)info[1];
+    regs->Rcx = (UINT32)info[2];
+    regs->Rdx = (UINT32)info[3];
+    p->Vmcb->State.Rax = regs->Rax;
+    SvmAdvanceGuestRip(p);
+    return TRUE;
+}
+
+static __forceinline BOOLEAN SvmHandleMsrShadow(
+    PSVM_VCPU p, PGUEST_REGS regs)
+{
+    UINT32 msr = (UINT32)regs->Rcx;
+    BOOLEAN write = (p->Vmcb->Control.ExitInfo1 != 0);
+    UINT64 value;
+
+    if (msr != MSR_IA32_TSC && msr != MSR_IA32_APIC_BASE &&
+        msr != MSR_AMD_EFER) {
+        return FALSE;
+    }
+
+    if (!write) {
+        if (msr == MSR_IA32_TSC)
+            value = HvHalReadTscOffset(p->DynamicTscOffset);
+        else if (msr == MSR_IA32_APIC_BASE)
+            value = p->ShadowApicBase;
+        else
+            value = p->ShadowEfer;
+
+        regs->Rax = (UINT32)value;
+        regs->Rdx = (UINT32)(value >> 32);
+        p->Vmcb->State.Rax = regs->Rax;
+        p->LastGuestTsc = msr == MSR_IA32_TSC ? value : p->LastGuestTsc;
+        InterlockedIncrement64(&p->MsrReadCount);
+        InterlockedIncrement64(&g_PhaseDMsrReadCount);
+    } else {
+        value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
+        if (msr == MSR_IA32_TSC) {
+            UINT64 hostTsc = __rdtsc();
+            p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, value);
+            p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+            p->LastGuestTsc = value;
+            InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
+                                  (LONG64)p->DynamicTscOffset);
+            InterlockedIncrement64(&p->TscWriteCount);
+            InterlockedIncrement64(&g_PhaseDTscWriteCount);
+        } else if (msr == MSR_IA32_APIC_BASE) {
+            p->ShadowApicBase = value;
+            InterlockedExchange64(&g_PhaseDLastShadowApicBase, (LONG64)value);
+        } else {
+            p->ShadowEfer = value;
+            InterlockedExchange64(&g_PhaseDLastShadowEfer, (LONG64)value);
+        }
+        InterlockedIncrement64(&p->MsrWriteCount);
+        InterlockedIncrement64(&g_PhaseDMsrWriteCount);
+    }
+
+    SvmAdvanceGuestRip(p);
+    return TRUE;
+}
+
+static __forceinline BOOLEAN SvmHandleNpf(
+    PSVM_VCPU p,
+    PVCPU vcpu)
+{
+    PSVM_VMCB vmcb = p->Vmcb;
+    UINT64 start = HvTelemetryNow();
+    UINT64 errorCode = vmcb->Control.ExitInfo1;
+    UINT64 gpa = vmcb->Control.ExitInfo2;
+    UINT64 pageGpa = gpa & ~0xFFFULL;
+    BOOLEAN resumed = FALSE;
+    PSVM_NPT_VALIDATION_SLOT slot;
+    volatile LONG64* pte;
+    LONG64 entry;
+    LONG64 disabled;
+
+    if (vcpu->CpuIndex < HV_MAX_CPUS) {
+        UINT32 registerId;
+        slot = &g_TpmMonitoring[vcpu->CpuIndex];
+        if (InterlockedCompareExchange(&slot->Armed, 1, 1) != 0 &&
+            (UINT64)InterlockedCompareExchange64(&slot->Gpa, 0, 0) == pageGpa &&
+            HvHalTpmClassifyCrbAccess(gpa, &registerId)) {
+            pte = (volatile LONG64*)InterlockedCompareExchangePointer(
+                &slot->Pte, NULL, NULL);
+            entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+            disabled = entry & ~(LONG64)SVM_NPT_PRESENT;
+            if (!pte ||
+                InterlockedCompareExchange64(pte, entry, disabled) != disabled) {
+                SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+                return FALSE;
+            }
+            InterlockedExchange(&slot->Armed, 0);
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.CleanBits = 0;
+            HvHalTpmObserveCrbAccess(gpa,
+                (errorCode & SVM_NPF_WRITE) != 0,
+                vcpu->CpuIndex, start);
+            return TRUE;
+        }
+    }
+
+    InterlockedIncrement64(&g_NpfInterceptCount);
+    InterlockedExchange64(&g_NpfLastGpa, (LONG64)gpa);
+    InterlockedExchange64(&g_NpfLastErrorCode, (LONG64)errorCode);
+    InterlockedExchange(&g_NpfLastCpu, (LONG)vcpu->CpuIndex);
+    if ((errorCode & SVM_NPF_EXECUTE) != 0)
+        InterlockedIncrement64(&g_NpfExecuteCount);
+    else if ((errorCode & SVM_NPF_WRITE) != 0)
+        InterlockedIncrement64(&g_NpfWriteCount);
+    else
+        InterlockedIncrement64(&g_NpfReadCount);
+    SvmPhaseFObserveNpf(vcpu, gpa, errorCode);
+
+    if (vcpu->CpuIndex >= HV_MAX_CPUS)
+        goto Exit;
+
+    slot = &g_NptValidation[vcpu->CpuIndex];
+    if (InterlockedCompareExchange(&slot->Armed, 1, 1) == 0 ||
+        (UINT64)InterlockedCompareExchange64(&slot->Gpa, 0, 0) != pageGpa)
+        goto Exit;
+
+    pte = (volatile LONG64*)InterlockedCompareExchangePointer(
+        &slot->Pte, NULL, NULL);
+    entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+    disabled = entry & ~(LONG64)SVM_NPT_PRESENT;
+    if (!pte || InterlockedCompareExchange64(pte, entry, disabled) != disabled)
+        goto Exit;
+
+    InterlockedExchange(&slot->Armed, 0);
+    vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+    vmcb->Control.CleanBits = 0;
+    InterlockedIncrement64(&g_NpfResumeCount);
+    InterlockedExchange(&g_NpfLastAction, HVLAB_NPT_ACTION_RESUMED);
+    resumed = TRUE;
+
+Exit:
+    if (!resumed) {
+        InterlockedIncrement64(&g_NpfFailureCount);
+        InterlockedExchange(&g_NpfLastAction, HVLAB_NPT_ACTION_FAILED);
+        if (vcpu->CpuIndex < HV_MAX_CPUS)
+            SvmNptDisarmSlot(vcpu->CpuIndex);
+    }
+
+    SvmNpfRecordLatency(HvTelemetryNow() - start);
+    KdPrint(("HvCore/SVM NPF: cpu=%lu gpa=%llx error=%llx action=%lu\n",
+             vcpu->CpuIndex, gpa, errorCode,
+             resumed ? HVLAB_NPT_ACTION_RESUMED : HVLAB_NPT_ACTION_FAILED));
+    return resumed;
+}
+
+VOID SvmNptQueryTelemetry(PHVLAB_NPT_RESULT result)
+{
+    UINT64 samples[SVM_NPF_SAMPLE_COUNT];
+    ULONG count = 0;
+    ULONG i;
+    LONG sequence;
+
+    if (!result)
+        return;
+
+    result->NpfInterceptCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfInterceptCount, 0, 0);
+    result->NpfResumeCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfResumeCount, 0, 0);
+    result->NpfFailureCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfFailureCount, 0, 0);
+    result->NpfReadCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfReadCount, 0, 0);
+    result->NpfWriteCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfWriteCount, 0, 0);
+    result->NpfExecuteCount = (UINT64)InterlockedCompareExchange64(
+        &g_NpfExecuteCount, 0, 0);
+    result->NpfLatencyMinCycles = (UINT64)InterlockedCompareExchange64(
+        &g_NpfLatencyMinCycles, 0, 0);
+    result->NpfLatencyMaxCycles = (UINT64)InterlockedCompareExchange64(
+        &g_NpfLatencyMaxCycles, 0, 0);
+    result->NpfLatencyTotalCycles = (UINT64)InterlockedCompareExchange64(
+        &g_NpfLatencyTotalCycles, 0, 0);
+    result->NpfLastGpa = (UINT64)InterlockedCompareExchange64(
+        &g_NpfLastGpa, 0, 0);
+    result->NpfLastErrorCode = (UINT64)InterlockedCompareExchange64(
+        &g_NpfLastErrorCode, 0, 0);
+    result->NpfLastCpu = (UINT32)InterlockedCompareExchange(
+        &g_NpfLastCpu, 0, 0);
+    result->NpfLastAction = (UINT32)InterlockedCompareExchange(
+        &g_NpfLastAction, 0, 0);
+    result->TscFrequencyHz = g_Hv.TscFrequencyHz;
+
+    sequence = InterlockedCompareExchange(&g_NpfSampleSequence, 0, 0);
+    if (sequence > 0) {
+        ULONG limit = (ULONG)sequence < SVM_NPF_SAMPLE_COUNT
+            ? (ULONG)sequence : SVM_NPF_SAMPLE_COUNT;
+        for (i = 0; i < limit; ++i) {
+            UINT64 value = (UINT64)InterlockedCompareExchange64(
+                &g_NpfLatencySamples[i], 0, 0);
+            if (value != 0)
+                samples[count++] = value;
+        }
+    }
+
+    for (i = 1; i < count; ++i) {
+        UINT64 value = samples[i];
+        ULONG j = i;
+        while (j > 0 && samples[j - 1] > value) {
+            samples[j] = samples[j - 1];
+            --j;
+        }
+        samples[j] = value;
+    }
+
+    result->SampleCount = count;
+    if (count != 0) {
+        result->NpfLatencyP50Cycles = samples[((count - 1UL) * 50UL) / 100UL];
+        result->NpfLatencyP99Cycles = samples[((count - 1UL) * 99UL) / 100UL];
+    }
+    if (result->NpfInterceptCount != 0)
+        result->Flags |= HVLAB_NPT_FLAG_HARDWARE_NPF_OBSERVED;
+    if (InterlockedCompareExchange(&g_NpfValidationMode, 0, 0) != 0)
+        result->Flags |= HVLAB_NPT_FLAG_VALIDATION_ARMED;
+}
+
+NTSTATUS SvmNptRestoreTelemetry(
+    _In_ const HVLAB_NPT_RESULT* persistedTelemetry)
+{
+    ULONG index;
+    LONG sampleCount = 0;
+
+    if (!persistedTelemetry ||
+        persistedTelemetry->Version != HVLAB_NPT_VERSION ||
+        persistedTelemetry->Size != sizeof(*persistedTelemetry) ||
+        persistedTelemetry->NpfLastAction > HVLAB_NPT_ACTION_FAILED)
+        return STATUS_INVALID_PARAMETER;
+    if (InterlockedCompareExchange(&g_PhaseDActiveCpuCount, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    InterlockedExchange64(&g_NpfInterceptCount,
+                          (LONG64)persistedTelemetry->NpfInterceptCount);
+    InterlockedExchange64(&g_NpfResumeCount,
+                          (LONG64)persistedTelemetry->NpfResumeCount);
+    InterlockedExchange64(&g_NpfFailureCount,
+                          (LONG64)persistedTelemetry->NpfFailureCount);
+    InterlockedExchange64(&g_NpfReadCount,
+                          (LONG64)persistedTelemetry->NpfReadCount);
+    InterlockedExchange64(&g_NpfWriteCount,
+                          (LONG64)persistedTelemetry->NpfWriteCount);
+    InterlockedExchange64(&g_NpfExecuteCount,
+                          (LONG64)persistedTelemetry->NpfExecuteCount);
+    InterlockedExchange64(&g_NpfLatencyMinCycles,
+                          (LONG64)persistedTelemetry->NpfLatencyMinCycles);
+    InterlockedExchange64(&g_NpfLatencyMaxCycles,
+                          (LONG64)persistedTelemetry->NpfLatencyMaxCycles);
+    InterlockedExchange64(&g_NpfLatencyTotalCycles,
+                          (LONG64)persistedTelemetry->NpfLatencyTotalCycles);
+    InterlockedExchange64(&g_NpfLastGpa,
+                          (LONG64)persistedTelemetry->NpfLastGpa);
+    InterlockedExchange64(&g_NpfLastErrorCode,
+                          (LONG64)persistedTelemetry->NpfLastErrorCode);
+    InterlockedExchange(&g_NpfLastCpu,
+                        (LONG)persistedTelemetry->NpfLastCpu);
+    InterlockedExchange(&g_NpfLastAction,
+                        (LONG)persistedTelemetry->NpfLastAction);
+    for (index = 0; index < SVM_NPF_SAMPLE_COUNT; ++index)
+        InterlockedExchange64(&g_NpfLatencySamples[index], 0);
+    if (persistedTelemetry->SampleCount != 0 &&
+        persistedTelemetry->NpfLatencyP50Cycles != 0) {
+        InterlockedExchange64(&g_NpfLatencySamples[sampleCount++],
+                              (LONG64)persistedTelemetry->NpfLatencyP50Cycles);
+    }
+    if (persistedTelemetry->SampleCount > 1 &&
+        persistedTelemetry->NpfLatencyP99Cycles != 0) {
+        InterlockedExchange64(&g_NpfLatencySamples[sampleCount++],
+                              (LONG64)persistedTelemetry->NpfLatencyP99Cycles);
+    }
+    InterlockedExchange(&g_NpfSampleSequence, sampleCount);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SvmNptResetTelemetry(VOID)
+{
+    ULONG i;
+
+    if (InterlockedCompareExchange(&g_PhaseDActiveCpuCount, 0, 0) != 0)
+        return STATUS_DEVICE_BUSY;
+
+    InterlockedExchange64(&g_NpfInterceptCount, 0);
+    InterlockedExchange64(&g_NpfResumeCount, 0);
+    InterlockedExchange64(&g_NpfFailureCount, 0);
+    InterlockedExchange64(&g_NpfReadCount, 0);
+    InterlockedExchange64(&g_NpfWriteCount, 0);
+    InterlockedExchange64(&g_NpfExecuteCount, 0);
+    InterlockedExchange64(&g_NpfLatencyMinCycles, 0);
+    InterlockedExchange64(&g_NpfLatencyMaxCycles, 0);
+    InterlockedExchange64(&g_NpfLatencyTotalCycles, 0);
+    InterlockedExchange64(&g_NpfLastGpa, 0);
+    InterlockedExchange64(&g_NpfLastErrorCode, 0);
+    InterlockedExchange(&g_NpfLastCpu, 0);
+    InterlockedExchange(&g_NpfLastAction, HVLAB_NPT_ACTION_NONE);
+    InterlockedExchange(&g_NpfSampleSequence, 0);
+    InterlockedExchange(&g_NpfValidationMode, 0);
+    for (i = 0; i < SVM_NPF_SAMPLE_COUNT; ++i)
+        InterlockedExchange64(&g_NpfLatencySamples[i], 0);
+    return STATUS_SUCCESS;
+}
+
+VOID SvmNptSetValidationMode(BOOLEAN enabled)
+{
+    InterlockedExchange(&g_NpfValidationMode, enabled ? 1 : 0);
+}
+
+ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    PSVM_VMCB vmcb = p->Vmcb;
+    UINT64 begin;
+    UINT64 end;
+    BOOLEAN handled;
+
+    regs->Rax = vmcb->State.Rax;
+    switch (vmcb->Control.ExitCode) {
+    case SVM_EXIT_CPUID:
+        begin = SvmPhaseGReadTsc();
+        handled = SvmHandleCpuidEmulatedActive(p, regs) ||
+                  SvmHandleCpuidPassThrough(p, regs);
+        end = SvmPhaseGReadTsc();
+        SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_CPUID, end - begin);
+        return handled ? SvmFastResume : SvmFastSlow;
+
+    case SVM_EXIT_MSR:
+        begin = SvmPhaseGReadTsc();
+        handled = SvmHandleMsrShadow(p, regs);
+        end = SvmPhaseGReadTsc();
+        SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_MSR, end - begin);
+        return handled ? SvmFastResume : SvmFastSlow;
+
+    case SVM_EXIT_NPF:
+        return SvmHandleNpf(p, vcpu) ? SvmFastResume : SvmFastSlow;
+
+    default:
+        return SvmFastSlow;
+    }
+}
+
+ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
+{
+    PSVM_VCPU p;
+    PSVM_VMCB vmcb;
+    PSVM_FAILURE_RECORD record;
+    UINT64 code;
+    UINT64 dispatchStartTsc;
+    UINT64 dispatchEndTsc;
+    UINT64 dispatchCycles;
+    ULONG action;
+    ULONG reason;
+
+    if (!regs || !vcpu || !vcpu->BackendPrivate) {
+        KdPrint(("HvCore/SVM: invalid VMEXIT slow-path context\n"));
+        return SVM_ACTION_LAUNCH_FAIL;
+    }
+
+    p = SVM_PRIV(vcpu);
+    vmcb = p->Vmcb;
+    if (!vmcb) {
+        vcpu->LaunchError = SVM_FAILURE_REASON_BAD_CONTEXT;
+        return SVM_ACTION_LAUNCH_FAIL;
+    }
+
+    dispatchStartTsc = HvTelemetryNow();
+    code = vmcb->Control.ExitCode;
+    if (code == SVM_EXIT_VMMCALL) {
+        action = SVM_ACTION_PROBE_RETURN;
+        reason = SVM_FAILURE_REASON_PROBE_RETURN;
+        InterlockedIncrement64(&g_Hv.EjectCount);
+    } else {
+        action = SVM_ACTION_LAUNCH_FAIL;
+        reason = (code == SVM_EXIT_CPUID || code == SVM_EXIT_MSR)
+            ? SVM_FAILURE_REASON_DENIED_EXIT : SVM_FAILURE_REASON_UNKNOWN_EXIT;
+        vcpu->LaunchError = (UINT32)code;
+        KdPrint(("HvCore/SVM: terminal VMEXIT cpu=%lu code=%llx "
+                 "info1=%llx info2=%llx rip=%llx\n",
+                 vcpu->CpuIndex, code, vmcb->Control.ExitInfo1,
+                 vmcb->Control.ExitInfo2, vmcb->State.Rip));
+    }
+
+    p->LastExitCode = code;
+    p->VmexitCount++;
+    InterlockedIncrement64(&g_Hv.VmExitCount);
+    if (vcpu->CpuIndex < HV_MAX_CPUS) {
+        g_Hv.ProbeExitCode[vcpu->CpuIndex] = code;
+        g_Hv.ProbeExitInfo1[vcpu->CpuIndex] = vmcb->Control.ExitInfo1;
+        g_Hv.ProbeExitInfo2[vcpu->CpuIndex] = vmcb->Control.ExitInfo2;
+        g_Hv.ProbeGuestRip[vcpu->CpuIndex] = vmcb->State.Rip;
+        InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
+                            HVLAB_PHASEC_STAGE_VMEXIT);
+    }
+
+    record = &p->Failure;
+    InterlockedExchange(&record->Valid, 0);
+    record->Reason = reason;
+    record->Action = action;
+    record->ExitCode = code;
+    record->ExitInfo1 = vmcb->Control.ExitInfo1;
+    record->ExitInfo2 = vmcb->Control.ExitInfo2;
+    record->GuestRip = vmcb->State.Rip;
+    InterlockedExchange(&record->Valid, 1);
+
+    dispatchEndTsc = HvTelemetryNow();
+    dispatchCycles = dispatchEndTsc - dispatchStartTsc;
+    HvTelemetryRecordVmExitLatency(dispatchStartTsc, dispatchEndTsc);
+    if (vcpu->CpuIndex < HV_MAX_CPUS) {
+        ULONG cpu = vcpu->CpuIndex;
+        InterlockedIncrement64((volatile LONG64*)&g_Hv.PerCpuVmExitCount[cpu]);
+        if (g_Hv.PerCpuVmExitMinCycles[cpu] == 0 ||
+            g_Hv.PerCpuVmExitMinCycles[cpu] == ~0ULL ||
+            dispatchCycles < g_Hv.PerCpuVmExitMinCycles[cpu])
+            g_Hv.PerCpuVmExitMinCycles[cpu] = dispatchCycles;
+        if (dispatchCycles > g_Hv.PerCpuVmExitMaxCycles[cpu])
+            g_Hv.PerCpuVmExitMaxCycles[cpu] = dispatchCycles;
+        g_Hv.PerCpuVmExitSumCycles[cpu] += dispatchCycles;
+    }
+    return action;
+}
+
+VOID SvmPhaseDResetCounters(VOID)
+{
+    InterlockedExchange64(&g_PhaseDMsrReadCount, 0);
+    InterlockedExchange64(&g_PhaseDMsrWriteCount, 0);
+    InterlockedExchange64(&g_PhaseDTscWriteCount, 0);
+    InterlockedExchange64(&g_PhaseDVcpuPrepareCount, 0);
+    InterlockedExchange64(&g_PhaseDLastVmcbTscOffset, 0);
+    InterlockedExchange64(&g_PhaseDLastShadowEfer, 0);
+    InterlockedExchange64(&g_PhaseDLastShadowApicBase, 0);
+    InterlockedExchange(&g_PhaseDValidationMask, 0);
+    InterlockedExchange(&g_PhaseDInterceptMask, 0);
+    InterlockedExchange(&g_PhaseDSampleCount, 0);
+    RtlZeroMemory(g_PhaseDProgramCycles, sizeof(g_PhaseDProgramCycles));
+}
+
+VOID SvmPhaseDQuery(_Inout_ PHVLAB_MSR_TSC_RESULT result)
+{
+    LONG totalSamples;
+    ULONG copyCount;
+    ULONG start;
+
+    if (!result)
+        return;
+
+    result->ActiveCpuCount = (UINT32)ReadNoFence(&g_PhaseDActiveCpuCount);
+    result->InterceptMask = (UINT32)ReadNoFence(&g_PhaseDInterceptMask);
+    result->ValidationMask = (UINT32)ReadNoFence(&g_PhaseDValidationMask);
+    result->LastVmcbTscOffset = (INT64)InterlockedCompareExchange64(
+        &g_PhaseDLastVmcbTscOffset, 0, 0);
+    result->ShadowEfer = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDLastShadowEfer, 0, 0);
+    result->ShadowApicBase = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDLastShadowApicBase, 0, 0);
+    result->MsrReadCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDMsrReadCount, 0, 0);
+    result->MsrWriteCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDMsrWriteCount, 0, 0);
+    result->TscWriteCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDTscWriteCount, 0, 0);
+    result->VcpuPrepareCount = (UINT64)InterlockedCompareExchange64(
+        &g_PhaseDVcpuPrepareCount, 0, 0);
+
+    totalSamples = ReadNoFence(&g_PhaseDSampleCount);
+    if (totalSamples < 0)
+        totalSamples = 0;
+    copyCount = (ULONG)totalSamples;
+    if (copyCount > HVLAB_MSR_TSC_MAX_SAMPLES)
+        copyCount = HVLAB_MSR_TSC_MAX_SAMPLES;
+    start = (ULONG)(totalSamples - (LONG)copyCount) % HVLAB_MSR_TSC_MAX_SAMPLES;
+    result->SampleCount = copyCount;
+    result->SampleCapacity = HVLAB_MSR_TSC_MAX_SAMPLES;
+    for (ULONG i = 0; i < copyCount; ++i) {
+        result->VmcbProgramCycles[i] =
+            g_PhaseDProgramCycles[(start + i) % HVLAB_MSR_TSC_MAX_SAMPLES];
+    }
+}
+
+static __forceinline UINT64 SvmPhaseGReadCounter(
+    _In_ volatile LONG64* counter)
+{
+    return (UINT64)InterlockedCompareExchange64(counter, 0, 0);
+}
+
+static __forceinline VOID SvmPhaseGUpdateMaximum(
+    _Inout_ volatile LONG64* target,
+    _In_ UINT64 value)
+{
+    LONG64 observed = InterlockedCompareExchange64(target, 0, 0);
+
+    while (value > (UINT64)observed) {
+        LONG64 previous = InterlockedCompareExchange64(
+            target, (LONG64)value, observed);
+        if (previous == observed)
+            break;
+        observed = previous;
+    }
+}
+
+static __forceinline VOID SvmPhaseGUpdateMinimum(
+    _Inout_ volatile LONG64* target,
+    _In_ UINT64 value)
+{
+    LONG64 observed = InterlockedCompareExchange64(target, 0, 0);
+
+    while (value < (UINT64)observed) {
+        LONG64 previous = InterlockedCompareExchange64(
+            target, (LONG64)value, observed);
+        if (previous == observed)
+            break;
+        observed = previous;
+    }
+}
+
+static __forceinline ULONG SvmPhaseGBucket(UINT64 cycles)
+{
+    ULONG low = 0;
+    ULONG high = HVLAB_PHASEG_BUCKET_COUNT - 1U;
+
+    while (low < high) {
+        ULONG middle = low + ((high - low) >> 1);
+        if (cycles <= g_PhaseGBucketUpperBounds[middle])
+            high = middle;
+        else
+            low = middle + 1U;
+    }
+    return low;
+}
+
+static __declspec(noinline) VOID SvmPhaseGRecordPath(
+    _In_ ULONG path,
+    _In_ UINT64 cycles)
+{
+    PSVM_PHASEG_PATH_COUNTERS counters;
+
+    if (path >= HVLAB_PHASEG_PATH_COUNT)
+        return;
+    counters = &g_PhaseGPathCounters[path];
+    InterlockedIncrement64(&counters->SampleCount);
+    InterlockedExchangeAdd64(&counters->TotalCycles, (LONG64)cycles);
+    SvmPhaseGUpdateMinimum(&counters->MinimumCycles, cycles);
+    SvmPhaseGUpdateMaximum(&counters->MaximumCycles, cycles);
+    InterlockedIncrement64(&counters->Buckets[SvmPhaseGBucket(cycles)]);
+    InterlockedIncrement64(&g_PhaseGSequence);
+}
+
+VOID SvmPhaseGRecordBenchmarkSample(
+    _In_ ULONG path,
+    _In_ UINT64 cycles)
+{
+    SvmPhaseGRecordPath(path, cycles);
+}
+
+static UINT64 SvmPhaseGPercentile(
+    _In_reads_(HVLAB_PHASEG_BUCKET_COUNT) const UINT64* buckets,
+    _In_ UINT64 samples,
+    _In_ UINT32 percentile)
+{
+    UINT64 target;
+    UINT64 cumulative = 0;
+    ULONG index;
+
+    if (samples == 0)
+        return 0;
+    target = ((samples * percentile) + 99ULL) / 100ULL;
+    for (index = 0; index < HVLAB_PHASEG_BUCKET_COUNT; ++index) {
+        cumulative += buckets[index];
+        if (cumulative >= target)
+            return g_PhaseGBucketUpperBounds[index];
+    }
+    return g_PhaseGBucketUpperBounds[HVLAB_PHASEG_BUCKET_COUNT - 1U];
+}
+
+VOID SvmPhaseGInitialize(VOID)
+{
+    ULONG path;
+    ULONG bucket;
+
+    for (path = 0; path < HVLAB_PHASEG_PATH_COUNT; ++path) {
+        PSVM_PHASEG_PATH_COUNTERS counters = &g_PhaseGPathCounters[path];
+        counters->Version = SVM_PHASEG_COUNTER_VERSION;
+        counters->Size = sizeof(*counters);
+        counters->Path = path;
+        counters->Flags = 0;
+        InterlockedExchange64(&counters->SampleCount, 0);
+        InterlockedExchange64(&counters->MinimumCycles, MAXLONGLONG);
+        InterlockedExchange64(&counters->MaximumCycles, 0);
+        InterlockedExchange64(&counters->TotalCycles, 0);
+        for (bucket = 0; bucket < HVLAB_PHASEG_BUCKET_COUNT; ++bucket)
+            InterlockedExchange64(&counters->Buckets[bucket], 0);
+    }
+    InterlockedExchange64(&g_PhaseGSequence, 0);
+}
+
+NTSTATUS SvmPhaseGResetTelemetry(VOID)
+{
+    SvmPhaseGInitialize();
+    return STATUS_SUCCESS;
+}
+
+VOID SvmPhaseGQuery(_Inout_ PHVLAB_PHASEG_RESULT result)
+{
+    ULONG path;
+    ULONG bucket;
+
+    if (!result)
+        return;
+    for (bucket = 0; bucket < HVLAB_PHASEG_BUCKET_COUNT; ++bucket)
+        result->BucketUpperBounds[bucket] = g_PhaseGBucketUpperBounds[bucket];
+
+    for (path = 0; path < HVLAB_PHASEG_PATH_COUNT; ++path) {
+        PHVLAB_PHASEG_PATH_RESULT output = &result->Paths[path];
+        PSVM_PHASEG_PATH_COUNTERS counters = &g_PhaseGPathCounters[path];
+        UINT64 bucketSamples = 0;
+
+        output->Version = HVLAB_PHASEG_VERSION;
+        output->Size = sizeof(*output);
+        output->Path = path;
+        output->Flags = 0;
+        output->SampleCount = SvmPhaseGReadCounter(&counters->SampleCount);
+        output->MinimumCycles = SvmPhaseGReadCounter(&counters->MinimumCycles);
+        if (output->SampleCount == 0)
+            output->MinimumCycles = 0;
+        output->MaximumCycles = SvmPhaseGReadCounter(&counters->MaximumCycles);
+        output->TotalCycles = SvmPhaseGReadCounter(&counters->TotalCycles);
+        for (bucket = 0; bucket < HVLAB_PHASEG_BUCKET_COUNT; ++bucket) {
+            output->Buckets[bucket] = SvmPhaseGReadCounter(
+                &counters->Buckets[bucket]);
+            bucketSamples += output->Buckets[bucket];
+        }
+        if (bucketSamples != output->SampleCount)
+            output->Flags |= 1U;
+        output->P50Cycles = SvmPhaseGPercentile(
+            output->Buckets, bucketSamples, 50U);
+        output->P95Cycles = SvmPhaseGPercentile(
+            output->Buckets, bucketSamples, 95U);
+        output->P99Cycles = SvmPhaseGPercentile(
+            output->Buckets, bucketSamples, 99U);
+    }
+    result->Sequence = SvmPhaseGReadCounter(&g_PhaseGSequence);
+    if ((((ULONG_PTR)&g_PhaseGPathCounters[0]) & 63ULL) == 0)
+        result->CacheAlignmentMask |= HVLAB_PHASEG_ALIGN_CPUID_COUNTERS;
+    if ((((ULONG_PTR)&g_PhaseGPathCounters[1]) & 63ULL) == 0)
+        result->CacheAlignmentMask |= HVLAB_PHASEG_ALIGN_MSR_COUNTERS;
+}
+
+static VOID SvmAuditQueryPhaseGHistogram(
+    _In_ ULONG path,
+    _Out_ PHVLAB_LATENCY_HISTOGRAM histogram,
+    _In_ UINT64 tscFrequencyHz)
+{
+    PSVM_PHASEG_PATH_COUNTERS counters;
+    UINT64 sequenceBefore;
+    UINT64 sequenceAfter;
+    UINT64 bucketSamples = 0;
+    ULONG bucket;
+
+    if (!histogram || path >= HVLAB_PHASEG_PATH_COUNT)
+        return;
+    counters = &g_PhaseGPathCounters[path];
+    RtlZeroMemory(histogram, sizeof(*histogram));
+    histogram->Version = HVLAB_AUDIT_VERSION;
+    histogram->Size = sizeof(*histogram);
+    histogram->Path = path == HVLAB_PHASEG_PATH_CPUID
+        ? HVLAB_AUDIT_PATH_CPUID : HVLAB_AUDIT_PATH_MSR;
+    histogram->TscFrequencyHz = tscFrequencyHz;
+    sequenceBefore = SvmPhaseGReadCounter(&g_PhaseGSequence);
+    histogram->SampleCount = SvmPhaseGReadCounter(&counters->SampleCount);
+    histogram->MinimumCycles = SvmPhaseGReadCounter(&counters->MinimumCycles);
+    histogram->MaximumCycles = SvmPhaseGReadCounter(&counters->MaximumCycles);
+    histogram->TotalCycles = SvmPhaseGReadCounter(&counters->TotalCycles);
+    for (bucket = 0; bucket < HVLAB_AUDIT_BUCKET_COUNT; ++bucket) {
+        histogram->BucketUpperBounds[bucket] = g_PhaseGBucketUpperBounds[bucket];
+        histogram->Buckets[bucket] = SvmPhaseGReadCounter(
+            &counters->Buckets[bucket]);
+        bucketSamples += histogram->Buckets[bucket];
+    }
+    sequenceAfter = SvmPhaseGReadCounter(&g_PhaseGSequence);
+    if (sequenceAfter != sequenceBefore || bucketSamples != histogram->SampleCount)
+        histogram->Flags |= HVLAB_HISTOGRAM_FLAG_SNAPSHOT_RACED;
+    if (histogram->SampleCount == 0) {
+        histogram->MinimumCycles = 0;
+        histogram->Flags |= HVLAB_HISTOGRAM_FLAG_NO_SAMPLES;
+    }
+    histogram->P50Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, bucketSamples, 50U);
+    histogram->P95Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, bucketSamples, 95U);
+    histogram->P99Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, bucketSamples, 99U);
+}
+
+static VOID SvmAuditQueryNptHistogram(
+    _Out_ PHVLAB_LATENCY_HISTOGRAM histogram,
+    _In_ UINT64 tscFrequencyHz)
+{
+    LONG sequenceBefore;
+    LONG sequenceAfter;
+    ULONG available;
+    ULONG index;
+
+    if (!histogram)
+        return;
+    RtlZeroMemory(histogram, sizeof(*histogram));
+    histogram->Version = HVLAB_AUDIT_VERSION;
+    histogram->Size = sizeof(*histogram);
+    histogram->Path = HVLAB_AUDIT_PATH_NPT;
+    histogram->TscFrequencyHz = tscFrequencyHz;
+    for (index = 0; index < HVLAB_AUDIT_BUCKET_COUNT; ++index)
+        histogram->BucketUpperBounds[index] = g_PhaseGBucketUpperBounds[index];
+
+    sequenceBefore = InterlockedCompareExchange(&g_NpfSampleSequence, 0, 0);
+    available = sequenceBefore > 0 ? (ULONG)sequenceBefore : 0U;
+    if (available > SVM_NPF_SAMPLE_COUNT)
+        available = SVM_NPF_SAMPLE_COUNT;
+    histogram->MinimumCycles = ~0ULL;
+    for (index = 0; index < available; ++index) {
+        UINT64 cycles = (UINT64)InterlockedCompareExchange64(
+            &g_NpfLatencySamples[index], 0, 0);
+        if (cycles == 0)
+            continue;
+        if (cycles < histogram->MinimumCycles)
+            histogram->MinimumCycles = cycles;
+        if (cycles > histogram->MaximumCycles)
+            histogram->MaximumCycles = cycles;
+        histogram->TotalCycles += cycles;
+        ++histogram->SampleCount;
+        ++histogram->Buckets[SvmPhaseGBucket(cycles)];
+    }
+    sequenceAfter = InterlockedCompareExchange(&g_NpfSampleSequence, 0, 0);
+    if (sequenceAfter != sequenceBefore)
+        histogram->Flags |= HVLAB_HISTOGRAM_FLAG_SNAPSHOT_RACED;
+    if (histogram->SampleCount == 0) {
+        histogram->MinimumCycles = 0;
+        histogram->Flags |= HVLAB_HISTOGRAM_FLAG_NO_SAMPLES;
+    }
+    histogram->P50Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, histogram->SampleCount, 50U);
+    histogram->P95Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, histogram->SampleCount, 95U);
+    histogram->P99Cycles = SvmPhaseGPercentile(
+        histogram->Buckets, histogram->SampleCount, 99U);
+}
+
+VOID SvmAuditQueryLatency(
+    _In_ ULONG path,
+    _Out_ PHVLAB_LATENCY_HISTOGRAM histogram,
+    _In_ UINT64 tscFrequencyHz)
+{
+    if (path == HVLAB_AUDIT_PATH_CPUID)
+        SvmAuditQueryPhaseGHistogram(HVLAB_PHASEG_PATH_CPUID,
+                                     histogram, tscFrequencyHz);
+    else if (path == HVLAB_AUDIT_PATH_MSR)
+        SvmAuditQueryPhaseGHistogram(HVLAB_PHASEG_PATH_MSR,
+                                     histogram, tscFrequencyHz);
+    else if (path == HVLAB_AUDIT_PATH_NPT)
+        SvmAuditQueryNptHistogram(histogram, tscFrequencyHz);
+}
+
+static BOOLEAN SvmAuditAppendMemoryRegion(
+    _Inout_ PHVLAB_MEMORY_MAP_REPORT report,
+    _In_opt_ const VOID* base,
+    _In_ UINT64 size,
+    _In_ UINT32 type)
+{
+    PHVLAB_MEMORY_MAP_ENTRY entry;
+
+    if (!report || !base || size == 0 ||
+        report->EntryCount >= HVLAB_MEMORY_MAP_MAX_ENTRIES)
+        return FALSE;
+    entry = &report->Entries[report->EntryCount++];
+    RtlZeroMemory(entry, sizeof(*entry));
+    entry->Version = HVLAB_AUDIT_VERSION;
+    entry->Size = sizeof(*entry);
+    entry->Base = (UINT64)(ULONG_PTR)base;
+    entry->RegionSize = size;
+    entry->Type = type;
+    entry->Permissions = HVLAB_MEMORY_PERMISSION_READ |
+                         HVLAB_MEMORY_PERMISSION_WRITE;
+    if ((((ULONG_PTR)base) & 63ULL) == 0)
+        entry->Flags |= HVLAB_MEMORY_ENTRY_FLAG_CACHE_ALIGNED;
+    return TRUE;
+}
+
+BOOLEAN SvmAuditAppendMemoryMap(_Inout_ PHVLAB_MEMORY_MAP_REPORT report)
+{
+    BOOLEAN complete = TRUE;
+
+    complete = SvmAuditAppendMemoryRegion(
+        report, g_PhaseGPathCounters, sizeof(g_PhaseGPathCounters),
+        HVLAB_MEMORY_TYPE_TELEMETRY) && complete;
+    complete = SvmAuditAppendMemoryRegion(
+        report, g_NptValidation, sizeof(g_NptValidation),
+        HVLAB_MEMORY_TYPE_SVM_STATE) && complete;
+    complete = SvmAuditAppendMemoryRegion(
+        report, (const VOID*)g_NpfLatencySamples, sizeof(g_NpfLatencySamples),
+        HVLAB_MEMORY_TYPE_TELEMETRY) && complete;
+    complete = SvmAuditAppendMemoryRegion(
+        report, g_PhaseFConfigs, sizeof(g_PhaseFConfigs),
+        HVLAB_MEMORY_TYPE_CONFIGURATION) && complete;
+    complete = SvmAuditAppendMemoryRegion(
+        report, g_PhaseFEvents, sizeof(g_PhaseFEvents),
+        HVLAB_MEMORY_TYPE_TELEMETRY) && complete;
+    return complete;
+}
+
+VOID SvmAuditIntegrityHash(
+    _Out_writes_(HVLAB_AUDIT_INTEGRITY_HASH_SIZE) UINT8* digest,
+    _Out_ UINT64* criticalBytes)
+{
+    UINT8 componentDigests[5][HVLAB_AUDIT_INTEGRITY_HASH_SIZE];
+
+    if (!digest || !criticalBytes)
+        return;
+    HvSha256Buffer((const UINT8*)g_PhaseGPathCounters,
+                   sizeof(g_PhaseGPathCounters), componentDigests[0]);
+    HvSha256Buffer((const UINT8*)g_NptValidation,
+                   sizeof(g_NptValidation), componentDigests[1]);
+    HvSha256Buffer((const UINT8*)g_NpfLatencySamples,
+                   sizeof(g_NpfLatencySamples), componentDigests[2]);
+    HvSha256Buffer((const UINT8*)g_PhaseFConfigs,
+                   sizeof(g_PhaseFConfigs), componentDigests[3]);
+    HvSha256Buffer((const UINT8*)g_PhaseFEvents,
+                   sizeof(g_PhaseFEvents), componentDigests[4]);
+    HvSha256Buffer((const UINT8*)componentDigests, sizeof(componentDigests), digest);
+    *criticalBytes = sizeof(g_PhaseGPathCounters) + sizeof(g_NptValidation) +
+                     sizeof(g_NpfLatencySamples) + sizeof(g_PhaseFConfigs) +
+                     sizeof(g_PhaseFEvents);
+    RtlSecureZeroMemory(componentDigests, sizeof(componentDigests));
+}
+
+
+HV_HAL_OPS g_SvmOps = {
+    SvmIsSupported,
+    SvmVcpuAlloc,
+    SvmVcpuFree,
+    SvmRootEnter,
+    SvmLaunch,
+    SvmEject,
+    SvmRootLeave,
+    NULL,  // TranslateExit (policy B3, not Phase C)
+    NULL,  // AdvanceGuestRip
+    SvmNpBuildIdentity,
+    SvmNpDestroy,
+    SvmNpInvalidate,
+    SvmGetEptState,
+};

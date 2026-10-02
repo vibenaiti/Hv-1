@@ -1,0 +1,98 @@
+===============================================================================
+NetSpoof Lower-Filter (P2) — TEST PROTOCOL
+===============================================================================
+Target: Windows 10 Pro test machine (after netspooflf.sys installation)
+Driver: NetSpoof Lower-Filter (NS_LEVEL=1 coexistence)
+
+--- STRESS TEST PARAMETERS ---
+
+Test Command:
+  netspooflf-stress.exe -i 10000 -t 8 -pnp 0 -reload 0 -netreset 0
+
+Parameters:
+  -i 10000   = 10,000 OID request iterations (low-intensity baseline)
+  -t 8       = 8 concurrent query threads
+  -pnp 0     = Disable PnP cycle testing (no start/stop/reinstall)
+  -reload 0  = Disable driver reload cycles
+  -netreset 0 = Disable network adapter resets
+
+Duration: ~30-60 seconds at typical hardware speeds
+Pass Criterion: 0 BSODs, 0 Verifier violations
+
+--- OID VALIDATION (P2e) ---
+
+Post-Test OID Queries (must all pass):
+
+1) OID_802_3_PERMANENT_ADDRESS
+   Expected value: 02-AC-3E-02-B6-50  (SPOOfered — NOT real CC28AA045A8F)
+   Validation: Compare against real MAC; spoofing must be active
+
+2) OID_802_3_CURRENT_ADDRESS  (or MacAddress property)
+   Expected value: 02-AC-3E-02-B6-50  (SPOOfered — preserved from LWF)
+   Validation: Must still show spoofed value
+
+3) OID_802_3_PERMANENT_ADDRESS (repeat after test)
+   Expected value: 02-AC-3E-02-B6-50  (SPOOfered — must persist)
+   Validation: Confirms spoofing survived stress test
+
+--- TELEMETRY MONITORING ---
+
+Counters to verify (via IOCTL_LOWERFILTER_STATUS or debug output):
+
+  g_OidSeen        = total OID requests seen during test
+                     Expected: ~10000 (matching -i parameter)
+
+  g_OidQueryCur    = current/ongoing queries at test end
+                     Expected: 0 (after test completes)
+
+  g_OidQueryPerm   = permanent query counter
+                     Expected: value from test run
+
+  g_OidPatched[0]  = current OID patches applied
+                     Expected: should increment during test, reset after
+
+  g_OidPatched[1]  = permanent OID patches applied
+                     Expected: should increment during test, value should persist
+
+Monitoring methods:
+  - Windows Event Viewer → Driver events
+  - DebugView or WPP trace logging
+  - IOCTL_LOWERFILTER_STATUS (if enabled)
+  - Verify no IRQL_NOT_LESS_OR_EQUAL (0xD1) in Event Viewer
+
+--- PASS / FAIL CRITERIA ---
+
+PASS (all must hold):
+  ☐ 0 BSODs during -i 10000 -t 8 -pnp 0 -reload 0 -netreset 0
+  ☐ 0 Verifier violations (Standard + I/O + DMA)
+  ☐ OID_802_3_PERMANENT_ADDRESS returns 02-AC-3E-02-B6-50
+  ☐ OID_802_3_CURRENT_ADDRESS / MacAddress returns 02-AC-3E-02-B6-50
+  ☐ g_OidPatched[1] > 0 (permanent patches were applied)
+  ☐ No IRQL violations in Event Viewer
+  ☐ NetworkAddress spoofing preserved (02-AC-3E-02-B6-50)
+
+FAIL (any one triggers rollback):
+  ☐ BSOD 0xD1 or 0x50 during stress test
+  ☐ PermanentAddress shows CC28AA045A8F (real MAC) after test
+  ☐ NetworkAddress loses spoof (shows real MAC)
+  ☐ g_OidSeen == 0 (no OID requests processed)
+  ☐ Verifier violation logged
+  ☐ IRQL_NOT_LESS_OR_EQUAL in debug output
+
+--- ROLLBACK PROTOCOL ---
+
+If any FAIL criterion triggers:
+
+1) Stop the stress test immediately (Ctrl+C or process kill)
+2) Uninstall driver:
+     pnputil /delete-driver "HvStack\\netspooflf" /force
+     sc stop NetSpoofLF
+3) Revert to NS_LEVEL=1 LWF only:
+     pnputil /delete-driver "HvStack\\netspooflf" /force
+     (NetSpoof LWF remains installed via original INF)
+4) Report failure mode; do not increase -i parameter until clean baseline achieved
+5) Re-test from scratch after confirming 0 BSODs with minimal -i (e.g., -i 1000)
+
+===============================================================================
+End of Test Protocol
+===============================================================================

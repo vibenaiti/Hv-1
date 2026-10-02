@@ -1,0 +1,116 @@
+===============================================================================
+NetSpoof Lower-Filter (P2) — BUILD GUIDE
+===============================================================================
+Target: Windows 10 Pro  (WDK 10.0.28000.2526, Visual Studio 2022 BuildTools)
+
+--- ENVIRONMENT SETUP ---
+
+1. Install prerequisites:
+   - Visual Studio 2022 Build Tools (or full Visual Studio 2022)
+   - Windows Driver Kit (WDK) 10.0.28000.2526
+
+2. Install WDK components:
+   - Run WDK installer
+   - Select "Native driver" and "KMDF" components
+   - Ensure wdk.exe and associated tools are on PATH
+
+3. Initialize Developer Command Prompt:
+   - Start Menu: "Visual Studio 2022 Developer Command Prompt for VS 2017"
+     (or search for "Developer Command Prompt")
+   - OR manually: run "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvarsall.bat" amd64
+   - Confirm environment: type "cl /?" — should show Microsoft C/C++ Optimizing Compiler
+
+--- BUILD SCRIPT ---
+
+4. Locate build script:
+   - File: C:\hv\src\netspooflf\build-netspooflf.bat
+
+5. Run build:
+   cmd > C:\hv\src\netspooflf\build-netspooflf.bat
+
+   This script:
+   a) Initializes vcvarsall.bat environment (amd64)
+   b) Compiles netspooflf.c with:
+        cl /nologo /kernel /guard:cf /Qspectre /WX- 
+           /I%"WDK_PATH%\include" 
+           /I%"VS_PATH%\VC\Tools\MSVC\14.40.33807\include"
+        netspooflf.c
+   c) Links with:
+        link /nologo /driver /subsystem:native,10.0
+        /release /opt:ref /syslink
+        netspooflf.obj
+   d) Output: netspooflf.sys in same directory
+
+6. Verify build output:
+   - Confirm netspooflf.sys exists in C:\hv\src\netspooflf\
+   - Size should be ~10-30KB (kernel-mode driver)
+   - No link errors should have occurred
+
+--- DRIVER INSTALLATION ---
+
+7. Install via pnputil:
+   a) Disable test signing if not already enabled:
+        bcdedit /set testsigning on
+        (requires reboot)
+
+   b) Install driver:
+        pnputil /add-driver "C:\hv\src\netspooflf\netspooflf.inf" /install
+
+   c) Start service:
+        sc start NetSpoofLF
+
+   d) Verify load:
+        sc query NetSpoofLF
+        Should show: RUNNING
+
+--- LOW-INTENSITY STRESS TEST ---
+
+8. Execute test (ZERO-TOLERANCE for BSOD):
+   cmd > netspooflf-stress.exe -i 10000 -t 8 -pnp 0 -reload 0 -netreset 0
+
+   Parameters:
+   -i 10000  = 10,000 OID iterations
+   -t 8      = 8 concurrent threads
+   -pnp 0    = No PnP cycles (disable)
+   -reload 0 = No driver reloads
+   -netreset 0 = No network resets
+
+   Expected: 0 BSODs, 0 Verifier violations
+
+   Monitor via:
+   - Windows Event Viewer → System log (look for BugCheck 0xD1)
+   - Driver Verifier (Standard + I/O + DMA if enabled)
+   - Telemetry counters: g_OidSeen, g_OidPatched[0/1]
+
+--- OID VALIDATION ---
+
+9. Verify spoofing results:
+
+   a) Query OID_802_3_PERMANENT_ADDRESS:
+      Expected: 02-AC-3E-02-B6-50  (SPOOFED — should NOT be CC28AA045A8F)
+
+   b) Query OID_802_3_CURRENT_ADDRESS / MacAddress:
+      Expected: 02-AC-3E-02-B6-50  (SPOOFED — preserved from LWF NS_LEVEL=1)
+
+   c) Query OID_802_3_PERMANENT_ADDRESS after test:
+      Expected: Must still show 02-AC-3E-02-B6-50
+      If shows CC28AA045A8F: spoofing was lost during test
+
+   d) If spoofing lost: re-run test with lower intensity,
+      verify no IRQL violations, then gradually increase -i
+
+--- TROUBLESHOOTING ---
+
+| Symptom | Possible Cause | Fix |
+|---------|---------------|-----|
+| Build fails: cl not found | Developer Command Prompt not initialized | Run vcvarsall.bat amd64 first |
+| Build fails: link errors | Missing WDK includes/libs | Ensure WDK 10.0.28000.2526 installed correctly |
+| BSOD 0xD1 during test | Spinlock at DISPATCH_LEVEL | Code already uses Interlocked-only — verify no spinlocks added |
+| BSOD 0x50 during test | Page-fault in nonpaged area | Ensure no pageable memory access in OID path |
+| PermanentAddress stays real (CC28AA045A8F) | Lower-Filter not intercepting | Verify INF UpperRange/LowerRange entries; confirm driver loads before OID queries |
+| NetworkAddress loses spoof | LWF completion handler not running | Verify NsLowerFilterOidRequestComplete() returns NDIS_STATUS_PENDING correctly |
+| Both filters conflict | Registry UpperRange/LowerRange misconfigured | Ensure UpperRange=noupper, LowerRange=nolower in INF |
+
+===============================================================================
+End of Build Guide
+===============================================================================

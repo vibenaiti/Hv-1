@@ -1,0 +1,140 @@
+$ErrorActionPreference = "Continue"
+
+$taskName = "HvStack H5 PostReboot Validation"
+$projectRoot = $PSScriptRoot
+$driverPath = Join-Path $projectRoot "src\build\out\HvCore_v2.sys"
+$clientPath = Join-Path $projectRoot "src\build\out\hvctl_phaseC.exe"
+$startedAt = Get-Date
+$stamp = $startedAt.ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+$evidenceRoot = Join-Path $projectRoot "evidence\h5-postreboot-$stamp"
+$mainLog = Join-Path $evidenceRoot "validation.log"
+$failures = 0
+$results = [System.Collections.Generic.List[object]]::new()
+
+New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+
+function Write-Evidence {
+    param([string]$Text)
+    $Text | Tee-Object -FilePath $mainLog -Append
+}
+
+function Invoke-NativeCheck {
+    param(
+        [string]$Name,
+        [string]$FilePath,
+        [string[]]$Arguments,
+        [int[]]$ExpectedExitCodes = @(0)
+    )
+
+    $logPath = Join-Path $evidenceRoot ($Name + ".log")
+    Write-Evidence ("=== {0} ===" -f $Name)
+    & $FilePath @Arguments 2>&1 | Tee-Object -FilePath $logPath | Tee-Object -FilePath $mainLog -Append
+    $exitCode = $LASTEXITCODE
+    $passed = $ExpectedExitCodes -contains $exitCode
+    if (-not $passed) { $script:failures++ }
+    $script:results.Add([pscustomobject]@{
+        Name = $Name
+        ExitCode = $exitCode
+        Passed = $passed
+        Log = $logPath
+    })
+    Write-Evidence ("EXIT={0} PASS={1}" -f $exitCode, $passed)
+}
+
+function Wait-DriverState {
+    param(
+        [string]$ExpectedState,
+        [int]$TimeoutSeconds = 20
+    )
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    do {
+        $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='HvCore_v2'" -ErrorAction SilentlyContinue
+        if ($driver.State -eq $ExpectedState) { return $true }
+        Start-Sleep -Milliseconds 250
+    } while ((Get-Date) -lt $deadline)
+    return $false
+}
+
+Write-Evidence ("TIMESTAMP={0}" -f $startedAt.ToString("o"))
+Write-Evidence ("EVIDENCE_ROOT={0}" -f $evidenceRoot)
+Start-Sleep -Seconds 20
+
+if (-not (Test-Path -LiteralPath $driverPath)) {
+    Write-Evidence "FATAL=driver artifact missing"
+    exit 20
+}
+if (-not (Test-Path -LiteralPath $clientPath)) {
+    Write-Evidence "FATAL=client artifact missing"
+    exit 21
+}
+
+& bcdedit.exe /enum "{current}" 2>&1 | Tee-Object -FilePath (Join-Path $evidenceRoot "bcd-current.log") | Tee-Object -FilePath $mainLog -Append
+$signature = Get-AuthenticodeSignature -LiteralPath $driverPath
+$driverItem = Get-Item -LiteralPath $driverPath
+$driverHash = Get-FileHash -Algorithm SHA256 -LiteralPath $driverPath
+Write-Evidence ("DRIVER_PATH={0}" -f $driverItem.FullName)
+Write-Evidence ("DRIVER_SIZE={0}" -f $driverItem.Length)
+Write-Evidence ("DRIVER_SHA256={0}" -f $driverHash.Hash)
+Write-Evidence ("AUTHENTICODE={0}" -f $signature.Status)
+Write-Evidence ("SIGNER={0}" -f $(if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { "" }))
+if ($signature.Status -ne "Valid") { $failures++ }
+
+Invoke-NativeCheck -Name "driver-start-initial" -FilePath "sc.exe" -Arguments @("start", "HvCore_v2") -ExpectedExitCodes @(0, 1056)
+if (-not (Wait-DriverState -ExpectedState "Running")) {
+    $failures++
+    Write-Evidence "FATAL=driver did not reach Running"
+} else {
+    Invoke-NativeCheck -Name "boot-status" -FilePath $clientPath -Arguments @("boot-status")
+    Invoke-NativeCheck -Name "npt-validation" -FilePath $clientPath -Arguments @("npt", "validate")
+    Invoke-NativeCheck -Name "cpuid-benchmark" -FilePath $clientPath -Arguments @("cpuidbench", "10000")
+    Invoke-NativeCheck -Name "msr-benchmark" -FilePath $clientPath -Arguments @("msrbench", "10000")
+    Invoke-NativeCheck -Name "msr-tsc-validation" -FilePath $clientPath -Arguments @("msrtsctest", "64")
+    Invoke-NativeCheck -Name "concurrency-8" -FilePath $clientPath -Arguments @("concurrency", "8")
+    Invoke-NativeCheck -Name "tpm-validation" -FilePath $clientPath -Arguments @("tpm", "validate")
+    Invoke-NativeCheck -Name "audit-report" -FilePath $clientPath -Arguments @("audit", "report")
+    Invoke-NativeCheck -Name "audit-memory-map" -FilePath $clientPath -Arguments @("audit", "memory-map")
+    Invoke-NativeCheck -Name "audit-latency-histogram" -FilePath $clientPath -Arguments @("audit", "latency-histogram")
+
+    Invoke-NativeCheck -Name "driver-stop-unload-check" -FilePath "sc.exe" -Arguments @("stop", "HvCore_v2")
+    if (-not (Wait-DriverState -ExpectedState "Stopped")) {
+        $failures++
+        Write-Evidence "UNLOAD_STATE=FAIL"
+    } else {
+        Write-Evidence "UNLOAD_STATE=PASS"
+    }
+
+    & verifier.exe /query 2>&1 | Tee-Object -FilePath (Join-Path $evidenceRoot "verifier-after-unload.log") | Tee-Object -FilePath $mainLog -Append
+    if ($LASTEXITCODE -ne 0) { $failures++ }
+
+    Invoke-NativeCheck -Name "driver-start-final" -FilePath "sc.exe" -Arguments @("start", "HvCore_v2") -ExpectedExitCodes @(0, 1056)
+    if (-not (Wait-DriverState -ExpectedState "Running")) {
+        $failures++
+        Write-Evidence "FINAL_DRIVER_STATE=FAIL"
+    } else {
+        Write-Evidence "FINAL_DRIVER_STATE=Running"
+    }
+}
+
+$bugchecks = @(Get-WinEvent -FilterHashtable @{ LogName = "System"; Id = 1001; StartTime = $startedAt } -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -eq "Microsoft-Windows-WER-SystemErrorReporting" })
+Write-Evidence ("BUGCHECKS_DURING_VALIDATION={0}" -f $bugchecks.Count)
+if ($bugchecks.Count -ne 0) { $failures++ }
+
+$finalDriver = Get-CimInstance Win32_SystemDriver -Filter "Name='HvCore_v2'" -ErrorAction SilentlyContinue
+$summary = [pscustomobject]@{
+    Timestamp = (Get-Date).ToString("o")
+    Status = if ($failures -eq 0 -and $finalDriver.State -eq "Running") { "PASS" } else { "FAIL" }
+    Failures = $failures
+    DriverState = $finalDriver.State
+    DriverPath = $driverPath
+    DriverSHA256 = $driverHash.Hash
+    Authenticode = $signature.Status.ToString()
+    Bugchecks = $bugchecks.Count
+    Results = $results
+}
+$summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $evidenceRoot "FINAL_SUMMARY.json") -Encoding UTF8
+Write-Evidence ("FINAL_STATUS={0}" -f $summary.Status)
+Write-Evidence ("FINAL_FAILURES={0}" -f $failures)
+exit $failures

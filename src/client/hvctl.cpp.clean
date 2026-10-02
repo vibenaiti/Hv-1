@@ -1,0 +1,955 @@
+// hvctl.cpp — controle do HvCore.sys: start | stop | status
+// Build: ver build-stageB.bat. Contrato espelhado de hvcore/inc/hvcore.h.
+#include <winsock2.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <iphlpapi.h>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <cctype>
+#include "hv_types.h"
+
+#define HV_MAX_CPUS 64
+#define IOCTL_HV_START   CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA00, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_STOP    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA01, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_STATUS  CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA02, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_SHADOW_TEST CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA03, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_SHADOW_LOAD_PROFILE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA04, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_SHADOW_UNLOAD_PROFILE CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA05, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_SMBIOS_DISCOVER  CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA06, METHOD_BUFFERED, FILE_READ_DATA)
+// Tactical IOCTLs (Sprint 28) - from hvdef.h (raw values, must match driver)
+#define IOCTL_HV_TACTICAL_SET_SCANNER_CONFIG   CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAB6, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_SCANNER_STATE    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAB7, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_TACTICAL_ADD_FINGERPRINT      CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAB8, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_FINGERPRINT_MATCH CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAB9, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_TACTICAL_SET_STAGE_CONFIG     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABA, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_STAGE_STATE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABB, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_TACTICAL_STAGE_TRANSITION     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABC, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_DEPLOY_DECOYS        CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABD, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_DECOY_STATE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABE, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_TACTICAL_FASTPATH_CMD         CTL_CODE(FILE_DEVICE_UNKNOWN, 0xABF, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_FASTPATH_STATS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAC0, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_HV_TACTICAL_SET_PRIORITY_MAP      CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAC1, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_HV_TACTICAL_GET_TACTICAL_STATE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0xAC2, METHOD_BUFFERED, FILE_READ_DATA)
+#define TACTICAL_CMD_EMERGENCY       0x00
+#define TACTICAL_CMD_TACTICAL        0x01
+#define TACTICAL_CMD_OPERATIONAL     0x02
+#define TACTICAL_CMD_DIAGNOSTIC      0x03
+#define HV_TACTICAL_MAGIC       0x54434154  // 'TACT'
+#define HV_TACTICAL_VERSION     1
+#define HV_FASTPATH_CMD_MAGIC   0x4650434D  // 'FPCM'
+
+
+// ---------------------------------------------------------------------------
+// Ponte DiskSpoof (HV_SPOOF_CAT_DISK_SERIAL): o filtro de disco carrega no
+// BOOT, antes do hvcore existir — manifesto compartilhado em kernel é
+// impossível nesse estágio. O acoplamento correto é user-mode: hvctl traduz
+// o serial (fonte canônica = Spoof[DISK_SERIAL].MaskedData do HV manifesto)
+// p/ o contrato HW_PROFILE do DiskSpoof. Espelho de diskspoof.c.
+// ---------------------------------------------------------------------------
+#define HW_PROFILE_MAGIC    'FPSH'
+#define HW_PROFILE_VERSION  1
+#define MAX_PCI_OVERRIDES   16
+#define MAX_MSR_OVERRIDES   16
+#define IOCTL_SPOOF_LOAD_PROFILE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_SPOOF_ENABLE       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_SPOOF_DISABLE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_SPOOF_STATUS       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_READ_DATA)
+
+#pragma pack(push, 1)
+struct DS_PCI_ID_OVERRIDE { uint8_t Bus, Device, Function, _rsv; uint16_t VendorId, DeviceId; };
+struct DS_MSR_OVERRIDE    { uint32_t Index; uint64_t AndMask, OrValue; };
+struct DS_HW_PROFILE {
+    uint32_t Magic, Version, Size, Checksum;
+    uint32_t Flags;
+    uint8_t  SystemUuid[16];
+    char     BaseboardSerial[64];
+    char     ChassisSerial[64];
+    char     BiosVersion[64];
+    int64_t  TscOffset;
+    uint8_t  MacAddress[6];
+    char     DiskSerial[32];
+    uint32_t PciOverrideCount;
+    DS_PCI_ID_OVERRIDE PciOverrides[MAX_PCI_OVERRIDES];
+    uint32_t MsrOverrideCount;
+    DS_MSR_OVERRIDE MsrOverrides[MAX_MSR_OVERRIDES];
+};
+struct DS_SPOOF_STATUS {
+    uint32_t VirtualizedCpus;
+    uint8_t  SpoofEnabled;
+    uint64_t ExitCounts[64];
+    uint64_t EptSwaps;
+    uint64_t TscReads;
+    uint64_t PatchCount[4];
+    uint64_t NvmeArmFailures;
+    uint64_t AddDeviceCalls;
+    uint64_t AddDeviceOk;
+    uint64_t AddDeviceFail;
+    uint32_t LastAddDeviceStatus;
+};
+#pragma pack(pop)
+
+
+
+// Tactical constants (Sprint 28) - mirrored from hv_tactical.h/hvdef.h
+#define HV_TACTICAL_MAGIC       0x54434154  // 'TACT'
+#define HV_TACTICAL_VERSION     1
+#define HV_SCAN_METRIC_ALL      0xFFFFFFFFFFFFFFFFULL
+#define HV_FASTPATH_CMD_MAGIC   0x4650434D  // 'FPCM'
+
+// Scanner metrics (from hv_tactical.h)
+#define HV_SCAN_METRIC_IDT_IVT          (1ULL << 0)
+#define HV_SCAN_METRIC_CACHE_MISS       (1ULL << 1)
+#define HV_SCAN_METRIC_SYSTEM_TABLES    (1ULL << 2)
+#define HV_SCAN_METRIC_DMA_ACTIVITY     (1ULL << 3)
+#define HV_SCAN_METRIC_TIMERS           (1ULL << 4)
+#define HV_SCAN_METRIC_INTERRUPT_RATE   (1ULL << 5)
+#define HV_SCAN_METRIC_MSR_ACCESS       (1ULL << 6)
+#define HV_SCAN_METRIC_CPUID_ENUM       (1ULL << 7)
+#define HV_SCAN_METRIC_EPT_VIOLATIONS   (1ULL << 8)
+#define HV_SCAN_METRIC_CACHE_TIMING     (1ULL << 9)
+
+// Tactical command priorities
+#define TACTICAL_CMD_EMERGENCY       0x00
+#define TACTICAL_CMD_TACTICAL        0x01
+#define TACTICAL_CMD_OPERATIONAL     0x02
+#define TACTICAL_CMD_DIAGNOSTIC      0x03
+
+// Fingerprint types
+// Fingerprint actions
+// Decoy channels
+// Decoy types
+// Fast-path actions
+#define HV_FASTPATH_MAX_CMDS        256
+#define HV_FASTPATH_CMD_MAGIC       0x4650434D  // 'FPCM'
+
+// Stage values
+#include "hv_abi_shared.h"
+
+#define IOCTL_NETSPOOF_P4TRACE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x91C, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_NETSPOOF_PHYWRITE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x91D, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define NS_P4_TRACE_VERSION 1
+#define NS_P4_RING_COUNT 32
+#define NS_MACCFG_ENABLED UINT64_C(0x8000000000000000)#define IOCTL_NETSPOOF_P4TRACE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x91C, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_NETSPOOF_PHYWRITE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x91D, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define NS_P4_TRACE_VERSION 1
+#define NS_P4_RING_COUNT 32
+#define NS_MACCFG_ENABLED UINT64_C(0x8000000000000000)
+
+struct NS_P4_EVENT {
+    uint64_t CommitSequence;
+    uint64_t Timestamp;
+    uint32_t TraceId;
+    uint32_t Phase;
+    uint32_t RequestType;
+    uint32_t Oid;
+    uint32_t Status;
+    uint32_t BufferLength;
+    uint32_t BytesWritten;
+    uint32_t Flags;
+};
+
+struct NS_P4_TRACE_SNAPSHOT {
+    uint32_t Version;
+    uint32_t Size;
+    uint64_t MacConfig;
+    uint64_t NextSequence;
+    uint64_t RequestSeen;
+    uint64_t RequestPermanent;
+    uint64_t CompletionSeen;
+    uint64_t CompletionPermanent;
+    uint64_t CompletionSuccess;
+    uint64_t PatchApplied;
+    uint64_t BypassDisabled;
+    uint64_t BypassStatus;
+    uint64_t BypassType;
+    uint64_t BypassOid;
+    uint64_t BypassNullBuffer;
+    uint64_t BypassBufferMismatch;
+    uint64_t BypassBufferLength;
+    uint64_t BypassBytesWritten;
+    uint64_t InvariantFailure;
+    uint64_t CloneAllocationFailure;
+    uint32_t EventCount;
+    uint32_t Reserved;
+    NS_P4_EVENT Events[NS_P4_RING_COUNT];
+};
+
+static_assert(sizeof(NS_P4_EVENT) == 48, "P4 event ABI drift");
+static_assert(sizeof(NS_P4_TRACE_SNAPSHOT) == 1696, "P4 trace ABI drift");
+
+static uint32_t DsCrc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0xEDB88320 & -(int)(crc & 1));
+    }
+    return ~crc;
+}
+
+struct HV_SHADOW_TEST_RESULT {
+    uint32_t ReadMatchedDecoy;
+    uint32_t ExecMagic;
+    uint64_t ShadowSwaps;
+    uint64_t ShadowRestores;
+    uint32_t MsrMaskedMatch;
+    uint32_t MsrRestoredMatch;
+    uint32_t MsrBitmapArmed;
+    uint32_t MsrpmPaOk;
+    uint32_t MsrExitSeen;
+    uint32_t CpuidMaskedMatch;
+    uint32_t CpuidRestoredMatch;
+    uint32_t CpuidExitSeen;
+    uint32_t CpuidRuleApplied;
+};
+
+struct HV_STATUS {
+    uint32_t State, CpuCount, GuestCount, VmxOnCount;
+    uint32_t LastStartStatus, Vendor;   // Vendor: 1=Intel 2=AMD (era Reserved)
+    uint32_t WorkerCode[HV_MAX_CPUS];
+    uint32_t LaunchError[HV_MAX_CPUS];
+    uint64_t ExitCounts[64];
+    int64_t  TscOffset[HV_MAX_CPUS];
+    uint64_t BackendPageAlloc, BackendPageFree;
+    uint64_t VmEntryCount, VmExitCount, EjectCount;
+};
+
+static const char* ReasonName(int i) {
+    switch (i) {
+    case 10: return "CPUID";   case 16: return "RDTSC";  case 18: return "VMCALL";
+    case 22: return "CPUID_PROF"; case 23: return "CPUID_MASK";
+    case 31: return "RDMSR";   case 32: return "WRMSR";  case 37: return "MTF";
+    case 48: return "EPT_VIOL"; case 49: return "EPT_MISCFG"; case 51: return "RDTSCP";
+    default: return nullptr;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SMBIOS: scan + spoof (manifesto montado em memória a partir do discovery)
+// ---------------------------------------------------------------------------
+static const char* SmbiosFieldName(uint32_t f) {
+    switch (f) {
+    case HV_SMBIOS_FIELD_VENDOR:   return "Vendor";
+    case HV_SMBIOS_FIELD_VERSION:  return "Version";
+    case HV_SMBIOS_FIELD_MANUF:    return "Manufacturer";
+    case HV_SMBIOS_FIELD_PRODUCT:  return "Product";
+    case HV_SMBIOS_FIELD_SERIAL:   return "Serial";
+    case HV_SMBIOS_FIELD_UUID:     return "UUID";
+    case HV_SMBIOS_FIELD_SKU:      return "SKU";
+    case HV_SMBIOS_FIELD_FAMILY:   return "Family";
+    case HV_SMBIOS_FIELD_ASSETTAG: return "AssetTag";
+    default: return "?";
+    }
+}
+
+static void SmbiosPrintValue(const HV_SMBIOS_ITEM& it, char* out, size_t outSz) {
+    if (it.Field == HV_SMBIOS_FIELD_UUID) {
+        // UUID no wire DMI: 3 primeiros campos little-endian
+        const uint8_t* u = it.Value;
+        snprintf(out, outSz,
+                 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                 u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6],
+                 u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+    } else {
+        size_t n = it.Length < outSz - 1 ? it.Length : outSz - 1;
+        for (size_t i = 0; i < n; i++)
+            out[i] = isprint(it.Value[i]) ? (char)it.Value[i] : '.';
+        out[n] = 0;
+    }
+}
+
+// GetSystemFirmwareTable('RSMB') — probe do que o WINDOWS serve. Se o
+// Windows cacheou a tabela no boot, máscara física não muda este buffer
+// (resultado documentado honestamente pelo smbiosspoof).
+static uint8_t* RsmbRead(uint32_t* outSize) {
+    uint32_t sz = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (!sz) return nullptr;
+    uint8_t* b = (uint8_t*)malloc(sz);
+    if (GetSystemFirmwareTable('RSMB', 0, b, sz) != sz) { free(b); return nullptr; }
+    *outSize = sz;
+    return b;
+}
+
+static bool BufContains(const uint8_t* hay, uint32_t hayLen,
+                        const uint8_t* needle, uint32_t n) {
+    if (!n || n > hayLen) return false;
+    for (uint32_t i = 0; i + n <= hayLen; i++)
+        if (!memcmp(hay + i, needle, n)) return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Ponte DiskSpoof (HV_SPOOF_CAT_DISK_SERIAL) — NÃO precisa do HvCoreCtl.
+// Persistência: HKLM\SYSTEM\CurrentControlSet\Services\DiskSpoof\Parameters\
+// DiskSerial (REG_SZ) — o driver arma DESDE O BOOT (caches do OS pegam fake).
+// ---------------------------------------------------------------------------
+static const wchar_t* kDsParamsKey = L"SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters";
+
+static bool DsPersistSerial(const char* serial) {   // nullptr => remove
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, kDsParamsKey, 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG st;
+    if (serial) {
+        wchar_t w[32] = {};
+        for (size_t i = 0; i < 31 && serial[i]; i++) w[i] = (wchar_t)serial[i];
+        st = RegSetValueExW(k, L"DiskSerial", 0, REG_SZ, (const BYTE*)w,
+                            (DWORD)((wcslen(w) + 1) * sizeof(wchar_t)));
+    } else {
+        st = RegDeleteValueW(k, L"DiskSerial");
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(k);
+    return st == ERROR_SUCCESS;
+}
+
+static int DiskCmd(int argc, char** argv) {
+    const char* cmd = argv[1];
+    DWORD ret = 0;
+    if (!strcmp(cmd, "diskscan")) {
+        int dIdx = (argc > 2) ? atoi(argv[2]) : 0;
+        wchar_t path[32];
+        swprintf(path, 32, L"\\\\.\\PhysicalDrive%d", dIdx);
+        HANDLE d = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        if (d == INVALID_HANDLE_VALUE) { printf("ERRO PhysicalDrive gle=%lu\n", GetLastError()); return 2; }
+        STORAGE_PROPERTY_QUERY q = {};
+        q.PropertyId = StorageDeviceProperty;
+        q.QueryType  = PropertyStandardQuery;
+        uint8_t buf[1024] = {};
+        DWORD rd = 0;
+        int rc = 0;
+        if (DeviceIoControl(d, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                            buf, sizeof(buf), &rd, nullptr)) {
+            auto* desc = (STORAGE_DEVICE_DESCRIPTOR*)buf;
+            const char* s = (desc->SerialNumberOffset && desc->SerialNumberOffset < sizeof(buf))
+                          ? (const char*)(buf + desc->SerialNumberOffset) : "";
+            printf("HWID_OBSERVATION {Category=DISK Channel=QPROP Drive=%d Serial=\"%s\"}\n", dIdx, s);
+        } else { printf("ERRO QPROP gle=%lu\n", GetLastError()); rc = 2; }
+        CloseHandle(d);
+        return rc;
+    }
+    HANDLE ds = CreateFileW(L"\\\\.\\DiskSpoofCtl", GENERIC_READ | GENERIC_WRITE,
+                            0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (ds == INVALID_HANDLE_VALUE) {
+        printf("ERRO DiskSpoofCtl gle=%lu (filtro armado no boot?)\n", GetLastError());
+        return 2;
+    }
+    int rc = 0;
+    if (!strcmp(cmd, "diskstatus")) {
+        DS_SPOOF_STATUS st = {};
+        if (DeviceIoControl(ds, IOCTL_SPOOF_STATUS, nullptr, 0, &st, sizeof(st), &ret, nullptr))
+            printf("spoof=%u PatchCount[Q=%llu ATA=%llu NVMe=%llu SMART=%llu] NvmeArmFail=%llu AddDev=%llu/%llu\n",
+                   st.SpoofEnabled, st.PatchCount[0], st.PatchCount[1], st.PatchCount[2],
+                   st.PatchCount[3], st.NvmeArmFailures, st.AddDeviceOk, st.AddDeviceCalls);
+        else { printf("ERRO status gle=%lu\n", GetLastError()); rc = 2; }
+    } else if (!strcmp(cmd, "diskoff")) {
+        if (DeviceIoControl(ds, IOCTL_SPOOF_DISABLE, nullptr, 0, nullptr, 0, &ret, nullptr))
+            printf("[OK] disk spoof OFF\n");
+        else { printf("ERRO disable gle=%lu\n", GetLastError()); rc = 2; }
+    } else if (!strcmp(cmd, "diskspoof")) {
+        if (argc < 3) { printf("uso: hvctl diskspoof <serial>\n"); rc = 1; }
+        else {
+            bool persisted = DsPersistSerial(argv[2]);
+            DS_HW_PROFILE p = {};
+            p.Magic = HW_PROFILE_MAGIC; p.Version = HW_PROFILE_VERSION;
+            p.Size = sizeof(p);
+            strncpy_s(p.DiskSerial, argv[2], _TRUNCATE);
+            p.Checksum = DsCrc32((uint8_t*)&p + 16, sizeof(p) - 16);
+            BOOL ok = DeviceIoControl(ds, IOCTL_SPOOF_LOAD_PROFILE, &p, sizeof(p), nullptr, 0, &ret, nullptr)
+                   && DeviceIoControl(ds, IOCTL_SPOOF_ENABLE, nullptr, 0, nullptr, 0, &ret, nullptr);
+            if (ok) printf("[OK] disk serial armado: \"%s\" (persistido=%s — ativo desde o próximo boot; verifique: hvctl diskscan)\n",
+                           argv[2], persisted ? "sim" : "NAO");
+            else { printf("ERRO load/enable gle=%lu\n", GetLastError()); rc = 2; }
+        }
+    } else if (!strcmp(cmd, "diskunarm")) {
+        bool cleared = DsPersistSerial(nullptr);
+        BOOL ok = DeviceIoControl(ds, IOCTL_SPOOF_DISABLE, nullptr, 0, nullptr, 0, &ret, nullptr);
+        if (ok && cleared) printf("[OK] disk spoof OFF + persistência removida\n");
+        else { printf("ERRO unarm gle=%lu cleared=%d\n", GetLastError(), (int)cleared); rc = 2; }
+    } else {
+        printf("uso: hvctl diskscan [drive]|diskspoof <serial>|diskoff|diskstatus\n"); rc = 1;
+    }
+    CloseHandle(ds);
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Ponte NetSpoof (HV_SPOOF_CAT_MAC) — NÃO precisa do HvCoreCtl.
+// Persistência: Services\NetSpoof\Parameters\MacAddress (REG_BINARY 6 bytes)
+// — o LWF arma DESDE O BOOT (protocols/caches nascem com o fake).
+// ---------------------------------------------------------------------------
+#define IOCTL_NETSPOOF_LOAD     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x910, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_NETSPOOF_ENABLE   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x911, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_NETSPOOF_DISABLE  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x912, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_NETSPOOF_STATUS   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x913, METHOD_BUFFERED, FILE_READ_DATA)
+
+#pragma pack(push, 1)
+struct NS_CONFIG {
+    uint8_t FakeMac[6];
+};
+struct NS_STATUS {
+    uint32_t SpoofEnabled;
+    uint32_t AttachCount;
+    uint64_t OidPatchedCurrent;
+    uint64_t OidPatchedPermanent;
+    uint64_t OidSeen;
+    uint64_t OidQueryCurrent;
+    uint64_t OidQueryPermanent;
+};
+#pragma pack(pop)
+
+static const wchar_t* kNsParamsKey = L"SYSTEM\\CurrentControlSet\\Services\\NetSpoof\\Parameters";
+static const wchar_t* kNetClassKey = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+
+// Adaptador físico primário (Ethernet, não-vEthernet). Retorna false se não achar.
+static bool NsFindPhysAdapter(char guid[64], wchar_t friendly[256]) {
+    ULONG sz = 0;
+    GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, nullptr, &sz);
+    auto* buf = (IP_ADAPTER_ADDRESSES*)malloc(sz);
+    if (!buf) return false;
+    bool found = false;
+    if (GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, buf, &sz) == NO_ERROR) {
+        for (auto* a = buf; a; a = a->Next) {
+            if (a->IfType != IF_TYPE_ETHERNET_CSMACD) continue;
+            if (wcsstr(a->FriendlyName, L"vEthernet")) continue;
+            strncpy_s(guid, 64, a->AdapterName, _TRUNCATE);
+            wcsncpy_s(friendly, 256, a->FriendlyName, _TRUNCATE);
+            found = true;
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+// Grava (mac != nullptr) ou remove o NetworkAddress nativo da NIC cujo
+// NetCfgInstanceId == guid. MAC no formato "02AC3E01B650" (sem separadores).
+static bool NsSetNativeMac(const char* guid, const uint8_t mac[6]) {
+    HKEY cls = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kNetClassKey, 0,
+                      KEY_READ | KEY_SET_VALUE, &cls) != ERROR_SUCCESS)
+        return false;
+    bool done = false;
+    wchar_t sub[64]; DWORD subLen;
+    for (DWORD i = 0; ; i++) {
+        subLen = _countof(sub);
+        if (RegEnumKeyExW(cls, i, sub, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+            break;
+        HKEY inst = nullptr;
+        if (RegOpenKeyExW(cls, sub, 0, KEY_READ | KEY_SET_VALUE, &inst) != ERROR_SUCCESS)
+            continue;
+        wchar_t instGuid[64] = {}; DWORD cb = sizeof
+
+... [OUTPUT TRUNCATED - 29,835 chars omitted out of 79,762 total] ...
+
+decoy state gle=%lu\n", GetLastError());
+                rc = 2;
+            } else {
+                printf("Decoy State:\n");
+                printf("  ActiveCount=%u TotalDeployed=%llu\n", state.ActiveCount, state.TotalDeployed);
+            }
+        }
+    }
+    // FastPath
+    else if (!strcmp(sub, "fastpath")) {
+        if (argc < 3) { printf("uso: hvctl tactical fastpath cmd <type>|stats\n"); rc = 1; }            HV_FASTPATH_STATS stats = {0};
+            if (!DeviceIoControl(h, IOCTL_HV_TACTICAL_GET_FASTPATH_STATS, nullptr, 0, &stats, sizeof(stats), &ret, nullptr)) {
+                printf("[ERRO] fastpath stats gle=%lu\n", GetLastError());
+                rc = 2;
+            } else {
+                printf("FastPath Stats:\n");
+                printf("  Total=%llu Emergency=%llu Tactical=%llu Operational=%llu Diagnostic=%llu Dropped=%llu\n",
+                       stats.TotalCommands, stats.EmergencyCommands, stats.TacticalCommands,
+                       stats.OperationalCommands, stats.DiagnosticCommands, stats.DroppedCommands);
+                printf("  QueueDepth=%u QueuePeak=%u\n", stats.QueueDepth, stats.QueuePeak);
+            }
+        } else if (!strcmp(argv[2], "cmd") && argc >= 4) {
+            uint32_t cmd_type = !strcmp(argv[3], "emergency") ? TACTICAL_CMD_EMERGENCY :
+                                !strcmp(argv[3], "tactical") ? TACTICAL_CMD_TACTICAL :
+                                !strcmp(argv[3], "operational") ? TACTICAL_CMD_OPERATIONAL :
+                                !strcmp(argv[3], "diagnostic") ? TACTICAL_CMD_DIAGNOSTIC : 0xFF;
+            if (cmd_type != 0xFF) {
+                struct {
+                    uint32_t Magic;
+                    uint32_t Version;
+                    uint32_t Priority;
+                    uint32_t Action;
+                    uint64_t Timestamp;
+                    uint32_t SequenceNumber;
+                    uint32_t PayloadSize;
+                    uint8_t Payload[256];
+                } cmd = { HV_FASTPATH_CMD_MAGIC, HV_TACTICAL_VERSION, cmd_type, 0, 0, 0, 0, {0} };
+                if (!DeviceIoControl(h, IOCTL_HV_TACTICAL_FASTPATH_CMD, &cmd, sizeof(cmd), nullptr, 0, &ret, nullptr)) {
+                    printf("[ERRO] fastpath cmd gle=%lu\n", GetLastError());
+                    rc = 2;
+                } else {
+                    printf("[OK] fastpath cmd %s sent\n", argv[3]);
+                }
+            } else {
+                printf("tipo invalido: emergency|tactical|operational|diagnostic\n");
+                rc = 1;
+            }
+        }
+    }
+    // Priority
+    else if (!strcmp(sub, "priority")) {
+        if (argc < 3) { printf("uso: hvctl tactical priority set|map\n"); rc = 1; }
+        else {
+            printf("[TODO] priority\n");
+        }
+    }
+    // State
+    else if (!strcmp(sub, "state")) {
+        struct {
+            uint32_t Magic;
+            uint32_t Version;
+            // Scanner
+            struct { uint32_t Active, IntervalMs, EnableMask, HistoryHead, HistoryCount; uint64_t TotalScans, LastTimestamp; } Scanner;
+            // Fingerprints
+            struct { uint32_t PatternCount, MatchCount, MatchesHead, MatchedCount, LastThreatConfidence; } Fingerprints;
+            // Stage
+            struct { uint32_t CurrentStage, PreviousStage, AutoTransitionEnabled; uint64_t StageEnterTime, TimeInStageMs[6]; uint32_t TransitionTrigger[6]; } Stage;
+            // Decoys
+            struct { uint32_t ActiveCount; uint64_t TotalDeployed; } Decoys;
+            // FastPath
+            struct { uint64_t TotalCommands, EmergencyCommands, TacticalCommands, OperationalCommands, DiagnosticCommands, DroppedCommands; uint32_t QueueDepth, QueuePeak; } FastPath;
+        } state = {0};
+        if (!DeviceIoControl(h, IOCTL_HV_TACTICAL_GET_TACTICAL_STATE, nullptr, 0, &state, sizeof(state), &ret, nullptr)) {
+            printf("[ERRO] tactical state gle=%lu\n", GetLastError());
+            rc = 2;
+        } else {
+            const char* stages[] = {"DORMANT","WARMING","ARMED","ACTIVE","LOCKDOWN","RECOVERY"};
+            printf("=== TACTICAL STATE ===\n");
+            printf("Scanner: Active=%u IntervalMs=%u Scans=%llu History=%u/%u\n",
+                   state.Scanner.Active, state.Scanner.IntervalMs, state.Scanner.TotalScans, state.Scanner.HistoryCount, state.Scanner.HistoryHead);
+            printf("Fingerprints: Patterns=%u Matches=%u Head=%u ThreatConf=%u\n",
+                   state.Fingerprints.PatternCount, state.Fingerprints.MatchCount, state.Fingerprints.MatchesHead, state.Fingerprints.LastThreatConfidence);
+            printf("Stage: %s (prev %s) Auto=%u EnterTime=%llu\n",
+                   stages[state.Stage.CurrentStage], stages[state.Stage.PreviousStage], state.Stage.AutoTransitionEnabled, state.Stage.StageEnterTime);
+            printf("Decoys: Active=%u Total=%llu\n", state.Decoys.ActiveCount, state.Decoys.TotalDeployed);
+            printf("FastPath: Total=%llu Q=%u/%u Emerg=%llu Tact=%llu Ops=%llu Diag=%llu Drop=%llu\n",
+                   state.FastPath.TotalCommands, state.FastPath.QueueDepth, state.FastPath.QueuePeak,
+                   state.FastPath.EmergencyCommands, state.FastPath.TacticalCommands,
+                   state.FastPath.OperationalCommands, state.FastPath.DiagnosticCommands, state.FastPath.DroppedCommands);
+        }
+    }
+    else {
+        printf("subcomando tatico invalido: %s\n", sub);
+        rc = 1;
+    }
+
+    CloseHandle(h);
+    return rc;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { printf("uso: hvctl start|stop|status\n"); return 1; }
+    if (!strncmp(argv[1], "disk", 4))          // ponte DiskSpoof: sem HvCoreCtl
+        return DiskCmd(argc, argv);
+    if (!strncmp(argv[1], "net", 3) || !strcmp(argv[1], "hookinstall") || !strcmp(argv[1], "hookremove") || !strcmp(argv[1], "hookstatus") || !strcmp(argv[1], "macscan") || !strcmp(argv[1], "macpatch") || !strcmp(argv[1], "blkdump") || !strcmp(argv[1], "physcan") || !strcmp(argv[1], "phyread") || !strcmp(argv[1], "phywrite") || !strcmp(argv[1], "vread") || !strcmp(argv[1], "ctxhunt") || !strcmp(argv[1], "ctxpatch") || !strcmp(argv[1], "p4trace"))  // ponte NetSpoof: sem HvCoreCtl
+        return NetCmd(argc, argv);
+    if (!strcmp(argv[1], "tactical"))
+        return TacticalCmd(argc - 1, argv + 1);
+
+
+    HANDLE h = CreateFileW(L"\\\\.\\HvCoreCtl", GENERIC_READ | GENERIC_WRITE,
+                           0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("ERRO HvCoreCtl gle=%lu (servico HvCore carregado? sc start HvCore)\n",
+               GetLastError());
+        return 1;
+    }
+    DWORD ret = 0;
+    int rc = 0;
+
+    if (!strcmp(argv[1], "start")) {
+        if (DeviceIoControl(h, IOCTL_HV_START, nullptr, 0, nullptr, 0, &ret, nullptr))
+            printf("[OK] hypervisor ON\n");
+        else { printf("[ERRO] start gle=%lu (ver DbgPrint/kd)\n", GetLastError()); rc = 2; }
+    } else if (!strcmp(argv[1], "stop")) {
+        if (DeviceIoControl(h, IOCTL_HV_STOP, nullptr, 0, nullptr, 0, &ret, nullptr))
+            printf("[OK] hypervisor OFF\n");
+        else { printf("[ERRO] stop gle=%lu\n", GetLastError()); rc = 2; }
+    } else if (!strcmp(argv[1], "status")) {
+        HV_STATUS st = {};
+        if (!DeviceIoControl(h, IOCTL_HV_STATUS, nullptr, 0, &st, sizeof(st), &ret, nullptr)) {
+            printf("[ERRO] status gle=%lu\n", GetLastError()); rc = 2;
+        } else {
+            const char* names[] = { "Off", "Starting", "On", "Stopping" };
+            printf("State=%s Cpus=%u Guest=%u VmxOn=%u\n",
+                   names[st.State & 3], st.CpuCount, st.GuestCount, st.VmxOnCount);
+            printf("LastStartStatus=0x%08X Vendor=%s\n", st.LastStartStatus,
+                   st.Vendor == 1 ? "Intel(VT-x)" : st.Vendor == 2 ? "AMD(SVM)" : "?");
+            for (uint32_t i = 0; i < st.CpuCount && i < HV_MAX_CPUS; i++) {
+                if (st.WorkerCode[i] || st.LaunchError[i])
+                    printf("  cpu%u worker=%u vmerr=0x%X\n",
+                           i, st.WorkerCode[i], st.LaunchError[i]);
+            }
+            printf("Exits:");
+            for (int i = 0; i < 64; i++) {
+                if (!st.ExitCounts[i]) continue;
+                const char* n = ReasonName(i);
+                if (n) printf(" %s=%llu", n, st.ExitCounts[i]);
+                else   printf(" r%d=%llu", i, st.ExitCounts[i]);
+            }
+            printf("\nTscOffset[cpu0..%u]:", st.CpuCount ? st.CpuCount - 1 : 0);
+            for (uint32_t i = 0; i < st.CpuCount && i < 8; i++)
+                printf(" %lld", st.TscOffset[i]);
+            printf("%s\n", st.CpuCount > 8 ? " ..." : "");
+            printf("BackendPages=%llu/%llu VmEntry=%llu VmExit=%llu Eject=%llu\n",
+                   st.BackendPageAlloc, st.BackendPageFree,
+                   st.VmEntryCount, st.VmExitCount, st.EjectCount);
+        }
+    } else if (!strcmp(argv[1], "shadowtest")) {
+        HV_SHADOW_TEST_RESULT r = {};
+        if (!DeviceIoControl(h, IOCTL_HV_SHADOW_TEST, nullptr, 0, &r, sizeof(r), &ret, nullptr)) {
+            printf("[ERRO] shadowtest gle=%lu (hypervisor ON?)\n", GetLastError()); rc = 2;
+        } else {
+            bool pass = r.ReadMatchedDecoy == 1 && r.ExecMagic == 0xC0DE &&
+                        r.ShadowSwaps == r.ShadowRestores && r.ShadowSwaps >= 2 &&
+                        r.MsrMaskedMatch == 1 && r.MsrRestoredMatch == 1 &&
+                        r.CpuidMaskedMatch == 1 && r.CpuidRestoredMatch == 1 &&
+                        r.CpuidExitSeen == 1 && r.CpuidRuleApplied == 1;
+            printf("decoy=%u magic=0x%X swaps=%llu restores=%llu msrMasked=%u msrRestored=%u\n",
+                   r.ReadMatchedDecoy, r.ExecMagic, r.ShadowSwaps, r.ShadowRestores,
+                   r.MsrMaskedMatch, r.MsrRestoredMatch);
+            printf("cpuidMasked=%u cpuidRestored=%u\n",
+                   r.CpuidMaskedMatch, r.CpuidRestoredMatch);
+            printf("diag: bitmapArmed=%u msrpmPaOk=%u msrExits=%u cpuidExits=%u cpuidHits=%u\n",
+                   r.MsrBitmapArmed, r.MsrpmPaOk, r.MsrExitSeen,
+                   r.CpuidExitSeen, r.CpuidRuleApplied);
+            printf(pass ? "[PASS] shadow read-decoy + exec-original + msr-spoof + cpuid-mask\n"
+                        : "[FAIL] shadow invariante quebrada\n");
+            if (!pass) rc = 3;
+            }
+            } else if (!strcmp(argv[1], "p3check")) {
+            // P3: confirma MSRPM self-protect (VM_CR/VM_HSAVE_PA) em todos os vCPUs
+            struct { uint32_t CpuCount, VmCrArmed, HsaveArmed, VmCrByte0, HsaveByte0; } p3 = {};
+            #define IOCTL_HV_P3CHECK CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA07, METHOD_BUFFERED, FILE_READ_DATA)
+            if (!DeviceIoControl(h, IOCTL_HV_P3CHECK, nullptr, 0, &p3, sizeof(p3), &ret, nullptr)) {
+                printf("[ERRO] p3check gle=%lu (hypervisor ON?)\n", GetLastError()); rc = 2;
+            } else {
+                bool ok = p3.CpuCount > 0 && p3.VmCrArmed == p3.CpuCount && p3.HsaveArmed == p3.CpuCount;
+                printf("cpus=%u vmCrArmed=%u hsaveArmed=%u byte0[vmCr]=0x%02X byte0[hsave]=0x%02X\n",
+                       p3.CpuCount, p3.VmCrArmed, p3.HsaveArmed, p3.VmCrByte0, p3.HsaveByte0);
+                printf(ok ? "[PASS] self-protect MSRPM armado em todos os vCPUs\n"
+                          : "[FAIL] self-protect incompleto\n");
+                if (!ok) rc = 3;
+            }
+            } else if (!strcmp(argv[1], "pcicfg")) {
+            // Est.1: dump PCI config header (BARs) — pcicfg <bus> <dev> <func> (decimal ou 0x)
+            struct { uint32_t Bus, Dev, Func, Length; uint8_t Data[256]; } cfg = {};
+            #define IOCTL_HV_PCI_CFG CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA08, METHOD_BUFFERED, FILE_READ_DATA)
+            if (argc < 5) { printf("uso: hvctl pcicfg <bus> <dev> <func>\n"); rc = 1; }
+            else {
+                cfg.Bus = strtoul(argv[2], nullptr, 0);
+                cfg.Dev = strtoul(argv[3], nullptr, 0);
+                cfg.Func = strtoul(argv[4], nullptr, 0);
+                cfg.Length = 64;
+                if (!DeviceIoControl(h, IOCTL_HV_PCI_CFG, &cfg, sizeof(cfg), &cfg, sizeof(cfg), &ret, nullptr)) {
+                    printf("[ERRO] pcicfg gle=%lu (hypervisor ON?)\n", GetLastError()); rc = 2;
+                } else {
+                    printf("VID=%02X%02X DID=%02X%02X len=%lu\n",
+                           cfg.Data[1], cfg.Data[0], cfg.Data[3], cfg.Data[2], cfg.Length);
+                    for (uint32_t i = 0; i < 6 && cfg.Length >= 0x10u + (i + 1u) * 4u; i++) {
+                        uint32_t v; memcpy(&v, &cfg.Data[0x10 + i*4], 4);
+                        if (!v || v == 0xFFFFFFFF) continue;
+                        if (v & 1) {
+                            printf("BAR%d IO    base=0x%08X\n", i, v & ~3u);
+                        } else if (((v >> 1) & 3) == 2 && i < 5) {
+                            uint32_t hi; memcpy(&hi, &cfg.Data[0x10 + (i+1)*4], 4);
+                            printf("BAR%d MEM64 base=0x%llX\n", i,
+                                   ((unsigned long long)hi << 32) | (v & ~0xFu)); i++;
+                        } else {
+                            printf("BAR%d MEM32 base=0x%08X\n", i, v & ~0xFu);
+                        }
+                    }
+                }
+            }
+            } else if (!strcmp(argv[1], "mmiotrap")) {
+            // Est.1/P1/P5d: mmiotrap <gpa_hex> [pages] [maxhits] [mode] — trap NPT
+            // mode: 0=passthru, 1=emulate, 2=write_intercept, 3=read_intercept, 4=smbios_read_intercept
+            #pragma pack(push, 1)
+            struct { uint64_t Gpa; uint32_t Pages; uint32_t Mode; uint64_t MaxHits; } tr = {};
+            #pragma pack(pop)
+            #define IOCTL_HV_MMIO_TRAP_SET CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA09, METHOD_BUFFERED, FILE_WRITE_DATA)
+            if (argc < 3) { printf("uso: hvctl mmiotrap <gpa_hex> [pages] [maxhits] [mode(0/1/2/3/4)]\n"); rc = 1; }
+            else {
+                tr.Gpa = _strtoui64(argv[2], nullptr, 16);
+                tr.Pages = (argc > 3) ? strtoul(argv[3], nullptr, 0) : 1;
+                tr.MaxHits = (argc > 4) ? _strtoui64(argv[4], nullptr, 0) : 100000;
+                tr.Mode = (argc > 5) ? strtoul(argv[5], nullptr, 0) : 0;
+                printf("[DBG] mmiotrap: sizeof(tr)=%zu Gpa=0x%llX Pages=%u Mode=%u MaxHits=%llu\n",
+                       sizeof(tr), tr.Gpa, tr.Pages, tr.Mode, tr.MaxHits);
+                if (!DeviceIoControl(h, IOCTL_HV_MMIO_TRAP_SET, &tr, sizeof(tr), nullptr, 0, &ret, nullptr)) {
+                    printf("[ERRO] mmiotrap gle=%lu\n", GetLastError()); rc = 2;
+                } else {
+                    const char* modeStr = (tr.Mode == 4) ? "SMBIOS_READ_INTERCEPT" : (tr.Mode == 3) ? "READ_INTERCEPT" : (tr.Mode == 2) ? "WRITE_INTERCEPT" : (tr.Mode ? "EMULATE" : "passthru");
+                    printf("[OK] trap MMIO gpa=0x%llX pages=%lu maxHits=%llu mode=%s\n",
+                           tr.Gpa, tr.Pages, tr.MaxHits, modeStr);
+                }
+            }
+            } else if (!strcmp(argv[1], "mmioemul")) {
+            // P1: mmioemul <gpa_hex> <off_hex> <hexbytes> — define range emulado (ex.: IDR 02AC3E02B650)
+            struct { uint64_t Gpa; uint32_t Off; uint32_t Len; uint8_t Value[8]; } em = {};
+            #define IOCTL_HV_MMIO_EMUL_SET CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA0C, METHOD_BUFFERED, FILE_WRITE_DATA)
+            if (argc < 5) { printf("uso: hvctl mmioemul <gpa_hex> <off_hex> <hexbytes>\n"); rc = 1; }
+            else {
+                em.Gpa = _strtoui64(argv[2], nullptr, 16);
+                em.Off = strtoul(argv[3], nullptr, 16);
+                const char* hex = argv[4];
+                size_t hl = strlen(hex);
+                if (!hl || hl > 16 || hl % 2) { printf("[ERRO] hexbytes invalido\n"); rc = 1; }
+                else {
+                    em.Len = (uint32_t)(hl / 2);
+                    for (uint32_t i = 0; i < em.Len; i++) {
+                        char b[3] = { hex[i*2], hex[i*2+1], 0 };
+                        em.Value[i] = (uint8_t)strtoul(b, nullptr, 16);
+                    }
+                    if (!DeviceIoControl(h, IOCTL_HV_MMIO_EMUL_SET, &em, sizeof(em), nullptr, 0, &ret, nullptr)) {
+                        printf("[ERRO] mmioemul gle=%lu\n", GetLastError()); rc = 2;
+                    } else {
+                        printf("[OK] range emulado gpa=0x%llX off=0x%X len=%lu\n", em.Gpa, em.Off, em.Len);
+                    }
+                }
+            }
+            } else if (!strcmp(argv[1], "mmioun")) {
+            // Est.1: mmioun <gpa_hex|all> — desarma trap (all = recovery total)
+            #define IOCTL_HV_MMIO_TRAP_CLEAR CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA0A, METHOD_BUFFERED, FILE_WRITE_DATA)
+            if (argc < 3) { printf("uso: hvctl mmioun <gpa_hex|all>\n"); rc = 1; }
+            else {
+                uint64_t gpa = !strcmp(argv[2], "all") ? 0 : _strtoui64(argv[2], nullptr, 16);
+                if (!DeviceIoControl(h, IOCTL_HV_MMIO_TRAP_CLEAR, &gpa, sizeof(gpa), nullptr, 0, &ret, nullptr)) {
+                    printf("[ERRO] mmioun gle=%lu\n", GetLastError()); rc = 2;
+                } else {
+                    printf("[OK] trap MMIO desarmado (%s)\n", gpa ? argv[2] : "TODAS");
+                }
+            }
+            } else if (!strcmp(argv[1], "mmiostat")) {
+                        // Est.1: telemetria dos traps MMIO (hits, latência média/max em ciclos)
+                        struct MMIO_R { uint64_t GpaBase; uint32_t Pages; uint32_t Active;
+                                        uint32_t Mode; uint32_t _pad;
+                                        uint64_t Hits, EmulatedHits, TotalCycles, MaxCycles, LastRip, LastGpa; };
+                        struct { uint32_t Count; uint32_t _pad; MMIO_R R[4]; } st = {};
+                        #define IOCTL_HV_MMIO_STAT CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA0B, METHOD_BUFFERED, FILE_READ_DATA)
+                        if (!DeviceIoControl(h, IOCTL_HV_MMIO_STAT, nullptr, 0, &st, sizeof(st), &ret, nullptr)) {
+                            printf("[ERRO] mmiostat gle=%lu (hypervisor ON?)\n", GetLastError()); rc = 2;
+                        } else if (!st.Count) {
+                            printf("sem regiões MMIO\n");
+                        } else {
+                            for (uint32_t i = 0; i < st.Count; i++) {
+                                MMIO_R& r = st.R[i];
+                                printf("gpa=0x%llX pages=%lu %s %s hits=%llu emul=%llu avg=%llu max=%llu ciclos\n",
+                                       r.GpaBase, r.Pages,
+                                       r.Active == 1 ? "ACTIVE" : (r.Active == 2 ? "DRAIN" : "disarm"),
+                                       r.Mode ? "EMULATE" : "passthru",
+                                       r.Hits, r.EmulatedHits, r.Hits ? r.TotalCycles / r.Hits : 0, r.MaxCycles);
+                                if (r.LastGpa)
+                                    printf("    last: rip=0x%llX gpa=0x%llX\n", r.LastRip, r.LastGpa);
+                            }
+                        }
+                    } else if (!strcmp(argv[1], "physwrite")) {
+                        // HvCore: physwrite <pa_hex> <hexbytes> — escreve bytes em endereço físico via NPT
+                        #define IOCTL_HV_PHYS_WRITE CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA0D, METHOD_BUFFERED, FILE_WRITE_DATA)
+                        if (argc < 4) { printf("uso: hvctl physwrite <pa_hex> <hexbytes(2-512)>\n"); rc = 1; }
+                        else {
+                            uint64_t pa = _strtoui64(argv[2], nullptr, 16);
+                            const char* hex = argv[3];
+                            size_t hl = strlen(hex);
+                            if (hl < 2 || hl > 512 || hl % 2) { printf("[ERRO] hexbytes invalido (2-512 chars, par)\n"); rc = 1; }
+                            else {
+                                #pragma pack(push, 1)
+                                struct { uint64_t Pa; uint32_t Len; uint8_t Data[256]; } q = {};
+                                #pragma pack(pop)
+                                q.Pa = pa;
+                                q.Len = (uint32_t)(hl / 2);
+                                if (q.Len > 256) { printf("[ERRO] max 256 bytes por chamada\n"); rc = 1; }
+                                else {
+                                    for (uint32_t i = 0; i < q.Len; i++) {
+                                        char b[3] = { hex[i*2], hex[i*2+1], 0 };
+                                        q.Data[i] = (uint8_t)strtoul(b, nullptr, 16);
+                                    }
+                                    if (!DeviceIoControl(h, IOCTL_HV_PHYS_WRITE, &q, sizeof(q), nullptr, 0, &ret, nullptr)) {
+                                        printf("[ERRO] physwrite gle=%lu\n", GetLastError()); rc = 2;
+                                    } else {
+                                        printf("[OK] physwrite PA=0x%llX len=%u\n", pa, q.Len);
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!strcmp(argv[1], "loadprofile")) {
+        if (argc < 3) { printf("uso: hvctl loadprofile <arquivo.bin>\n"); rc = 1; }
+        else {
+            HANDLE f = CreateFileA(argv[2], GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (f == INVALID_HANDLE_VALUE) { printf("[ERRO] arquivo gle=%lu\n", GetLastError()); rc = 2; }
+            else {
+                DWORD sz = GetFileSize(f, nullptr);
+                if (sz != sizeof(HV_SHADOW_PROFILE)) {
+                    printf("[ERRO] tamanho %lu != profile %zu\n", sz, sizeof(HV_SHADOW_PROFILE));
+                    rc = 2;
+                } else {
+                    auto* prof = (HV_SHADOW_PROFILE*)malloc(sz);
+                    DWORD rd = 0;
+                    ReadFile(f, prof, sz, &rd, nullptr);
+                    if (DeviceIoControl(h, IOCTL_HV_SHADOW_LOAD_PROFILE, prof, sz, nullptr, 0, &ret, nullptr))
+                        printf("[OK] profile aplicado\n");
+                    else { printf("[ERRO] loadprofile gle=%lu\n", GetLastError()); rc = 2; }
+                    free(prof);
+                }
+                CloseHandle(f);
+            }
+        }
+    } else if (!strcmp(argv[1], "unloadprofile")) {
+        if (DeviceIoControl(h, IOCTL_HV_SHADOW_UNLOAD_PROFILE, nullptr, 0, nullptr, 0, &ret, nullptr))
+            printf("[OK] profile removido\n");
+        else { printf("[ERRO] unloadprofile gle=%lu\n", GetLastError()); rc = 2; }
+    } else if (!strcmp(argv[1], "smbiosscan")) {
+        HV_SMBIOS_INFO info = {};
+        if (!DeviceIoControl(h, IOCTL_HV_SMBIOS_DISCOVER, nullptr, 0, &info, sizeof(info), &ret, nullptr)) {
+            printf("[ERRO] smbiosscan gle=%lu\n", GetLastError()); rc = 2;
+        } else {
+            printf("SMBIOS v%u anchor=0x%llX table=0x%llX len=%u structs=%u items=%u\n",
+                   info.Version, info.AnchorGpa, info.TableGpa,
+                   info.TableLength, info.StructCount, info.ItemCount);
+            for (uint32_t i = 0; i < info.ItemCount; i++) {
+                const auto& it = info.Items[i];
+                char val[80];
+                SmbiosPrintValue(it, val, sizeof(val));
+                printf("  t%u %-12s gpa=0x%llX len=%2u \"%s\"\n",
+                       it.StructType, SmbiosFieldName(it.Field),
+                       it.Gpa, it.Length, val);
+            }
+        }
+    } else if (!strcmp(argv[1], "smbiosspoof")) {
+        bool keep = (argc >= 3 && !strcmp(argv[2], "keep"));
+        HV_SMBIOS_INFO info = {};
+        if (!DeviceIoControl(h, IOCTL_HV_SMBIOS_DISCOVER, nullptr, 0, &info, sizeof(info), &ret, nullptr)) {
+            printf("[ERRO] discover gle=%lu\n", GetLastError()); rc = 2;
+        } else {
+            // Manifesto: SERIAL + UUID mascarados (mesmos tamanhos, decoy
+            // seeded no kernel p/ bytes não mascarados lerem o original).
+            HV_SHADOW_PROFILE prof = {};
+            prof.Magic = HV_SHADOW_PROFILE_MAGIC;
+            prof.Version = HV_SHADOW_PROFILE_VERSION;
+            uint8_t masked[HV_SMBIOS_MAX_ITEMS][HV_SMBIOS_ITEM_VALUE_MAX];
+            uint32_t maskedIdx[HV_SMBIOS_MAX_ITEMS];
+            uint32_t nMasked = 0;
+            for (uint32_t i = 0; i < info.ItemCount; i++) {
+                const auto& it = info.Items[i];
+                if (it.Field != HV_SMBIOS_FIELD_SERIAL &&
+                    it.Field != HV_SMBIOS_FIELD_UUID)
+                    continue;
+                if (nMasked >= HV_SMBIOS_MAX_ITEMS) break;
+                uint8_t* m = masked[nMasked];
+                if (it.Field == HV_SMBIOS_FIELD_UUID) {
+                    for (uint32_t j = 0; j < it.Length; j++) m[j] = (uint8_t)(0xA0 + j);
+                } else {
+                    for (uint32_t j = 0; j < it.Length; j++)
+                        m[j] = isalnum(it.Value[j]) ? (uint8_t)'0' : it.Value[j];
+                }
+                // split por página (item pode cruzar boundary)
+                uint64_t g = it.Gpa;
+                uint32_t left = it.Length, src = 0;
+                while (left) {
+                    if (prof.SpoofCount >= HV_SHADOW_MAX_SPOOF) {
+                        printf("[ERRO] SpoofCount estourou %u\n", HV_SHADOW_MAX_SPOOF);
+                        rc = 2; break;
+                    }
+                    uint32_t off = (uint32_t)(g & 0xFFF);
+                    uint32_t part = 0x1000 - off;
+                    if (part > left) part = left;
+                    if (part > HV_SPOOF_MASKED_DATA_MAX) part = HV_SPOOF_MASKED_DATA_MAX;
+                    auto& e = prof.Spoof[prof.SpoofCount++];
+                    e.Gpa = g & ~0xFFFULL;
+                    e.Size = 0x1000;
+                    e.Category = HV_SPOOF_CAT_SMBIOS;
+                    e.Enabled = 1;
+                    e.DataOffset = off;
+                    e.DataLength = part;
+                    memcpy(e.MaskedData, m + src, part);
+                    src += part; g += part; left -= part;
+                }
+                if (rc) break;
+                maskedIdx[nMasked] = i;
+                nMasked++;
+            }
+            if (!rc && !nMasked) { printf("[ERRO] nenhum Serial/UUID descoberto\n"); rc = 4; }
+
+            // baseline RSMB (probe Windows) antes do load
+            uint32_t rsmbSz = 0;
+            uint8_t* rsmb = RsmbRead(&rsmbSz);
+            uint32_t baseFound = 0;
+            if (!rc && rsmb) {
+                for (uint32_t k = 0; k < nMasked; k++)
+                    if (BufContains(rsmb, rsmbSz, info.Items[maskedIdx[k]].Value,
+                                    info.Items[maskedIdx[k]].Length))
+                        baseFound++;
+                printf("RSMB baseline: %u/%u valores originais presentes\n", baseFound, nMasked);
+            } else if (!rc) {
+                printf("[AVISO] GetSystemFirmwareTable(RSMB) indisponivel gle=%lu\n", GetLastError());
+            }
+
+            if (!rc &&
+                !DeviceIoControl(h, IOCTL_HV_SHADOW_LOAD_PROFILE, &prof, sizeof(prof),
+                                 nullptr, 0, &ret, nullptr)) {
+                printf("[ERRO] loadprofile gle=%lu\n", GetLastError()); rc = 2;
+            }
+
+            if (!rc) {
+                printf("[OK] profile SMBIOS aplicado: %u itens, %u spoof entries\n",
+                       nMasked, prof.SpoofCount);
+                uint32_t sz2 = 0;
+                uint8_t* after = RsmbRead(&sz2);
+                uint32_t origLeft = 0, maskSeen = 0;
+                if (after) {
+                    for (uint32_t k = 0; k < nMasked; k++) {
+                        const auto& it = info.Items[maskedIdx[k]];
+                        if (BufContains(after, sz2, it.Value, it.Length)) origLeft++;
+                        if (BufContains(after, sz2, masked[k], it.Length)) maskSeen++;
+                    }
+                    printf("RSMB pos-load: originais=%u mascarados=%u (de %u)\n",
+                           origLeft, maskSeen, nMasked);
+                    if (origLeft == baseFound && baseFound > 0)
+                        printf("[INFO] RSMB INALTERADO — Windows servindo copia "
+                               "cacheada do boot; validar via probe fisico/WMI\n");
+                    free(after);
+                }
+            }
+
+            if (!rc && !keep) {
+                if (!DeviceIoControl(h, IOCTL_HV_SHADOW_UNLOAD_PROFILE, nullptr, 0,
+                                     nullptr, 0, &ret, nullptr)) {
+                    printf("[ERRO] unloadprofile gle=%lu\n", GetLastError()); rc = 2;
+                } else {
+                    uint32_t sz3 = 0;
+                    uint8_t* rest = RsmbRead(&sz3);
+                    uint32_t restFound = 0;
+                    if (rest) {
+                        for (uint32_t k = 0; k < nMasked; k++)
+                            if (BufContains(rest, sz3, info.Items[maskedIdx[k]].Value,
+                                            info.Items[maskedIdx[k]].Length))
+                                restFound++;
+                        free(rest);
+                    }
+                    bool pass = (restFound == baseFound);
+                    printf("restore: %u/%u originais de volta — %s\n",
+                           restFound, baseFound, pass ? "[PASS]" : "[FAIL]");
+                    if (!pass) rc = 3;
+                }
+            } else if (!rc && keep) {
+                printf("[KEEP] profile ativo — probes externos (WMI/fisico) agora; "
+                       "reverta com: hvctl unloadprofile\n");
+            }
+            if (rsmb) free(rsmb);
+        }
+    } else {
+        printf("uso: hvctl start|stop|status|shadowtest|loadprofile <bin>|unloadprofile|smbiosscan|smbiosspoof [keep]\n     hvctl tactical scanner|fingerprint|stage|decoy|fastpath|priority|state\n");
+        printf("     hvctl diskscan [drive]|diskspoof <serial>|diskoff|diskstatus\n"); rc = 1;
+    }
+    CloseHandle(h);
+    return rc;
+}

@@ -1,0 +1,73 @@
+; ============================================================================
+; NetSpoof Lower-Filter — NDIS 6.x LWF positioning below miniport
+; ============================================================================
+; Registry positioning strategy:
+;   - UpperRange/LowerRange via HKR,Ndi\Interfaces enables coexistence
+;   - Lower-Filter installs BEFORE existing LWF (NS_LEVEL=1)
+;   - NDIS processes OID requests in reverse attach order
+;   - Lower-Filter Request-path interception runs before miniport cache
+; ============================================================================
+
+[Version]
+Signature    = "$Windows NT$"
+Class        = NetService
+ClassGUID    = {4D36E974-E325-11CE-BFC1-08002BE10318}
+Provider     = %Provider%
+DriverVer    = 09/16/2026,1.0.0.0
+CatalogFile.ntamd64 = netspooflf.cat
+
+[Manufacturer]
+%Provider% = NetSpoofLFMfg,NTamd64
+
+[NetSpoofLFMfg.NTamd64]
+%NetSpoofLFDesc% = Install, MS_NetSpoofLF
+
+[Install.NT]
+AddReg = Inst_Ndi
+
+[Install.NT.Services]
+AddService = NetSpoofLF, NetSpoofLF_Service_Inst
+
+[SourceDisksNames]
+1 = %NetSpoofLFDesc%,,,
+
+[SourceDisksFiles]
+netspooflf.sys = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+netspooflf.sys = 12
+
+; --- NDI installation support ---
+[Inst_Ndi]
+HKR, Ndi, Service,,          "NetSpoofLF"
+HKR, Ndi, CoServices,0x00010000, "NetSpoofLF"
+HKR, Ndi, HelpText,,         %NetSpoofLFHelp%
+HKR, Ndi, FilterClass,,      "lower"
+HKR, Ndi, FilterType,0x00010001, 0x00000002
+HKR, Ndi\\Interfaces, UpperRange,, "noupper"     ; LWF constraint (kept unchanged)
+HKR, Ndi\\Interfaces, LowerRange,, "nolower"     ; Lower-Filter captures remaining stack
+HKR, Ndi, FilterRunType,0x00010001, 2           ; Runtime install (lower-filter)
+HKR, Ndi, NdisMajorVersion,0x00010001, 6
+HKR, Ndi, NdisMinorVersion,0x00010001, 0        ; Will be overridden by WDK build
+
+; --- Service installation support ---
+[Install.NT.Services]
+DisplayName    = %NetSpoofLFDesc%
+ServiceType    = 1
+StartType      = 1    ; Manual start (same as LWF)
+ErrorControl   = 1
+ServiceBinary  = %12%\\netspooflf.sys
+LoadOrderGroup = NDIS
+Description    = %NetSpoofLFDesc%
+
+[Install.NT.Remove.Services]
+DelService = NetSpoofLF,0x200
+
+; --- Strings ---
+[Strings]
+Provider      = "HvStack"
+NetSpoofLFDesc = "NetSpoof Lower-Filter (OID Request Interception)"
+NetSpoofLFHelp = "NetSpoof: Lower-Filter MAC address identity filter"
+NetSpoofLFVernum = "1.0.0.0"
+; ============================================================================

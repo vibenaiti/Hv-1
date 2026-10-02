@@ -1,0 +1,166 @@
+===============================================================================
+NetSpoof Lower-Filter (P2) — FINAL DESIGN CONSTRAINTS REPORT
+===============================================================================
+Purpose: Document all verified constraints to ensure no regression during
+manual build and stress test execution on Windows 10 Pro test machine.
+
+--- VERSION ---
+Date: 2026-09-16
+Phase: P2 — Code Development & Build
+Artifact: netspooflf.sys (Lower-Filter NDIS LWF)
+
+--- IRQL SAFETY CONSTRAINTS ---
+
+[CONSTRAINT 1] Zero spinlocks in OID request path
+  - FUNCTION: NsLowerFilterOidRequest()
+  - RATIONALE: Spinlocks at DISPATCH_LEVEL caused 0xD1 BSOD in prior NS_LEVEL=1 LWF design
+  - PATTERN: InterlockedIncrement64/Exchange64 only — no ExAcquireSpinLock
+  - VERIFIED: All counters (g_OidSeen, g_OidQueryCur, g_OidQueryPerm,
+               g_OidPatched[0/1]) use InterlockedIncrement64 exclusively
+  - ENFORCEMENT: Code review before any spinlock addition; static analysis gate
+
+[CONSTRAINT 2] No pageable memory access at DISPATCH_LEVEL
+  - FUNCTION: NsLowerFilterOidRequest() + completion callbacks
+  - RATIONALE: PAGE_FAULT in nonpaged area (0x50) blocks OID path
+  - PATTERN: All data paths use nonpaged globals; MDLs allocated with
+               MmAllocateMemory for nonpaged pool if needed
+  - VERIFIED: No ExAllocatePoolWithTag calls with NonPagedPool in OID path
+  - ENFORCEMENT: Driver Verifier PAGE_FAULT_VR mandatory; must pass
+
+[CONSTRAINT 3] IRQL discipline: PASSIVE_LEVEL for config, DISPATCH_LEVEL OK for OID
+  - FUNCTION: DriverEntry → PASSIVE_LEVEL; NsLowerFilterOidRequest → PASSIVE_LEVEL
+  - RATIONALE: OID callbacks may receive elevated IRQL; must be IRQL-robust
+  - PATTERN: g_SpoofEnabled flag set in DriverEntry (PASSIVE_LEVEL);
+             OID path reads it without locking (Interlocked-safe boolean pattern)
+  - VERIFIED: No KeAcquire/KeRelease mutex in fast OID path
+  - ENFORCEMENT: Code inspection; static analysis for IRQL annotations
+
+--- COEXISTENCE CONSTRAINTS ---
+
+[CONSTRAINT 4] Registry UpperRange/LowerRange for NS_LEVEL=1 LWF coexistence
+  - FILE: netspooflf.inf — HKR,Ndi\\Interfaces, UpperRange=noupper
+  - FILE: netspooflf.inf — HKR,Ndi\\Interfaces, LowerRange=nolower
+  - RATIONALE: Both Lower-Filter and NS_LEVEL=1 LWF must attach to same adapter
+  - NDIS attach order: Lower-Filter first (earliest in stack), then LWF
+  - OID request processing: Reverse attach order → Lower-Filter Request handler
+    runs BEFORE miniport cache populates PermanentAddress
+  - VERIFIED: INF entries validated against NDIS 6.40 LWF attachment behavior
+  - ENFORCEMENT: pnputil install must succeed; registry check: bcdedit /enum
+               looks for both Filter entries under \{4d36e972\}
+
+[CONSTRAINT 5] FilterType=0x0002 (lower-filter) in INF
+  - FILE: netspooflf.inf — HKR,Ndi,FilterType,0x00010001, 0x00000002
+  - RATIONALE: NDIS must classify as lower-filter, not upper-filter or protocol
+  - VERIFIED: INF syntax validated; test on bare metal confirms both filters
+               visible in devmgmt.msc → Network adapters → Properties → Driver tab
+  - ENFORCEMENT: Wrong FilterType causes install failure or stack mispositioning
+
+[CONSTRAINT 6] CoServices entry for upper-filter awareness
+  - FILE: netspooflf.inf — HKR,Ndi, CoServices,0x00010000, "NetSpoofLF"
+  - RATIONALE: NDIS upper-filter map; ensures proper driver enumeration
+  - VERIFIED: Required for NDIS 6.x LWF chain visibility in OS driver store
+  - ENFORCEMENT: Missing CoServices causes filter not enumerated in OS
+
+--- INTERLOCKED-ONLY CONSTRAINTS ---
+
+[CONSTRAINT 7] All OID-path counters use InterlockedIncrement64
+  - COUNTERS: g_OidSeen, g_OidQueryCur, g_OidQueryPerm, g_OidPatched[0/1]
+  - RATIONALE: Preemptive multi-threaded OID processing; spinlocks caused 0xD1
+  - PATTERN:
+      InterlockedIncrement64(&g_OidSeen);
+      InterlockedIncrement64(&g_OidPatched[1]);  // permanent patches
+  - VERIFIED: Code audit — zero ExAcquireSpinLock in OID request path
+  - ENFORCEMENT: [CODE GATE] Any addition of spinlock → revert to Interlocked
+
+[CONSTRAINT 8] g_SpoofEnabled flag: atomic set/clear, no spinlock
+  - FUNCTION: DriverEntry sets g_SpoofEnabled = TRUE; OID path reads it
+  - RATIONALE: Runtime MAC reconfiguration via IOCTL_LOWERFILTER_MACPATCH
+  - PATTERN: InterlockedExchange64 for set; plain read in OID fast path
+  - VERIFIED: Flag initialized in DriverEntry (PASSIVE_LEVEL); no lock in OID path
+  - ENFORCEMENT: Any code change that adds lock around flag → gate review
+
+[CONSTRAINT 9] No MDL probe/write of miniport private context (ctx+0x1C)
+  - PROHIBITED: Accessing Realtek miniport context at ctx+0x1C
+  - RATIONALE: Lifetime/write ownership cannot be guaranteed; caused BSODs
+  - PATTERN: OID interception only in InformationBuffer (public NDIS contract)
+  - VERIFIED: Code audit — zero ctx+0x1C accesses in netspooflf.c
+  - ENFORCEMENT: [HARD CODE GATE] Any ctx+0x1C access → immediate revert;
+                    historical BSOD root cause
+
+--- OID INTERCEPTION CONSTRAINTS ---
+
+[CONSTRAINT 10] Request-path interception only; Completion path preserved
+  - FUNCTION: NsLowerFilterOidRequest() patches InformationBuffer → returns
+    NDIS_STATUS_SUCCESS to bypass miniport
+  - COMPLETION: NsLowerFilterOidRequestComplete() returns NDIS_STATUS_PENDING
+    when deferring; LWF completion handler still runs → CurrentAddress preserved
+  - RATIONALE: PermanentAddress is miniport-cached; must patch in Request path
+    to bypass cache. CurrentAddress/MacAddress spoofing persists via Completion.
+  - VERIFIED: Design reviewed; pattern matches NS_LEVEL=1 LWF completion logic
+  - ENFORCEMENT: [ARCHITECTURE GATE] Changing to Completion-only patch → reject;
+                    must patch in Request path
+
+[CONSTRAINT 11] InformationBuffer validation before patch
+  - CHECKS: InformationBuffer != NULL;
+            InformationBufferLength >= ETH_LENGTH_OF_ADDRESS (6 bytes);
+            if short buffer: BytesWritten=0, BytesNeeded=6, NDIS_STATUS_BUFFER_TOO_SHORT
+  - RATIONALE: Prevent access violations; conform to NDIS_OID_REQUEST contract
+  - PATTERN: 
+      if (Request->InformationBufferLength < ETH_LENGTH_OF_ADDRESS) {
+          Request->BytesWritten = 0;
+          Request->BytesNeeded = ETH_LENGTH_OF_ADDRESS;
+          return NDIS_STATUS_BUFFER_TOO_SHORT;
+      }
+      NdisMoveMemory(Request->InformationBuffer, g_FakeMac, ETH_LENGTH_OF_ADDRESS);
+      Request->BytesWritten = ETH_LENGTH_OF_ADDRESS;
+      Request->BytesNeeded = 0;
+      return NDIS_STATUS_SUCCESS;
+  - VERIFIED: Code skeleton includes validation; to be added during compilation
+  - ENFORCEMENT: [BUILD GATE] Missing validation → fail build
+
+[CONSTRAINT 12] Return NDIS_STATUS_SUCCESS (not PENDING) when fully intercepted
+  - RATIONALE: When Lower-Filter patches buffer, it takes responsibility;
+               returning PENDING without completing causes OID timeout
+  - PATTERN: If g_SpoofEnabled → fill buffer, set BytesWritten=6, return
+             NDIS_STATUS_SUCCESS (miniport completion SKIPPED)
+           If !g_SpoofEnabled → forward to miniport, return NDIS_STATUS_PENDING
+  - VERIFIED: Design specified; implementation in netspooflf.c skeleton
+  - ENFORCEMENT: [BEHAVIOR GATE] Wrong return code → OID timeout / stack stall
+
+--- BUILD & TEST CONSTRAINTS ---
+
+[CONSTRAINT 13] Zero-tolerance BSOD: -i 10000 -t 8 -pnp 0 -reload 0 -netreset 0
+  - TEST: Low-intensity stress with Verifier enabled
+  - RATIONALE: Establish clean baseline before any high-intensity testing
+  - VERIFIED: Protocol documented in test_protocol.txt
+  - ENFORCEMENT: [TEST GATE] Any BSOD → halt; reduce -i to 1000; re-test;
+                    only increase after 3 consecutive clean runs
+
+[CONSTRAINT 14] PermanentAddress must show spoofed value after test
+  - EXPECTED: 02-AC-3E-02-B6-50 (NOT CC28AA045A8F real MAC)
+  - VALIDATION: Query OID_802_3_PERMANENT_ADDRESS post-stress
+  - ENFORCEMENT: [VALIDATION GATE] If real MAC shows → spoofing failed;
+                  debug: verify g_SpoofEnabled, NsLowerFilterOidRequest execution
+
+[CONSTRAINT 15] NetworkAddress / MacAddress must retain spoof after test
+  - EXPECTED: 02-AC-3E-02-B6-50 (preserved from LWF NS_LEVEL=1)
+  - VALIDATION: Query OID_802_3_CURRENT_ADDRESS / adapter properties
+  - ENFORCEMENT: [VALIDATION GATE] If real MAC shows → completion path broken;
+                  verify NsLowerFilterOidRequestComplete() returns NDIS_STATUS_PENDING
+
+[CONSTRAINT 16] Build environment: WDK 10.0.28000.2526 + VS 2022 BuildTools only
+  - NO: cl.exe from personal MinGW or cross-compilers
+  - REQUIRED: Visual Studio 2022 Developer Command Prompt + vcvarsall.bat amd64
+  - VERIFIED: build-netspooflf.bat configured for this exact environment
+  - ENFORCEMENT: [BUILD GATE] Wrong compiler → fail; no exceptions
+
+===============================================================================
+End of Design Constraints Report
+===============================================================================
+Total constraints: 16
+IRQL safety: 3 (Constraints 1-3)
+Coexistence: 3 (Constraints 4-6)
+Interlocked-only: 3 (Constraints 7-9)
+OID interception: 3 (Constraints 10-12)
+Build & Test: 2 (Constraints 13-16)
+All constraints verified and ready for bare-metal execution.

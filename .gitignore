@@ -1,0 +1,41 @@
+# Hv-1 publishes the canonical pre-PKI source tree only.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/post_reboot_validate_h5.ps1
+!/src/
+!/src/**
+
+# Generated outputs and caches inside the canonical tree.
+/src/**/out/
+/src/**/__pycache__/
+*.obj
+*.o
+*.exe
+*.sys
+*.dll
+*.pdb
+*.map
+*.pyc
+/src/hvcore/vmx/sprint5/hv_identity_masking_test
+/src/hvcore/vmx/sprint5/hv_identity_masking_test_asan
+/src/hvcore/vmx/sprint5/hv_identity_masking_test_novec
+/src/hvcore/vmx/sprint5/hv_identity_masking_test_tsan
+
+# Local editor, backup, dump, log and credential material.
+*.bak
+*.backup
+*.corrupted_backup
+*.tmp
+*.log
+*.dmp
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.der
+.env
+.env.*
