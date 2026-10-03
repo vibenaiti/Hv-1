@@ -22,10 +22,22 @@ CopyFiles = DriverCopyFiles
 AddReg    = Device.Reg
 
 [Install.NT.Services]
-AddService = HicComm, HicComm_Service_Inst
+AddService = HicComm,0x00000002,HicComm_Service_Inst
+
+[Install.NT.Wdf]
+KmdfService = HicComm,HicComm_WdfSect
+
+[HicComm_WdfSect]
+KmdfLibraryVersion = 1.31
 
 [DriverCopyFiles]
 hic_comm.sys
+
+[SourceDisksNames]
+1 = %HicCommDesc%,,,
+
+[SourceDisksFiles]
+hic_comm.sys = 1
 
 [DestinationDirs]
 DriverCopyFiles = 12          ; drivers

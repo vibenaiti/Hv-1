@@ -4,6 +4,7 @@ $taskName = "HvStack H5 PostReboot Validation"
 $projectRoot = $PSScriptRoot
 $driverPath = Join-Path $projectRoot "src\build\out\HvCore_v2.sys"
 $clientPath = Join-Path $projectRoot "src\build\out\hvctl_phaseC.exe"
+$cpuidProbePath = Join-Path $projectRoot "src\build\out\cpuid_svm_probe.exe"
 $startedAt = Get-Date
 $stamp = $startedAt.ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $evidenceRoot = Join-Path $projectRoot "evidence\h5-postreboot-$stamp"
@@ -69,6 +70,10 @@ if (-not (Test-Path -LiteralPath $clientPath)) {
     Write-Evidence "FATAL=client artifact missing"
     exit 21
 }
+if (-not (Test-Path -LiteralPath $cpuidProbePath)) {
+    Write-Evidence "FATAL=host capability probe missing"
+    exit 24
+}
 
 $bcdText = (& bcdedit.exe /enum "{current}" 2>&1 | Out-String)
 $bcdText | Tee-Object -FilePath (Join-Path $evidenceRoot "bcd-current.log") | Tee-Object -FilePath $mainLog -Append
@@ -80,6 +85,23 @@ Write-Evidence ("TESTSIGNING={0}" -f $testSigningEnabled)
 if ($secureBootEnabled -or -not $testSigningEnabled) {
     Write-Evidence "FATAL=kernel test-signing policy is not loadable"
     exit 22
+}
+
+$cpuidOutput = (& $cpuidProbePath 2>&1 | Out-String)
+$cpuidOutput | Tee-Object -FilePath (Join-Path $evidenceRoot "host-capability.log") | Tee-Object -FilePath $mainLog -Append
+$hostCapabilityReady = $cpuidOutput -match '(?m)hypervisor=0\s*$' -and
+                       $cpuidOutput -match '(?m)svm=1\s*$' -and
+                       $cpuidOutput -match '(?m)npt=1\s*$'
+$results.Add([pscustomobject]@{
+    Name = "host-svm-capability"
+    ExitCode = if ($hostCapabilityReady) { 0 } else { 1 }
+    Passed = $hostCapabilityReady
+    Log = Join-Path $evidenceRoot "host-capability.log"
+})
+Write-Evidence ("HOST_SVM_CAPABILITY={0}" -f $(if ($hostCapabilityReady) { "PASS" } else { "FAIL" }))
+if (-not $hostCapabilityReady) {
+    Write-Evidence "FATAL=Hyper-V/VBS owns virtualization or AMD SVM/NPT is unavailable"
+    exit 24
 }
 
 $signature = Get-AuthenticodeSignature -LiteralPath $driverPath

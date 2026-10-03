@@ -8,11 +8,11 @@ Este arquivo separa funcionalidades comprovadas de fontes históricos preservado
 
 | Grupo | Entregável | Nível de validação |
 |---|---|---|
-| Hypervisor AMD | `HvCore_v2.sys` + `hvctl_phaseC.exe` | Build, assinatura e contratos estruturais; runtime atual bloqueado por Secure Boot |
+| Hypervisor AMD | `HvCore_v2.sys` + `hvctl_phaseC.exe` | Build, assinatura e 28 checks de runtime aprovados no host AMD |
 | Disco | `DiskSpoof.sys` + `fpcheck.exe` | Build e assinatura; ativação PnP exige teste controlado |
 | MAC | `MacSpoof.sys` | Build e assinatura; instalação NDIS exige aprovação explícita |
 | Rede | `NetSpoof.sys` | Build e assinatura; instalação NDIS exige aprovação explícita |
-| Comunicação HIC | `hic_comm.sys` | Build e assinatura; transporte depende de handler HIC compatível no hypervisor |
+| Comunicação HIC | `hic_comm.sys` | Build e assinatura em modo fail-closed; não instalar nesta revisão |
 | Contratos | HAL, VMX, SVM, EPT e NPT | Compilação estrutural com `/W4 /WX` |
 | Diagnóstico | `protocheck.exe`, `HvCoreLab.sys`, `hvlabctl.exe` | Build e assinatura quando aplicável |
 
@@ -29,11 +29,23 @@ O cliente canônico contém gates para lifecycle SVM, NPT, CPUID/MSR, compensaç
 
 Nenhum desses itens deve ser descrito como funcional sem um build e um teste de runtime próprios.
 
+## Quarentena HicComm
+
+O HicComm legado não faz parte do runtime suportado nesta revisão. O núcleo
+Phase C executa um probe SVM limitado e usa `VMMCALL` para retornar ao modo
+nativo; ele não mantém o dispatcher HIC legado ativo. Uma tentativa de usar o
+transporte antigo causou reinicialização inesperada neste host. Para impedir
+recorrência, `HicExecuteHypercall` retorna `STATUS_NOT_SUPPORTED` e o build
+suportado não incorpora a rotina assembly `VMMCALL`. O pacote continua
+compilável para preservar o contrato, mas não deve ser instalado nem contado
+como feature runtime até existir um transporte Phase C persistente.
+
 ## Pré-condição de runtime neste host
 
 Os drivers são assinados pelo certificado de teste local `CN=HvStackTest`. O Windows
 só aceita seu carregamento quando Secure Boot está desativado e `testsigning` está
-habilitado no BCD. Uma assinatura Authenticode válida comprova integridade e origem
-local, mas não substitui essa política de carregamento do kernel. O validador
+habilitado no BCD. O backend SVM também requer que Hyper-V, VBS/HVCI, VSM e o
+isolated context não ocupem a virtualização de hardware. Uma assinatura Authenticode
+válida comprova integridade e origem local, mas não substitui essas políticas. O validador
 `post_reboot_validate_h5.ps1` falha fechado quando essas pré-condições não estão
 presentes.

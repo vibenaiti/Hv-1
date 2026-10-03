@@ -46,7 +46,7 @@ typedef struct _MS_GLOBALS {
     volatile LONG Stopping;
     BOOLEAN Enabled;
     BOOLEAN RegistryCallbackActive;
-    BOOLEAN NdisHookActive;
+    volatile LONG NdisHookActive;
     ULONG InterceptCount;
     UCHAR SpoofedMac[MS_MAC_ADDR_LEN];
     UCHAR OriginalMac[MS_MAC_ADDR_LEN];
@@ -72,6 +72,9 @@ static VOID MsNdisFilterDetach(NDIS_HANDLE FilterModuleContext);
 static NDIS_STATUS MsNdisFilterRestart(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_RESTART_PARAMETERS RestartParameters);
 static NDIS_STATUS MsNdisFilterPause(NDIS_HANDLE FilterModuleContext, PNDIS_FILTER_PAUSE_PARAMETERS PauseParameters);
 static NDIS_STATUS MsNdisFilterOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest);
+static VOID MsNdisFilterOidRequestComplete(NDIS_HANDLE FilterModuleContext,
+                                           PNDIS_OID_REQUEST OidRequest,
+                                           NDIS_STATUS Status);
 
 /* Registry callback */
 static NTSTATUS MsRegistryCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2);
@@ -160,7 +163,8 @@ NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes)
         out->Version = MS_CONTROL_VERSION;
         out->Enabled = g_Ms.Enabled;
         out->RegistryCallbackActive = g_Ms.RegistryCallbackActive;
-        out->NdisHookActive = g_Ms.NdisHookActive;
+        out->NdisHookActive =
+            InterlockedCompareExchange(&g_Ms.NdisHookActive, 0, 0) != 0;
         out->InterceptCount = g_Ms.InterceptCount;
         RtlCopyMemory(out->SpoofedMac, g_Ms.SpoofedMac, MS_MAC_ADDR_LEN);
         RtlCopyMemory(out->OriginalMac, g_Ms.OriginalMac, MS_MAC_ADDR_LEN);
@@ -395,6 +399,7 @@ static NDIS_STATUS MsNdisFilterRegister(PDRIVER_OBJECT Driver)
     fc.RestartHandler = MsNdisFilterRestart;
     fc.PauseHandler = MsNdisFilterPause;
     fc.OidRequestHandler = MsNdisFilterOidRequest;
+    fc.OidRequestCompleteHandler = MsNdisFilterOidRequestComplete;
     /* All optional handlers remain NULL from zero-init */
 
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Calling NdisFRegisterFilterDriver...\\n");
@@ -465,6 +470,7 @@ static _Use_decl_annotations_ NDIS_STATUS MsNdisFilterAttach(NDIS_HANDLE NdisFil
             return status;
         }
     MS_TRACE(MS_TRACE_LEVEL_INFO, "NdisFSetAttributes OK\\n");
+    InterlockedIncrement(&g_Ms.NdisHookActive);
     
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Attach complete\\n");
     MS_TRACE_EXIT("MsNdisFilterAttach", NDIS_STATUS_SUCCESS);
@@ -476,6 +482,7 @@ static _Use_decl_annotations_ VOID MsNdisFilterDetach(NDIS_HANDLE FilterModuleCo
     PMS_FILTER_MODULE module = (PMS_FILTER_MODULE)FilterModuleContext;
     MS_TRACE_ENTER("MsNdisFilterDetach");
     NT_ASSERT(module != NULL);
+    NT_ASSERT(InterlockedDecrement(&g_Ms.NdisHookActive) >= 0);
     ExFreePoolWithTag(module, MS_TAG);
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Detach complete\n");
     MS_TRACE_EXIT("MsNdisFilterDetach", STATUS_SUCCESS);
@@ -503,74 +510,102 @@ static _Use_decl_annotations_ NDIS_STATUS MsNdisFilterPause(NDIS_HANDLE FilterMo
  * NDIS OID Request Interception
  * ============================================================================ */
 
-static _Use_decl_annotations_ NDIS_STATUS MsNdisFilterOidRequest(NDIS_HANDLE FilterModuleContext, PNDIS_OID_REQUEST OidRequest)
+static VOID MsCopyOidResult(
+    _Inout_ PNDIS_OID_REQUEST originalRequest,
+    _In_ PNDIS_OID_REQUEST cloneRequest,
+    _In_ NDIS_STATUS status)
+{
+    switch (originalRequest->RequestType) {
+    case NdisRequestQueryInformation:
+    case NdisRequestQueryStatistics:
+        originalRequest->DATA.QUERY_INFORMATION.BytesWritten =
+            cloneRequest->DATA.QUERY_INFORMATION.BytesWritten;
+        originalRequest->DATA.QUERY_INFORMATION.BytesNeeded =
+            cloneRequest->DATA.QUERY_INFORMATION.BytesNeeded;
+        break;
+    case NdisRequestSetInformation:
+        originalRequest->DATA.SET_INFORMATION.BytesRead =
+            cloneRequest->DATA.SET_INFORMATION.BytesRead;
+        originalRequest->DATA.SET_INFORMATION.BytesNeeded =
+            cloneRequest->DATA.SET_INFORMATION.BytesNeeded;
+        break;
+    case NdisRequestMethod:
+        originalRequest->DATA.METHOD_INFORMATION.BytesRead =
+            cloneRequest->DATA.METHOD_INFORMATION.BytesRead;
+        originalRequest->DATA.METHOD_INFORMATION.BytesWritten =
+            cloneRequest->DATA.METHOD_INFORMATION.BytesWritten;
+        originalRequest->DATA.METHOD_INFORMATION.BytesNeeded =
+            cloneRequest->DATA.METHOD_INFORMATION.BytesNeeded;
+        break;
+    default:
+        break;
+    }
+
+    if (status == NDIS_STATUS_SUCCESS && g_Ms.Enabled &&
+        originalRequest->RequestType == NdisRequestQueryInformation &&
+        (originalRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_PERMANENT_ADDRESS ||
+         originalRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_CURRENT_ADDRESS) &&
+        originalRequest->DATA.QUERY_INFORMATION.InformationBufferLength >= MS_MAC_ADDR_LEN &&
+        originalRequest->DATA.QUERY_INFORMATION.InformationBuffer != NULL) {
+        if (RtlCompareMemory(g_Ms.OriginalMac, "\0\0\0\0\0\0",
+                             MS_MAC_ADDR_LEN) == MS_MAC_ADDR_LEN) {
+            RtlCopyMemory(g_Ms.OriginalMac,
+                          originalRequest->DATA.QUERY_INFORMATION.InformationBuffer,
+                          MS_MAC_ADDR_LEN);
+        }
+        RtlCopyMemory(originalRequest->DATA.QUERY_INFORMATION.InformationBuffer,
+                      g_Ms.SpoofedMac, MS_MAC_ADDR_LEN);
+        originalRequest->DATA.QUERY_INFORMATION.BytesWritten = MS_MAC_ADDR_LEN;
+        originalRequest->DATA.QUERY_INFORMATION.BytesNeeded = 0;
+        InterlockedIncrement((PLONG)&g_Ms.InterceptCount);
+    }
+}
+
+static _Use_decl_annotations_ NDIS_STATUS MsNdisFilterOidRequest(
+    NDIS_HANDLE FilterModuleContext,
+    PNDIS_OID_REQUEST OidRequest)
 {
     PMS_FILTER_MODULE module = (PMS_FILTER_MODULE)FilterModuleContext;
+    PNDIS_OID_REQUEST cloneRequest = NULL;
     NDIS_STATUS status;
-    PNDIS_OID_REQUEST originalRequest;
-    
-    MS_TRACE_ENTER("MsNdisFilterOidRequest");
-    UNREFERENCED_PARAMETER(module);
-    
-    if (!g_Ms.Enabled) {
-        MS_TRACE_EXIT("MsNdisFilterOidRequest", NDIS_STATUS_SUCCESS);
-        return NdisFOidRequest(g_Ms.FilterDriverHandle, OidRequest);
-    }
-    
-    /* Only intercept query requests for MAC addresses */
-    if (OidRequest->RequestType != NdisRequestQueryInformation) {
-        MS_TRACE_EXIT("MsNdisFilterOidRequest", NDIS_STATUS_SUCCESS);
-        return NdisFOidRequest(g_Ms.FilterDriverHandle, OidRequest);
-    }
-    
-    NDIS_OID oid = OidRequest->DATA.QUERY_INFORMATION.Oid;
-    if (oid != OID_802_3_PERMANENT_ADDRESS && oid != OID_802_3_CURRENT_ADDRESS) {
-        MS_TRACE_EXIT("MsNdisFilterOidRequest", NDIS_STATUS_SUCCESS);
-        return NdisFOidRequest(g_Ms.FilterDriverHandle, OidRequest);
-    }
-    
-    /* Verify buffer size */
-    if (OidRequest->DATA.QUERY_INFORMATION.InformationBufferLength < MS_MAC_ADDR_LEN) {
-        MS_TRACE(MS_TRACE_LEVEL_WARNING, "OID buffer too small for MAC address\n");
-        MS_TRACE_EXIT("MsNdisFilterOidRequest", NDIS_STATUS_INVALID_LENGTH);
-        return NDIS_STATUS_INVALID_LENGTH;
-    }
-    
-    /* Allocate a clone request to forward to underlying driver for original MAC */
-    status = NdisAllocateCloneOidRequest(g_Ms.FilterDriverHandle, OidRequest, MS_TAG, &originalRequest);
+
+    if (module == NULL || OidRequest == NULL)
+        return NDIS_STATUS_INVALID_PARAMETER;
+
+    status = NdisAllocateCloneOidRequest(module->FilterHandle, OidRequest,
+                                         MS_TAG, &cloneRequest);
     if (status != NDIS_STATUS_SUCCESS) {
-        MS_TRACE(MS_TRACE_LEVEL_ERROR, "NdisAllocateCloneOidRequest failed: 0x%08X\n", status);
-        MS_TRACE_EXIT("MsNdisFilterOidRequest", status);
         return status;
     }
-    
-    /* Forward the clone to get the original MAC */
-    status = NdisFOidRequest(g_Ms.FilterDriverHandle, originalRequest);
-    if (status == NDIS_STATUS_SUCCESS) {
-        /* Store original MAC if this is the first time */
-        if (RtlCompareMemory(g_Ms.OriginalMac, "\0\0\0\0\0\0", MS_MAC_ADDR_LEN) == MS_MAC_ADDR_LEN) {
-            RtlCopyMemory(g_Ms.OriginalMac, 
-                originalRequest->DATA.QUERY_INFORMATION.InformationBuffer, 
-                MS_MAC_ADDR_LEN);
-        }
-        
+    RtlCopyMemory(cloneRequest->SourceReserved, &OidRequest,
+                  sizeof(OidRequest));
+    status = NdisFOidRequest(module->FilterHandle, cloneRequest);
+    if (status == NDIS_STATUS_PENDING)
+        return status;
 
-        RtlCopyMemory(OidRequest->DATA.QUERY_INFORMATION.InformationBuffer,
-            g_Ms.SpoofedMac, MS_MAC_ADDR_LEN);
-        
-        OidRequest->DATA.QUERY_INFORMATION.BytesWritten = MS_MAC_ADDR_LEN;
-        OidRequest->DATA.QUERY_INFORMATION.BytesNeeded = 0;
-        
-        InterlockedIncrement((PLONG)&g_Ms.InterceptCount);
-        MS_TRACE(MS_TRACE_LEVEL_INFO, "NDIS OID intercept: OID=0x%08X spoofed\n", oid);
-        
-        status = NDIS_STATUS_SUCCESS;
-    } else {
-        MS_TRACE(MS_TRACE_LEVEL_ERROR, "Underlying OID request failed: 0x%08X\n", status);
-    }
-    
-    NdisFreeCloneOidRequest(g_Ms.FilterDriverHandle, originalRequest);
-    
-    MS_TRACE_EXIT("MsNdisFilterOidRequest", status);
+    MsCopyOidResult(OidRequest, cloneRequest, status);
+    NdisFreeCloneOidRequest(module->FilterHandle, cloneRequest);
     return status;
+}
+
+static _Use_decl_annotations_ VOID MsNdisFilterOidRequestComplete(
+    NDIS_HANDLE FilterModuleContext,
+    PNDIS_OID_REQUEST OidRequest,
+    NDIS_STATUS Status)
+{
+    PMS_FILTER_MODULE module = (PMS_FILTER_MODULE)FilterModuleContext;
+    PNDIS_OID_REQUEST originalRequest;
+
+    if (module == NULL || OidRequest == NULL)
+        return;
+    originalRequest = NULL;
+    RtlCopyMemory(&originalRequest, OidRequest->SourceReserved,
+                  sizeof(originalRequest));
+    if (originalRequest == NULL) {
+        NdisFreeCloneOidRequest(module->FilterHandle, OidRequest);
+        return;
+    }
+    MsCopyOidResult(originalRequest, OidRequest, Status);
+    NdisFreeCloneOidRequest(module->FilterHandle, OidRequest);
+    NdisFOidRequestComplete(module->FilterHandle, originalRequest, Status);
 }

@@ -34,6 +34,7 @@ $builds = @(
     @{ Name = "netspoof"; Script = "build-netspoof.bat" },
     @{ Name = "hiccomm"; Script = "build-hiccomm.bat" },
     @{ Name = "protocol"; Script = "build-protocheck.bat" },
+    @{ Name = "diagnostic-probes"; Script = "build-diagnostic-probes.bat" },
     @{ Name = "lab-capability"; Script = "build-stageB-lab.bat" }
 )
 
@@ -70,6 +71,8 @@ $requiredArtifacts = @(
     "hic_comm.sys",
     "hic_comm.inf",
     "protocheck.exe",
+    "cpuid_svm_probe.exe",
+    "auxctl_probe.exe",
     "HvCoreLab.sys",
     "hvlabctl.exe"
 )

@@ -55,59 +55,19 @@ VOID HicCryptoDeriveSharedSecret(PUINT8 outSecret, PUINT8 myPrivate, PUINT8 peer
 NTSTATUS HicExecuteHypercall(PHIC_HYPERCALL_PACKET packet, PHIC_HYPERCALL_PACKET response)
 {
     if (!packet || !response) return STATUS_INVALID_PARAMETER;
-    
-    PHIC_DRIVER_CONTEXT ctx = g_DriverContext;
-    if (!ctx) return STATUS_DEVICE_NOT_READY;
-    
-    UINT64 start = __rdtsc();
-    
-    // Copy packet to response buffer initially
-    RtlCopyMemory(response, packet, sizeof(HIC_HYPERCALL_PACKET));
-    
-    // Execute VMCALL - this traps to our hypervisor
-    // Guest convention: RAX = command, RCX = packet pointer
-    // We need to map the user buffer to kernel VA for the hypercall
-    // In a real implementation, we'd use MmMapLockedPagesSpecifyCache or similar
-    
-    __try {
-        // Probe user buffer if needed (METHOD_BUFFERED already probes)
-        
-        // Execute hypercall via VMCALL
-        // The hypervisor expects:
-        // RAX = command ID
-        // RCX = pointer to HIC_HYPERCALL_PACKET (host virtual address)
-        // We need to use the physical address or a mapped VA
-        
-        // For VMCALL, the hypervisor expects the packet in guest physical memory
-        // But since we're in kernel, we need to ensure the buffer is accessible
-        // from the hypervisor's perspective
-        
-        // In our architecture, the hypercall packet is passed via RCX
-        // The hypervisor uses EPT to translate guest PA -> host VA
-        // We'll pass the kernel virtual address and let the hypervisor handle it
-        
-        (VOID)HicAsmHypercall(packet->CommandId, response);
-        
-        // If we reach here, VMCALL returned (not ejected)
-        // The hypervisor will have modified the response packet
-        // Actually, VMCALL never returns - it causes VM-exit
-        // The hypervisor handles it and does VMRESUME
-        
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return GetExceptionCode();
-    }
-    
-    ctx->LastHypercallLatency = __rdtsc() - start;
-    ctx->TotalHypercallAttempts++;
-    
-    // Check response
-    if (response->Magic == HIC_HYPERCALL_MAGIC) {
-        ctx->SuccessfulHypercalls++;
-        return STATUS_SUCCESS;
-    } else {
-        ctx->FailedHypercalls++;
-        return STATUS_UNSUCCESSFUL;
-    }
+
+    /*
+     * Phase C is a bounded SVM probe: its VMMCALL exit returns the processor to
+     * native execution. It does not publish the legacy HIC dispatcher as a
+     * persistent guest service. Executing VMMCALL here after that transition
+     * can therefore raise an unhandled kernel exception. Keep the legacy ABI
+     * buildable, but fail closed until a persistent transport is implemented.
+     */
+    RtlZeroMemory(response, sizeof(*response));
+    response->Magic = HIC_HYPERCALL_MAGIC;
+    response->Version = HIC_HYPERCALL_VERSION;
+    response->Flags = HIC_HC_FLAG_RESPONSE;
+    return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS HicVerifyHypervisorPresence(VOID)

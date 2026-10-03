@@ -13,6 +13,13 @@ Pré-requisitos usados na validação:
 Para carregar os drivers de teste, Secure Boot precisa estar desativado no firmware
 e `testsigning` habilitado no BCD. O build pode passar com Secure Boot ativo, mas o
 Windows recusará o load com erro 577; isso não é contado como validação de runtime.
+No backend AMD SVM, Hyper-V, VBS/HVCI, VSM e isolated context também precisam estar
+desativados para não reservar a virtualização de hardware.
+
+O `hic_comm.sys` legado é produzido somente em modo fail-closed e não deve ser
+instalado nesta revisão. O núcleo Phase C não mantém o dispatcher HIC persistente;
+o transporte antigo por `VMMCALL` permanece em quarentena por ter causado uma
+reinicialização inesperada. Consulte `PRE_PKI_SCOPE.md`.
 
 Execute em um terminal com as permissões apropriadas:
 
