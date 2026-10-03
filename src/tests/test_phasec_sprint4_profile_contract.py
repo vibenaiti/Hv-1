@@ -18,7 +18,7 @@ driver = text("hvcore/driver_phaseC.c")
 svm = text("hvcore/svm_phaseC.c")
 svm_alloc = text("hvcore/svm/svm.c")
 client = text("client/hvctl_phaseC.c")
-harness = (ROOT.parent / "emulation-harness" / "sprint4_profile_model.py").read_text(encoding="utf-8")
+harness = (ROOT / "emulation-harness" / "sprint4_profile_model.py").read_text(encoding="utf-8")
 
 for token in (
     "HVLAB_IOCTL_CONFIG_PROFILE",
@@ -44,7 +44,7 @@ for token in (
 
 for token in (
     "HvPhaseCApplyProfile",
-    "HvStateOn",
+    "HvStateOff",
     "STATUS_NOT_SUPPORTED",
     "InterlockedExchange",
     "RtlCopyMemory",
@@ -53,23 +53,27 @@ for token in (
 
 for token in (
     "SvmBuildMsrpm",
-    "RtlFillMemory",
+    "RtlZeroMemory",
     "MODE_EMULATED_STRICT",
+    "MODE_EMULATED_ACTIVE",
     "SvmHandleCpuidPassThrough",
-    "SvmHandleMsrPassThrough",
-    "HVLAB_PROFILE_MSR_WRITE_REJECT",
+    "SvmHandleMsrShadow",
 ):
     assert token in svm or token.replace("MODE_", "HVLAB_CONFIG_MODE_") in svm
+assert "HVLAB_PROFILE_MSR_WRITE_REJECT" in driver
 
 assert "SvmBuildMsrpm(p->Msrpm, HvActiveConfigProfile())" in svm_alloc
 
-# No identity/time injection may be linked by the active Phase C path.
-for forbidden in ("SvmShadowApplyCpuidRules", "SPOOF_", "TscOffset"):
+# Pre-PKI identity/time virtualization is explicit and profile-controlled; old
+# unscoped shadow engines must remain absent.
+for forbidden in ("SvmShadowApplyCpuidRules", "SPOOF_"):
     assert forbidden not in svm, f"forbidden mutation in Phase C: {forbidden}"
+assert "HVLAB_CONFIG_MODE_EMULATED_ACTIVE" in svm
+assert "DynamicTscOffset" in svm
 
 # Native WRMSR must remain absent from the MSR handler; root restore writes are
 # pre-existing lifecycle code and are not part of the guest hot path.
-msr_handler = svm.split("static __forceinline BOOLEAN SvmHandleMsrPassThrough", 1)[1]
+msr_handler = svm.split("static __forceinline BOOLEAN SvmHandleMsrShadow", 1)[1]
 msr_handler = msr_handler.split("ULONG HvSvmDispatchExitFast", 1)[0]
 assert "__writemsr" not in msr_handler
 

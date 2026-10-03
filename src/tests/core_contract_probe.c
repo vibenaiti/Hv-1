@@ -15,7 +15,7 @@
 #include "../hvcore/inc/ept.h"
 #include "../hvcore/inc/npt.h"
 
-C_ASSERT(sizeof(GUEST_REGS) == 16 * sizeof(UINT64));
+C_ASSERT(sizeof(GUEST_REGS) == 20 * sizeof(UINT64));
 C_ASSERT(FIELD_OFFSET(VCPU, EjectRsp) == 0);
 C_ASSERT(FIELD_OFFSET(VCPU, EjectRip) == sizeof(UINT64));
 C_ASSERT(sizeof(SVM_SEGMENT) == 16);

@@ -14,9 +14,9 @@ VOID HvSvmRuntimeContractReference(VOID)
 {
     BOOLEAN (*launch)(PVCPU) = SvmAsmLaunchGuest;
     BOOLEAN (*eject)(PVCPU) = SvmAsmEject;
-    ULONG (*dispatch)(PGUEST_REGS, PVCPU) = SvmDispatchExit;
+    ULONG (*dispatch)(PGUEST_REGS, PVCPU) = HvSvmDispatchExitFast;
     UINT64 (*prepare)(PVCPU, UINT64, UINT64) = SvmPrepareLaunch;
-    UINT64 (*native_return)(PVCPU) = SvmPrepareNativeReturn;
+    BOOLEAN (*native_return)(PVCPU) = SvmPrepareNativeReturn;
     BOOLEAN (*np)(PVCPU, UINT64, UINT64) = SvmShadowHandleNpf;
 
     UNREFERENCED_PARAMETER(launch);

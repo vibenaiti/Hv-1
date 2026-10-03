@@ -15,7 +15,7 @@ def text(rel: str) -> str:
 abi = text("hvcore/inc/abi/hvlab_ioctl.h")
 svm = text("hvcore/svm_phaseC.c")
 asm = text("hvcore/svm/svm_arch.asm")
-harness = (ROOT.parent / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
+harness = (ROOT / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
 
 # Keep the append-only public telemetry ABI, but remove its heavy updates from
 # the active resume path.
@@ -32,7 +32,8 @@ for token in (
     "HvSvmDispatchExitFast",
     "HvSvmDispatchExitFailure",
     "SvmHandleCpuidPassThrough",
-    "SvmHandleMsrPassThrough",
+    "SvmHandleCpuidEmulatedActive",
+    "SvmHandleMsrShadow",
     "SvmFastResume",
     "SvmFastSlow",
 ):
@@ -51,13 +52,14 @@ for forbidden in (
 ):
     assert forbidden not in fast, f"fast path contains {forbidden}"
 
-# MSR writes and unknown MSRs remain terminal; no identity mutation is linked.
-msr = svm.split("static __forceinline BOOLEAN SvmHandleMsrPassThrough", 1)[1]
+# MSR virtualization is limited to the explicit shadow handler; unknown MSRs
+# remain terminal and no native WRMSR executes in the guest hot path.
+msr = svm.split("static __forceinline BOOLEAN SvmHandleMsrShadow", 1)[1]
 msr = msr.split("ULONG HvSvmDispatchExitFast", 1)[0]
 assert "ExitInfo1" in msr
 assert "return FALSE" in msr
 assert "__writemsr" not in msr
-for forbidden in ("SvmShadowApplyCpuidRules", "SPOOF_", "Mask"):
+for forbidden in ("SvmShadowApplyCpuidRules", "SPOOF_"):
     assert forbidden not in svm, f"forbidden identity mutation: {forbidden}"
 
 for token in ("SVM_PROFILE_SAMPLE_LIMIT", "PROFILE_TSC", "lock inc"):

@@ -61,12 +61,14 @@ for field in (
 ):
     assert field in types_h, f"HV_GLOBAL missing telemetry field: {field}"
 
-# No filesystem I/O in driver
-forbidden = ("ZwCreateFile", "ZwWriteFile", "FltCreateFile", "IoCreateFile", "fopen", "fprintf")
-for f in forbidden:
-    assert f not in driver, f"forbidden filesystem I/O in driver: {f}"
+# Persisted state is intentionally read and written by the PASSIVE_LEVEL state
+# control path.  Filesystem calls remain forbidden in lifecycle and SVM paths.
+for f in ("ZwCreateFile", "ZwWriteFile", "FltCreateFile", "IoCreateFile", "fopen", "fprintf"):
     assert f not in lifecycle, f"forbidden filesystem I/O in lifecycle: {f}"
     assert f not in svm, f"forbidden filesystem I/O in svm: {f}"
+assert "static NTSTATUS HvStateReadFile" in driver
+assert "static NTSTATUS HvStateWriteFile" in driver
+assert "ZwCreateFile" in driver and "ZwWriteFile" in driver
 
 # VM-exit fast dispatcher has no telemetry, global counters, locks, allocation,
 # validation logging, or serialized timestamp helpers.

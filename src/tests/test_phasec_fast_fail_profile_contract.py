@@ -29,7 +29,7 @@ svm_h = text("hvcore/inc/hv_svm.h")
 svm = text("hvcore/svm_phaseC.c")
 asm = text("hvcore/svm/svm_arch.asm")
 runtime_h = text("hvcore/inc/svm/svm_runtime_api.h")
-harness = (ROOT.parent / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
+harness = (ROOT / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
 
 # Fixed, per-vCPU storage with publish-after-T3 semantics.
 for token in (

@@ -17,7 +17,7 @@ types_h = text("hvcore/inc/core/hvcore_types.h")
 svm = text("hvcore/svm_phaseC.c")
 svm_h = text("hvcore/inc/hv_svm.h")
 asm = text("hvcore/svm/svm_arch.asm")
-harness = (ROOT.parent / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
+harness = (ROOT / "emulation-harness" / "phasec_fastpath_latency.py").read_text(encoding="utf-8")
 
 # Legacy aggregate fields remain append-only for ABI compatibility; the active
 # hot path now writes only the bounded raw profile buffer.

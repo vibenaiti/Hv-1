@@ -415,6 +415,9 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
            (unsigned long long)status->VmEntryCount,
            (unsigned long long)status->VmExitCount,
            (unsigned long long)status->EjectCount);
+    printf("HvStartLatencyCycles=%llu HvStopLatencyCycles=%llu\n",
+           (unsigned long long)status->HvStartLatencyCycles,
+           (unsigned long long)status->HvStopLatencyCycles);
     printf("VmExitLatencyMin=%llu VmExitLatencyMax=%llu VmExitLatencySum=%llu\n",
            (unsigned long long)status->VmExitLatencyMinCycles,
            (unsigned long long)status->VmExitLatencyMaxCycles,

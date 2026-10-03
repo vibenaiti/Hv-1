@@ -70,7 +70,18 @@ if (-not (Test-Path -LiteralPath $clientPath)) {
     exit 21
 }
 
-& bcdedit.exe /enum "{current}" 2>&1 | Tee-Object -FilePath (Join-Path $evidenceRoot "bcd-current.log") | Tee-Object -FilePath $mainLog -Append
+$bcdText = (& bcdedit.exe /enum "{current}" 2>&1 | Out-String)
+$bcdText | Tee-Object -FilePath (Join-Path $evidenceRoot "bcd-current.log") | Tee-Object -FilePath $mainLog -Append
+$testSigningEnabled = $bcdText -match '(?im)^testsigning\s+Yes\s*$'
+$secureBootEnabled = $false
+try { $secureBootEnabled = [bool](Confirm-SecureBootUEFI) } catch { }
+Write-Evidence ("SECURE_BOOT={0}" -f $secureBootEnabled)
+Write-Evidence ("TESTSIGNING={0}" -f $testSigningEnabled)
+if ($secureBootEnabled -or -not $testSigningEnabled) {
+    Write-Evidence "FATAL=kernel test-signing policy is not loadable"
+    exit 22
+}
+
 $signature = Get-AuthenticodeSignature -LiteralPath $driverPath
 $driverItem = Get-Item -LiteralPath $driverPath
 $driverHash = Get-FileHash -Algorithm SHA256 -LiteralPath $driverPath
@@ -80,6 +91,14 @@ Write-Evidence ("DRIVER_SHA256={0}" -f $driverHash.Hash)
 Write-Evidence ("AUTHENTICODE={0}" -f $signature.Status)
 Write-Evidence ("SIGNER={0}" -f $(if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { "" }))
 if ($signature.Status -ne "Valid") { $failures++ }
+
+& sc.exe config HvCore_v2 binPath= $driverPath start= demand 2>&1 |
+    Tee-Object -FilePath (Join-Path $evidenceRoot "driver-config.log") |
+    Tee-Object -FilePath $mainLog -Append
+if ($LASTEXITCODE -ne 0) {
+    Write-Evidence "FATAL=unable to configure canonical driver path"
+    exit 23
+}
 
 Invoke-NativeCheck -Name "driver-start-initial" -FilePath "sc.exe" -Arguments @("start", "HvCore_v2") -ExpectedExitCodes @(0, 1056)
 if (-not (Wait-DriverState -ExpectedState "Running")) {
@@ -93,9 +112,23 @@ if (-not (Wait-DriverState -ExpectedState "Running")) {
     Invoke-NativeCheck -Name "msr-tsc-validation" -FilePath $clientPath -Arguments @("msrtsctest", "64")
     Invoke-NativeCheck -Name "concurrency-8" -FilePath $clientPath -Arguments @("concurrency", "8")
     Invoke-NativeCheck -Name "tpm-validation" -FilePath $clientPath -Arguments @("tpm", "validate")
+    Invoke-NativeCheck -Name "firmware-pcr-query" -FilePath $clientPath -Arguments @("firmware-pcr", "query")
+    Invoke-NativeCheck -Name "state-verify" -FilePath $clientPath -Arguments @("state", "verify")
     Invoke-NativeCheck -Name "audit-report" -FilePath $clientPath -Arguments @("audit", "report")
     Invoke-NativeCheck -Name "audit-memory-map" -FilePath $clientPath -Arguments @("audit", "memory-map")
     Invoke-NativeCheck -Name "audit-latency-histogram" -FilePath $clientPath -Arguments @("audit", "latency-histogram")
+    Invoke-NativeCheck -Name "phasef-query" -FilePath $clientPath -Arguments @("phasef", "query")
+    Invoke-NativeCheck -Name "phasef-validate" -FilePath $clientPath -Arguments @("phasef", "validate")
+    Invoke-NativeCheck -Name "phasef-events" -FilePath $clientPath -Arguments @("phasef", "events")
+    Invoke-NativeCheck -Name "phaseg-query" -FilePath $clientPath -Arguments @("phaseg", "query")
+    Invoke-NativeCheck -Name "phaseg-bench" -FilePath $clientPath -Arguments @("phaseg", "bench", "10", "10000")
+    Invoke-NativeCheck -Name "tactical-reset" -FilePath $clientPath -Arguments @("tactical", "reset")
+    Invoke-NativeCheck -Name "shadow-check" -FilePath $clientPath -Arguments @("shadowcheck")
+    Invoke-NativeCheck -Name "smbios-check" -FilePath $clientPath -Arguments @("smbios")
+    Invoke-NativeCheck -Name "pci-check" -FilePath $clientPath -Arguments @("pci")
+    Invoke-NativeCheck -Name "edid-check" -FilePath $clientPath -Arguments @("edid")
+    Invoke-NativeCheck -Name "preflight-100" -FilePath $clientPath -Arguments @("preflight", "100")
+    Invoke-NativeCheck -Name "smoke-100" -FilePath $clientPath -Arguments @("smoke", "100")
 
     Invoke-NativeCheck -Name "driver-stop-unload-check" -FilePath "sc.exe" -Arguments @("stop", "HvCore_v2")
     if (-not (Wait-DriverState -ExpectedState "Stopped")) {

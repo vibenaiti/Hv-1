@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #pragma comment(lib, "kernel32.lib")
 
@@ -14,6 +15,7 @@ static void PrintSn(const char* tag, const uint8_t* identify) {
 }
 
 int main(int argc, char** argv) {
+    unsigned successfulChannels = 0;
     int idx = (argc > 1) ? atoi(argv[1]) : 0;
     wchar_t path[32];
     swprintf(path, 32, L"\\\\.\\PhysicalDrive%d", idx);
@@ -21,46 +23,57 @@ int main(int argc, char** argv) {
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) { printf("open gle=%lu\n", GetLastError()); return 1; }
 
-    // --- A: QPROP ProtocolSpecific (como o fpcheck canal 6) ---
+    // --- A: Identify Controller via the adapter protocol property ---
     {
-        struct { STORAGE_PROPERTY_QUERY q; STORAGE_PROTOCOL_SPECIFIC_DATA spd; } in = {};
-        in.q.PropertyId = StorageDeviceProtocolSpecificProperty;
-        in.q.QueryType  = PropertyStandardQuery;
-        in.spd.ProtocolType = ProtocolTypeNvme;
-        in.spd.DataType     = NVMeDataTypeIdentify;
-        in.spd.ProtocolDataRequestValue = 1;
-        in.spd.ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
-        in.spd.ProtocolDataLength = 4096;
-        uint8_t out[sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR) + 4096] = {};
+        const DWORD length = FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) +
+                             sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 4096;
+        std::vector<uint8_t> buffer(length, 0);
+        auto* query = reinterpret_cast<STORAGE_PROPERTY_QUERY*>(buffer.data());
+        auto* spd = reinterpret_cast<STORAGE_PROTOCOL_SPECIFIC_DATA*>(query->AdditionalParameters);
+        query->PropertyId = StorageAdapterProtocolSpecificProperty;
+        query->QueryType  = PropertyStandardQuery;
+        spd->ProtocolType = ProtocolTypeNvme;
+        spd->DataType     = NVMeDataTypeIdentify;
+        spd->ProtocolDataRequestValue = 1;
+        spd->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+        spd->ProtocolDataLength = 4096;
         DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &in, sizeof(in),
-                                  out, sizeof(out), &ret, nullptr);
+        BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
+                                  buffer.data(), length, buffer.data(), length,
+                                  &ret, nullptr);
         printf("A QPROP/ProtoSpec : %s gle=%lu ret=%lu\n", ok ? "OK " : "FAIL", GetLastError(), ret);
         if (ok) {
-            auto* d = (STORAGE_PROTOCOL_DATA_DESCRIPTOR*)out;
-            PrintSn("A", out + d->ProtocolSpecificData.ProtocolDataOffset);
+            successfulChannels++;
+            auto* d = reinterpret_cast<STORAGE_PROTOCOL_DATA_DESCRIPTOR*>(buffer.data());
+            auto* data = reinterpret_cast<uint8_t*>(&d->ProtocolSpecificData) +
+                         d->ProtocolSpecificData.ProtocolDataOffset;
+            PrintSn("A", data);
         }
     }
 
-    // --- B: QPROP ProtocolSpecific com Length=4096 mas SubValue=NSID 1 ---
+    // --- B: Identify Namespace 1 via the device protocol property ---
     {
-        struct { STORAGE_PROPERTY_QUERY q; STORAGE_PROTOCOL_SPECIFIC_DATA spd; } in = {};
-        in.q.PropertyId = StorageDeviceProtocolSpecificProperty;
-        in.q.QueryType  = PropertyStandardQuery;
-        in.spd.ProtocolType = ProtocolTypeNvme;
-        in.spd.DataType     = NVMeDataTypeIdentify;
-        in.spd.ProtocolDataRequestValue = 1;   // CNS controller
-        in.spd.ProtocolDataRequestSubValue = 1; // NSID=1 (alguns stacks exigem)
-        in.spd.ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
-        in.spd.ProtocolDataLength = 4096;
-        uint8_t out[sizeof(STORAGE_PROTOCOL_DATA_DESCRIPTOR) + 4096] = {};
+        const DWORD length = FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) +
+                             sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + 4096;
+        std::vector<uint8_t> buffer(length, 0);
+        auto* query = reinterpret_cast<STORAGE_PROPERTY_QUERY*>(buffer.data());
+        auto* spd = reinterpret_cast<STORAGE_PROTOCOL_SPECIFIC_DATA*>(query->AdditionalParameters);
+        query->PropertyId = StorageDeviceProtocolSpecificProperty;
+        query->QueryType  = PropertyStandardQuery;
+        spd->ProtocolType = ProtocolTypeNvme;
+        spd->DataType     = NVMeDataTypeIdentify;
+        spd->ProtocolDataRequestValue = 0;    // CNS specific namespace
+        spd->ProtocolDataRequestSubValue = 1; // NSID 1
+        spd->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+        spd->ProtocolDataLength = 4096;
         DWORD ret = 0;
-        BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &in, sizeof(in),
-                                  out, sizeof(out), &ret, nullptr);
+        BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY,
+                                  buffer.data(), length, buffer.data(), length,
+                                  &ret, nullptr);
         printf("B QPROP/ProtoSpec NSID1: %s gle=%lu ret=%lu\n", ok ? "OK " : "FAIL", GetLastError(), ret);
         if (ok) {
-            auto* d = (STORAGE_PROTOCOL_DATA_DESCRIPTOR*)out;
-            PrintSn("B", out + d->ProtocolSpecificData.ProtocolDataOffset);
+            successfulChannels++;
+            printf("  B Identify Namespace payload returned\n");
         }
     }
 
@@ -86,7 +99,7 @@ int main(int argc, char** argv) {
         BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_PROTOCOL_COMMAND,
                                   &buf, sizeof(buf), &buf, sizeof(buf), &ret, nullptr);
         printf("C PROTOCOL_COMMAND: %s gle=%lu ret=%lu\n", ok ? "OK " : "FAIL", GetLastError(), ret);
-        if (ok) PrintSn("C", buf.data);
+        if (ok) { successfulChannels++; PrintSn("C", buf.data); }
     }
 
     // --- D: igual C mas sem ADAPTER_REQUEST flag ---
@@ -110,9 +123,10 @@ int main(int argc, char** argv) {
         BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_PROTOCOL_COMMAND,
                                   &buf, sizeof(buf), &buf, sizeof(buf), &ret, nullptr);
         printf("D PROTOCOL_COMMAND noflag: %s gle=%lu ret=%lu\n", ok ? "OK " : "FAIL", GetLastError(), ret);
-        if (ok) PrintSn("D", buf.data);
+        if (ok) { successfulChannels++; PrintSn("D", buf.data); }
     }
 
     CloseHandle(h);
-    return 0;
+    printf("Protocol channels available: %u/4\n", successfulChannels);
+    return successfulChannels != 0 ? 0 : 2;
 }

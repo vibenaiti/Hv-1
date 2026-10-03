@@ -6,6 +6,7 @@
 #pragma once
 #include <ntddk.h>
 #include <wdf.h>
+#include <ntstrsafe.h>
 
 // ============================================================================
 // IOCTL Definitions
@@ -195,7 +196,7 @@ typedef struct _HIC_DRIVER_CONTEXT {
     UINT8           SharedSecret[32];
     UINT64          SessionCreatedAt;
     UINT64          SessionExpiresAt;
-    UINT64          SequenceNumber;
+    volatile LONG64 SequenceNumber;
     
     // Handshake state
     BOOLEAN         HandshakeCompleted;
@@ -240,6 +241,7 @@ NTSTATUS HicValidateInputBuffer(PVOID Buffer, SIZE_T BufferSize, SIZE_T Expected
 NTSTATUS HicValidateOutputBuffer(PVOID Buffer, SIZE_T BufferSize, SIZE_T ExpectedSize);
 NTSTATUS HicSanitizeHypercallPacket(PHIC_HYPERCALL_PACKET packet, SIZE_T packetSize);
 NTSTATUS HicExecuteHypercall(PHIC_HYPERCALL_PACKET packet, PHIC_HYPERCALL_PACKET response);
+UINT64 HicAsmHypercall(UINT64 command, PVOID packet);
 NTSTATUS HicVerifyHypervisorPresence(VOID);
 NTSTATUS HicPerformHandshake(PHIC_IOCTL_HANDSHAKE_IN input, PHIC_IOCTL_HANDSHAKE_OUT output);
 NTSTATUS HicBuildHypercallResponse(PHIC_HYPERCALL_PACKET response, 
@@ -251,5 +253,3 @@ VOID HicCryptoX25519(PUINT8 outPublic, PUINT8 privateKey, PUINT8 peerPublic);
 VOID HicCryptoHmacSha256(PUINT8 outMac, PUINT8 key, UINT32 keyLen, PUINT8 data, UINT32 dataLen);
 VOID HicCryptoGenerateNonce(PUINT8 nonce, UINT32 len);
 VOID HicCryptoDeriveSharedSecret(PUINT8 outSecret, PUINT8 myPrivate, PUINT8 peerPublic);
-
-#endif // HIC_COMM_H

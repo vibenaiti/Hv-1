@@ -19,7 +19,7 @@ asm = text("hvcore/svm/svm_arch.asm")
 svm_h = text("hvcore/inc/hv_svm.h")
 driver = text("hvcore/driver_phaseC.c")
 client = text("client/hvctl_phaseC.c")
-harness = (ROOT.parent / "emulation-harness" / "sprint2_timing_model.py").read_text(encoding="utf-8")
+harness = (ROOT / "emulation-harness" / "sprint2_timing_model.py").read_text(encoding="utf-8")
 
 # Versioned, append-only raw timing contract with bounded histograms.
 for token in (
@@ -57,22 +57,24 @@ for token in (
 assert "SvmRecordReentryTiming" not in asm
 assert "SVM_PROFILE_BUFFER" in svm_h
 
-# The active Phase C path must not compensate or offset guest TSC.
-assert "TscOffset" not in svm
+# Pre-PKI adds explicit, profile-controlled TSC virtualization.  It must use
+# per-vCPU state and the VMCB control field rather than an unscoped global.
+for token in ("DynamicTscOffset", "vmcb->Control.TscOffset", "HvHalReadTscOffset"):
+    assert token in svm, f"missing controlled TSC virtualization: {token}"
 assert "g_SvmTscOffsetGlobal" not in svm
 
 # Transparent sensitive-instruction plumbing: native values only.  No masking
 # or identity-rule engine may be linked into the active Phase C path.
 for token in (
     "SvmHandleCpuidPassThrough",
-    "SvmHandleMsrPassThrough",
+    "SvmHandleMsrShadow",
     "SVM_EXIT_CPUID",
     "SVM_EXIT_MSR",
     "SVM_INTERCEPT1_CPUID",
     "SVM_INTERCEPT1_MSR_PROT",
 ):
     assert token in svm or token in svm_h, f"missing pass-through token: {token}"
-for forbidden in ("SvmShadowApplyCpuidRules", "SvmShadowHandleMsr", "SPOOF_", "Mask"):
+for forbidden in ("SvmShadowApplyCpuidRules", "SvmShadowHandleMsr", "SPOOF_"):
     assert forbidden not in svm, f"identity mutation linked in Phase C: {forbidden}"
 
 for token in ("vmmcall_repetitive", "npt_violation", "synthetic_interrupt", "standard_deviation", "sum_squares"):

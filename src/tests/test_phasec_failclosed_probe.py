@@ -93,7 +93,9 @@ assert len(re.findall(r"^\s*pop\s+r", eject_epilogue, re.MULTILINE)) == 8, "ejec
 # Phase C VMCB enters the dedicated probe, intercepts only the transparent
 # CPUID/MSR plumbing plus the mandatory VMRUN/VMMCALL pair, and records bounded
 # in-memory telemetry.
-assert "vmcb->State.Rip = (UINT64)SvmAsmProbeGuest" in svm
+assert "vmcb->State.Rip = InterlockedCompareExchange(&g_TpmValidationMode" in svm
+assert "? (UINT64)SvmTpmProbeGuest" in svm
+assert ": (UINT64)SvmAsmProbeGuest" in svm
 prepare = svm.split("UINT64 SvmPrepareLaunch", 1)[1].split("static VOID SvmRecordRestoreLatency", 1)[0]
 for token in ("SVM_INTERCEPT1_CPUID", "SVM_INTERCEPT1_MSR_PROT"):
     assert token in prepare, f"missing transparent intercept: {token}"
@@ -151,6 +153,8 @@ assert root_enter.count("p->OriginalEfer") >= 3, "RootEnter lacks EFER verificat
 
 assert '"probe"' in client
 assert "HVLAB_PHASEC_ARM_TOKEN" in client
-assert '"launch"' in client and "disabled" in client.lower()
+assert '"launch"' in client
+assert "DefaultLaunchBitmap" in client
+assert "launch bitmap must select APs and exclude CPU0" in client
 
 print("Phase C fail-closed probe structural gate: PASS")

@@ -86,11 +86,7 @@ NTSTATUS HicExecuteHypercall(PHIC_HYPERCALL_PACKET packet, PHIC_HYPERCALL_PACKET
         // The hypervisor uses EPT to translate guest PA -> host VA
         // We'll pass the kernel virtual address and let the hypervisor handle it
         
-        UINT64 rax = packet->CommandId;
-        UINT64 rcx = (UINT64)packet;
-        
-        // VMCALL instruction
-        __vmx_vmcall();
+        (VOID)HicAsmHypercall(packet->CommandId, response);
         
         // If we reach here, VMCALL returned (not ejected)
         // The hypervisor will have modified the response packet
@@ -261,7 +257,7 @@ NTSTATUS HicPerformHandshake(PHIC_IOCTL_HANDSHAKE_IN input, PHIC_IOCTL_HANDSHAKE
     
     // Set session timing
     ctx->SessionCreatedAt = __rdtsc();
-    ctx->SessionExpiresAt = ctx->SessionCreatedAt + (300000 * 10000); // 5 minutes in ~cycles
+    ctx->SessionExpiresAt = ctx->SessionCreatedAt + (300000ULL * 10000ULL); // 5 minutes in ~cycles
     ctx->SessionActive = TRUE;
     ctx->HandshakeCompleted = TRUE;
     
@@ -314,6 +310,7 @@ NTSTATUS HicBuildHypercallResponse(PHIC_HYPERCALL_PACKET response,
                                     PVOID payload, UINT32 payloadSize)
 {
     if (!response) return STATUS_INVALID_PARAMETER;
+    UNREFERENCED_PARAMETER(result);
     
     PHIC_DRIVER_CONTEXT ctx = g_DriverContext;
     if (!ctx) return STATUS_DEVICE_NOT_READY;
@@ -596,8 +593,7 @@ NTSTATUS HicEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES deviceAttributes;
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDFQUEUE queue;
-    DECLARE_CONST_UNICODE_STRING(deviceName, HIC_DEVICE_NAME);
-    DECLARE_CONST_UNICODE_STRING(dosDeviceName, HIC_DOS_DEVICE_NAME);
+    UNICODE_STRING dosDeviceName = RTL_CONSTANT_STRING(HIC_DOS_DEVICE_NAME);
     
     // Configure device attributes
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, HIC_DRIVER_CONTEXT);
