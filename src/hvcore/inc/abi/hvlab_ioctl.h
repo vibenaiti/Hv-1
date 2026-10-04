@@ -85,6 +85,38 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBAE, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_HV_LATENCY_HISTOGRAM \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBAF, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_HV_HIC_BRIDGE_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBB0, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define HVLAB_HIC_BRIDGE_VERSION                  1U
+#define HVLAB_HIC_BRIDGE_STATUS_SIZE              128U
+
+#pragma pack(push, 1)
+typedef __declspec(align(64)) struct _HVLAB_HIC_BRIDGE_STATUS {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 CoreVersion;
+    UINT32 DriverLoaded;
+    UINT32 Initialized;
+    UINT32 SvmEnabled;
+    UINT32 NptEnabled;
+    UINT32 NptPoolReady;
+    UINT32 VirtualizationSupported;
+    UINT32 Backend;
+    UINT32 ActiveProcessorCount;
+    UINT32 TacticalState;
+    UINT64 TscFrequencyHz;
+    UINT64 VmEntryCount;
+    UINT64 VmExitCount;
+    UINT64 EjectCount;
+    UINT64 ConfigGeneration;
+    UINT64 TacticalTotalAnomalyCount;
+    UINT64 Reserved[4];
+} HVLAB_HIC_BRIDGE_STATUS, *PHVLAB_HIC_BRIDGE_STATUS;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(HVLAB_HIC_BRIDGE_STATUS) == HVLAB_HIC_BRIDGE_STATUS_SIZE);
+C_ASSERT(__alignof(HVLAB_HIC_BRIDGE_STATUS) == 64);
 
 #define HVLAB_TPM_TELEMETRY_VERSION              1U
 #define HVLAB_TPM_VERSION_20                      2U

@@ -5,6 +5,7 @@ $projectRoot = $PSScriptRoot
 $driverPath = Join-Path $projectRoot "src\build\out\HvCore_v2.sys"
 $clientPath = Join-Path $projectRoot "src\build\out\hvctl_phaseC.exe"
 $cpuidProbePath = Join-Path $projectRoot "src\build\out\cpuid_svm_probe.exe"
+$auxProbePath = Join-Path $projectRoot "src\build\out\auxctl_probe.exe"
 $startedAt = Get-Date
 $stamp = $startedAt.ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $evidenceRoot = Join-Path $projectRoot "evidence\h5-postreboot-$stamp"
@@ -74,6 +75,10 @@ if (-not (Test-Path -LiteralPath $cpuidProbePath)) {
     Write-Evidence "FATAL=host capability probe missing"
     exit 24
 }
+if (-not (Test-Path -LiteralPath $auxProbePath)) {
+    Write-Evidence "FATAL=HIC diagnostic probe missing"
+    exit 25
+}
 
 $bcdText = (& bcdedit.exe /enum "{current}" 2>&1 | Out-String)
 $bcdText | Tee-Object -FilePath (Join-Path $evidenceRoot "bcd-current.log") | Tee-Object -FilePath $mainLog -Append
@@ -128,6 +133,8 @@ if (-not (Wait-DriverState -ExpectedState "Running")) {
     Write-Evidence "FATAL=driver did not reach Running"
 } else {
     Invoke-NativeCheck -Name "boot-status" -FilePath $clientPath -Arguments @("boot-status")
+    Invoke-NativeCheck -Name "hic-core-bridge" -FilePath $auxProbePath -Arguments @("--core-hic")
+    Invoke-NativeCheck -Name "hic-runtime" -FilePath $auxProbePath -Arguments @("--hic")
     Invoke-NativeCheck -Name "npt-validation" -FilePath $clientPath -Arguments @("npt", "validate")
     Invoke-NativeCheck -Name "cpuid-benchmark" -FilePath $clientPath -Arguments @("cpuidbench", "10000")
     Invoke-NativeCheck -Name "msr-benchmark" -FilePath $clientPath -Arguments @("msrbench", "10000")

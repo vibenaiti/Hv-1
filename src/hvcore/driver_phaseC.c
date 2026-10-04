@@ -2732,6 +2732,49 @@ HvPhaseCDispatch(
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
     switch (code) {
+    case IOCTL_HV_HIC_BRIDGE_STATUS: {
+        __declspec(align(64)) HVLAB_HIC_BRIDGE_STATUS bridge;
+        PHV_HAL_OPS hal;
+
+        if (buffer == NULL || inLen != 0 || outLen < sizeof(bridge)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlZeroMemory(&bridge, sizeof(bridge));
+        bridge.Version = HVLAB_HIC_BRIDGE_VERSION;
+        bridge.Size = sizeof(bridge);
+        bridge.CoreVersion = 3U;
+        bridge.DriverLoaded = 1U;
+        bridge.Initialized =
+            InterlockedCompareExchange(&g_BootInitialized, 0, 0) != 0;
+        bridge.SvmEnabled = HvHalBootSvmEnabled() ? 1U : 0U;
+        bridge.NptEnabled = HvHalBootNptEnabled() ? 1U : 0U;
+        bridge.NptPoolReady = HvHalBootNptPoolReady() ? 1U : 0U;
+        hal = HvHalSelect();
+        bridge.VirtualizationSupported =
+            (hal != NULL && hal->IsSupported != NULL && hal->IsSupported())
+                ? 1U : 0U;
+        bridge.Backend = (UINT32)HvHalVendor();
+        bridge.ActiveProcessorCount =
+            KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        bridge.TacticalState = g_Tactical.FsmState;
+        bridge.TscFrequencyHz = g_Hv.TscFrequencyHz;
+        bridge.VmEntryCount = (UINT64)InterlockedCompareExchange64(
+            &g_Hv.VmEntryCount, 0, 0);
+        bridge.VmExitCount = (UINT64)InterlockedCompareExchange64(
+            &g_Hv.VmExitCount, 0, 0);
+        bridge.EjectCount = (UINT64)InterlockedCompareExchange64(
+            &g_Hv.EjectCount, 0, 0);
+        bridge.ConfigGeneration = (UINT64)InterlockedCompareExchange64(
+            &g_Hv.ConfigGeneration, 0, 0);
+        bridge.TacticalTotalAnomalyCount =
+            (UINT64)InterlockedCompareExchange64(
+                &g_Tactical.TotalAnomalyCount, 0, 0);
+        RtlCopyMemory(buffer, &bridge, sizeof(bridge));
+        Irp->IoStatus.Information = sizeof(bridge);
+        status = STATUS_SUCCESS;
+        break;
+    }
     case IOCTL_HV_BOOT_STATUS:
     case IOCTL_HV_BOOT_QUERY: {
         __declspec(align(64)) HVLAB_BOOT_STATUS bootStatus;

@@ -38,6 +38,8 @@
 #define HIC_HYPERCALL_VERSION         1
 #define HIC_HYPERCALL_MAX_PAYLOAD     4096
 #define HIC_HYPERCALL_SESSION_TOKEN_SIZE  32
+#define HIC_SUPPORTED_COMMAND_COUNT       6
+#define HIC_SESSION_TIMEOUT_MS            300000ULL
 
 typedef enum _HIC_HYPERCALL_COMMAND {
     HIC_HC_CMD_INVALID            = 0,
@@ -182,6 +184,16 @@ typedef struct _HIC_IOCTL_GET_VERSION_OUT {
     CHAR    BuildInfo[128];
 } HIC_IOCTL_GET_VERSION_OUT, *PHIC_IOCTL_GET_VERSION_OUT;
 
+typedef struct _HIC_PHASEC_CLOCK_PAYLOAD {
+    UINT32 Version;
+    UINT32 Size;
+    UINT64 GuestTsc;
+    UINT64 HostTsc;
+    UINT64 TscFrequencyHz;
+    INT64  TscOffset;
+    UINT64 RoundTripCycles;
+} HIC_PHASEC_CLOCK_PAYLOAD, *PHIC_PHASEC_CLOCK_PAYLOAD;
+
 // ============================================================================
 // Driver Context
 // ============================================================================
@@ -197,6 +209,7 @@ typedef struct _HIC_DRIVER_CONTEXT {
     UINT64          SessionCreatedAt;
     UINT64          SessionExpiresAt;
     volatile LONG64 SequenceNumber;
+    UINT64          LastClientSequence;
     
     // Handshake state
     BOOLEAN         HandshakeCompleted;
@@ -213,6 +226,8 @@ typedef struct _HIC_DRIVER_CONTEXT {
     UINT64          TotalHypercallAttempts;
     UINT64          SuccessfulHypercalls;
     UINT64          FailedHypercalls;
+    UINT64          RejectedHypercalls;
+    UINT64          CoreQueryFailures;
     UINT64          LastHypercallLatency;
     
     // Hypervisor connection validation

@@ -1,6 +1,6 @@
 ; ============================================================================
 ; hic_comm.inf — HicCommunicationDriver Installation
-; Minimal KMDF driver bridging User-mode ↔ Hypervisor (Ring -1)
+; KMDF user-mode bridge to the canonical Phase C kernel control plane
 ; ============================================================================
 
 [Version]
@@ -8,7 +8,7 @@ Signature    = "$Windows NT$"
 Class        = System
 ClassGUID    = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider     = %Provider%
-DriverVer    = 09/18/2026,1.0.0.0
+DriverVer    = 10/03/2026,1.1.2.0
 CatalogFile.ntamd64 = hic_comm.cat
 
 [Manufacturer]
@@ -28,7 +28,7 @@ AddService = HicComm,0x00000002,HicComm_Service_Inst
 KmdfService = HicComm,HicComm_WdfSect
 
 [HicComm_WdfSect]
-KmdfLibraryVersion = 1.31
+KmdfLibraryVersion = 1.15
 
 [DriverCopyFiles]
 hic_comm.sys
@@ -62,5 +62,5 @@ DelService = HicComm,0x200
 ; --- Strings ---
 [Strings]
 Provider           = "HvStack"
-HicCommDesc        = "HicCommunicationDriver - Hypervisor Communication Bridge"
+HicCommDesc        = "HicCommunicationDriver - Phase C Native Bridge"
 HIC_DEVICE_INTERFACE_GUID = "{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}"
