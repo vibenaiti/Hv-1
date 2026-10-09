@@ -3,6 +3,7 @@
 // Replaces lab_driver.c for root-mode build.
 // ============================================================================
 #include <ntddk.h>
+#include <ntstrsafe.h>
 #include "abi/hvlab_ioctl.h"
 #include "hardware/hv_hal.h"
 #include "lifecycle/lifecycle_runtime_api.h"
@@ -252,6 +253,7 @@ DRIVER_INITIALIZE DriverEntry;
 NTSTATUS HvPhaseCCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 NTSTATUS HvPhaseCDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject);
+static VOID HvDumpMceBootState(VOID);
 NTSTATUS HvHalStart(VOID);
 VOID HvHalStop(VOID);
 NTSTATUS HvHalSecureBootInitialize(VOID);
@@ -1956,8 +1958,76 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
     HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump
+    HvDumpMceBootState();  // R1 MCE hunt: banks AMD sobrevivem warm reset
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
     return STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// R1 MCE hunt: despeja MCG_CAP/MCG_STATUS + todos os banks MCi_* para arquivo.
+// Motivacao: freezes silenciosos (BC=0, sem dump) podem ser Machine Check que
+// reseta a plataforma antes de qualquer handler. Em AMD, MCG_STATUS e
+// MCi_STATUS sobrevivem a warm reset — lidos no primeiro load pos-freeze,
+// indicam bank/tipo (bit 63 VAL). Roda em PASSIVE (DriverEntry).
+// ---------------------------------------------------------------------------
+#define HV_MSR_MCG_CAP     0x00000179
+#define HV_MSR_MCG_STATUS  0x0000017A
+#define HV_MSR_MC0_CTL     0x00000400
+
+static VOID HvMceLogLine(_In_ HANDLE file, _In_ const char* text)
+{
+    IO_STATUS_BLOCK iosb;
+    SIZE_T len = strlen(text);
+    ZwWriteFile(file, NULL, NULL, NULL, &iosb, (PVOID)text, (ULONG)len, NULL, NULL);
+}
+
+static VOID HvDumpMceBootState(VOID)
+{
+    UNICODE_STRING path;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE file = NULL;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS st;
+    UINT64 mcgCap, mcgStatus;
+    ULONG banks, i;
+    char line[192];
+
+    RtlInitUnicodeString(&path, L"\\??\\C:\\hv_mce_boot.log");
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(&file, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                      NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OPEN_IF,
+                      FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) {
+        KdPrint(("HvCore MCE: log open failed %08X\n", st));
+        return;
+    }
+
+    mcgCap = __readmsr(HV_MSR_MCG_CAP);
+    mcgStatus = __readmsr(HV_MSR_MCG_STATUS);
+    banks = (ULONG)(mcgCap & 0xFF);
+
+    RtlStringCchPrintfA(line, sizeof(line),
+                        "=== MCE dump TSC=%llu MCG_CAP=0x%llx MCG_STATUS=0x%llx banks=%lu ===\n",
+                        __rdtsc(), mcgCap, mcgStatus, banks);
+    HvMceLogLine(file, line);
+    KdPrint(("HvCore MCE: CAP=%llx STATUS=%llx banks=%lu\n", mcgCap, mcgStatus, banks));
+
+    for (i = 0; i < banks && i < 32; i++) {
+        UINT64 mcStatus = __readmsr(HV_MSR_MC0_CTL + (i * 4) + 1);
+        UINT64 mcAddr = __readmsr(HV_MSR_MC0_CTL + (i * 4) + 2);
+        UINT64 mcMisc = __readmsr(HV_MSR_MC0_CTL + (i * 4) + 3);
+        if (mcStatus != 0) {
+            RtlStringCchPrintfA(line, sizeof(line),
+                                "bank%02lu STATUS=0x%llx ADDR=0x%llx MISC=0x%llx%s\n",
+                                i, mcStatus, mcAddr, mcMisc,
+                                (mcStatus & (1ULL << 63)) ? " VAL" : "");
+            HvMceLogLine(file, line);
+            KdPrint(("HvCore MCE: bank%lu STATUS=%llx ADDR=%llx\n", i, mcStatus, mcAddr));
+        }
+    }
+    RtlStringCchPrintfA(line, sizeof(line), "=== fim MCE dump ===\n");
+    HvMceLogLine(file, line);
+    ZwClose(file);
 }
 
 NTSTATUS HvPhaseCCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
