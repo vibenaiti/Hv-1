@@ -17,6 +17,11 @@
 
 HV_GLOBAL g_Hv;
 
+// Fase R1 — definidas junto ao teardown no fim do arquivo
+static ULONG HvEjectAllResidentCpus(VOID);
+static VOID HvArmResidentWatchdog(VOID);
+static VOID HvCancelResidentWatchdog(VOID);
+
 static BOOLEAN HvBitmapWithinActiveCpuCount(UINT64 bitmap, ULONG maxCpu)
 {
     if (maxCpu == 0)
@@ -283,7 +288,31 @@ static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context)
 
     InterlockedIncrement(&g_Hv.VmxOnCount);
     InterlockedIncrement64((volatile LONG64*)&g_Hv.PerCpuVmEntryCount[cpu]);
+
+    if (ctx->Request->Mode == HVLAB_PHASEC_MODE_RESIDENT)
+        SvmArmResidentLaunch(g_Hv.Vcpus[cpu]);
+
     code = g_Hal->Launch(g_Hv.Vcpus[cpu]);
+
+    // Fase R1 (residente): Launch so retorna com o CPU ja em modo guest
+    // (continuacao via SvmGuestEntry). NAO fazer RootLeave nem cleanup: o
+    // vCPU permanece ativo ate o eject via HvStopMultiCpu.
+    if (ctx->Request->Mode == HVLAB_PHASEC_MODE_RESIDENT) {
+        if (code == 0) {
+            InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_RESIDENT);
+            ctx->Result->WorkerCode[cpu] = 0;
+            ctx->Result->Stage[cpu] = HVLAB_PHASEC_STAGE_RESIDENT;
+            return 0;
+        }
+        g_Hal->RootLeave(g_Hv.Vcpus[cpu]);
+        InterlockedDecrement(&g_Hv.VmxOnCount);
+        g_Hv.WorkerCode[cpu] = (UINT32)code;
+        g_Hv.LaunchError[cpu] = g_Hv.Vcpus[cpu]->LaunchError;
+        InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_FAILED);
+        ctx->Result->WorkerCode[cpu] = code ? code : 1;
+        ctx->Result->Stage[cpu] = HVLAB_PHASEC_STAGE_FAILED;
+        return code ? code : 1;
+    }
 
     g_Hal->RootLeave(g_Hv.Vcpus[cpu]);
     InterlockedDecrement(&g_Hv.VmxOnCount);
@@ -421,7 +450,13 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         status = STATUS_NOT_SUPPORTED;
         goto Exit;
     }
-    
+
+    // Fase R1: arma o watchdog ANTES do loop de launch. Se o launch residente
+    // travar no meio (foi o freeze #2 da bancada), o watchdog ejeta (120s) e,
+    // se o eject nao confirmar, forca bugcheck com dump (150s).
+    if (Request->Mode == HVLAB_PHASEC_MODE_RESIDENT)
+        HvArmResidentWatchdog();
+
     // Pre-allocate VCPUs for all target CPUs
     for (ULONG cpu = 0; cpu < maxCpu; cpu++) {
         if (Request->TargetCpuBitmap & ((UINT64)1 << cpu)) {
@@ -481,9 +516,22 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
 
 Exit:
     g_Hv.LastStartStatus = (UINT32)status;
-    HvCleanupPassive();
-    g_Hal = NULL;
-    InterlockedExchange(&g_Hv.State, HvStateOff);
+    if (Request->Mode == HVLAB_PHASEC_MODE_RESIDENT && NT_SUCCESS(status)) {
+        // Fase R1: vCPUs permanecem vivos e residentes; g_Hal continua valido.
+        // O watchdog (armado antes do loop) continua ativo como rede de
+        // seguranca: eject aos 120s, bugcheck aos 150s se nao confirmar.
+        InterlockedExchange(&g_Hv.State, HvStateOn);
+    } else {
+        if (Request->Mode == HVLAB_PHASEC_MODE_RESIDENT) {
+            HvCancelResidentWatchdog();
+            // Falha parcial: ejeta os CPUs que ficaram residentes antes de
+            // liberar qualquer memoria. Se algum nao ejeta, vaza de proposito.
+            (VOID)HvEjectAllResidentCpus();
+        }
+        HvCleanupPassive();
+        g_Hal = NULL;
+        InterlockedExchange(&g_Hv.State, HvStateOff);
+    }
     g_Hv.HvStartEndTsc = HvTelemetryNow();
     g_Hv.HvStartLatencyCycles = g_Hv.HvStartEndTsc - g_Hv.HvStartBeginTsc;
     
@@ -491,22 +539,311 @@ Exit:
     return *ctx.StatusPtr;
 }
 
+// ---------------------------------------------------------------------------
+// Fase R1 — teardown de guests residentes via DPC por CPU
+// ---------------------------------------------------------------------------
+static KDPC s_EjectDpc[HV_MAX_CPUS];
+static volatile LONG s_EjectDone[HV_MAX_CPUS];
+
+static VOID HvResidentEjectDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID SysArg1,
+    _In_opt_ PVOID SysArg2)
+{
+    PVCPU v = (PVCPU)Context;
+    ULONG cpu;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SysArg1);
+    UNREFERENCED_PARAMETER(SysArg2);
+
+    if (!v)
+        return;
+    cpu = v->CpuIndex;
+    if (cpu >= HV_MAX_CPUS)
+        return;
+    if (!g_Hal || HvCurrentCpuIndex() != cpu) {
+        InterlockedExchange(&s_EjectDone[cpu], -1);
+        return;
+    }
+
+    // Roda em DISPATCH_LEVEL no CPU alvo, ainda em modo guest. O eject faz
+    // VMMCALL(HVMMEJ1) -> NATIVE_RETURN -> volta aqui ja em modo nativo.
+    g_Hal->Eject(v);
+    InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_EJECTED);
+    InterlockedExchange(&s_EjectDone[cpu], 1);
+}
+
+// Ejeta todos os CPUs residentes. Retorna quantos ficaram sem ack (timeout).
+static ULONG HvEjectAllResidentCpus(VOID)
+{
+    ULONG remaining = 0;
+    ULONG i;
+
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        InterlockedExchange(&s_EjectDone[i], 0);
+        if (g_Hv.Vcpus[i] &&
+            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            KeInitializeDpc(&s_EjectDpc[i], HvResidentEjectDpc, g_Hv.Vcpus[i]);
+            KeSetTargetProcessorDpc(&s_EjectDpc[i], (CCHAR)i);
+            KeInsertQueueDpc(&s_EjectDpc[i], NULL, NULL);
+        }
+    }
+
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        if (g_Hv.Vcpus[i] &&
+            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            // ~5s de timeout por CPU; nunca libera vCPU sem eject confirmado.
+            ULONG waited = 0;
+            while (InterlockedCompareExchange(&s_EjectDone[i], 0, 0) == 0 &&
+                   waited < 5000) {
+                KeDelayExecutionThread(KernelMode, FALSE,
+                                       &(LARGE_INTEGER){ .QuadPart = -10000LL });
+                waited++;
+            }
+            if (InterlockedCompareExchange(&s_EjectDone[i], 0, 0) != 1)
+                remaining++;
+        }
+    }
+    return remaining;
+}
+
+// ---------------------------------------------------------------------------
+// Fase R1 — watchdog de residencia em dois estagios (tudo em DISPATCH_LEVEL):
+//   estagio 1 (120s): ejeta todos os CPUs residentes via DPC, sem espera.
+//   estagio 2 (150s): se algum CPU seguir RESIDENT, bugcheck com dump —
+//   converte hang silencioso em crash depuravel. Armado ANTES do loop de
+//   launch; cancelado no stop normal ou na falha do launch.
+// ---------------------------------------------------------------------------
+#define HV_RESIDENT_WD_EJECT_SECONDS    120
+#define HV_RESIDENT_WD_BUGCHECK_SECONDS 150
+#define HV_BUGCHECK_WATCHDOG_STUCK      0x48565232UL  // 'HVR2' — bancada
+
+static KTIMER s_WdEjectTimer;
+static KDPC   s_WdEjectDpc;
+static KTIMER s_WdBugcheckTimer;
+static KDPC   s_WdBugcheckDpc;
+
+static VOID HvWatchdogEjectDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID SysArg1,
+    _In_opt_ PVOID SysArg2)
+{
+    ULONG i;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(SysArg1);
+    UNREFERENCED_PARAMETER(SysArg2);
+
+    if (g_Hv.State != HvStateOn || !g_Hal)
+        return;
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        if (g_Hv.Vcpus[i] &&
+            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            InterlockedExchange(&s_EjectDone[i], 0);
+            KeInitializeDpc(&s_EjectDpc[i], HvResidentEjectDpc, g_Hv.Vcpus[i]);
+            KeSetTargetProcessorDpc(&s_EjectDpc[i], (CCHAR)i);
+            KeInsertQueueDpc(&s_EjectDpc[i], NULL, NULL);
+        }
+    }
+}
+
+static VOID HvWatchdogBugcheckDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID SysArg1,
+    _In_opt_ PVOID SysArg2)
+{
+    ULONG i;
+    ULONG firstStuck = HV_MAX_CPUS;
+    UINT64 stuckBitmap = 0;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(SysArg1);
+    UNREFERENCED_PARAMETER(SysArg2);
+
+    if (g_Hv.State != HvStateOn)
+        return;
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        if (g_Hv.Vcpus[i] &&
+            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            stuckBitmap |= (UINT64)1 << i;
+            if (firstStuck == HV_MAX_CPUS)
+                firstStuck = i;
+        }
+    }
+    if (stuckBitmap != 0) {
+        KeBugCheckEx(HV_BUGCHECK_WATCHDOG_STUCK,
+                     (ULONG_PTR)firstStuck, (ULONG_PTR)stuckBitmap,
+                     (ULONG_PTR)(g_Hv.Vcpus[firstStuck]
+                                     ? g_Hv.Vcpus[firstStuck]->LaunchError : 0),
+                     0);
+    }
+}
+
+static VOID HvArmResidentWatchdog(VOID)
+{
+    LARGE_INTEGER due;
+    KeInitializeTimer(&s_WdEjectTimer);
+    KeInitializeDpc(&s_WdEjectDpc, HvWatchdogEjectDpc, NULL);
+    KeInitializeTimer(&s_WdBugcheckTimer);
+    KeInitializeDpc(&s_WdBugcheckDpc, HvWatchdogBugcheckDpc, NULL);
+    due.QuadPart = -(LONGLONG)HV_RESIDENT_WD_EJECT_SECONDS * 10000000LL;
+    KeSetTimer(&s_WdEjectTimer, due, &s_WdEjectDpc);
+    due.QuadPart = -(LONGLONG)HV_RESIDENT_WD_BUGCHECK_SECONDS * 10000000LL;
+    KeSetTimer(&s_WdBugcheckTimer, due, &s_WdBugcheckDpc);
+}
+
+static VOID HvCancelResidentWatchdog(VOID)
+{
+    KeCancelTimer(&s_WdEjectTimer);
+    KeCancelTimer(&s_WdBugcheckTimer);
+}
+
 NTSTATUS HvStopMultiCpu(VOID)
 {
+    ULONG stuck;
+
     if (g_Hv.State != HvStateOn)
         return STATUS_SUCCESS;
-    
+
+    KeCancelTimer(&s_WdEjectTimer);
+    KeCancelTimer(&s_WdBugcheckTimer);
     InterlockedExchange(&g_Hv.State, HvStateStopping);
-    
     g_Hv.HvStopBeginTsc = HvTelemetryNow();
-    
-    // In Phase C, persistent guests don't exist yet; just cleanup
+
+    stuck = HvEjectAllResidentCpus();
+    if (stuck != 0) {
+        // Fail-closed: vCPUs residentes NAO sao liberados; manter estado On
+        // para permitir nova tentativa de stop. Vazamento deliberado de memoria
+        // e infinitamente mais seguro que liberar root mode ativo.
+        InterlockedExchange(&g_Hv.State, HvStateOn);
+        HvArmResidentWatchdog(); // re-arma: o stop normal tinha cancelado
+        return STATUS_UNSUCCESSFUL;
+    }
+
     HvCleanupPassive();
     g_Hal = NULL;
-    
+
     InterlockedExchange(&g_Hv.State, HvStateOff);
     g_Hv.HvStopEndTsc = HvTelemetryNow();
     g_Hv.HvStopLatencyCycles = g_Hv.HvStopEndTsc - g_Hv.HvStopBeginTsc;
-    
+
     return STATUS_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// BENCH R1 — heartbeat por CPU + watcher (converte hang em dump depuravel).
+// Cada CPU recebe um DPC/timer de 2s que incrementa um contador. Um watcher
+// fixado no CPU0 (nunca virtualizado) roda a cada 8s: CPU sem progresso por
+// 2 janelas seguidas (~16s) => bugcheck com dump. Freezes #2/#4 foram hangs
+// silenciosos sem dump; este mecanismo existe para nunca mais ficar cego.
+// ---------------------------------------------------------------------------
+#define HV_HB_PERIOD_MS        2000
+#define HV_HB_WATCH_PERIOD_MS  8000
+#define HV_HB_STALL_LIMIT      2
+#define HV_BUGCHECK_CPU_STALL  0x48565233UL  // 'HVR3' — bancada
+
+static KTIMER s_HbTimer[HV_MAX_CPUS];
+static KDPC   s_HbDpc[HV_MAX_CPUS];
+static volatile LONG s_HbCount[HV_MAX_CPUS];
+static LONG   s_HbSeen[HV_MAX_CPUS];
+static LONG   s_HbStall[HV_MAX_CPUS];
+static KTIMER s_HbWatchTimer;
+static KDPC   s_HbWatchDpc;
+static LONG   s_HbArmed;
+
+static VOID HvHbDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID SysArg1,
+    _In_opt_ PVOID SysArg2)
+{
+    ULONG cpu = (ULONG)(ULONG_PTR)Context;
+    LARGE_INTEGER due;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SysArg1);
+    UNREFERENCED_PARAMETER(SysArg2);
+
+    if (cpu >= HV_MAX_CPUS)
+        return;
+    InterlockedIncrement(&s_HbCount[cpu]);
+    if (InterlockedCompareExchange(&s_HbArmed, 0, 0) == 0)
+        return; // stop em andamento: nao re-armar
+    due.QuadPart = -(LONGLONG)HV_HB_PERIOD_MS * 10000LL;
+    KeSetTimerEx(&s_HbTimer[cpu], due, 0, &s_HbDpc[cpu]);
+}
+
+static VOID HvHbWatchDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID Context,
+    _In_opt_ PVOID SysArg1,
+    _In_opt_ PVOID SysArg2)
+{
+    ULONG i;
+    LARGE_INTEGER due;
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Context);
+    UNREFERENCED_PARAMETER(SysArg1);
+    UNREFERENCED_PARAMETER(SysArg2);
+
+    if (InterlockedCompareExchange(&s_HbArmed, 0, 0) == 0)
+        return;
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        LONG count = InterlockedCompareExchange(&s_HbCount[i], 0, 0);
+        if (count == s_HbSeen[i]) {
+            s_HbStall[i]++;
+            if (s_HbStall[i] >= HV_HB_STALL_LIMIT) {
+                KeBugCheckEx(HV_BUGCHECK_CPU_STALL,
+                             (ULONG_PTR)i,
+                             (ULONG_PTR)count,
+                             (ULONG_PTR)g_Hv.ProbeStage[i],
+                             (ULONG_PTR)g_Hv.State);
+            }
+        } else {
+            s_HbSeen[i] = count;
+            s_HbStall[i] = 0;
+        }
+    }
+    due.QuadPart = -(LONGLONG)HV_HB_WATCH_PERIOD_MS * 10000LL;
+    KeSetTimerEx(&s_HbWatchTimer, due, 0, &s_HbWatchDpc);
+}
+
+VOID HvBenchHeartbeatStart(VOID)
+{
+    ULONG i;
+    LARGE_INTEGER due;
+
+    if (InterlockedCompareExchange(&s_HbArmed, 1, 0) != 0)
+        return;
+    for (i = 0; i < HV_MAX_CPUS; i++) {
+        s_HbCount[i] = 0;
+        s_HbSeen[i] = 0;
+        s_HbStall[i] = 0;
+        KeInitializeTimer(&s_HbTimer[i]);
+        KeInitializeDpc(&s_HbDpc[i], HvHbDpc, (PVOID)(ULONG_PTR)i);
+        KeSetTargetProcessorDpc(&s_HbDpc[i], (CCHAR)i);
+        due.QuadPart = -(LONGLONG)HV_HB_PERIOD_MS * 10000LL;
+        KeSetTimerEx(&s_HbTimer[i], due, 0, &s_HbDpc[i]);
+    }
+    KeInitializeTimer(&s_HbWatchTimer);
+    KeInitializeDpc(&s_HbWatchDpc, HvHbWatchDpc, NULL);
+    KeSetTargetProcessorDpc(&s_HbWatchDpc, 0); // watcher sempre no CPU0
+    due.QuadPart = -(LONGLONG)HV_HB_WATCH_PERIOD_MS * 10000LL;
+    KeSetTimerEx(&s_HbWatchTimer, due, 0, &s_HbWatchDpc);
+}
+
+VOID HvBenchHeartbeatStop(VOID)
+{
+    ULONG i;
+
+    if (InterlockedExchange(&s_HbArmed, 0) == 0)
+        return;
+    KeCancelTimer(&s_HbWatchTimer);
+    for (i = 0; i < HV_MAX_CPUS; i++)
+        KeCancelTimer(&s_HbTimer[i]);
+    // DPCs ja enfileirados nao re-armam (s_HbArmed=0) e sao drenados aqui,
+    // para que nenhum timer aponte para a imagem apos o unload.
+    KeFlushQueuedDpcs();
 }

@@ -290,11 +290,16 @@ static __forceinline VOID HvTelemetryRecordTiming(
         [HvTelemetryTimingBucket(cycles)]);
 }
 
+// Fase R1o: exits resumidos no fast path vivem por-vCPU (svm_phaseC.c);
+// o snapshot agrega sem tocar o fast dispatcher.
+UINT64 SvmPhaseCFastExitCountCpu(_In_ ULONG cpu);
+UINT64 SvmPhaseCFastExitCountTotal(VOID);
+
 static __forceinline VOID HvTelemetrySnapshot(PHVLAB_STATUS st)
 {
     if (!st) return;
     st->VmEntryCount = g_Hv.VmEntryCount;
-    st->VmExitCount = g_Hv.VmExitCount;
+    st->VmExitCount = g_Hv.VmExitCount + SvmPhaseCFastExitCountTotal();
     st->EjectCount = g_Hv.EjectCount;
     st->HvStartLatencyCycles = g_Hv.HvStartLatencyCycles;
     st->HvStopLatencyCycles = g_Hv.HvStopLatencyCycles;
@@ -320,7 +325,8 @@ static __forceinline VOID HvTelemetrySnapshot(PHVLAB_STATUS st)
     for (ULONG i = 0; i < HV_MAX_CPUS; i++) {
         st->PerCpuHvStartLatency[i] = g_Hv.PerCpuHvStartLatency[i];
         st->PerCpuVmEntryCount[i] = g_Hv.PerCpuVmEntryCount[i];
-        st->PerCpuVmExitCount[i] = g_Hv.PerCpuVmExitCount[i];
+        st->PerCpuVmExitCount[i] = g_Hv.PerCpuVmExitCount[i] +
+                                   SvmPhaseCFastExitCountCpu(i);
         st->PerCpuVmExitMinCycles[i] = g_Hv.PerCpuVmExitMinCycles[i];
         st->PerCpuVmExitMaxCycles[i] = g_Hv.PerCpuVmExitMaxCycles[i];
         st->PerCpuVmExitSumCycles[i] = g_Hv.PerCpuVmExitSumCycles[i];

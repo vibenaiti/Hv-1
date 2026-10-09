@@ -132,7 +132,16 @@ assert "code == SVM_EXIT_VMMCALL" in failure
 assert "SVM_ACTION_PROBE_RETURN" in failure
 assert "HV_ACTION_EJECT" not in failure, "async eject must be unreachable in probe mode"
 eject = function_body(svm, "VOID SvmEject(")
-assert "SvmAsmEject" not in eject, "async eject must be unsupported in probe mode"
+# Fase R1: SvmEject virou o caminho real de eject de guests residentes.
+# O contrato fail-closed continua: ele so age num vCPU com root ativo e so e
+# alcancavel pelo DPC de teardown residente (HvResidentEjectDpc) — nunca pelo
+# worker de probe sincrono, que continua VMRUN->VMMCALL->native return.
+assert "p->RootActive" in eject, "SvmEject must be guarded by RootActive"
+assert "SvmAsmEject(vcpu)" in eject, "SvmEject must issue the eject VMMCALL"
+eject_dpc = function_body(lifecycle, "static VOID HvResidentEjectDpc(")
+assert "g_Hal->Eject(v)" in eject_dpc, "resident teardown must call Hal->Eject"
+worker_body = function_body(lifecycle, "ULONG_PTR HvMultiCpuWorker(")
+assert "Eject(" not in worker_body, "probe worker must never eject"
 
 # STGI is itself an SVM instruction, so it must execute before clearing
 # EFER.SVME.  IF remains clear across this narrow window and the asm epilogue

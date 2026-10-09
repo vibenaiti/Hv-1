@@ -40,6 +40,7 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_INTERCEPT1_CPUID        (1U << 18)
 #define SVM_INTERCEPT1_HLT          (1U << 24)
 #define SVM_HV_HCALL_FLUSH          0x4846564D4D434C31ULL  // 'HVMMCL1' — hypercall flush (P3-T)
+#define SVM_HV_HCALL_EJECT          0x00314A454D4D5648ULL  // 'HVMMEJ1' — eject residente (Fase R1)
 #define SVM_INTERCEPT1_IOIO_PROT    (1U << 27)  // IO permission map (IOPM)
 #define SVM_INTERCEPT1_MSR_PROT     (1U << 28)  // habilita o MSRPM (sem ele o mapa é ignorado)
 #define SVM_INTERCEPT2_VMRUN        (1U << 0)  // mandatory for valid guest state
@@ -352,6 +353,14 @@ typedef struct _SVM_VCPU {
     // NPT Shadowing State (per-vCPU)
     PNPT_SHADOW_VCPU_STATE NptShadowState;
     BOOLEAN MtfArmed;       // Single-step for exec intercept
+
+    // Fase R1: quando != 0, SvmPrepareLaunch usa o guestRip do caller
+    // (SvmGuestEntry — continuacao residente) em vez do stub probe VMMCALL.
+    UINT32 ResidentLaunch;
+    // Fase R1: != 0 enquanto o CPU esta residente (apos launch residente ate
+    // o native return do eject). Exit irrecuperavel nesse estado NAO pode
+    // restaurar o frame de launch (o worker ja voltou) — vira bugcheck.
+    UINT32 ResidentActive;
 } SVM_VCPU, *PSVM_VCPU;
 
 #define SVM_PRIV(v) ((PSVM_VCPU)(v)->BackendPrivate)
@@ -376,5 +385,9 @@ VOID SvmPhaseDQuery(_Inout_ PHVLAB_MSR_TSC_RESULT result);
 VOID SvmPhaseDResetCounters(VOID);
 UINT64 HvHalReadTscOffset(_In_ INT64 offset);
 INT64 HvHalComputeTscOffset(_In_ UINT64 hostTsc, _In_ UINT64 guestTsc);
+
+// Fase R1 — residencia
+BOOLEAN SvmAsmEject(_In_ PVCPU vcpu);       // svm_arch.asm: VMMCALL com magic de eject
+VOID SvmArmResidentLaunch(_In_ PVCPU vcpu); // svm_phaseC.c: proxima Launch usa SvmGuestEntry
 
 #endif // SVM_H

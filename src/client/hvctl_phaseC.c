@@ -709,7 +709,8 @@ static BOOL LaunchProbe(HANDLE device, UINT32 targetCpu, BOOL verbose)
            result.WorkerCode == 0;
 }
 
-static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, BOOL verbose)
+static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, UINT32 mode,
+                         BOOL verbose)
 {
     HVLAB_PHASEC_LAUNCH_REQUEST_V2 request;
     HVLAB_PHASEC_LAUNCH_RESULT_V2 result;
@@ -717,7 +718,7 @@ static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, BOOL verbose)
     ZeroMemory(&request, sizeof(request));
     ZeroMemory(&result, sizeof(result));
     request.Version = HVLAB_PHASEC_LAUNCH_VERSION;
-    request.Mode = HVLAB_PHASEC_MODE_PERSISTENT;
+    request.Mode = mode;
     request.TargetCpuBitmap = bitmap;
     request.ArmToken = HVLAB_PHASEC_ARM_TOKEN_V2;
 
@@ -730,7 +731,8 @@ static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, BOOL verbose)
         return FALSE;
     }
     if (verbose) {
-        printf("Launch bitmap=0x%llX count=%u status=0x%08X\n",
+        printf("Launch mode=%u bitmap=0x%llX count=%u status=0x%08X\n",
+               mode,
                (unsigned long long)result.TargetCpuBitmap,
                result.TargetCpuCount, result.FinalStatus);
         for (UINT32 cpu = 0; cpu < HVLAB_PHASEC_MAX_CPUS; ++cpu) {
@@ -850,7 +852,8 @@ static BOOL RunNptValidation(HANDLE device)
         cpuLimit = HVLAB_PHASEC_MAX_CPUS;
     for (cpu = 1; cpu < cpuLimit; ++cpu)
         bitmap |= 1ULL << cpu;
-    if (bitmap == 0 || !LaunchBitmap(device, bitmap, TRUE))
+    if (bitmap == 0 || !LaunchBitmap(device, bitmap,
+                                     HVLAB_PHASEC_MODE_PERSISTENT, TRUE))
         return FALSE;
 
     if (!NptControl(device, IOCTL_HV_NPT_VALIDATE,
@@ -2802,7 +2805,8 @@ static int CmdTpm(HANDLE device, int argc, char** argv)
         if (!QueryStatus(device, &driverStatus))
             return 1;
         bitmap = DefaultLaunchBitmap(driverStatus.ActiveProcessorCount);
-        if (bitmap == 0 || !LaunchBitmap(device, bitmap, TRUE))
+        if (bitmap == 0 || !LaunchBitmap(device, bitmap,
+                                         HVLAB_PHASEC_MODE_PERSISTENT, TRUE))
             return 1;
         if (!TpmControl(device, IOCTL_HV_TPM_VALIDATE,
                         HVLAB_TPM_OPERATION_VALIDATE, 0, &telemetry))
@@ -3403,7 +3407,8 @@ static VOID Usage(VOID)
         "  cpuidbench <100..100000 samples> | msrbench <100..100000 samples>\n"
         "  msrtsctest <8..256 samples>\n"
         "  config <native|strict|active> | identitymutation <1..10000>\n"
-        "  launch [cpu-bitmap] | probe <nonzero-cpu> | identitytest\n"
+        "  launch [cpu-bitmap] | launch resident [cpu-bitmap]\n"
+        "  probe <nonzero-cpu> | identitytest\n"
         "  npt <query|reset|validate>\n"
         "  tpm <query|reset|validate|pcr>\n"
         "  secureboot <status|verify> | firmware-pcr <query>\n"
@@ -3485,14 +3490,23 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "launch") == 0) {
         HVLAB_STATUS status;
         UINT64 bitmap;
-        if (argc > 3 || !QueryStatus(device, &status)) { Usage(); goto Exit; }
-        bitmap = argc == 3 ? _strtoui64(argv[2], NULL, 0) :
+        UINT32 mode = HVLAB_PHASEC_MODE_PERSISTENT;
+        int bitmapArg = 2;
+        if (argc >= 3 && _stricmp(argv[2], "resident") == 0) {
+            mode = HVLAB_PHASEC_MODE_RESIDENT;
+            bitmapArg = 3;
+        }
+        if (argc > bitmapArg + 1 || !QueryStatus(device, &status)) {
+            Usage();
+            goto Exit;
+        }
+        bitmap = argc == bitmapArg + 1 ? _strtoui64(argv[bitmapArg], NULL, 0) :
                             DefaultLaunchBitmap(status.ActiveProcessorCount);
         if (bitmap == 0 || (bitmap & 1ULL) != 0) {
             fprintf(stderr, "launch bitmap must select APs and exclude CPU0\n");
             goto Exit;
         }
-        result = LaunchBitmap(device, bitmap, TRUE) ? 0 : 1;
+        result = LaunchBitmap(device, bitmap, mode, TRUE) ? 0 : 1;
     } else if (_stricmp(argv[1], "npt") == 0) {
         __declspec(align(64)) HVLAB_NPT_RESULT nptResult;
         if (argc != 3) { Usage(); goto Exit; }

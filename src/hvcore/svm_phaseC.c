@@ -1172,11 +1172,21 @@ UINT32 SvmLaunch(PVCPU vcpu)
 
 VOID SvmEject(PVCPU vcpu)
 {
-    // Phase C is probe-only.  Persistent/asynchronous guest ejection is not a
-    // supported lifecycle operation and must remain unreachable.
-    // Stub retained for HAL vtable compatibility; must never be called.
-    UNREFERENCED_PARAMETER(vcpu);
-    __assume(0);
+    // Fase R1: deve rodar NO CPU alvo, em contexto guest (DPC do teardown).
+    // O VMMCALL com magic de eject sai para o host; o NATIVE_RETURN restaura
+    // o frame de SvmAsmEject e a execucao continua aqui, ja em modo nativo
+    // (SvmPrepareNativeReturn ja limpou RootActive/EFER/HSAVE).
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p || !p->RootActive)
+        return;
+    SvmAsmEject(vcpu);
+}
+
+VOID SvmArmResidentLaunch(PVCPU vcpu)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (p)
+        p->ResidentLaunch = 1;
 }
 
 VOID SvmRootLeave(PVCPU vcpu)
@@ -1259,7 +1269,6 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     SvmAsmVmSave(p->VmcbPa);
 
     PSVM_VMCB vmcb = p->Vmcb;
-    UNREFERENCED_PARAMETER(guestRip);
 
     // CPUID uses the existing root handler. MSR protection is restricted to
     // EFER, IA32_APIC_BASE, and IA32_TSC; every other MSRPM bit remains clear.
@@ -1330,9 +1339,17 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     vmcb->State.Dr6 = __readdr(6);
     vmcb->State.Rflags = __readeflags() | 2ULL;
 
-    vmcb->State.Rip = InterlockedCompareExchange(&g_TpmValidationMode, 0, 0) != 0
-        ? (UINT64)SvmTpmProbeGuest
-        : (UINT64)SvmAsmProbeGuest;
+    if (p->ResidentLaunch) {
+        // Fase R1: guest continuation — o guest nasce em SvmGuestEntry, que
+        // desempilha o frame de 15 GPRs e retorna ao worker como guest.
+        // O CPU fica residente ate um eject via SVM_HV_HCALL_EJECT.
+        vmcb->State.Rip = guestRip;
+        p->ResidentActive = 1;
+    } else {
+        vmcb->State.Rip = InterlockedCompareExchange(&g_TpmValidationMode, 0, 0) != 0
+            ? (UINT64)SvmTpmProbeGuest
+            : (UINT64)SvmAsmProbeGuest;
+    }
     vmcb->State.Rsp = guestRsp;
     vmcb->State.Rax = 0;
     vmcb->State.Cr2 = __readcr2();
@@ -1436,7 +1453,14 @@ BOOLEAN SvmPrepareNativeReturn(PVCPU vcpu)
         goto fail;
     }
 
-    if (__readcr3() != p->HostCr3) {
+    // Fase R1 fix (0x1A 0x3453): em launch residente, HostCr3 foi capturado no
+    // contexto do processo launcher (hvctl), que MORRE durante a residencia.
+    // O eject roda via DPC em contexto arbitrario — o CR3 corrente e o de um
+    // processo VIVO e e o correto. Reescrever o CR3 stale revive page tables
+    // de processo morto: teardown falha com refs pendentes (0x1A 0x3453) ou
+    // vira UAF ativo. O repair so faz sentido no modo probe temporario, onde
+    // o retorno acontece no mesmo contexto do launch.
+    if (!p->ResidentLaunch && __readcr3() != p->HostCr3) {
         restoreStatus = SvmRestoreCr3Mismatch;
         InterlockedIncrement64(&g_Hv.PerCpuCr3MismatchCount[cpu]);
         __writecr3(p->HostCr3);
@@ -1469,6 +1493,8 @@ BOOLEAN SvmPrepareNativeReturn(PVCPU vcpu)
 
     p->LastRestoreStatus = SvmRestoreSuccess;
     p->RootActive = FALSE;
+    p->ResidentActive = 0;   // Fase R1: voltou ao nativo; frames de novo validos
+    p->ResidentLaunch = 0;
     InterlockedIncrement64(&g_Hv.PerCpuRestoreSuccessCount[cpu]);
     SvmRecordRestoreLatency(cpu, restoreStartTsc);
     InterlockedExchange(&g_Hv.ProbeStage[cpu],
@@ -1535,6 +1561,12 @@ typedef enum _SVM_FAST_ACTION {
 #define SVM_FAILURE_REASON_DENIED_EXIT   2U
 #define SVM_FAILURE_REASON_UNKNOWN_EXIT  3U
 #define SVM_FAILURE_REASON_BAD_CONTEXT   4U
+#define SVM_FAILURE_REASON_EJECT         5U  // Fase R1: eject intencional de residente
+
+// Fase R1: exit irrecuperavel em CPU residente. Nao existe frame valido
+// (launch/eject ja retornaram), entao fail-loud: bugcheck com dump completo
+// em vez de hang silencioso. Codigo custom 'HVR1' — bancada apenas.
+#define HV_BUGCHECK_RESIDENT_EXIT  0x48565231UL
 
 static __forceinline VOID SvmAdvanceGuestRip(PSVM_VCPU p)
 {
@@ -1908,6 +1940,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     UINT64 begin;
     UINT64 end;
     BOOLEAN handled;
+    ULONG action;
 
     regs->Rax = vmcb->State.Rax;
     switch (vmcb->Control.ExitCode) {
@@ -1917,21 +1950,50 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
                   SvmHandleCpuidPassThrough(p, regs);
         end = SvmPhaseGReadTsc();
         SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_CPUID, end - begin);
-        return handled ? SvmFastResume : SvmFastSlow;
+        action = handled ? SvmFastResume : SvmFastSlow;
+        break;
 
     case SVM_EXIT_MSR:
         begin = SvmPhaseGReadTsc();
         handled = SvmHandleMsrShadow(p, regs);
         end = SvmPhaseGReadTsc();
         SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_MSR, end - begin);
-        return handled ? SvmFastResume : SvmFastSlow;
+        action = handled ? SvmFastResume : SvmFastSlow;
+        break;
 
     case SVM_EXIT_NPF:
-        return SvmHandleNpf(p, vcpu) ? SvmFastResume : SvmFastSlow;
+        action = SvmHandleNpf(p, vcpu) ? SvmFastResume : SvmFastSlow;
+        break;
+
+    case SVM_EXIT_VMMCALL:
+        // Fase R1: eject vai p/ o slow path (acao terminal NATIVE_RETURN).
+        // FLUSH sempre retoma. Hypercall desconhecida: em CPU residente o
+        // frame de launch ja morreu, entao NAO pode ir p/ o slow path
+        // (PROBE_RETURN corromperia a stack) — avanca RIP e retoma.
+        if (vmcb->State.Rax == SVM_HV_HCALL_EJECT) {
+            action = SvmFastSlow;
+        } else if (vmcb->State.Rax == SVM_HV_HCALL_FLUSH || p->ResidentActive) {
+            vmcb->State.Rip = (p->Nrips && vmcb->Control.NextRip)
+                            ? vmcb->Control.NextRip : vmcb->State.Rip + 3;
+            action = SvmFastResume;
+        } else {
+            action = SvmFastSlow;
+        }
+        break;
 
     default:
-        return SvmFastSlow;
+        action = SvmFastSlow;
+        break;
     }
+
+    // Fase R1o: contar exits normais (resumidos pelo fast path). O failure
+    // dispatcher so conta terminais — sem isto VmExitCount=0 mesmo com CPU
+    // residente trafegando CPUID, e uma exit-storm fica invisivel no status.
+    // O gate fail-closed proibe estado global/travas atomicas neste corpo:
+    // conta so no vCPU; o status agrega via SvmPhaseCFastExitCount*.
+    if (action == SvmFastResume)
+        p->VmexitCount++;
+    return action;
 }
 
 ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
@@ -1961,8 +2023,15 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
     dispatchStartTsc = HvTelemetryNow();
     code = vmcb->Control.ExitCode;
     if (code == SVM_EXIT_VMMCALL) {
-        action = SVM_ACTION_PROBE_RETURN;
-        reason = SVM_FAILURE_REASON_PROBE_RETURN;
+        if (vmcb->State.Rax == SVM_HV_HCALL_EJECT) {
+            // Fase R1: eject de guest residente (SvmAsmEject via DPC).
+            // NATIVE_RETURN restaura o frame de 8 GPRs do eject, nao o de launch.
+            action = SVM_ACTION_NATIVE_RETURN;
+            reason = SVM_FAILURE_REASON_EJECT;
+        } else {
+            action = SVM_ACTION_PROBE_RETURN;
+            reason = SVM_FAILURE_REASON_PROBE_RETURN;
+        }
         InterlockedIncrement64(&g_Hv.EjectCount);
     } else {
         action = SVM_ACTION_LAUNCH_FAIL;
@@ -2011,7 +2080,45 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
             g_Hv.PerCpuVmExitMaxCycles[cpu] = dispatchCycles;
         g_Hv.PerCpuVmExitSumCycles[cpu] += dispatchCycles;
     }
+
+    // Fase R1: LAUNCH_FAIL num CPU residente restauraria o frame de 15 GPRs
+    // do launch — mas o worker JA retornou dele (e o guest). Restaurar frame
+    // morto = corrupcao/hang silencioso (foi o freeze da bancada). Aqui o
+    // diagnostico ja esta gravado em p->Failure/g_Hv: bugcheck com dump.
+    if (p->ResidentActive && action == SVM_ACTION_LAUNCH_FAIL) {
+        KeBugCheckEx(HV_BUGCHECK_RESIDENT_EXIT,
+                     (ULONG_PTR)vcpu->CpuIndex, (ULONG_PTR)code,
+                     (ULONG_PTR)vmcb->Control.ExitInfo1,
+                     (ULONG_PTR)vmcb->Control.ExitInfo2);
+    }
     return action;
+}
+
+// Fase R1o: o fast dispatcher conta exits resumidos so em p->VmexitCount
+// (gate fail-closed: sem estado global/atomicas naquele corpo). Estes
+// helpers agregam para as superficies de status (snapshot/bridge).
+UINT64 SvmPhaseCFastExitCountCpu(_In_ ULONG cpu)
+{
+    PVCPU vcpu;
+    PSVM_VCPU p;
+
+    if (cpu >= HV_MAX_CPUS)
+        return 0;
+    vcpu = g_Hv.Vcpus[cpu];
+    if (!vcpu)
+        return 0;
+    p = SVM_PRIV(vcpu);
+    return p ? p->VmexitCount : 0;
+}
+
+UINT64 SvmPhaseCFastExitCountTotal(VOID)
+{
+    UINT64 total = 0;
+    ULONG cpu;
+
+    for (cpu = 0; cpu < HV_MAX_CPUS; ++cpu)
+        total += SvmPhaseCFastExitCountCpu(cpu);
+    return total;
 }
 
 VOID SvmPhaseDResetCounters(VOID)

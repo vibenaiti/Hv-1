@@ -389,7 +389,9 @@ SvmGuestEntry:
     mov eax, 1
     ret
 
-; BOOLEAN SvmAsmEject(PVCPU vcpu)
+; BOOLEAN SvmAsmEject(PVCPU vcpu) — Fase R1: VMMCALL com magic de eject.
+; O dispatcher reconhece SVM_HV_HCALL_EJECT e devolve NATIVE_RETURN, que
+; restaura este frame de 8 GPRs (ver SvmEjectNativeReturn).
 SvmAsmEject PROC
     push rbx
     push rbp
@@ -402,6 +404,7 @@ SvmAsmEject PROC
     mov [rcx], rsp
     lea rax, SvmEjectReturn
     mov [rcx+8], rax
+    mov rax, 00314A454D4D5648h      ; 'HVMMEJ1' — SVM_HV_HCALL_EJECT
     DB 0Fh, 01h, 0D9h            ; VMMCALL
 SvmEjectReturn:
     pop r15

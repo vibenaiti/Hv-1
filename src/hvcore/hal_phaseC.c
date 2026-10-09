@@ -1815,6 +1815,26 @@ PEPT_STATE HvHalNptCreate(VOID)
             maxEnd = end;
     }
 
+    // Fase R1: MMIO alto (BARs de firmware/GPU acima do topo da RAM) precisa
+    // estar coberto — um NPF nao-presente em GPA 0xFBFFFE0090 (BAR ~1TiB)
+    // derrubou o CPU1 residente (bugcheck 0x48565231). Estende a cobertura
+    // ate a largura fisica efetiva da CPU, com cap em HV_HAL_NPT_MAX_GPA.
+    // Regioes fora de RAM recebem memtype UC em HvHalNptMemoryTypeBits.
+    {
+        int cpuInfo[4] = {0};
+        UINT32 physBits;
+        UINT64 physTop;
+        __cpuid(cpuInfo, 0x80000008);
+        physBits = (UINT32)cpuInfo[0] & 0xFF;
+        if (physBits >= 32 && physBits < 64) {
+            physTop = 1ULL << physBits;
+            if (physTop > HV_HAL_NPT_MAX_GPA)
+                physTop = HV_HAL_NPT_MAX_GPA;
+            if (physTop > maxEnd)
+                maxEnd = physTop;
+        }
+    }
+
     if (maxEnd == 0)
         maxEnd = 4ULL * HV_HAL_NPT_1GB;
     if (maxEnd > HV_HAL_NPT_MAX_GPA)

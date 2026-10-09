@@ -263,6 +263,9 @@ BOOLEAN HvHalBootNptPoolReady(VOID);
 NTSTATUS SvmRebuildMsrpmForAllVcpus(_In_ const HVLAB_CONFIG_PROFILE* profile);
 NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
                           HVLAB_PHASEC_LAUNCH_RESULT_V2* Result);
+// BENCH R1: heartbeat por CPU (definido em lifecycle_phaseC.c)
+VOID HvBenchHeartbeatStart(VOID);
+VOID HvBenchHeartbeatStop(VOID);
 VOID HvHalNptQueryTelemetry(PHVLAB_NPT_RESULT result);
 NTSTATUS HvHalNptResetTelemetry(VOID);
 VOID SvmNptQueryTelemetry(PHVLAB_NPT_RESULT result);
@@ -1952,6 +1955,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
+    HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
     return STATUS_SUCCESS;
 }
@@ -1971,6 +1975,7 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
     NTSTATUS teardownStatus;
 
     UNREFERENCED_PARAMETER(DriverObject);
+    HvBenchHeartbeatStop(); // antes de qualquer teardown: timers fora da imagem
     stopStatus = HvStopMultiCpu();
     teardownStatus = SvmPhaseFSecureTeardown();
     if (!NT_SUCCESS(stopStatus) || !NT_SUCCESS(teardownStatus)) {
@@ -3200,7 +3205,8 @@ HvPhaseCDispatch(
 
             RtlCopyMemory(&request, buffer, sizeof(request));
             if (request.Version != HVLAB_PHASEC_LAUNCH_VERSION ||
-                request.Mode != HVLAB_PHASEC_MODE_PERSISTENT ||
+                (request.Mode != HVLAB_PHASEC_MODE_PERSISTENT &&
+                 request.Mode != HVLAB_PHASEC_MODE_RESIDENT) ||
                 request.ArmToken != HVLAB_PHASEC_ARM_TOKEN_V2 ||
                 request.TargetCpuBitmap == 0) {
                 status = STATUS_INVALID_PARAMETER;
