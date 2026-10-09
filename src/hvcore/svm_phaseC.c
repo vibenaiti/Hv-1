@@ -1949,6 +1949,10 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
                               (LONG64)vmcb->Control.ExitCode);
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitBeginTsc[dbgCpu],
                               (LONG64)__rdtsc());
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastGuestRip[dbgCpu],
+                              (LONG64)vmcb->State.Rip);
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastGuestRflags[dbgCpu],
+                              (LONG64)vmcb->State.Rflags);
         InterlockedExchange(&g_Hv.PerCpuExitInFlight[dbgCpu], 1);
     }
 

@@ -449,6 +449,9 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
                    status->PerCpuExitInFlight[cpu],
                    (unsigned long long)status->PerCpuLastExitBeginTsc[cpu],
                    (unsigned long long)status->PerCpuLastExitEndTsc[cpu]);
+            printf("  rip=%llx rflags=%llx\n",
+                   (unsigned long long)status->PerCpuLastGuestRip[cpu],
+                   (unsigned long long)status->PerCpuLastGuestRflags[cpu]);
         }
     }
 }
