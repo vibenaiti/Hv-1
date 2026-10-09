@@ -1941,6 +1941,16 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     UINT64 end;
     BOOLEAN handled;
     ULONG action;
+    ULONG dbgCpu = vcpu->CpuIndex;
+
+    // R1 freeze-hunt: marca entrada no fast dispatch (InFlight=1).
+    if (dbgCpu < HV_MAX_CPUS) {
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitCode[dbgCpu],
+                              (LONG64)vmcb->Control.ExitCode);
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitBeginTsc[dbgCpu],
+                              (LONG64)__rdtsc());
+        InterlockedExchange(&g_Hv.PerCpuExitInFlight[dbgCpu], 1);
+    }
 
     regs->Rax = vmcb->State.Rax;
     switch (vmcb->Control.ExitCode) {
@@ -1993,6 +2003,15 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     // conta so no vCPU; o status agrega via SvmPhaseCFastExitCount*.
     if (action == SvmFastResume)
         p->VmexitCount++;
+
+    // R1 freeze-hunt: fast path completo — InFlight=0. Se action==SvmFastSlow,
+    // o slow dispatcher re-marca (InFlight=2) ate completar.
+    if (dbgCpu < HV_MAX_CPUS) {
+        if (action != SvmFastSlow)
+            InterlockedExchange(&g_Hv.PerCpuExitInFlight[dbgCpu], 0);
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitEndTsc[dbgCpu],
+                              (LONG64)__rdtsc());
+    }
     return action;
 }
 
@@ -2018,6 +2037,15 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
     if (!vmcb) {
         vcpu->LaunchError = SVM_FAILURE_REASON_BAD_CONTEXT;
         return SVM_ACTION_LAUNCH_FAIL;
+    }
+
+    // R1 freeze-hunt: slow dispatch — InFlight=2 ate o retorno.
+    if (vcpu->CpuIndex < HV_MAX_CPUS) {
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitCode[vcpu->CpuIndex],
+                              (LONG64)vmcb->Control.ExitCode);
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitBeginTsc[vcpu->CpuIndex],
+                              (LONG64)__rdtsc());
+        InterlockedExchange(&g_Hv.PerCpuExitInFlight[vcpu->CpuIndex], 2);
     }
 
     dispatchStartTsc = HvTelemetryNow();
@@ -2090,6 +2118,12 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
                      (ULONG_PTR)vcpu->CpuIndex, (ULONG_PTR)code,
                      (ULONG_PTR)vmcb->Control.ExitInfo1,
                      (ULONG_PTR)vmcb->Control.ExitInfo2);
+    }
+    // R1 freeze-hunt: slow dispatch completo.
+    if (vcpu->CpuIndex < HV_MAX_CPUS) {
+        InterlockedExchange(&g_Hv.PerCpuExitInFlight[vcpu->CpuIndex], 0);
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitEndTsc[vcpu->CpuIndex],
+                              (LONG64)__rdtsc());
     }
     return action;
 }

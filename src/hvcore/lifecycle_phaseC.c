@@ -417,6 +417,10 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
             g_Hv.PerCpuCr3RepairCount[i] = 0;
             g_Hv.PerCpuNptAlignmentFailureCount[i] = 0;
             g_Hv.PerCpuRestoreLatencyMinCycles[i] = 0;
+            g_Hv.PerCpuLastExitBeginTsc[i] = 0;
+            g_Hv.PerCpuLastExitEndTsc[i] = 0;
+            g_Hv.PerCpuLastExitCode[i] = 0;
+            g_Hv.PerCpuExitInFlight[i] = 0;
             g_Hv.PerCpuRestoreLatencyMaxCycles[i] = 0;
             g_Hv.PerCpuRestoreLatencySumCycles[i] = 0;
             for (ULONG s = 0; s < HVLAB_PHASEC_TIMING_STAGES; s++) {

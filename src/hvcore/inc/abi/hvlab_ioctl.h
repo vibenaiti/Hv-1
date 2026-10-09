@@ -1364,6 +1364,13 @@ typedef struct _HVLAB_STATUS {
     UINT64 TacticalMsrAccessCount;
     UINT64 TacticalCpuidEnumCount;
     UINT64 TacticalTotalAnomalyCount;
+
+    // R1 freeze-hunt debug (append-only): janela do ultimo VMEXIT por CPU.
+    UINT64 PerCpuLastExitBeginTsc[HVLAB_PHASEC_MAX_CPUS];
+    UINT64 PerCpuLastExitEndTsc[HVLAB_PHASEC_MAX_CPUS];
+    UINT64 PerCpuLastExitCode[HVLAB_PHASEC_MAX_CPUS];
+    UINT32 PerCpuExitInFlight[HVLAB_PHASEC_MAX_CPUS];
+    UINT32 LastExitDebugReserved;
 } HVLAB_STATUS, *PHVLAB_STATUS;
 
 #ifndef HVLAB_CPUID_RESULT_DEFINED

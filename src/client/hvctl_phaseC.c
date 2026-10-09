@@ -438,13 +438,17 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
     for (UINT32 cpu = 0; cpu < HVLAB_PHASEC_MAX_CPUS; ++cpu) {
         if (status->PerCpuVmEntryCount[cpu] != 0 ||
             status->PerCpuVmExitCount[cpu] != 0) {
-            printf("CPU%u entries=%llu exits=%llu min=%llu max=%llu sum=%llu\n",
+            printf("CPU%u entries=%llu exits=%llu min=%llu max=%llu sum=%llu last=0x%llX fl=%u b=%llu e=%llu\n",
                    cpu,
                    (unsigned long long)status->PerCpuVmEntryCount[cpu],
                    (unsigned long long)status->PerCpuVmExitCount[cpu],
                    (unsigned long long)status->PerCpuVmExitMinCycles[cpu],
                    (unsigned long long)status->PerCpuVmExitMaxCycles[cpu],
-                   (unsigned long long)status->PerCpuVmExitSumCycles[cpu]);
+                   (unsigned long long)status->PerCpuVmExitSumCycles[cpu],
+                   (unsigned long long)status->PerCpuLastExitCode[cpu],
+                   status->PerCpuExitInFlight[cpu],
+                   (unsigned long long)status->PerCpuLastExitBeginTsc[cpu],
+                   (unsigned long long)status->PerCpuLastExitEndTsc[cpu]);
         }
     }
 }

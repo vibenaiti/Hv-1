@@ -148,6 +148,15 @@ typedef struct _HV_GLOBAL {
     UINT64 PerCpuRestoreLatencyMaxCycles[HV_MAX_CPUS];
     UINT64 PerCpuRestoreLatencySumCycles[HV_MAX_CPUS];
 
+    // R1 freeze-hunt: janela do ultimo VMEXIT por CPU (TSC inline, sem debugger).
+    // InFlight: 0=idle, 1=fast dispatch, 2=slow dispatch. Se o freeze pegar um
+    // CPU com InFlight!=0, o CPU morreu EM ROOT naquele trecho — LastExitCode
+    // diz qual handler e Begin/EndTsc dao a janela exata.
+    volatile LONG64 PerCpuLastExitBeginTsc[HV_MAX_CPUS];
+    volatile LONG64 PerCpuLastExitEndTsc[HV_MAX_CPUS];
+    volatile LONG64 PerCpuLastExitCode[HV_MAX_CPUS];
+    volatile LONG   PerCpuExitInFlight[HV_MAX_CPUS];
+
     // Sprint 2 raw timing profiles: fixed storage, per CPU, no allocation.
     volatile LONG64 PerCpuTimingSampleCount[HV_MAX_CPUS][HVLAB_PHASEC_TIMING_STAGES];
     UINT64 PerCpuTimingMinCycles[HV_MAX_CPUS][HVLAB_PHASEC_TIMING_STAGES];
@@ -339,6 +348,11 @@ static __forceinline VOID HvTelemetrySnapshot(PHVLAB_STATUS st)
         st->PerCpuRestoreLatencyMinCycles[i] = g_Hv.PerCpuRestoreLatencyMinCycles[i];
         st->PerCpuRestoreLatencyMaxCycles[i] = g_Hv.PerCpuRestoreLatencyMaxCycles[i];
         st->PerCpuRestoreLatencySumCycles[i] = g_Hv.PerCpuRestoreLatencySumCycles[i];
+        // R1 freeze-hunt debug
+        st->PerCpuLastExitBeginTsc[i] = (UINT64)g_Hv.PerCpuLastExitBeginTsc[i];
+        st->PerCpuLastExitEndTsc[i] = (UINT64)g_Hv.PerCpuLastExitEndTsc[i];
+        st->PerCpuLastExitCode[i] = (UINT64)g_Hv.PerCpuLastExitCode[i];
+        st->PerCpuExitInFlight[i] = (UINT32)g_Hv.PerCpuExitInFlight[i];
         for (ULONG s = 0; s < HVLAB_PHASEC_TIMING_STAGES; s++) {
             st->PerCpuTimingSampleCount[i][s] = g_Hv.PerCpuTimingSampleCount[i][s];
             st->PerCpuTimingMinCycles[i][s] = g_Hv.PerCpuTimingMinCycles[i][s];
