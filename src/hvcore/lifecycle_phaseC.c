@@ -19,6 +19,15 @@ HV_GLOBAL g_Hv;
 
 // Fase R1 — definidas junto ao teardown no fim do arquivo
 static ULONG HvEjectAllResidentCpus(VOID);
+// Watchdog de residencia: janela configuravel por launch (WatchdogEjectSeconds;
+// 0 = default). Declarado antes de HvStartMultiCpu que consome.
+#define HV_RESIDENT_WD_EJECT_SECONDS    45
+#define HV_RESIDENT_WD_BUGCHECK_DELTA_SECONDS 30
+#define HV_WD_EJECT_MIN_SECONDS         10
+#define HV_WD_EJECT_MAX_SECONDS         3600
+#define HV_BUGCHECK_WATCHDOG_STUCK      0x48565232UL  // 'HVR2' — bancada
+static ULONG  s_WdEjectSeconds = HV_RESIDENT_WD_EJECT_SECONDS;
+
 static VOID HvArmResidentWatchdog(VOID);
 static VOID HvCancelResidentWatchdog(VOID);
 
@@ -452,10 +461,20 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
     }
 
     // Fase R1: arma o watchdog ANTES do loop de launch. Se o launch residente
-    // travar no meio (foi o freeze #2 da bancada), o watchdog ejeta (120s) e,
-    // se o eject nao confirmar, forca bugcheck com dump (150s).
-    if (Request->Mode == HVLAB_PHASEC_MODE_RESIDENT)
+    // travar no meio (foi o freeze #2 da bancada), o watchdog ejeta e,
+    // se o eject nao confirmar, forca bugcheck com dump.
+    // Janela configuravel: WatchdogEjectSeconds (0 = default 45s, clamp 10..3600).
+    if (Request->Mode == HVLAB_PHASEC_MODE_RESIDENT) {
+        ULONG wd = Request->WatchdogEjectSeconds;
+        if (wd == 0)
+            wd = HV_RESIDENT_WD_EJECT_SECONDS;
+        if (wd < HV_WD_EJECT_MIN_SECONDS)
+            wd = HV_WD_EJECT_MIN_SECONDS;
+        if (wd > HV_WD_EJECT_MAX_SECONDS)
+            wd = HV_WD_EJECT_MAX_SECONDS;
+        s_WdEjectSeconds = wd;
         HvArmResidentWatchdog();
+    }
 
     // Pre-allocate VCPUs for all target CPUs
     for (ULONG cpu = 0; cpu < maxCpu; cpu++) {
@@ -615,9 +634,10 @@ static ULONG HvEjectAllResidentCpus(VOID)
 //   converte hang silencioso em crash depuravel. Armado ANTES do loop de
 //   launch; cancelado no stop normal ou na falha do launch.
 // ---------------------------------------------------------------------------
-#define HV_RESIDENT_WD_EJECT_SECONDS    120
-#define HV_RESIDENT_WD_BUGCHECK_SECONDS 150
-#define HV_BUGCHECK_WATCHDOG_STUCK      0x48565232UL  // 'HVR2' — bancada
+// R1 experimento: eject@45s — abaixo da janela de morte observada (~51-95s com
+// churn de processos). Valida o fix do CR3 stale no cenario exato do 0x1A e
+// torna a residencia com churn utilizavel enquanto o freeze e cacado.
+// Janela configuravel por launch via WatchdogEjectSeconds (constantes no topo).
 
 static KTIMER s_WdEjectTimer;
 static KDPC   s_WdEjectDpc;
@@ -689,9 +709,9 @@ static VOID HvArmResidentWatchdog(VOID)
     KeInitializeDpc(&s_WdEjectDpc, HvWatchdogEjectDpc, NULL);
     KeInitializeTimer(&s_WdBugcheckTimer);
     KeInitializeDpc(&s_WdBugcheckDpc, HvWatchdogBugcheckDpc, NULL);
-    due.QuadPart = -(LONGLONG)HV_RESIDENT_WD_EJECT_SECONDS * 10000000LL;
+    due.QuadPart = -(LONGLONG)s_WdEjectSeconds * 10000000LL;
     KeSetTimer(&s_WdEjectTimer, due, &s_WdEjectDpc);
-    due.QuadPart = -(LONGLONG)HV_RESIDENT_WD_BUGCHECK_SECONDS * 10000000LL;
+    due.QuadPart = -(LONGLONG)(s_WdEjectSeconds + HV_RESIDENT_WD_BUGCHECK_DELTA_SECONDS) * 10000000LL;
     KeSetTimer(&s_WdBugcheckTimer, due, &s_WdBugcheckDpc);
 }
 

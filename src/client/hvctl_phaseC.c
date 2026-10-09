@@ -710,7 +710,7 @@ static BOOL LaunchProbe(HANDLE device, UINT32 targetCpu, BOOL verbose)
 }
 
 static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, UINT32 mode,
-                         BOOL verbose)
+                         UINT32 wdEjectSeconds, BOOL verbose)
 {
     HVLAB_PHASEC_LAUNCH_REQUEST_V2 request;
     HVLAB_PHASEC_LAUNCH_RESULT_V2 result;
@@ -721,6 +721,7 @@ static BOOL LaunchBitmap(HANDLE device, UINT64 bitmap, UINT32 mode,
     request.Mode = mode;
     request.TargetCpuBitmap = bitmap;
     request.ArmToken = HVLAB_PHASEC_ARM_TOKEN_V2;
+    request.WatchdogEjectSeconds = wdEjectSeconds;
 
     if (!DeviceIoControl(device, HVLAB_IOCTL_LAUNCH,
                          &request, sizeof(request), &result, sizeof(result),
@@ -853,7 +854,7 @@ static BOOL RunNptValidation(HANDLE device)
     for (cpu = 1; cpu < cpuLimit; ++cpu)
         bitmap |= 1ULL << cpu;
     if (bitmap == 0 || !LaunchBitmap(device, bitmap,
-                                     HVLAB_PHASEC_MODE_PERSISTENT, TRUE))
+                                     HVLAB_PHASEC_MODE_PERSISTENT, 0, TRUE))
         return FALSE;
 
     if (!NptControl(device, IOCTL_HV_NPT_VALIDATE,
@@ -2806,7 +2807,7 @@ static int CmdTpm(HANDLE device, int argc, char** argv)
             return 1;
         bitmap = DefaultLaunchBitmap(driverStatus.ActiveProcessorCount);
         if (bitmap == 0 || !LaunchBitmap(device, bitmap,
-                                         HVLAB_PHASEC_MODE_PERSISTENT, TRUE))
+                                         HVLAB_PHASEC_MODE_PERSISTENT, 0, TRUE))
             return 1;
         if (!TpmControl(device, IOCTL_HV_TPM_VALIDATE,
                         HVLAB_TPM_OPERATION_VALIDATE, 0, &telemetry))
@@ -3491,22 +3492,29 @@ int main(int argc, char* argv[])
         HVLAB_STATUS status;
         UINT64 bitmap;
         UINT32 mode = HVLAB_PHASEC_MODE_PERSISTENT;
+        UINT32 wdEjectSeconds = 0; // 0 = driver default (45s)
         int bitmapArg = 2;
+        int maxArgc;
         if (argc >= 3 && _stricmp(argv[2], "resident") == 0) {
             mode = HVLAB_PHASEC_MODE_RESIDENT;
             bitmapArg = 3;
         }
-        if (argc > bitmapArg + 1 || !QueryStatus(device, &status)) {
+        // launch [resident] <bitmap> [wdEjectSeconds]
+        maxArgc = (mode == HVLAB_PHASEC_MODE_RESIDENT) ? bitmapArg + 2
+                                                       : bitmapArg + 1;
+        if (argc > maxArgc || !QueryStatus(device, &status)) {
             Usage();
             goto Exit;
         }
-        bitmap = argc == bitmapArg + 1 ? _strtoui64(argv[bitmapArg], NULL, 0) :
+        bitmap = argc >= bitmapArg + 1 ? _strtoui64(argv[bitmapArg], NULL, 0) :
                             DefaultLaunchBitmap(status.ActiveProcessorCount);
+        if (mode == HVLAB_PHASEC_MODE_RESIDENT && argc == bitmapArg + 2)
+            wdEjectSeconds = (UINT32)strtoul(argv[bitmapArg + 1], NULL, 0);
         if (bitmap == 0 || (bitmap & 1ULL) != 0) {
             fprintf(stderr, "launch bitmap must select APs and exclude CPU0\n");
             goto Exit;
         }
-        result = LaunchBitmap(device, bitmap, mode, TRUE) ? 0 : 1;
+        result = LaunchBitmap(device, bitmap, mode, wdEjectSeconds, TRUE) ? 0 : 1;
     } else if (_stricmp(argv[1], "npt") == 0) {
         __declspec(align(64)) HVLAB_NPT_RESULT nptResult;
         if (argc != 3) { Usage(); goto Exit; }

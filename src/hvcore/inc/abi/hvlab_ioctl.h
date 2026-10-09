@@ -1242,7 +1242,7 @@ typedef struct _HVLAB_PHASEC_LAUNCH_REQUEST_V2 {
     UINT32 Mode;              // HVLAB_PHASEC_MODE_PERSISTENT
     UINT64 TargetCpuBitmap;   // bitmask of target CPUs (bit 0 = CPU 0)
     UINT32 ArmToken;          // HVLAB_PHASEC_ARM_TOKEN_V2
-    UINT32 Reserved;
+    UINT32 WatchdogEjectSeconds; // resident: eject em N s (0 = default 45, clamp 10..3600; bugcheck = +30s)
 } HVLAB_PHASEC_LAUNCH_REQUEST_V2, *PHVLAB_PHASEC_LAUNCH_REQUEST_V2;
 
 typedef struct _HVLAB_PHASEC_LAUNCH_RESULT {
