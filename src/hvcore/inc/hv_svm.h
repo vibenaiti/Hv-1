@@ -331,6 +331,10 @@ typedef struct _SVM_VCPU {
     UINT64 InitialEfer;
     UINT64 InitialCsAttrib;
     UINT64 HostCr3;
+    // FIX-R0(b): escrita cross-CPU proibida em area de controle de CPU
+    // residente. Config apply marca dirty; o proprio vCPU consome no proximo
+    // exit (rebuild do MSRPM local, sem concorrente).
+    volatile LONG MsrpmDirty;
     UINT32 LastRestoreStatus;
     UINT32 RestorePad;
     UINT64 ShadowResumeGpa;               // Stage C: página com swap em voo (0=nenhuma)

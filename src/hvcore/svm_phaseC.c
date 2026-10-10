@@ -952,7 +952,17 @@ NTSTATUS SvmRebuildMsrpmForAllVcpus(
         PVCPU vcpu = g_Hv.Vcpus[i];
         if (vcpu) {
             PSVM_VCPU p = SVM_PRIV(vcpu);
-            SvmBuildMsrpm(p->Msrpm, profile);
+            // FIX-R0(b): CPU residente tem o hardware lendo o MSRPM a cada
+            // exit — reescrita in-place a partir de OUTRO cpu e uma janela de
+            // bitmap rasgado. FastPolicy (por-valor, lido no exit) pode ser
+            // atualizado; o bitmap vira dirty-flag consumida no proprio exit.
+            LONG stage = g_Hv.ProbeStage[i];
+            if (stage == HVLAB_PHASEC_STAGE_RESIDENT ||
+                stage == HVLAB_PHASEC_STAGE_EJECTING) {
+                InterlockedExchange(&p->MsrpmDirty, 1);
+            } else {
+                SvmBuildMsrpm(p->Msrpm, profile);
+            }
             SvmBuildFastPolicy(&p->FastPolicy, profile);
         }
     }
@@ -1976,6 +1986,15 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     }
 
     regs->Rax = vmcb->State.Rax;
+
+    // FIX-R0(b): config dirty pendente? Rebuild do MSRPM AQUI, no proprio
+    // vCPU em root mode (GIF=0, sem concorrente neste bitmap). O re-apply
+    // cross-CPU so marca a flag — nunca toca o buffer de outro CPU residente.
+    if (p->MsrpmDirty && p->Msrpm) {
+        SvmBuildMsrpm(p->Msrpm, NULL);
+        InterlockedExchange(&p->MsrpmDirty, 0);
+    }
+
     switch (vmcb->Control.ExitCode) {
     case SVM_EXIT_CPUID:
         begin = SvmPhaseGReadTsc();

@@ -49,8 +49,59 @@ static BOOLEAN HvBitmapWithinActiveCpuCount(UINT64 bitmap, ULONG maxCpu)
 // ---------------------------------------------------------------------------
 static PVCPU HvAllocVcpu(ULONG cpu, NTSTATUS* allocStatus)
 {
+    PVCPU v;
+    PSVM_VCPU rp;
+
+    if (cpu >= HV_MAX_CPUS) {
+        *allocStatus = STATUS_INVALID_PARAMETER;
+        return NULL;
+    }
+
+    // FIX-R0 reuse: frames sobrevivem ao stop; so reseta estado volatil de
+    // launch. VMCB/MSRPM/HSAVE/stack/NPT mantem os mesmos enderecos fisicos.
+    if (g_Hv.Vcpus[cpu]) {
+        v = g_Hv.Vcpus[cpu];
+        v->EjectRsp = 0;
+        v->EjectRip = 0;
+        v->Launched = 0;
+        v->LaunchError = 0;
+        v->TscOffset = 0;
+        v->LastGuestTsc = 0;
+        v->ExitTscAccum = 0;
+        v->ExitTscCount = 0;
+        v->InterruptEntryTsc = 0;
+        RtlZeroMemory(v->ExitCounts, sizeof(v->ExitCounts));
+        v->MtfArmed = 0;
+        RtlZeroMemory(v->RestoreQueue, sizeof(v->RestoreQueue));
+        v->RestoreCount = 0;
+        rp = SVM_PRIV(v);
+        if (rp) {
+            rp->ResidentActive = 0;
+            rp->ResidentLaunch = 0;
+            rp->RootActive = FALSE;
+            rp->LastExitCode = 0;
+            rp->VmrunCount = 0;
+            rp->VmexitCount = 0;
+            rp->CpuidExitCount = 0;
+            rp->VmcallExitCount = 0;
+            rp->DynamicTscOffset = 0;
+            rp->LastGuestTsc = 0;
+            rp->MsrReadCount = 0;
+            rp->MsrWriteCount = 0;
+            rp->TscWriteCount = 0;
+            rp->MsrpmDirty = 0;
+            rp->LastRestoreStatus = 0;
+            rp->InitialRip = 0;
+            rp->InitialRsp = 0;
+            rp->HostCr3 = 0;  // recapturado no launch (contexto de Sistema)
+            InterlockedExchange(&rp->Failure.Valid, 0);
+        }
+        *allocStatus = STATUS_SUCCESS;
+        return v;
+    }
+
     *allocStatus = STATUS_INSUFFICIENT_RESOURCES;
-    PVCPU v = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*v), HV_TAG_VCPU);
+    v = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*v), HV_TAG_VCPU);
     if (!v) return NULL;
     RtlZeroMemory(v, sizeof(*v));
     v->CpuIndex = cpu;
@@ -72,22 +123,19 @@ fail:
     return NULL;
 }
 
-static VOID HvFreeVcpu(PVCPU v)
-{
-    if (!v) return;
-    if (v->BackendPrivate) g_Hal->VcpuFree(v);
-    if (v->HostStack) ExFreePoolWithTag(v->HostStack, HV_TAG_STACK);
-    ExFreePoolWithTag(v, HV_TAG_VCPU);
-}
+// (HvFreeVcpu removida no FIX-R0: frames nunca sao liberados; o fail path de
+// alloc usa g_Hal->VcpuFree + free do stack diretamente)
 
+// FIX-R0 (SimpleSvm rounds 4-5 / LUNE SAIDAS): frames de controle (VMCB,
+// MSRPM, HSAVE, host stack, NPT) NUNCA sao liberados — nem em sc stop nem no
+// DriverUnload. Sob churn o Windows reusa paginas liberadas como page tables;
+// qualquer referencia residual vira corrupcao de RAM do guest. O leak e
+// deliberado e pequeno (~4MB de NPT + ~50KB por vCPU por ciclo de load) e o
+// soak nao deve mais fazer reload — relancar no mesmo driver carregado via
+// hvctl launch (HvAllocVcpu reusa os frames).
 static VOID HvCleanupPassive(VOID)
 {
-    for (ULONG i = 0; i < HV_MAX_CPUS; i++) {
-        if (g_Hv.Vcpus[i]) {
-            HvFreeVcpu(g_Hv.Vcpus[i]);
-            g_Hv.Vcpus[i] = NULL;
-        }
-    }
+    // deliberadamente vazio: frames ficam. Ver HvAllocVcpu (reuse path).
 }
 
 // ---------------------------------------------------------------------------
