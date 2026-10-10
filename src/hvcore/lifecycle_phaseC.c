@@ -269,6 +269,72 @@ typedef struct _HvMultiCpuContext {
     NTSTATUS* StatusPtr;
 } HV_MULTI_CPU_CONTEXT, *PHV_MULTI_CPU_CONTEXT;
 
+static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context);
+
+// Fase R1 fix 0x1A 0x3453: launch via thread de SISTEMA (CR3 do processo
+// System, imortal). Antes o worker rodava na thread do hvctl (processo que
+// morre ao fim do ioctl) e o guest nascia com o CR3 do hvctl em TODAS as
+// CPUs; o teardown do hvctl precisava evictar esse CR3 via IPI de N CPUs
+// residentes — qualquer perda/atraso de IPI deixava referencias pendentes
+// nas page tables (0x1A 0x3453) ou wedge total (freeze silencioso).
+typedef struct _HvSysLaunchParams {
+    PHV_MULTI_CPU_CONTEXT Ctx;
+    KEVENT StartEvent;
+    KEVENT DoneEvent;
+    ULONG_PTR WorkerCode;
+} HV_SYS_LAUNCH_PARAMS, *PHV_SYS_LAUNCH_PARAMS;
+
+static VOID HvSysLaunchThread(_In_ PVOID Context)
+{
+    PHV_SYS_LAUNCH_PARAMS p = (PHV_SYS_LAUNCH_PARAMS)Context;
+    KeWaitForSingleObject(&p->StartEvent, Executive, KernelMode, FALSE, NULL);
+    p->WorkerCode = HvMultiCpuWorker((ULONG_PTR)p->Ctx);
+    // Nao acessa mais p apos este ponto (prm morre no caller apos DoneEvent)
+    KeSetEvent(&p->DoneEvent, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static NTSTATUS HvRunWorkerOnCpu(
+    _In_ ULONG cpu,
+    _In_ PHV_MULTI_CPU_CONTEXT ctx,
+    _Out_ ULONG_PTR* workerCode)
+{
+    HV_SYS_LAUNCH_PARAMS prm;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE th = NULL;
+    NTSTATUS status;
+    PROCESSOR_NUMBER pn;
+    KAFFINITY mask;
+
+    *workerCode = 0;
+    status = KeGetProcessorNumberFromIndex(cpu, &pn);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (pn.Group != 0)
+        return STATUS_NOT_SUPPORTED; // bancada: grupo unico
+
+    RtlZeroMemory(&prm, sizeof(prm));
+    prm.Ctx = ctx;
+    KeInitializeEvent(&prm.StartEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&prm.DoneEvent, NotificationEvent, FALSE);
+    InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
+
+    status = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, &oa, NULL, NULL,
+                                  HvSysLaunchThread, &prm);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    mask = ((KAFFINITY)1) << pn.Number;
+    status = ZwSetInformationThread(th, ThreadAffinityMask, &mask, sizeof(mask));
+    if (NT_SUCCESS(status)) {
+        KeSetEvent(&prm.StartEvent, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(&prm.DoneEvent, Executive, KernelMode, FALSE, NULL);
+        *workerCode = prm.WorkerCode;
+    }
+    ZwClose(th);
+    return status;
+}
+
 static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context)
 {
     PHV_MULTI_CPU_CONTEXT ctx = (PHV_MULTI_CPU_CONTEXT)Context;
@@ -506,32 +572,16 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         goto Exit;
     }
     
-    // Run workers sequentially on each target CPU (serialized, no IPI rendezvous)
+    // Run workers sequentially on each target CPU (serialized, via system
+    // threads — CR3 do processo System, nao do caller; ver fix 0x1A 0x3453)
     status = STATUS_SUCCESS;
     for (ULONG cpu = 0; cpu < maxCpu; cpu++) {
         if (Request->TargetCpuBitmap & ((UINT64)1 << cpu)) {
-            PROCESSOR_NUMBER processorNumber;
-            GROUP_AFFINITY affinity = {0};
-            GROUP_AFFINITY previousAffinity = {0};
-            BOOLEAN affinitySet = FALSE;
-            ULONG_PTR workerCode;
-            
-            status = KeGetProcessorNumberFromIndex(cpu, &processorNumber);
-            if (!NT_SUCCESS(status))
-                break;
-            
-            affinity.Group = processorNumber.Group;
-            affinity.Mask = ((KAFFINITY)1) << processorNumber.Number;
-            KeSetSystemGroupAffinityThread(&affinity, &previousAffinity);
-            affinitySet = TRUE;
-            
-            workerCode = HvMultiCpuWorker((ULONG_PTR)&ctx);
-
-            if (affinitySet)
-                KeRevertToUserGroupAffinityThread(&previousAffinity);
-
-            if (workerCode != 0) {
-                status = STATUS_UNSUCCESSFUL;
+            ULONG_PTR workerCode = 0;
+            status = HvRunWorkerOnCpu(cpu, &ctx, &workerCode);
+            if (!NT_SUCCESS(status) || workerCode != 0) {
+                if (NT_SUCCESS(status))
+                    status = STATUS_UNSUCCESSFUL;
                 break;
             }
         }
