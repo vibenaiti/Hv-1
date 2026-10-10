@@ -273,6 +273,9 @@ NTSTATUS HvHalNptResetTelemetry(VOID);
 VOID SvmNptQueryTelemetry(PHVLAB_NPT_RESULT result);
 NTSTATUS SvmNptResetTelemetry(VOID);
 VOID SvmNptSetValidationMode(BOOLEAN enabled);
+NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed);
+VOID SvmWatchDisarmAll(VOID);
+VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap);
 VOID HvHalPhaseFQuery(_Inout_ PHVLAB_PHASEF_REPORT result);
 VOID HvHalPhaseFReset(VOID);
 VOID SvmPhaseFInitialize(VOID);
@@ -2053,6 +2056,7 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
                  stopStatus, teardownStatus));
     }
     SvmTpmSetValidationMode(FALSE);
+    SvmWatchDisarmAll();   // R3: restaura PTEs antes do HAL derrubar os NPTs
     InterlockedExchange(&g_BootInitialized, 0);
     HvHalStop();
     InterlockedExchange(&g_FirstBootDetected, 0);
@@ -2911,9 +2915,48 @@ HvPhaseCDispatch(
 
         // Phase C telemetry
         HvTelemetrySnapshot(st);
+        SvmWatchQuery(&st->Watch);   // R3: ring write-watch
 
         status = STATUS_SUCCESS;
         Irp->IoStatus.Information = sizeof(HVLAB_STATUS);
+        break;
+    }
+    case HVLAB_IOCTL_WATCH: {
+        PHVLAB_WATCH_REQUEST req;
+        PHVLAB_WATCH_RESULT res;
+        ULONG slotsArmed = 0;
+        NTSTATUS watchStatus = STATUS_SUCCESS;
+
+        if (inLen < sizeof(HVLAB_WATCH_REQUEST) ||
+            outLen < sizeof(HVLAB_WATCH_RESULT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        req = (PHVLAB_WATCH_REQUEST)buffer;
+        res = (PHVLAB_WATCH_RESULT)buffer;
+        if (req->Operation == HVLAB_WATCH_OPERATION_ARM) {
+            watchStatus = SvmWatchArm(req->Gpa, &slotsArmed);
+        } else if (req->Operation == HVLAB_WATCH_OPERATION_DISARM) {
+            SvmWatchDisarmAll();
+            slotsArmed = 0;
+        } else {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        {
+            HVLAB_WATCH_SNAPSHOT snap;
+            SvmWatchQuery(&snap);
+            res->Status = NT_SUCCESS(watchStatus) ? 0 : (UINT32)watchStatus;
+            res->Armed = snap.ArmedGpa != 0 ? 1 : 0;
+            res->CpuSlotsArmed = slotsArmed;
+            res->Reserved = 0;
+            res->Gpa = snap.ArmedGpa;
+            res->HitCount = snap.HitCount;
+            res->RearmCount = snap.RearmCount;
+            res->RingTotal = snap.RingTotal;
+        }
+        status = NT_SUCCESS(watchStatus) ? STATUS_SUCCESS : watchStatus;
+        Irp->IoStatus.Information = sizeof(HVLAB_WATCH_RESULT);
         break;
     }
     case HVLAB_IOCTL_CPUID: {

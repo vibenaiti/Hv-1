@@ -107,6 +107,12 @@ __declspec(noreturn) VOID SvmRestorePanic(PVCPU vcpu, UINT64 hostRflags);
 BOOLEAN SvmShadowHandleNpf(PVCPU vcpu, UINT64 gpa, UINT64 errCode);
 static VOID SvmNptDisarmSlot(ULONG cpuIndex);
 static VOID SvmNptDisarmTpmSlot(ULONG cpuIndex);
+static VOID SvmWatchDisarmSlot(ULONG cpuIndex);
+
+// R3 write-watch publicos (driver_phaseC.c ioctls). Arm so em PASSIVE.
+NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed);
+VOID SvmWatchDisarmAll(VOID);
+VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap);
 
 // HAL NPT page manager.  Runtime NPF handling only restores entries that were
 // prepared during vCPU allocation and performs no memory allocation.
@@ -146,6 +152,31 @@ typedef struct _SVM_NPT_VALIDATION_SLOT {
 static SVM_NPT_VALIDATION_SLOT g_NptValidation[HV_MAX_CPUS];
 static SVM_NPT_VALIDATION_SLOT g_TpmMonitoring[HV_MAX_CPUS];
 __declspec(align(64)) static volatile LONG g_TpmValidationMode;
+
+// ---------------------------------------------------------------------------
+// R3 NPT write-watch: um GPA por vez, armado em TODOS os NPTs per-vCPU. Slot
+// per-CPU espelha g_NptValidation: Pte/Entry/Gpa/Armed + Rearm (TF/#DB
+// pendente neste vCPU). Ring circular estatico; sem alloc/lock no exit path.
+// ---------------------------------------------------------------------------
+#define SVM_NPT_RW              (1ULL << 1)
+#define SVM_WATCH_RING_CAPACITY HVLAB_WATCH_RING_CAPACITY
+
+typedef struct _SVM_NPT_WATCH_SLOT {
+    PVOID volatile    Pte;
+    volatile LONG64   Entry;
+    volatile LONG64   Gpa;
+    volatile LONG     Armed;
+    volatile LONG     Rearm;   // re-arm via TF/#DB pendente neste vCPU
+} SVM_NPT_WATCH_SLOT, *PSVM_NPT_WATCH_SLOT;
+
+static SVM_NPT_WATCH_SLOT g_WatchSlots[HV_MAX_CPUS];
+static HVLAB_WATCH_ENTRY g_WatchRing[SVM_WATCH_RING_CAPACITY];
+static volatile LONG64 g_WatchRingWriteIndex;
+static volatile LONG64 g_WatchRingTotal;
+static volatile LONG   g_WatchRingOverflow;
+static volatile LONG64 g_WatchHitCount;
+static volatile LONG64 g_WatchRearmCount;
+static volatile LONG64 g_WatchArmedGpa;   // 0 = desarmado
 static volatile LONG64 g_NpfInterceptCount;
 static volatile LONG64 g_NpfResumeCount;
 static volatile LONG64 g_NpfFailureCount;
@@ -711,6 +742,136 @@ static VOID SvmNptDisarmTpmSlot(ULONG cpuIndex)
         SvmNptDisarmSpecificSlot(&g_TpmMonitoring[cpuIndex]);
 }
 
+// ---------------------------------------------------------------------------
+// R3 NPT write-watch: arm/disarm/query. SOMENTE PASSIVE (split aloca do pool
+// NPT). Um GPA global; slot per-CPU com o PTE naquele NPT. Disarm restaura o
+// entry original (RW de volta). Eject/vcpu-free disarmam antes de destruir o
+// NPT para nao restaurar PTE em memoria ja liberada.
+// ---------------------------------------------------------------------------
+static VOID SvmWatchDisarmSlot(ULONG cpuIndex)
+{
+    PSVM_NPT_WATCH_SLOT slot;
+    volatile LONG64* pte;
+    LONG64 entry;
+
+    if (cpuIndex >= HV_MAX_CPUS)
+        return;
+    slot = &g_WatchSlots[cpuIndex];
+    pte = (volatile LONG64*)InterlockedCompareExchangePointer(&slot->Pte, NULL, NULL);
+    entry = InterlockedCompareExchange64(&slot->Entry, 0, 0);
+    if (pte && InterlockedExchange(&slot->Armed, 0) != 0)
+        InterlockedExchange64(pte, entry);
+    InterlockedExchange(&slot->Rearm, 0);
+    InterlockedExchangePointer(&slot->Pte, NULL);
+    InterlockedExchange64(&slot->Entry, 0);
+    InterlockedExchange64(&slot->Gpa, 0);
+}
+
+// Slot preenchido ANTES do strip de RW: NPF concorrente so ve Armed=1 valido.
+static BOOLEAN SvmWatchArmSlot(PVCPU vcpu, UINT64 pageGpa)
+{
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    PSVM_NPT_WATCH_SLOT slot;
+    volatile LONG64* pte = NULL;
+    UINT64 entry = 0;
+
+    if (!p || !p->Npt || vcpu->CpuIndex >= HV_MAX_CPUS)
+        return FALSE;
+    if (!HvHalNptPrepareValidationPage(p->Npt, pageGpa, &pte, &entry) || !pte)
+        return FALSE;
+
+    slot = &g_WatchSlots[vcpu->CpuIndex];
+    InterlockedExchange(&slot->Rearm, 0);
+    InterlockedExchangePointer(&slot->Pte, (PVOID)pte);
+    InterlockedExchange64(&slot->Entry, (LONG64)entry);
+    InterlockedExchange64(&slot->Gpa, (LONG64)pageGpa);
+    InterlockedExchange(&slot->Armed, 1);
+    InterlockedExchange64(pte, (LONG64)(entry & ~SVM_NPT_RW));  // publica por ultimo
+    return TRUE;
+}
+
+NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed)
+{
+    UINT64 pageGpa = gpa & ~0xFFFULL;
+    ULONG armed = 0;
+    ULONG i;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
+        return STATUS_INVALID_DEVICE_STATE;
+
+    // Troca de alvo: restaura PTEs do watch anterior antes de armar o novo.
+    if (InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0) != 0)
+        SvmWatchDisarmAll();
+
+    for (i = 0; i < HV_MAX_CPUS; ++i) {
+        PVCPU vcpu = g_Hv.Vcpus[i];
+        if (!vcpu || !vcpu->BackendPrivate)
+            continue;
+        if (SvmWatchArmSlot(vcpu, pageGpa))
+            armed++;
+    }
+    if (armed == 0)
+        return STATUS_NOT_FOUND;   // nenhum vCPU/NPT cobre o GPA
+
+    InterlockedExchange64(&g_WatchArmedGpa, (LONG64)pageGpa);
+    InterlockedExchange64(&g_WatchRingWriteIndex, 0);
+    InterlockedExchange64(&g_WatchRingTotal, 0);
+    InterlockedExchange(&g_WatchRingOverflow, 0);
+    InterlockedExchange64(&g_WatchHitCount, 0);
+    InterlockedExchange64(&g_WatchRearmCount, 0);
+    RtlZeroMemory(g_WatchRing, sizeof(g_WatchRing));
+    if (cpuSlotsArmed)
+        *cpuSlotsArmed = armed;
+    return STATUS_SUCCESS;
+}
+
+VOID SvmWatchDisarmAll(VOID)
+{
+    ULONG i;
+    for (i = 0; i < HV_MAX_CPUS; ++i)
+        SvmWatchDisarmSlot(i);
+    InterlockedExchange64(&g_WatchArmedGpa, 0);
+}
+
+VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap)
+{
+    if (!snap)
+        return;
+    snap->ArmedGpa = (UINT64)InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0);
+    snap->HitCount = (UINT64)InterlockedCompareExchange64(&g_WatchHitCount, 0, 0);
+    snap->RearmCount = (UINT64)InterlockedCompareExchange64(&g_WatchRearmCount, 0, 0);
+    snap->RingTotal = (UINT64)InterlockedCompareExchange64(&g_WatchRingTotal, 0, 0);
+    snap->WriteIndex = (UINT32)InterlockedCompareExchange64(&g_WatchRingWriteIndex, 0, 0);
+    snap->Overflow = (UINT32)InterlockedCompareExchange(&g_WatchRingOverflow, 0, 0);
+    snap->Reserved0 = 0;
+    snap->Reserved1 = 0;
+    RtlCopyMemory(snap->Ring, (const void*)g_WatchRing, sizeof(snap->Ring));
+}
+
+static VOID SvmWatchRecord(
+    UINT64 gpa,
+    UINT64 rip,
+    UINT64 cr3,
+    UINT64 errorCode,
+    ULONG cpu,
+    LONG rearmPending)
+{
+    LONG64 idx = InterlockedIncrement64(&g_WatchRingWriteIndex) - 1;
+    PHVLAB_WATCH_ENTRY e = &g_WatchRing[idx & (SVM_WATCH_RING_CAPACITY - 1)];
+
+    if ((UINT64)idx >= SVM_WATCH_RING_CAPACITY)
+        InterlockedExchange(&g_WatchRingOverflow, 1);
+    InterlockedIncrement64(&g_WatchRingTotal);
+
+    e->Gpa = gpa;
+    e->GuestRip = rip;
+    e->GuestCr3 = cr3;
+    e->ErrorCode = errorCode;
+    e->Tsc = __rdtsc();
+    e->CpuIndex = cpu;
+    e->Flags = rearmPending ? 1u : 0u;
+}
+
 // VMCB helper functions (duplicated from svm.c for Phase C)
 #define SVM_ATTR_CODE64_L          0x0200
 
@@ -1064,6 +1225,14 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
                               (LONG64)(tpmControlArea & ~0xFFFULL));
     }
 
+    // R3 write-watch: defensivo (free ja disarma) + auto-arm se watch global
+    // ativo — relaunch residente mantem o watch sem ioctl novo.
+    SvmWatchDisarmSlot(vcpu->CpuIndex);
+    if (InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0) != 0) {
+        (VOID)SvmWatchArmSlot(vcpu, (UINT64)InterlockedCompareExchange64(
+                                        &g_WatchArmedGpa, 0, 0));
+    }
+
     maxPa.QuadPart = -1;
     p->Msrpm = MmAllocateContiguousMemory(0x4000, maxPa);
     if (!p->Msrpm)
@@ -1079,6 +1248,7 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
 fail:
     SvmNptDisarmSlot(vcpu->CpuIndex);
     SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+    SvmWatchDisarmSlot(vcpu->CpuIndex);
     if (p->Msrpm)
         MmFreeContiguousMemory(p->Msrpm);
     if (p->Npt)
@@ -1100,6 +1270,7 @@ VOID SvmVcpuFree(PVCPU vcpu)
 
     SvmNptDisarmSlot(vcpu->CpuIndex);
     SvmNptDisarmTpmSlot(vcpu->CpuIndex);
+    SvmWatchDisarmSlot(vcpu->CpuIndex);
     if (p->Msrpm) MmFreeContiguousMemory(p->Msrpm);
     if (p->Npt) HvHalNptDestroy(p->Npt);
     if (p->HostSave) ExFreePoolWithTag(p->HostSave, HV_TAG_HSAVE);
@@ -1754,6 +1925,42 @@ static __forceinline BOOLEAN SvmHandleNpf(
         }
     }
 
+    // R3 NPT write-watch: pagina armada? Loga escritor (RIP/CR3/err/TSC/CPU),
+    // grant RW temporario e re-arm via TF + intercept #DB (consumido no case
+    // SVM_EXIT_EXCEPTION_DB deste mesmo vCPU). Tudo em root mode, proprio
+    // vCPU — nunca escreve VMCB de outro CPU (padrao FIX-R0).
+    if (vcpu->CpuIndex < HV_MAX_CPUS &&
+        (UINT64)InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0) == pageGpa) {
+        PSVM_NPT_WATCH_SLOT wslot = &g_WatchSlots[vcpu->CpuIndex];
+
+        if (InterlockedCompareExchange(&wslot->Armed, 1, 1) != 0 &&
+            (UINT64)InterlockedCompareExchange64(&wslot->Gpa, 0, 0) == pageGpa) {
+            LONG rearmPending = InterlockedCompareExchange(&wslot->Rearm, 1, 1);
+
+            SvmWatchRecord(gpa, vmcb->State.Rip, vmcb->State.Cr3,
+                           errorCode, vcpu->CpuIndex, rearmPending);
+            InterlockedIncrement64(&g_WatchHitCount);
+
+            if (rearmPending == 0) {
+                volatile LONG64* wpte =
+                    (volatile LONG64*)InterlockedCompareExchangePointer(
+                        &wslot->Pte, NULL, NULL);
+                LONG64 wentry = InterlockedCompareExchange64(&wslot->Entry, 0, 0);
+
+                if (wpte)
+                    InterlockedExchange64(wpte, wentry);   // grant RW
+                InterlockedExchange(&wslot->Rearm, 1);
+                vmcb->State.Rflags |= 0x100ULL;            // TF: #DB apos 1a instr
+                vmcb->Control.InterceptExceptions |= 0x2;  // intercept vector 1
+                InterlockedIncrement64(&g_WatchRearmCount);
+            }
+            // rearmPending != 0: PTE ja tem RW; so loga o re-hit.
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.CleanBits = 0;
+            return TRUE;
+        }
+    }
+
     InterlockedIncrement64(&g_NpfInterceptCount);
     InterlockedExchange64(&g_NpfLastGpa, (LONG64)gpa);
     InterlockedExchange64(&g_NpfLastErrorCode, (LONG64)errorCode);
@@ -2043,6 +2250,37 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
                 14ULL;                                     // vector = #PF
         }
         action = SvmFastResume;
+        break;
+    }
+
+    case SVM_EXIT_EXCEPTION_DB: {
+        // R3 write-watch: #DB sintetico do re-arm (TF set no handler NPF deste
+        // vCPU). Consome: limpa TF, re-bloqueia PTE (RW=0), Rearm=0. Evento
+        // type!=0 em voo (NMI/excecao) re-injetado — freeze-saga. #DB genuino
+        // do guest (Rearm=0) vai pro slow path.
+        UINT64 pending = vmcb->Control.ExitIntInfo;
+        if (vcpu->CpuIndex < HV_MAX_CPUS &&
+            InterlockedCompareExchange(&g_WatchSlots[vcpu->CpuIndex].Rearm, 1, 1) != 0 &&
+            (!(pending & (1ULL << 31)) ||
+             ((((pending >> 8) & 7ULL) == 3ULL) && ((pending & 0xFFULL) == 1ULL)))) {
+            PSVM_NPT_WATCH_SLOT wslot = &g_WatchSlots[vcpu->CpuIndex];
+            volatile LONG64* wpte =
+                (volatile LONG64*)InterlockedCompareExchangePointer(&wslot->Pte, NULL, NULL);
+            LONG64 wentry = InterlockedCompareExchange64(&wslot->Entry, 0, 0);
+
+            InterlockedExchange(&wslot->Rearm, 0);
+            vmcb->State.Rflags &= ~0x100ULL;               // limpa TF
+            vmcb->Control.InterceptExceptions &= ~0x2ULL;  // #DB volta pro guest
+            if (wpte)
+                InterlockedExchange64(wpte, wentry & ~(LONG64)SVM_NPT_RW);
+            if ((pending & (1ULL << 31)) && (((pending >> 8) & 7ULL) != 0ULL))
+                vmcb->Control.EventInj = pending;          // NMI/excecao atras do #DB
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.CleanBits = 0;
+            action = SvmFastResume;
+        } else {
+            action = SvmFastSlow;
+        }
         break;
     }
 

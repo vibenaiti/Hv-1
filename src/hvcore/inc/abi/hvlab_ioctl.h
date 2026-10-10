@@ -36,6 +36,9 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 11, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 #define HVLAB_IOCTL_MSR_TSC_CONTROL \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 12, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+// R3 NPT write-watch: arm/disarm de pagina alvo + ring de escritores no status.
+#define HVLAB_IOCTL_WATCH \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 13, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -1277,6 +1280,59 @@ typedef struct _HVLAB_PHASEC_LAUNCH_RESULT_V2 {
     UINT64 GuestRip[HVLAB_PHASEC_MAX_CPUS];
 } HVLAB_PHASEC_LAUNCH_RESULT_V2, *PHVLAB_PHASEC_LAUNCH_RESULT_V2;
 
+// ---------------------------------------------------------------------------
+// R3 NPT write-watch (append-only ABI). Um GPA por vez, slots per-CPU no
+// driver; ring circular de 64 escritores exposto via HVLAB_STATUS.Watch.
+// ---------------------------------------------------------------------------
+#define HVLAB_WATCH_RING_CAPACITY   64
+#define HVLAB_WATCH_OPERATION_DISARM 0
+#define HVLAB_WATCH_OPERATION_ARM    1
+
+typedef struct _HVLAB_WATCH_REQUEST {
+    UINT32 Version;
+    UINT32 Operation;         // HVLAB_WATCH_OPERATION_*
+    UINT32 Reserved;
+    UINT32 Reserved2;
+    UINT64 Gpa;               // page-aligned alvo (arm)
+} HVLAB_WATCH_REQUEST, *PHVLAB_WATCH_REQUEST;
+C_ASSERT(sizeof(HVLAB_WATCH_REQUEST) == 24);
+
+typedef struct _HVLAB_WATCH_RESULT {
+    UINT32 Status;            // 0 = ok
+    UINT32 Armed;
+    UINT32 CpuSlotsArmed;
+    UINT32 Reserved;
+    UINT64 Gpa;
+    UINT64 HitCount;
+    UINT64 RearmCount;
+    UINT64 RingTotal;
+} HVLAB_WATCH_RESULT, *PHVLAB_WATCH_RESULT;
+C_ASSERT(sizeof(HVLAB_WATCH_RESULT) == 48);
+
+typedef struct _HVLAB_WATCH_ENTRY {
+    UINT64 Gpa;
+    UINT64 GuestRip;
+    UINT64 GuestCr3;
+    UINT64 ErrorCode;
+    UINT64 Tsc;
+    UINT32 CpuIndex;
+    UINT32 Flags;             // bit0 = re-hit com re-arm pendente
+} HVLAB_WATCH_ENTRY, *PHVLAB_WATCH_ENTRY;
+C_ASSERT(sizeof(HVLAB_WATCH_ENTRY) == 48);
+
+typedef struct _HVLAB_WATCH_SNAPSHOT {
+    UINT64 ArmedGpa;          // 0 = desarmado
+    UINT64 HitCount;
+    UINT64 RearmCount;
+    UINT64 RingTotal;
+    UINT32 WriteIndex;        // proximo slot a sobrescrever
+    UINT32 Overflow;
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+    HVLAB_WATCH_ENTRY Ring[HVLAB_WATCH_RING_CAPACITY];  // ordem bruta circular
+} HVLAB_WATCH_SNAPSHOT, *PHVLAB_WATCH_SNAPSHOT;
+C_ASSERT(sizeof(HVLAB_WATCH_SNAPSHOT) == 3120);
+
 typedef struct _HVLAB_STATUS {
     UINT32 Version;
     UINT32 DriverLoaded;
@@ -1376,6 +1432,9 @@ typedef struct _HVLAB_STATUS {
     UINT64 PerCpuLastGuestRflags[HVLAB_PHASEC_MAX_CPUS];
     UINT64 PerCpuLastExitInfo2[HVLAB_PHASEC_MAX_CPUS];
     UINT64 PerCpuPfPendingEventCount[HVLAB_PHASEC_MAX_CPUS];
+
+    // R3 NPT write-watch (append-only): ring de escritores da pagina armada.
+    HVLAB_WATCH_SNAPSHOT Watch;
 } HVLAB_STATUS, *PHVLAB_STATUS;
 
 #ifndef HVLAB_CPUID_RESULT_DEFINED

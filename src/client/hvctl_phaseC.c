@@ -65,6 +65,10 @@ C_ASSERT(sizeof(HVLAB_FIRMWARE_PCR_STATE) == HVLAB_FIRMWARE_PCR_STATE_SIZE);
 C_ASSERT(__alignof(HVLAB_SECURE_BOOT_REQUEST) == 64);
 C_ASSERT(__alignof(HVLAB_SECURE_BOOT_STATUS) == 64);
 C_ASSERT(__alignof(HVLAB_FIRMWARE_PCR_STATE) == 64);
+C_ASSERT(sizeof(HVLAB_WATCH_REQUEST) == 24);
+C_ASSERT(sizeof(HVLAB_WATCH_RESULT) == 48);
+C_ASSERT(sizeof(HVLAB_WATCH_ENTRY) == 48);
+C_ASSERT(sizeof(HVLAB_WATCH_SNAPSHOT) == 3120);
 
 typedef struct _LATENCY_SUMMARY {
     double MinimumUs;
@@ -454,6 +458,38 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
                    (unsigned long long)status->PerCpuLastGuestRflags[cpu],
                    (unsigned long long)status->PerCpuLastExitInfo2[cpu],
                    (unsigned long long)status->PerCpuPfPendingEventCount[cpu]);
+        }
+    }
+
+    // R3 write-watch: resumo + ultimos escritores (ring circular bruto).
+    {
+        const HVLAB_WATCH_SNAPSHOT* w = &status->Watch;
+        printf("Watch: armed=%s gpa=%016llX hits=%llu rearms=%llu ring_total=%llu overflow=%u\n",
+               w->ArmedGpa ? "yes" : "no",
+               (unsigned long long)w->ArmedGpa,
+               (unsigned long long)w->HitCount,
+               (unsigned long long)w->RearmCount,
+               (unsigned long long)w->RingTotal,
+               w->Overflow);
+        UINT64 total = w->RingTotal < HVLAB_WATCH_RING_CAPACITY ?
+                       w->RingTotal : HVLAB_WATCH_RING_CAPACITY;
+        if (total != 0) {
+            // ultimos 'total' eventos em ordem cronologica
+            UINT32 base = w->WriteIndex;   // proximo a sobrescrever
+            for (UINT64 k = total; k > 0; --k) {
+                UINT32 idx = (UINT32)((base + HVLAB_WATCH_RING_CAPACITY - k) &
+                                      (HVLAB_WATCH_RING_CAPACITY - 1));
+                const HVLAB_WATCH_ENTRY* e = &w->Ring[idx];
+                printf("  [%02u] gpa=%016llX rip=%016llX cr3=%016llX err=%llX tsc=%016llX cpu=%u fl=%u\n",
+                       idx,
+                       (unsigned long long)e->Gpa,
+                       (unsigned long long)e->GuestRip,
+                       (unsigned long long)e->GuestCr3,
+                       (unsigned long long)e->ErrorCode,
+                       (unsigned long long)e->Tsc,
+                       e->CpuIndex,
+                       e->Flags);
+            }
         }
     }
 }
@@ -3409,6 +3445,50 @@ static int CmdAudit(HANDLE device, int argc, char** argv)
     return 1;
 }
 
+static BOOL CmdWatch(HANDLE device, const char* arg)
+{
+    HVLAB_WATCH_REQUEST req;
+    HVLAB_WATCH_RESULT res;
+    DWORD bytes = 0;
+    BOOLEAN disarm;
+
+    if (!arg || (!arg[0])) {
+        fprintf(stderr, "watch: missing gpa or 'off'\n");
+        return FALSE;
+    }
+    disarm = (_stricmp(arg, "off") == 0);
+
+    ZeroMemory(&req, sizeof(req));
+    ZeroMemory(&res, sizeof(res));
+    req.Version = 1;
+    req.Operation = disarm ? HVLAB_WATCH_OPERATION_DISARM : HVLAB_WATCH_OPERATION_ARM;
+    if (!disarm)
+        req.Gpa = _strtoui64(arg, NULL, 0);
+
+    if (!DeviceIoControl(device, HVLAB_IOCTL_WATCH, &req, sizeof(req),
+                         &res, sizeof(res), &bytes, NULL)) {
+        fprintf(stderr, "HVLAB_IOCTL_WATCH failed: %lu\n", GetLastError());
+        return FALSE;
+    }
+    if (bytes != sizeof(res)) {
+        fprintf(stderr, "watch: result size mismatch bytes=%lu\n", bytes);
+        return FALSE;
+    }
+    if (res.Status != 0) {
+        fprintf(stderr, "watch %s failed: status=%08X\n",
+                disarm ? "off" : "arm", res.Status);
+        return FALSE;
+    }
+    printf("watch %s: armed=%u slots=%u gpa=%016llX hits=%llu rearms=%llu ring=%llu\n",
+           disarm ? "off" : "arm",
+           res.Armed, res.CpuSlotsArmed,
+           (unsigned long long)res.Gpa,
+           (unsigned long long)res.HitCount,
+           (unsigned long long)res.RearmCount,
+           (unsigned long long)res.RingTotal);
+    return TRUE;
+}
+
 static VOID Usage(VOID)
 {
     fprintf(stderr,
@@ -3420,6 +3500,7 @@ static VOID Usage(VOID)
         "  launch [cpu-bitmap] | launch resident [cpu-bitmap]\n"
         "  probe <nonzero-cpu> | identitytest\n"
         "  npt <query|reset|validate>\n"
+        "  watch <gpa|off>          (R3 write-watch: arm/disarm; ring no status)\n"
         "  tpm <query|reset|validate|pcr>\n"
         "  secureboot <status|verify> | firmware-pcr <query>\n"
         "  state <save|load|verify>\n"
@@ -3545,6 +3626,9 @@ int main(int argc, char* argv[])
             Usage();
             goto Exit;
         }
+    } else if (_stricmp(argv[1], "watch") == 0) {
+        if (argc != 3) { Usage(); goto Exit; }
+        result = CmdWatch(device, argv[2]) ? 0 : 1;
     } else if (_stricmp(argv[1], "tpm") == 0) {
         result = CmdTpm(device, argc, argv);
         if (result != 0 && argc != 3)
