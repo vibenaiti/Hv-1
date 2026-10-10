@@ -639,6 +639,14 @@ static VOID HvResidentEjectDpc(
         InterlockedExchange(&s_EjectDone[cpu], -1);
         return;
     }
+    // Guard: so ejeta quem foi marcado EJECTING no enqueue (CAS). Um DPC que
+    // chegar fora disso e de uma fila duplicada (bug historico) — nao executar.
+    if (InterlockedCompareExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_EJECTING,
+                                   HVLAB_PHASEC_STAGE_EJECTING) !=
+        HVLAB_PHASEC_STAGE_EJECTING) {
+        InterlockedExchange(&s_EjectDone[cpu], -1);
+        return;
+    }
 
     // Roda em DISPATCH_LEVEL no CPU alvo, ainda em modo guest. O eject faz
     // VMMCALL(HVMMEJ1) -> NATIVE_RETURN -> volta aqui ja em modo nativo.
@@ -654,9 +662,15 @@ static ULONG HvEjectAllResidentCpus(VOID)
     ULONG i;
 
     for (i = 0; i < HV_MAX_CPUS; i++) {
-        InterlockedExchange(&s_EjectDone[i], 0);
+        // CAS RESIDENT->EJECTING: so quem vence enfileira o KDPC. Impede a
+        // dupla-insercao quando o watchdog (45s) e o sc stop correm juntos
+        // (fila DPC corrompida -> ponteiro selvagem -> 0x50).
         if (g_Hv.Vcpus[i] &&
-            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            InterlockedCompareExchange(&g_Hv.ProbeStage[i],
+                                       HVLAB_PHASEC_STAGE_EJECTING,
+                                       HVLAB_PHASEC_STAGE_RESIDENT) ==
+                HVLAB_PHASEC_STAGE_RESIDENT) {
+            InterlockedExchange(&s_EjectDone[i], 0);
             KeInitializeDpc(&s_EjectDpc[i], HvResidentEjectDpc, g_Hv.Vcpus[i]);
             KeSetTargetProcessorDpc(&s_EjectDpc[i], (CCHAR)i);
             KeInsertQueueDpc(&s_EjectDpc[i], NULL, NULL);
@@ -665,7 +679,7 @@ static ULONG HvEjectAllResidentCpus(VOID)
 
     for (i = 0; i < HV_MAX_CPUS; i++) {
         if (g_Hv.Vcpus[i] &&
-            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_EJECTING) {
             // ~5s de timeout por CPU; nunca libera vCPU sem eject confirmado.
             ULONG waited = 0;
             while (InterlockedCompareExchange(&s_EjectDone[i], 0, 0) == 0 &&
@@ -713,8 +727,13 @@ static VOID HvWatchdogEjectDpc(
     if (g_Hv.State != HvStateOn || !g_Hal)
         return;
     for (i = 0; i < HV_MAX_CPUS; i++) {
+        // CAS RESIDENT->EJECTING: unico enfileirador do KDPC por CPU
+        // (sem dupla-insercao contra HvEjectAllResidentCpus do sc stop).
         if (g_Hv.Vcpus[i] &&
-            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            InterlockedCompareExchange(&g_Hv.ProbeStage[i],
+                                       HVLAB_PHASEC_STAGE_EJECTING,
+                                       HVLAB_PHASEC_STAGE_RESIDENT) ==
+                HVLAB_PHASEC_STAGE_RESIDENT) {
             InterlockedExchange(&s_EjectDone[i], 0);
             KeInitializeDpc(&s_EjectDpc[i], HvResidentEjectDpc, g_Hv.Vcpus[i]);
             KeSetTargetProcessorDpc(&s_EjectDpc[i], (CCHAR)i);
@@ -741,7 +760,8 @@ static VOID HvWatchdogBugcheckDpc(
         return;
     for (i = 0; i < HV_MAX_CPUS; i++) {
         if (g_Hv.Vcpus[i] &&
-            g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT) {
+            (g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_RESIDENT ||
+             g_Hv.ProbeStage[i] == HVLAB_PHASEC_STAGE_EJECTING)) {
             stuckBitmap |= (UINT64)1 << i;
             if (firstStuck == HV_MAX_CPUS)
                 firstStuck = i;
@@ -796,6 +816,11 @@ NTSTATUS HvStopMultiCpu(VOID)
         HvArmResidentWatchdog(); // re-arma: o stop normal tinha cancelado
         return STATUS_UNSUCCESSFUL;
     }
+
+    // DPCs de eject ja confirmados (s_EjectDone==1), mas garante que nenhum
+    // DPC deste driver fique pendurado na fila quando o cleanup liberar os
+    // vCPUs (DPC orfao -> ponteiro selvagem -> 0x50 pós-unload).
+    KeFlushQueuedDpcs();
 
     HvCleanupPassive();
     g_Hal = NULL;

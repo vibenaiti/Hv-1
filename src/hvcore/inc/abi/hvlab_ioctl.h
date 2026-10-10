@@ -1226,7 +1226,8 @@ typedef enum _HVLAB_PHASEC_STAGE {
     HVLAB_PHASEC_STAGE_COMPLETE = 9,
     HVLAB_PHASEC_STAGE_FAILED = 10,
     HVLAB_PHASEC_STAGE_RESIDENT = 11,   // Fase R1: CPU virtualizada e residente
-    HVLAB_PHASEC_STAGE_EJECTED = 12     // Fase R1: eject via DPC concluido
+    HVLAB_PHASEC_STAGE_EJECTED = 12,    // Fase R1: eject via DPC concluido
+    HVLAB_PHASEC_STAGE_EJECTING = 13    // Fase R1: eject enfileirado (CAS guard)
 } HVLAB_PHASEC_STAGE;
 
 typedef struct _HVLAB_PHASEC_LAUNCH_REQUEST {
