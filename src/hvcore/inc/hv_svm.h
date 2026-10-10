@@ -65,6 +65,7 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_EXIT_NPF                0x400ULL
 #define SVM_EXIT_HLT                0x78ULL
 #define SVM_EXIT_EXCEPTION_DB       0x41ULL
+#define SVM_EXIT_EXCEPTION_PF       0x4EULL  // 0x40 + vector 14 (#PF)
 #define SVM_INTERCEPT_EXC_DB        (1U << 1)
 
 // Exception bitmap bits for VMCB.InterceptExceptions
@@ -89,7 +90,10 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_EXCPT_XF                19
 
 #define SVM_EXIT_INVALID            (~0ULL)
-#define SVM_TLB_FLUSH_GUEST         0x03
+#define SVM_TLB_FLUSH_ASID          0x03  // entries do ASID INCL. globais
+#define SVM_TLB_FLUSH_GUEST         0x03  // alias historico (= flush ASID completo)
+#define SVM_TLB_FLUSH_ALL           0x07  // CUIDADO: so NAO-globais do ASID (KVM TLB_CONTROL_FLUSH_ASID_NON_GLOBAL)
+#define SVM_TLB_FLUSH_ENTIRE        0x01  // TLB inteira, todos os ASIDs
 #define SVM_MSRPM_SIZE              (2U * PAGE_SIZE)
 #define SVM_IOPM_SIZE               (3U * PAGE_SIZE)
 
@@ -313,6 +317,10 @@ typedef struct _SVM_VCPU {
     UINT64 IopmPa;
     UINT64 OriginalEfer;
     UINT64 OriginalHsavePa;
+    // Adjudicacao SOL #3: DR0-3/DR6/DR7 NAO estao no HSAVE nem no VMCB.
+    // Sem restore no eject, o Windows nativo herda DRs do ultimo guest
+    // (ACs/jogos armam HW breakpoints) -> #DB arbitrario minutos depois.
+    UINT64 HostDr0, HostDr1, HostDr2, HostDr3, HostDr6, HostDr7;
     UINT64 LastExitCode;
     UINT64 VmrunCount;
     UINT64 VmexitCount;

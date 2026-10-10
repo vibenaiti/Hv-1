@@ -161,6 +161,10 @@ typedef struct _HV_GLOBAL {
     // (tipicamente IF=0 em loop de espera de rendezvous).
     volatile LONG64 PerCpuLastGuestRip[HV_MAX_CPUS];
     volatile LONG64 PerCpuLastGuestRflags[HV_MAX_CPUS];
+    // R1 0x50 hunt: ExitInfo2 do ultimo exit (#PF interceptado = CR2 do guest).
+    volatile LONG64 PerCpuLastExitInfo2[HV_MAX_CPUS];
+    // SOL #1: quantos #PF chegaram com evento em voo (ExitIntInfo.V=1).
+    volatile LONG64 PerCpuPfPendingEventCount[HV_MAX_CPUS];
 
     // Sprint 2 raw timing profiles: fixed storage, per CPU, no allocation.
     volatile LONG64 PerCpuTimingSampleCount[HV_MAX_CPUS][HVLAB_PHASEC_TIMING_STAGES];
@@ -360,6 +364,8 @@ static __forceinline VOID HvTelemetrySnapshot(PHVLAB_STATUS st)
         st->PerCpuExitInFlight[i] = (UINT32)g_Hv.PerCpuExitInFlight[i];
         st->PerCpuLastGuestRip[i] = (UINT64)g_Hv.PerCpuLastGuestRip[i];
         st->PerCpuLastGuestRflags[i] = (UINT64)g_Hv.PerCpuLastGuestRflags[i];
+        st->PerCpuLastExitInfo2[i] = (UINT64)g_Hv.PerCpuLastExitInfo2[i];
+        st->PerCpuPfPendingEventCount[i] = (UINT64)g_Hv.PerCpuPfPendingEventCount[i];
         for (ULONG s = 0; s < HVLAB_PHASEC_TIMING_STAGES; s++) {
             st->PerCpuTimingSampleCount[i][s] = g_Hv.PerCpuTimingSampleCount[i][s];
             st->PerCpuTimingMinCycles[i][s] = g_Hv.PerCpuTimingMinCycles[i][s];

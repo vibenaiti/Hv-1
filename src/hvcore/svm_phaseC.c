@@ -1127,6 +1127,13 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     p->OriginalHsavePa = __readmsr(MSR_AMD_VM_HSAVE_PA);
     p->ShadowEfer = p->OriginalEfer;
     p->ShadowApicBase = __readmsr(MSR_IA32_APIC_BASE);
+    // SOL #3: captura DRs do host nativo para restaurar no eject.
+    p->HostDr0 = __readdr(0);
+    p->HostDr1 = __readdr(1);
+    p->HostDr2 = __readdr(2);
+    p->HostDr3 = __readdr(3);
+    p->HostDr6 = __readdr(6);
+    p->HostDr7 = __readdr(7);
     InterlockedExchange64(&g_PhaseDLastShadowEfer, (LONG64)p->ShadowEfer);
     InterlockedExchange64(&g_PhaseDLastShadowApicBase,
                           (LONG64)p->ShadowApicBase);
@@ -1276,6 +1283,9 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
                                    SVM_INTERCEPT1_MSR_PROT;
     vmcb->Control.InterceptMisc2 = SVM_INTERCEPT2_VMRUN |
                                    SVM_INTERCEPT2_VMMCALL;
+    // R1 0x50 hunt: #PF intercept DESLIGADO na bissecao E3 — a doenca raiz
+    // (dumps 1-2) pre-existe ao intercept; ligar adiciona risco de injecao
+    // errada. O case SVM_EXIT_EXCEPTION_PF fica pronto p/ reuso cirurgico.
     vmcb->Control.InterceptExceptions = 0;
     if (!SvmConfigureGuestTranslationControl(vmcb, p, vcpu)) {
         vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
@@ -1490,6 +1500,15 @@ BOOLEAN SvmPrepareNativeReturn(PVCPU vcpu)
         vcpu->LaunchError = SVM_LAUNCH_RESTORE_EFER_FAILED;
         goto fail;
     }
+
+    // SOL #3: restaura DRs do host nativo (HSAVE nao os salva; sem isto o
+    // Windows herda DR0-3/6/7 do ultimo guest -> #DB fora de contexto).
+    __writedr(0, p->HostDr0);
+    __writedr(1, p->HostDr1);
+    __writedr(2, p->HostDr2);
+    __writedr(3, p->HostDr3);
+    __writedr(6, p->HostDr6);
+    __writedr(7, p->HostDr7);
 
     p->LastRestoreStatus = SvmRestoreSuccess;
     p->RootActive = FALSE;
@@ -1979,6 +1998,35 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
         action = SvmHandleNpf(p, vcpu) ? SvmFastResume : SvmFastSlow;
         break;
 
+    case SVM_EXIT_EXCEPTION_PF: {
+        // R1 0x50 hunt: #PF do guest — registra ExitInfo2 (CR2) e re-injeta.
+        // Adjudicacao SOL #1: se ExitIntInfo.V=1 ha um evento EM VOO que o #PF
+        // interrompeu na entrega; descarta-lo = IPI de shootdown perdido.
+        // Evento pendente tipo 0 (interrupt externo) NAO se re-injeta: a LAPIC
+        // fisica ja o tem pendente e entrega no VMRUN — injetar tambem =
+        // entrega dupla (ISR 2x, EOI duplo). Merge so p/ excecao/NMI/software.
+        UINT64 pending = vmcb->Control.ExitIntInfo;
+        if (dbgCpu < HV_MAX_CPUS) {
+            InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitInfo2[dbgCpu],
+                                  (LONG64)vmcb->Control.ExitInfo2);
+            if (pending & (1ULL << 31))
+                InterlockedIncrement64(
+                    (volatile LONG64*)&g_Hv.PerCpuPfPendingEventCount[dbgCpu]);
+        }
+        if ((pending & (1ULL << 31)) && (((pending >> 8) & 7ULL) != 0ULL)) {
+            vmcb->Control.EventInj = pending;
+        } else {
+            vmcb->Control.EventInj =
+                ((UINT64)vmcb->Control.ExitInfo1 << 32) |  // error code
+                (1ULL << 31) |                             // VALID
+                (1ULL << 11) |                             // EV (error valid)
+                (3ULL << 8) |                              // type = exception
+                14ULL;                                     // vector = #PF
+        }
+        action = SvmFastResume;
+        break;
+    }
+
     case SVM_EXIT_VMMCALL:
         // Fase R1: eject vai p/ o slow path (acao terminal NATIVE_RETURN).
         // FLUSH sempre retoma. Hypercall desconhecida: em CPU residente o
@@ -2015,6 +2063,12 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
             InterlockedExchange(&g_Hv.PerCpuExitInFlight[dbgCpu], 0);
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitEndTsc[dbgCpu],
                               (LONG64)__rdtsc());
+    }
+    // R1 0x50 hunt (caso svmb + adjudicacao SOL #2): flush do ASID INCL.
+    // GLOBAIS (=3) em todo fast re-entry. 7 NAO fluscha globais (PFN DB,
+    // page tables, CFG bitmap ficavam stale) — era o teste errado.
+    if (action == SvmFastResume) {
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
     }
     return action;
 }
@@ -2128,6 +2182,13 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
         InterlockedExchange(&g_Hv.PerCpuExitInFlight[vcpu->CpuIndex], 0);
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitEndTsc[vcpu->CpuIndex],
                               (LONG64)__rdtsc());
+    }
+    // R1 0x50 hunt (caso svmb + adjudicacao SOL #2): flush do ASID INCL.
+    // GLOBAIS (=3) em todo re-entry ao guest. Custo aceitavel em bancada.
+    if (action != SVM_ACTION_LAUNCH_FAIL &&
+        action != SVM_ACTION_NATIVE_RETURN &&
+        action != SVM_ACTION_PROBE_RETURN) {
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
     }
     return action;
 }

@@ -1374,6 +1374,8 @@ typedef struct _HVLAB_STATUS {
     UINT32 LastExitDebugReserved;
     UINT64 PerCpuLastGuestRip[HVLAB_PHASEC_MAX_CPUS];
     UINT64 PerCpuLastGuestRflags[HVLAB_PHASEC_MAX_CPUS];
+    UINT64 PerCpuLastExitInfo2[HVLAB_PHASEC_MAX_CPUS];
+    UINT64 PerCpuPfPendingEventCount[HVLAB_PHASEC_MAX_CPUS];
 } HVLAB_STATUS, *PHVLAB_STATUS;
 
 #ifndef HVLAB_CPUID_RESULT_DEFINED
