@@ -3759,6 +3759,53 @@ static BOOL CmdWatch(HANDLE device, int argc, char** argv)
         return res.Status == 0;
     }
 
+    if (_stricmp(argv[2], "query") == 0) {
+        // FIX-R3i: query real (snapshot + ring). Antes caia no back-compat
+        // arm<gpa=0> e DESARMAVA o watch a cada poll.
+        HVLAB_WATCH_REQUEST q;
+        __declspec(align(64)) HVLAB_WATCH_SNAPSHOT snap;
+        DWORD bytes = 0;
+        ULONG i, shown = 0;
+        memset(&q, 0, sizeof(q));
+        q.Version = 1;
+        q.Operation = HVLAB_WATCH_OPERATION_QUERY;
+        memset(&snap, 0, sizeof(snap));
+        if (!DeviceIoControl(device, HVLAB_IOCTL_WATCH, &q, sizeof(q),
+                             &snap, sizeof(snap), &bytes, NULL)) {
+            fprintf(stderr, "watch query: DeviceIoControl failed: %lu\n",
+                    GetLastError());
+            return FALSE;
+        }
+        printf("watch query: armed=%u gpa=%016llX hits=%llu rearms=%llu ring=%llu overflow=%u wi=%u\n",
+               snap.ArmedGpa != 0 ? 1u : 0u,
+               (unsigned long long)snap.ArmedGpa,
+               (unsigned long long)snap.HitCount,
+               (unsigned long long)snap.RearmCount,
+               (unsigned long long)snap.RingTotal,
+               snap.Overflow,
+               snap.WriteIndex);
+        for (i = 0; i < HVLAB_WATCH_RING_CAPACITY; ++i) {
+            const HVLAB_WATCH_ENTRY* e = &snap.Ring[i];
+            ULONG slot;
+            if (e->GuestRip == 0 && e->Gpa == 0)
+                continue;
+            slot = (snap.WriteIndex == 0) ? 0
+                 : (snap.WriteIndex - 1 - i) & (HVLAB_WATCH_RING_CAPACITY - 1);
+            printf("ring[%u] gpa=%016llX rip=%016llX cr3=%016llX err=%016llX cpu=%u rehit=%u age=%u\n",
+                   i,
+                   (unsigned long long)e->Gpa,
+                   (unsigned long long)e->GuestRip,
+                   (unsigned long long)e->GuestCr3,
+                   (unsigned long long)e->ErrorCode,
+                   e->CpuIndex,
+                   e->Flags & 1u,
+                   slot);
+            if (++shown >= 16)
+                break;
+        }
+        return TRUE;
+    }
+
     // back-compat: watch <gpa> == arm
     {
         UINT64 gpa = _strtoui64(argv[2], NULL, 0);

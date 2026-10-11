@@ -2943,6 +2943,18 @@ HvPhaseCDispatch(
         } else if (req->Operation == HVLAB_WATCH_OPERATION_DISARM) {
             SvmWatchDisarmAll();
             slotsArmed = 0;
+        } else if (req->Operation == HVLAB_WATCH_OPERATION_QUERY) {
+            // FIX-R3i: query REAL (o hvctl caia no back-compat arm<gpa> e
+            // DISARMAVA o watch ao vivo). Devolve o snapshot completo
+            // (inclui ring) quando o buffer de saida comporta.
+            if (outLen >= sizeof(HVLAB_WATCH_SNAPSHOT)) {
+                PHVLAB_WATCH_SNAPSHOT snapOut = (PHVLAB_WATCH_SNAPSHOT)buffer;
+                SvmWatchQuery(snapOut);
+                status = STATUS_SUCCESS;
+                Irp->IoStatus.Information = sizeof(HVLAB_WATCH_SNAPSHOT);
+                break;
+            }
+            watchStatus = STATUS_SUCCESS;   // cai no preenchimento pequeno
         } else {
             status = STATUS_INVALID_PARAMETER;
             break;
