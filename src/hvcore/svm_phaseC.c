@@ -2494,7 +2494,13 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
 
             InterlockedExchange(&wslot->Rearm, 0);
             vmcb->State.Rflags &= ~0x100ULL;               // limpa TF
-            vmcb->Control.InterceptExceptions &= ~0x2ULL;  // #DB volta pro guest
+            // FIX-R3e: NUNCA desligar o intercept #DB aqui. Se um interrupt/
+            // NMI entrou com TF=1, o hardware salvou RFLAGS|TF no stack do
+            // guest e o IRET do handler RESTAURA TF=1 depois deste consume —
+            // com intercept desligado o #DB seguinte e' entregue DIRETO no
+            // guest (0x3B/0x80000004 em win32kfull, dumps 101126-5156 e
+            // 101126-5281). O intercept fica LIGADO enquanto o slot estiver
+            // armado; o else-branch abaixo auto-desliga quando desarmado.
             if (wpte)
                 InterlockedExchange64(wpte, wentry & ~(LONG64)SVM_NPT_RW);
             // Re-injeta evento PENDENTE atras do #DB (freeze-saga) — MAS
@@ -2512,6 +2518,29 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
             vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
             vmcb->Control.CleanBits = 0;
             action = SvmFastResume;
+        } else if (vcpu->CpuIndex < HV_MAX_CPUS) {
+            // FIX-R3e: dois sub-casos quando Rearm==0:
+            // (a) ORFAO do rearm: TF set + slot armado = IRET restaurou TF
+            //     do stack do guest apos o consume. Consome AQUI (limpa TF,
+            //     resume) — entregar ao guest = 0x3B/0x80000004.
+            // (b) Genuino: TF clear. Se o slot esta desarmado, auto-desliga
+            //     o intercept #DB (so aqui temos o VMCB com a vCPU parada;
+            //     DisarmSlot roda em outra thread e nao pode tocar no VMCB).
+            //     Vai pro slow path como antes.
+            PSVM_NPT_WATCH_SLOT wslot0 = &g_WatchSlots[vcpu->CpuIndex];
+            BOOLEAN armed = InterlockedCompareExchange(&wslot0->Armed, 0, 0) != 0;
+            if ((vmcb->State.Rflags & 0x100ULL) != 0 && armed) {
+                vmcb->State.Rflags &= ~0x100ULL;
+                vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+                vmcb->Control.CleanBits = 0;
+                action = SvmFastResume;
+            } else {
+                if (!armed) {
+                    vmcb->Control.InterceptExceptions &= ~0x2ULL;
+                    vmcb->State.Rflags &= ~0x100ULL;
+                }
+                action = SvmFastSlow;
+            }
         } else {
             action = SvmFastSlow;
         }
