@@ -3706,8 +3706,9 @@ static BOOL CmdWatch(HANDLE device, int argc, char** argv)
         return res.Status == 0;
     }
 
-    if (_stricmp(argv[2], "win32kfull") == 0) {
-        UINT64 offset = 0x1675E2ULL;
+    if (_stricmp(argv[2], "win32kfull") == 0 || _stricmp(argv[2], "win32kbase") == 0) {
+        const char* modName = argv[2];
+        UINT64 offset = (_stricmp(argv[2], "win32kbase") == 0) ? 0xA46BDULL : 0x1675E2ULL;
         UINT32 pid = 0;
         LPVOID drivers[1024];
         DWORD needed = 0;
@@ -3721,24 +3722,24 @@ static BOOL CmdWatch(HANDLE device, int argc, char** argv)
             pid = (UINT32)strtoul(argv[4], NULL, 0);
         flags = WatchFlagsFromArgs(argc - 3, argv + 3);
         if (!EnumDeviceDrivers(drivers, sizeof(drivers), &needed) || needed == 0) {
-            fprintf(stderr, "watch win32kfull: EnumDeviceDrivers failed: %lu\n", GetLastError());
+            fprintf(stderr, "watch %s: EnumDeviceDrivers failed: %lu\n", modName, GetLastError());
             return FALSE;
         }
         count = needed / sizeof(LPVOID);
         for (i = 0; i < count; ++i) {
             if (GetDeviceDriverBaseNameA(drivers[i], baseName, sizeof(baseName)) == 0)
                 continue;
-            if (_stricmp(baseName, "win32kfull.sys") == 0) {
+            if (_strnicmp(baseName, modName, strlen(modName)) == 0) {
                 base = (UINT64)(ULONG_PTR)drivers[i];
                 break;
             }
         }
         if (base == 0) {
-            fprintf(stderr, "watch win32kfull: modulo nao encontrado\n");
+            fprintf(stderr, "watch %s: modulo nao encontrado\n", modName);
             return FALSE;
         }
         va = base + offset;
-        printf("win32kfull base=%016llX va=%016llX pid=%u\n",
+        printf("%s base=%016llX va=%016llX pid=%u\n", modName,
                (unsigned long long)base, (unsigned long long)va, pid);
         if (!WatchResolveIoctl(device, pid, va, &rr))
             return FALSE;

@@ -180,6 +180,7 @@ static volatile LONG64 g_WatchRingTotal;
 static volatile LONG   g_WatchRingOverflow;
 static volatile LONG64 g_WatchHitCount;
 static volatile LONG64 g_WatchRearmCount;
+static volatile LONG64 g_WatchDbgDbDropped;  // FIX-R3f: #DB dropados (TF=0+armado)
 static volatile LONG64 g_WatchArmedGpa;   // 0 = desarmado
 static volatile LONG   g_WatchFreezeOnHit; // HVLAB_WATCH_FLAG_FREEZE_ON_HIT armado
 static volatile LONG64 g_NpfInterceptCount;
@@ -792,11 +793,12 @@ static BOOLEAN SvmWatchArmSlot(PVCPU vcpu, UINT64 pageGpa)
     InterlockedExchange64(&slot->Gpa, (LONG64)pageGpa);
     InterlockedExchange(&slot->Armed, 1);
     InterlockedExchange64(pte, (LONG64)(entry & ~SVM_NPT_RW));  // publica por ultimo
-    // FLUSH OBRIGATORIO: sem ele a traducao RW antiga permanece no TLB do
-    // vCPU e o write seguinte passa sem NPF (selftest catch=0 era isso).
-    // Precedente: SvmWatchDisarmSlot / consumo #DB usam o mesmo par.
-    p->Vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
-    p->Vmcb->Control.CleanBits = 0;
+    // FIX-R3f: NENHUM write de VMCB aqui — ArmSlot roda na thread do hvctl
+    // (outra CPU) e tocar VMCB de vCPU em VMRUN viola FIX-R0 e FOI o
+    // mecanismo de perda do intercept #DB (dump 5187: BS=1 entregue no
+    // guest). O intercept e' mantido on-vCPU no epilogo do fast dispatch
+    // (todo fast resume ja faz ASID flush, entao o strip RW deste slot
+    // torna-se efetivo no proximo exit; CPUID flood = microssegundos).
     return TRUE;
 }
 
@@ -2519,26 +2521,30 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
             vmcb->Control.CleanBits = 0;
             action = SvmFastResume;
         } else if (vcpu->CpuIndex < HV_MAX_CPUS) {
-            // FIX-R3e: dois sub-casos quando Rearm==0:
-            // (a) ORFAO do rearm: TF set + slot armado = IRET restaurou TF
-            //     do stack do guest apos o consume. Consome AQUI (limpa TF,
-            //     resume) — entregar ao guest = 0x3B/0x80000004.
-            // (b) Genuino: TF clear. Se o slot esta desarmado, auto-desliga
-            //     o intercept #DB (so aqui temos o VMCB com a vCPU parada;
-            //     DisarmSlot roda em outra thread e nao pode tocar no VMCB).
-            //     Vai pro slow path como antes.
+            // FIX-R3e/R3f: nunca entregar #DB ao guest enquanto houver slot
+            // armado. Dump 101126-5187 provou que #DB de TF vaza apesar do
+            // modelo (dr6.BS=1, dr7=0, entregue no guest = 0x3B powershell).
+            // TF=1 -> sempre nosso (consume, armado ou nao). TF=0+armado ->
+            // origem fora do modelo -> DROP contado no ring (err 0xDB00).
+            // TF=0+desarmado -> genuino (debugger real) -> slow path.
             PSVM_NPT_WATCH_SLOT wslot0 = &g_WatchSlots[vcpu->CpuIndex];
             BOOLEAN armed = InterlockedCompareExchange(&wslot0->Armed, 0, 0) != 0;
-            if ((vmcb->State.Rflags & 0x100ULL) != 0 && armed) {
+            if ((vmcb->State.Rflags & 0x100ULL) != 0) {
                 vmcb->State.Rflags &= ~0x100ULL;
                 vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
                 vmcb->Control.CleanBits = 0;
                 action = SvmFastResume;
+            } else if (armed) {
+                SvmWatchRecord(0, vmcb->State.Rip, vmcb->State.Cr3,
+                               0xDB00ULL | (UINT64)(pending & 0xFFULL),
+                               vcpu->CpuIndex, 0);
+                InterlockedIncrement64(&g_WatchDbgDbDropped);
+                vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+                vmcb->Control.CleanBits = 0;
+                action = SvmFastResume;
             } else {
-                if (!armed) {
-                    vmcb->Control.InterceptExceptions &= ~0x2ULL;
-                    vmcb->State.Rflags &= ~0x100ULL;
-                }
+                vmcb->Control.InterceptExceptions &= ~0x2ULL;
+                vmcb->State.Rflags &= ~0x100ULL;
                 action = SvmFastSlow;
             }
         } else {
@@ -2589,6 +2595,15 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     // page tables, CFG bitmap ficavam stale) — era o teste errado.
     if (action == SvmFastResume) {
         vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
+    }
+    // FIX-R3f: intercept #DB mantido LIGADO em qualquer vCPU com slot de
+    // watch armado. Escrita on-vCPU (segura) cobre a janela pre-catch e
+    // recupera perda; e' o unico lugar (com o catch) que pode tocar este
+    // bit. CleanBits nao precisa zerar: InterceptExceptions pertence ao
+    // bloco de intercepts, sempre recarregado neste path.
+    if (dbgCpu < HV_MAX_CPUS &&
+        InterlockedCompareExchange(&g_WatchSlots[dbgCpu].Armed, 0, 0) != 0) {
+        vmcb->Control.InterceptExceptions |= 0x2ULL;
     }
     return action;
 }
