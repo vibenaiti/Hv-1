@@ -1679,7 +1679,13 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     // R1 0x50 hunt: #PF intercept DESLIGADO na bissecao E3 — a doenca raiz
     // (dumps 1-2) pre-existe ao intercept; ligar adiciona risco de injecao
     // errada. O case SVM_EXIT_EXCEPTION_PF fica pronto p/ reuso cirurgico.
-    vmcb->Control.InterceptExceptions = 0;
+    // FIX-R3g: intercept #DB LIGADO NO TEMPLATE (sempre). Rebuild do VMCB
+    // pelo slow path/relaunch zerava o bit ate o proximo fast exit, e nessa
+    // janela um #DB de TF (rearm) era entregue no guest (0x3B 0x80000004,
+    // dumps 5187/5078). Com o bit no template, a persistencia e' garantida;
+    // o case SVM_EXIT_EXCEPTION_DB nunca entrega #DB ao guest enquanto o
+    // watch estiver armado, e devolve ao slow path quando desarmado.
+    vmcb->Control.InterceptExceptions = 0x2;
     if (!SvmConfigureGuestTranslationControl(vmcb, p, vcpu)) {
         vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
         return 0;
@@ -2595,15 +2601,6 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     // page tables, CFG bitmap ficavam stale) — era o teste errado.
     if (action == SvmFastResume) {
         vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
-    }
-    // FIX-R3f: intercept #DB mantido LIGADO em qualquer vCPU com slot de
-    // watch armado. Escrita on-vCPU (segura) cobre a janela pre-catch e
-    // recupera perda; e' o unico lugar (com o catch) que pode tocar este
-    // bit. CleanBits nao precisa zerar: InterceptExceptions pertence ao
-    // bloco de intercepts, sempre recarregado neste path.
-    if (dbgCpu < HV_MAX_CPUS &&
-        InterlockedCompareExchange(&g_WatchSlots[dbgCpu].Armed, 0, 0) != 0) {
-        vmcb->Control.InterceptExceptions |= 0x2ULL;
     }
     return action;
 }
