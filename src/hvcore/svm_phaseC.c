@@ -849,6 +849,7 @@ VOID SvmWatchDisarmAll(VOID)
 
 VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap)
 {
+    ULONG i;
     if (!snap)
         return;
     snap->ArmedGpa = (UINT64)InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0);
@@ -860,6 +861,20 @@ VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap)
     snap->Reserved0 = 0;
     snap->Reserved1 = 0;
     RtlCopyMemory(snap->Ring, (const void*)g_WatchRing, sizeof(snap->Ring));
+
+    // Design B (FIX-R3h): cada query RE-FECHA a janela RW de todos os
+    // slots armados ("rearm" sem TF/#DB). Grava so a PTE (memoria comum,
+    // segura de outra CPU); o strip torna-se efetivo no proximo ASID
+    // flush, que ja acontece em todo fast resume. O 1o escritor da
+    // proxima janela gera NPF novo e e' gravado no ring.
+    for (i = 0; i < HV_MAX_CPUS; ++i) {
+        PSVM_NPT_WATCH_SLOT s = &g_WatchSlots[i];
+        volatile LONG64* pte =
+            (volatile LONG64*)InterlockedCompareExchangePointer(&s->Pte, NULL, NULL);
+        LONG64 entry = InterlockedCompareExchange64(&s->Entry, 0, 0);
+        if (InterlockedCompareExchange(&s->Armed, 0, 0) != 0 && pte)
+            InterlockedExchange64(pte, (LONG64)(entry & ~(LONG64)SVM_NPT_RW));
+    }
 }
 
 static VOID SvmWatchRecord(
@@ -1679,13 +1694,10 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     // R1 0x50 hunt: #PF intercept DESLIGADO na bissecao E3 — a doenca raiz
     // (dumps 1-2) pre-existe ao intercept; ligar adiciona risco de injecao
     // errada. O case SVM_EXIT_EXCEPTION_PF fica pronto p/ reuso cirurgico.
-    // FIX-R3g: intercept #DB LIGADO NO TEMPLATE (sempre). Rebuild do VMCB
-    // pelo slow path/relaunch zerava o bit ate o proximo fast exit, e nessa
-    // janela um #DB de TF (rearm) era entregue no guest (0x3B 0x80000004,
-    // dumps 5187/5078). Com o bit no template, a persistencia e' garantida;
-    // o case SVM_EXIT_EXCEPTION_DB nunca entrega #DB ao guest enquanto o
-    // watch estiver armado, e devolve ao slow path quando desarmado.
-    vmcb->Control.InterceptExceptions = 0x2;
+    // FIX-R3h: #DB intercept DESLIGADO no template tambem — o rearm por
+    // TF+#DB foi ABOLIDO (5 vazamentos 0x3B). O case SVM_EXIT_EXCEPTION_DB
+    // permanece como rede de seguranca inerte (nunca dispara sem TF).
+    vmcb->Control.InterceptExceptions = 0;
     if (!SvmConfigureGuestTranslationControl(vmcb, p, vcpu)) {
         vcpu->LaunchError = SVM_WORKER_BAD_PAGE;
         return 0;
@@ -2182,8 +2194,13 @@ static __forceinline BOOLEAN SvmHandleNpf(
                 if (wpte)
                     InterlockedExchange64(wpte, wentry);   // grant RW
                 InterlockedExchange(&wslot->Rearm, 1);
-                vmcb->State.Rflags |= 0x100ULL;            // TF: #DB apos 1a instr
-                vmcb->Control.InterceptExceptions |= 0x2;  // intercept vector 1
+                // Design B (FIX-R3h): SEM TF, SEM intercept #DB no catch.
+                // O rearm por TF+#DB vazou 5x 0x3B/0x80000004 no guest
+                // (dumps 5156/5281/5187/5078/5125) por caminhos que nao
+                // fecharam com R3d/e/f/g. A janela RW agora fecha pelo
+                // SvmWatchQuery (re-strip pos-query), que roda a cada ~10s
+                // via watchpoll; o 1o escritor de cada janela gera NPF
+                // novo e fica no ring. Zero #DB sintetico = zero vazamento.
                 InterlockedIncrement64(&g_WatchRearmCount);
             }
             // rearmPending != 0: PTE ja tem RW; so loga o re-hit.
