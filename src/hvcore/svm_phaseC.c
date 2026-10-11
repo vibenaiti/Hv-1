@@ -3,7 +3,7 @@
 // Uses existing HAL interface + svm_arch.asm + npt.c via runtime API.
 // Uses types from hv_svm.h (SVM_VCPU, PSVM_VMCB, etc.)
 // ============================================================================
-#include <ntddk.h>
+#include <ntifs.h>
 #include <intrin.h>
 #include "hardware/hv_hal.h"
 #include "hv_svm.h"
@@ -110,9 +110,13 @@ static VOID SvmNptDisarmTpmSlot(ULONG cpuIndex);
 static VOID SvmWatchDisarmSlot(ULONG cpuIndex);
 
 // R3 write-watch publicos (driver_phaseC.c ioctls). Arm so em PASSIVE.
-NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed);
+NTSTATUS SvmWatchArm(UINT64 gpa, ULONG flags, PULONG cpuSlotsArmed);
 VOID SvmWatchDisarmAll(VOID);
 VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap);
+NTSTATUS SvmWatchResolve(
+    UINT32 processId,
+    UINT64 va,
+    PHVLAB_WATCH_RESOLVE_RESULT result);
 
 // HAL NPT page manager.  Runtime NPF handling only restores entries that were
 // prepared during vCPU allocation and performs no memory allocation.
@@ -177,6 +181,7 @@ static volatile LONG   g_WatchRingOverflow;
 static volatile LONG64 g_WatchHitCount;
 static volatile LONG64 g_WatchRearmCount;
 static volatile LONG64 g_WatchArmedGpa;   // 0 = desarmado
+static volatile LONG   g_WatchFreezeOnHit; // HVLAB_WATCH_FLAG_FREEZE_ON_HIT armado
 static volatile LONG64 g_NpfInterceptCount;
 static volatile LONG64 g_NpfResumeCount;
 static volatile LONG64 g_NpfFailureCount;
@@ -787,10 +792,15 @@ static BOOLEAN SvmWatchArmSlot(PVCPU vcpu, UINT64 pageGpa)
     InterlockedExchange64(&slot->Gpa, (LONG64)pageGpa);
     InterlockedExchange(&slot->Armed, 1);
     InterlockedExchange64(pte, (LONG64)(entry & ~SVM_NPT_RW));  // publica por ultimo
+    // FLUSH OBRIGATORIO: sem ele a traducao RW antiga permanece no TLB do
+    // vCPU e o write seguinte passa sem NPF (selftest catch=0 era isso).
+    // Precedente: SvmWatchDisarmSlot / consumo #DB usam o mesmo par.
+    p->Vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+    p->Vmcb->Control.CleanBits = 0;
     return TRUE;
 }
 
-NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed)
+NTSTATUS SvmWatchArm(UINT64 gpa, ULONG flags, PULONG cpuSlotsArmed)
 {
     UINT64 pageGpa = gpa & ~0xFFFULL;
     ULONG armed = 0;
@@ -819,6 +829,8 @@ NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed)
     InterlockedExchange(&g_WatchRingOverflow, 0);
     InterlockedExchange64(&g_WatchHitCount, 0);
     InterlockedExchange64(&g_WatchRearmCount, 0);
+    InterlockedExchange(&g_WatchFreezeOnHit,
+                        (flags & HVLAB_WATCH_FLAG_FREEZE_ON_HIT) ? 1 : 0);
     RtlZeroMemory(g_WatchRing, sizeof(g_WatchRing));
     if (cpuSlotsArmed)
         *cpuSlotsArmed = armed;
@@ -871,6 +883,204 @@ static VOID SvmWatchRecord(
     e->CpuIndex = cpu;
     e->Flags = rearmPending ? 1u : 0u;
 }
+
+// ---------------------------------------------------------------------------
+// R3: resolucao VA->GPA. Attach no processo alvo, walk manual das page
+// tables do CR3 (MmMapIoSpace por nivel; USER ADDRESS SPACE precisa do
+// attach para o cr3 correto; a leitura das tabelas e feita via mapping
+// fisico, valida em qualquer contexto). PASSIVE apenas.
+// ---------------------------------------------------------------------------
+#define SVM_WATCH_PTE_ADDR_MASK  0x000FFFFFFFFFF000ULL
+#define SVM_WATCH_PRESENT        (1ULL << 0)
+#define SVM_WATCH_PS             (1ULL << 7)
+#define SVM_WATCH_VAMASK48       0x0000FFFFFFFFFFFFULL
+
+// Self-map x64 do kernel. O INDICE self-ref do PML4 e randomizado por boot
+// no Win10+ (dump 19041: 0x144; build antiga: 0x1ED), entao as bases sao
+// derivadas em runtime por SvmWatchSelfMapInit. ATENCAO: falta em pagina de
+// page-table NAO e catchable (MiSystemFault bugchecka direto — "cannot be
+// protected by try-except"), portanto NUNCA sondar endereco desconhecido:
+// toda leitura self-map exige init bem-sucedido + MmIsAddressValid.
+static UINT64 g_WatchPteBase;
+static UINT64 g_WatchPdeBase;
+static UINT64 g_WatchPpeBase;
+static UINT64 g_WatchPxeBase;
+static UINT64 g_WatchDbgJ;
+static UINT64 g_WatchDbgFirstPresentJ;   // diag: 1o j com present-bit sem match
+static UINT64 g_WatchDbgFirstPresentVal; // diag: val da entrada nesse j
+
+static BOOLEAN SvmWatchSelfMapInit(VOID)
+{
+    static LONG initState = 0;    // 0=nunca, 1=ok, -1=sem suporte
+    UINT64 cr3pa, j, val;
+
+    if (initState != 0)
+        return initState > 0;
+    if (__readcr4() & 0x1000ULL) {       // CR4.LA57: 5 niveis, nao suportado
+        initState = -1;
+        return FALSE;
+    }
+    cr3pa = __readcr3() & ~0xFFFULL;
+    // Acha o indice j onde PML4[j] aponta para a propria pagina PML4.
+    // O kernel half (j>=0x100) e compartilhado entre processos, entao derivar
+    // no contexto corrente vale para qualquer alvo (attach acontece depois).
+    // Para o candidato j, o endereco do PML4E[j] via self-map e a soma
+    // aninhada: pte_base(j) + j<<30 + j<<21 + j<<12 + j*3b. Sondagem gated
+    // por MmIsAddressValid (page-table fault nao e catchable).
+    for (j = 0x100; j < 0x1FF; ++j) {
+        UINT64 pxe = (0xFFFF000000000000ULL | (j << 39)) +
+                     (j << 30) + (j << 21) + (j << 12) + (j << 3);
+        g_WatchDbgJ = 0xF000000000000000ULL | j;   // ultimo j tentado (diag)
+        __try {
+            if (!MmIsAddressValid((PVOID)pxe))
+                continue;
+            val = *(volatile UINT64*)pxe;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            continue;
+        }
+        // Compara so o endereco FISICO (bits 12..47). Bits 48-63 sao
+        // software/protecao e NESTA BANCADA aparecem corrompidos pelo known
+        // issue (evidencia: self-ref j=0x189 com bits 57+59 espurios,
+        // val=0x0A000003016B7863 vs cr3pa=0x03016B7000, sistema vivo).
+        UINT64 diff = (val & SVM_WATCH_PTE_ADDR_MASK) ^ cr3pa;
+        if (diff == 0) {
+            g_WatchDbgJ = j;
+            if ((val & ~SVM_WATCH_PTE_ADDR_MASK) != 0) {
+                // evidencia de corrompimento: bits fora da mascara fisica
+                g_WatchDbgFirstPresentJ = j | 0x8000000000000000ULL;
+                g_WatchDbgFirstPresentVal = val;
+            }
+            g_WatchPteBase = 0xFFFF000000000000ULL | (j << 39);
+            g_WatchPdeBase = g_WatchPteBase + (j << 30);
+            g_WatchPpeBase = g_WatchPdeBase + (j << 21);
+            g_WatchPxeBase = g_WatchPpeBase + (j << 12);
+            initState = 1;
+            return TRUE;
+        }
+        if ((val & 1ULL) && g_WatchDbgFirstPresentVal == 0) {
+            g_WatchDbgFirstPresentJ = j;
+            g_WatchDbgFirstPresentVal = val;   // pode conter bit espurio alto
+        }
+    }
+    initState = -1;
+    return FALSE;
+}
+
+// Walk propriamente dito (ja no contexto do processo alvo). SEH absorve
+// leitura de tabela ausente/invalida -> NOT_FOUND.
+static NTSTATUS SvmWatchWalk(UINT64 va, PHVLAB_WATCH_RESOLVE_RESULT result)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    UINT64 v = va & SVM_WATCH_VAMASK48;
+    UINT64 pxe, ppe, pde, pte, ptPage;
+
+    __try {
+        pxe = *(volatile UINT64*)(g_WatchPxeBase + ((v >> 39) << 3));
+        result->DbgPxe = pxe;
+        result->DbgPxeBase = g_WatchPxeBase;
+        result->DbgSelfRefJ = g_WatchDbgJ;
+        if (!(pxe & SVM_WATCH_PRESENT)) { return STATUS_NOT_FOUND; }
+        ppe = *(volatile UINT64*)(g_WatchPpeBase + ((v >> 30) << 3));
+        result->DbgPpe = ppe;
+        if (!(ppe & SVM_WATCH_PRESENT)) { return STATUS_NOT_FOUND; }
+        if (ppe & SVM_WATCH_PS) {
+            // 1GB large page
+            result->Translated = 1;
+            result->TargetGpa = (ppe & 0x000FFFFFC0000000ULL) | (va & 0x3FFFFFFFULL);
+            result->PteValue = ppe;
+            result->PteGpa = (pxe & SVM_WATCH_PTE_ADDR_MASK) +
+                             (((v >> 30) & 0x1FFULL) * 8ULL);
+            return STATUS_SUCCESS;
+        }
+        pde = *(volatile UINT64*)(g_WatchPdeBase + ((v >> 21) << 3));
+        result->DbgPde = pde;
+        if (!(pde & SVM_WATCH_PRESENT)) { return STATUS_NOT_FOUND; }
+        if (pde & SVM_WATCH_PS) {
+            // 2MB large page
+            result->Translated = 1;
+            result->TargetGpa = (pde & 0x000FFFFFFFE00000ULL) | (va & 0x1FFFFFULL);
+            result->PteValue = pde;
+            result->PteGpa = (ppe & SVM_WATCH_PTE_ADDR_MASK) +
+                             (((v >> 21) & 0x1FFULL) * 8ULL);
+            return STATUS_SUCCESS;
+        }
+        // PT page fisica = PDE & mask; PteGpa = PT page + idx*8
+        ptPage = pde & SVM_WATCH_PTE_ADDR_MASK;
+        pte = *(volatile UINT64*)(g_WatchPteBase + ((v >> 12) << 3));
+        result->DbgPte = pte;
+        result->PteGpa = ptPage + (((v >> 12) & 0x1FFULL) * 8ULL);
+        result->PteValue = pte;
+        if (pte & SVM_WATCH_PRESENT) {
+            result->Translated = 1;
+            result->TargetGpa = (pte & SVM_WATCH_PTE_ADDR_MASK) | (va & 0xFFFULL);
+        }
+        return STATUS_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = STATUS_NOT_FOUND;   // tabela ausente/invalida no caminho
+    }
+    return status;
+}
+
+NTSTATUS SvmWatchResolve(
+    UINT32 processId,
+    UINT64 va,
+    PHVLAB_WATCH_RESOLVE_RESULT result)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    PEPROCESS process = NULL;
+    KAPC_STATE apcState;
+    BOOLEAN attached = FALSE;
+
+    if (!result)
+        return STATUS_INVALID_PARAMETER;
+    RtlZeroMemory(result, sizeof(*result));
+    result->Va = va;
+
+    if (KeGetCurrentIrql() > PASSIVE_LEVEL) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto Done;
+    }
+    if (!SvmWatchSelfMapInit()) {
+        // Diagnostico do scan: cr3pa usado + ultimo j tentado (| flag F000..)
+        // + primeira entrada kernel presente que nao casou (val cru: revela
+        // bit espurio alto no self-ref, assinatura do known issue)
+        result->DbgSelfRefJ = g_WatchDbgJ;
+        result->DbgPxeBase  = __readcr3() & ~0xFFFULL;
+        result->DbgPpe      = g_WatchDbgFirstPresentJ;
+        result->DbgPxe      = g_WatchDbgFirstPresentVal;
+        status = STATUS_NOT_SUPPORTED;
+        goto Done;
+    }
+
+    if (processId != 0) {
+        status = PsLookupProcessByProcessId(
+            (HANDLE)(ULONG_PTR)(ULONG)processId, &process);
+        if (!NT_SUCCESS(status))
+            goto Done;
+        if (process != PsGetCurrentProcess()) {
+            KeStackAttachProcess(process, &apcState);
+            attached = TRUE;
+        }
+    }
+
+    status = SvmWatchWalk(va, result);
+
+Done:
+    if (attached)
+        KeUnstackDetachProcess(&apcState);
+    if (process)
+        ObfDereferenceObject(process);
+
+    // Status semantico no payload em TODOS os caminhos (early returns
+    // deixavam Status=0 e pareciam sucesso)
+    if (NT_SUCCESS(status))
+        result->Status = 0;
+    else
+        result->Status = (UINT32)status;
+    return status;
+}
+
 
 // VMCB helper functions (duplicated from svm.c for Phase C)
 #define SVM_ATTR_CODE64_L          0x0200
@@ -1767,6 +1977,9 @@ typedef enum _SVM_FAST_ACTION {
 // (launch/eject ja retornaram), entao fail-loud: bugcheck com dump completo
 // em vez de hang silencioso. Codigo custom 'HVR1' — bancada apenas.
 #define HV_BUGCHECK_RESIDENT_EXIT  0x48565231UL
+// R3 write-watch auto-freeze: 1o NPF da pagina armada congela a maquina com
+// o escritor em p1..p4 (gpa, rip, cr3, errorcode). 'HVR3' — bancada apenas.
+#define HV_BUGCHECK_WATCH_HIT      0x48565233UL
 
 static __forceinline VOID SvmAdvanceGuestRip(PSVM_VCPU p)
 {
@@ -1940,6 +2153,17 @@ static __forceinline BOOLEAN SvmHandleNpf(
             SvmWatchRecord(gpa, vmcb->State.Rip, vmcb->State.Cr3,
                            errorCode, vcpu->CpuIndex, rearmPending);
             InterlockedIncrement64(&g_WatchHitCount);
+
+            // Auto-freeze: cena do crime congelada com RIP/CR3 do escritor
+            // no ring e nos parametros do bugcheck (dump completo).
+            if (InterlockedCompareExchange(&g_WatchFreezeOnHit, 1, 1) != 0) {
+                KeBugCheckEx(HV_BUGCHECK_WATCH_HIT,
+                             (ULONG_PTR)gpa,
+                             (ULONG_PTR)vmcb->State.Rip,
+                             (ULONG_PTR)vmcb->State.Cr3,
+                             (ULONG_PTR)errorCode);
+                __assume(0);
+            }
 
             if (rearmPending == 0) {
                 volatile LONG64* wpte =

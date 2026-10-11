@@ -39,6 +39,9 @@
 // R3 NPT write-watch: arm/disarm de pagina alvo + ring de escritores no status.
 #define HVLAB_IOCTL_WATCH \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 13, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+// R3: resolucao VA->GPA (attach no processo, walk manual das page tables).
+#define HVLAB_IOCTL_WATCH_RESOLVE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 14, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -1287,12 +1290,13 @@ typedef struct _HVLAB_PHASEC_LAUNCH_RESULT_V2 {
 #define HVLAB_WATCH_RING_CAPACITY   64
 #define HVLAB_WATCH_OPERATION_DISARM 0
 #define HVLAB_WATCH_OPERATION_ARM    1
+#define HVLAB_WATCH_FLAG_FREEZE_ON_HIT 0x1   // bugcheck HVR3 no 1o NPF do alvo
 
 typedef struct _HVLAB_WATCH_REQUEST {
     UINT32 Version;
     UINT32 Operation;         // HVLAB_WATCH_OPERATION_*
+    UINT32 Flags;             // HVLAB_WATCH_FLAG_*
     UINT32 Reserved;
-    UINT32 Reserved2;
     UINT64 Gpa;               // page-aligned alvo (arm)
 } HVLAB_WATCH_REQUEST, *PHVLAB_WATCH_REQUEST;
 C_ASSERT(sizeof(HVLAB_WATCH_REQUEST) == 24);
@@ -1332,6 +1336,35 @@ typedef struct _HVLAB_WATCH_SNAPSHOT {
     HVLAB_WATCH_ENTRY Ring[HVLAB_WATCH_RING_CAPACITY];  // ordem bruta circular
 } HVLAB_WATCH_SNAPSHOT, *PHVLAB_WATCH_SNAPSHOT;
 C_ASSERT(sizeof(HVLAB_WATCH_SNAPSHOT) == 3120);
+
+// Resolucao VA->GPA para o write-watch. Attach no processo alvo + walk
+// manual das page tables via MmMapIoSpace (cr3 -> pml4 -> ... -> pt).
+typedef struct _HVLAB_WATCH_RESOLVE_REQUEST {
+    UINT32 Version;
+    UINT32 ProcessId;         // 0 = processo atual
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+    UINT64 Va;
+} HVLAB_WATCH_RESOLVE_REQUEST, *PHVLAB_WATCH_RESOLVE_REQUEST;
+C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_REQUEST) == 24);
+
+typedef struct _HVLAB_WATCH_RESOLVE_RESULT {
+    UINT32 Status;            // 0 = ok (estrutura valida)
+    UINT32 Translated;        // 1 = Va presente e traduzido
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+    UINT64 Va;
+    UINT64 TargetGpa;         // 0 se nao traduzido
+    UINT64 PteGpa;            // endereco fisico do PTE (0 em large page)
+    UINT64 PteValue;          // conteudo atual do PTE (ou large-page entry)
+    UINT64 DbgSelfRefJ;       // indice self-ref derivado em runtime
+    UINT64 DbgPxeBase;        // PXE base usada no walk
+    UINT64 DbgPxe;            // PML4E lido no walk
+    UINT64 DbgPpe;            // PDPTE lida no walk
+    UINT64 DbgPde;            // PDE lida no walk
+    UINT64 DbgPte;            // PTE lido no walk
+} HVLAB_WATCH_RESOLVE_RESULT, *PHVLAB_WATCH_RESOLVE_RESULT;
+C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_RESULT) == 96);
 
 typedef struct _HVLAB_STATUS {
     UINT32 Version;

@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <winioctl.h>
+#include <psapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -14,6 +15,8 @@
 #include <math.h>
 #include <tbs.h>
 #include "../hvcore/inc/abi/hvlab_ioctl.h"
+
+#pragma comment(lib, "Psapi.lib")
 
 #define HVLAB_PHASEC_DOS_PATH L"\\\\.\\HvCorePhaseC"
 #define FIRMWARE_PROVIDER_RSMB 0x52534D42UL
@@ -69,6 +72,8 @@ C_ASSERT(sizeof(HVLAB_WATCH_REQUEST) == 24);
 C_ASSERT(sizeof(HVLAB_WATCH_RESULT) == 48);
 C_ASSERT(sizeof(HVLAB_WATCH_ENTRY) == 48);
 C_ASSERT(sizeof(HVLAB_WATCH_SNAPSHOT) == 3120);
+C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_REQUEST) == 24);
+C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_RESULT) == 96);
 
 typedef struct _LATENCY_SUMMARY {
     double MinimumUs;
@@ -3445,48 +3450,322 @@ static int CmdAudit(HANDLE device, int argc, char** argv)
     return 1;
 }
 
-static BOOL CmdWatch(HANDLE device, const char* arg)
+static BOOL WatchIoctl(HANDLE device, UINT32 op, UINT64 gpa, ULONG flags,
+                       HVLAB_WATCH_RESULT* res)
 {
     HVLAB_WATCH_REQUEST req;
-    HVLAB_WATCH_RESULT res;
     DWORD bytes = 0;
-    BOOLEAN disarm;
-
-    if (!arg || (!arg[0])) {
-        fprintf(stderr, "watch: missing gpa or 'off'\n");
-        return FALSE;
-    }
-    disarm = (_stricmp(arg, "off") == 0);
-
     ZeroMemory(&req, sizeof(req));
-    ZeroMemory(&res, sizeof(res));
+    ZeroMemory(res, sizeof(*res));
     req.Version = 1;
-    req.Operation = disarm ? HVLAB_WATCH_OPERATION_DISARM : HVLAB_WATCH_OPERATION_ARM;
-    if (!disarm)
-        req.Gpa = _strtoui64(arg, NULL, 0);
-
+    req.Operation = op;
+    req.Flags = flags;
+    req.Gpa = gpa;
     if (!DeviceIoControl(device, HVLAB_IOCTL_WATCH, &req, sizeof(req),
-                         &res, sizeof(res), &bytes, NULL)) {
+                         res, sizeof(*res), &bytes, NULL)) {
         fprintf(stderr, "HVLAB_IOCTL_WATCH failed: %lu\n", GetLastError());
         return FALSE;
     }
-    if (bytes != sizeof(res)) {
+    if (bytes != sizeof(*res)) {
         fprintf(stderr, "watch: result size mismatch bytes=%lu\n", bytes);
         return FALSE;
     }
-    if (res.Status != 0) {
-        fprintf(stderr, "watch %s failed: status=%08X\n",
-                disarm ? "off" : "arm", res.Status);
+    return TRUE;
+}
+
+static BOOL WatchResolveIoctl(HANDLE device, UINT32 pid, UINT64 va,
+                              HVLAB_WATCH_RESOLVE_RESULT* res)
+{
+    HVLAB_WATCH_RESOLVE_REQUEST req;
+    DWORD bytes = 0;
+    ZeroMemory(&req, sizeof(req));
+    ZeroMemory(res, sizeof(*res));
+    req.Version = 1;
+    req.ProcessId = pid;
+    req.Va = va;
+    if (!DeviceIoControl(device, HVLAB_IOCTL_WATCH_RESOLVE, &req, sizeof(req),
+                         res, sizeof(*res), &bytes, NULL)) {
+        fprintf(stderr, "HVLAB_IOCTL_WATCH_RESOLVE failed: %lu (driver status=%08X translated=%u)\n",
+                GetLastError(), res->Status, res->Translated);
         return FALSE;
     }
-    printf("watch %s: armed=%u slots=%u gpa=%016llX hits=%llu rearms=%llu ring=%llu\n",
-           disarm ? "off" : "arm",
-           res.Armed, res.CpuSlotsArmed,
-           (unsigned long long)res.Gpa,
-           (unsigned long long)res.HitCount,
-           (unsigned long long)res.RearmCount,
-           (unsigned long long)res.RingTotal);
+    if (bytes != sizeof(*res)) {
+        fprintf(stderr, "watch resolve: result size mismatch bytes=%lu\n", bytes);
+        return FALSE;
+    }
+    if (res->Status != 0) {
+        fprintf(stderr, "watch resolve: driver status=%08X translated=%u va=%016llX\n"
+                "  dbg: j=%llX pxeb=%016llX pxe=%016llX ppe=%016llX pde=%016llX pte=%016llX\n",
+                res->Status, res->Translated,
+                (unsigned long long)res->Va,
+                (unsigned long long)res->DbgSelfRefJ,
+                (unsigned long long)res->DbgPxeBase,
+                (unsigned long long)res->DbgPxe,
+                (unsigned long long)res->DbgPpe,
+                (unsigned long long)res->DbgPde,
+                (unsigned long long)res->DbgPte);
+        return FALSE;
+    }
     return TRUE;
+}
+
+static ULONG WatchFlagsFromArgs(int argc, char** argv)
+{
+    ULONG i;
+    for (i = 0; i < (ULONG)argc; ++i) {
+        if (_stricmp(argv[i], "freeze") == 0)
+            return HVLAB_WATCH_FLAG_FREEZE_ON_HIT;
+    }
+    return 0;
+}
+
+static VOID WatchPrintArmResult(const char* what, const HVLAB_WATCH_RESULT* res)
+{
+    if (res->Status != 0) {
+        fprintf(stderr, "watch %s failed: status=%08X\n", what, res->Status);
+        return;
+    }
+    printf("watch %s: armed=%u slots=%u gpa=%016llX hits=%llu rearms=%llu ring=%llu\n",
+           what, res->Armed, res->CpuSlotsArmed,
+           (unsigned long long)res->Gpa,
+           (unsigned long long)res->HitCount,
+           (unsigned long long)res->RearmCount,
+           (unsigned long long)res->RingTotal);
+}
+
+// Autoteste do instrumento: aloca buffer, resolve VA->GPA, arma, escreve e
+// confere o ring. Com 'freeze' espera bugcheck HVR3 no write (a maquina
+// congela — validado no dump depois).
+static BOOL CmdWatchSelftest(HANDLE device, ULONG flags)
+{
+    volatile char* target;
+    HVLAB_WATCH_RESOLVE_RESULT rr;
+    HVLAB_WATCH_RESULT wr;
+    HVLAB_STATUS st;
+    BOOL pass;
+
+    target = (volatile char*)VirtualAlloc(NULL, 0x10000,
+                                          MEM_COMMIT | MEM_RESERVE,
+                                          PAGE_READWRITE);
+    if (!target) {
+        fprintf(stderr, "selftest: VirtualAlloc failed: %lu\n", GetLastError());
+        return FALSE;
+    }
+    target += 0x8000;
+    target[0] = 1;   // garante pagina presente
+
+    if (!WatchResolveIoctl(device, 0, (UINT64)target, &rr)) {
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+    printf("selftest resolve: va=%p rrv=%016llX translated=%u target=%016llX pte=%016llX ptevalue=%016llX\n"
+           "  dbg: j=%llX pxeb=%016llX pxe=%016llX ppe=%016llX pde=%016llX pte=%016llX\n",
+           (void*)target, (unsigned long long)rr.Va, rr.Translated,
+           (unsigned long long)rr.TargetGpa,
+           (unsigned long long)rr.PteGpa,
+           (unsigned long long)rr.PteValue,
+           (unsigned long long)rr.DbgSelfRefJ,
+           (unsigned long long)rr.DbgPxeBase,
+           (unsigned long long)rr.DbgPxe,
+           (unsigned long long)rr.DbgPpe,
+           (unsigned long long)rr.DbgPde,
+           (unsigned long long)rr.DbgPte);
+    if (!rr.Translated || rr.TargetGpa == 0) {
+        fprintf(stderr, "selftest: VA nao traduzido\n");
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+
+    if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_ARM, rr.TargetGpa, flags, &wr)) {
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+    WatchPrintArmResult("arm", &wr);
+    if (wr.Status != 0) {
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+
+    printf("selftest: write no alvo (freeze=%u)...\n",
+           (flags & HVLAB_WATCH_FLAG_FREEZE_ON_HIT) ? 1u : 0u);
+    // O write PRECISA sair de uma vCPU sob o hipervisor (bitmap 0x3E =
+    // CPUs 1-5; CPU0 fica nativa fora da NPT — write de la nunca gera NPF).
+    DWORD_PTR prevMask = SetThreadAffinityMask(GetCurrentThread(), 2);
+    Sleep(1);   // deixa a thread migrar para CPU1
+    target[0] = (char)(target[0] ^ 0x5A);
+    if (prevMask)
+        SetThreadAffinityMask(GetCurrentThread(), prevMask);
+
+    if (flags & HVLAB_WATCH_FLAG_FREEZE_ON_HIT) {
+        Sleep(3000);
+        fprintf(stderr, "selftest FALHOU: freeze armado mas a maquina sobreviveu ao write\n");
+        WatchIoctl(device, HVLAB_WATCH_OPERATION_DISARM, 0, 0, &wr);
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+
+    Sleep(300);
+    if (!QueryStatus(device, &st)) {
+        WatchIoctl(device, HVLAB_WATCH_OPERATION_DISARM, 0, 0, &wr);
+        VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+        return FALSE;
+    }
+    printf("selftest: hits=%llu rearms=%llu ring=%llu overflow=%u\n",
+           (unsigned long long)st.Watch.HitCount,
+           (unsigned long long)st.Watch.RearmCount,
+           (unsigned long long)st.Watch.RingTotal,
+           st.Watch.Overflow);
+    pass = st.Watch.HitCount >= 1;
+    if (pass && st.Watch.RingTotal > 0) {
+        const HVLAB_WATCH_ENTRY* e;
+        UINT32 idx = (st.Watch.WriteIndex + HVLAB_WATCH_RING_CAPACITY - 1) &
+                     (HVLAB_WATCH_RING_CAPACITY - 1);
+        e = &st.Watch.Ring[idx];
+        printf("selftest ultimo evento: gpa=%016llX rip=%016llX cr3=%016llX err=%llX cpu=%u\n",
+               (unsigned long long)e->Gpa,
+               (unsigned long long)e->GuestRip,
+               (unsigned long long)e->GuestCr3,
+               (unsigned long long)e->ErrorCode,
+               e->CpuIndex);
+    }
+    WatchIoctl(device, HVLAB_WATCH_OPERATION_DISARM, 0, 0, &wr);
+    VirtualFree((LPVOID)(target - 0x8000), 0, MEM_RELEASE);
+    printf("selftest %s\n", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static BOOL CmdWatch(HANDLE device, int argc, char** argv)
+{
+    HVLAB_WATCH_RESULT res;
+    ULONG flags;
+
+    if (argc < 3) {
+        fprintf(stderr, "watch: falta argumento (off|arm|resolve|win32kfull|selftest|gpa)\n");
+        return FALSE;
+    }
+
+    if (_stricmp(argv[2], "off") == 0) {
+        if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_DISARM, 0, 0, &res))
+            return FALSE;
+        WatchPrintArmResult("off", &res);
+        return res.Status == 0;
+    }
+
+    if (_stricmp(argv[2], "selftest") == 0) {
+        flags = WatchFlagsFromArgs(argc - 3, argv + 3);
+        return CmdWatchSelftest(device, flags);
+    }
+
+    if (_stricmp(argv[2], "arm") == 0) {
+        UINT64 gpa;
+        if (argc < 4) {
+            fprintf(stderr, "watch arm: falta gpa\n");
+            return FALSE;
+        }
+        gpa = _strtoui64(argv[3], NULL, 0);
+        flags = WatchFlagsFromArgs(argc - 4, argv + 4);
+        if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_ARM, gpa, flags, &res))
+            return FALSE;
+        WatchPrintArmResult("arm", &res);
+        return res.Status == 0;
+    }
+
+    if (_stricmp(argv[2], "resolve") == 0) {
+        UINT32 pid;
+        UINT64 va, armGpa;
+        HVLAB_WATCH_RESOLVE_RESULT rr;
+        const char* qual = "pt";
+        if (argc < 5) {
+            fprintf(stderr, "watch resolve: falta <pid> <va> [pt|target] [freeze]\n");
+            return FALSE;
+        }
+        pid = (UINT32)strtoul(argv[3], NULL, 0);
+        va = _strtoui64(argv[4], NULL, 0);
+        if (argc >= 6 && argv[5][0] != 0 && _stricmp(argv[5], "freeze") != 0)
+            qual = argv[5];
+        flags = WatchFlagsFromArgs(argc - 5, argv + 5);
+        if (!WatchResolveIoctl(device, pid, va, &rr))
+            return FALSE;
+        printf("resolve: va=%016llX translated=%u target=%016llX pte=%016llX ptevalue=%016llX status=%08X\n",
+               (unsigned long long)rr.Va, rr.Translated,
+               (unsigned long long)rr.TargetGpa,
+               (unsigned long long)rr.PteGpa,
+               (unsigned long long)rr.PteValue,
+               rr.Status);
+        if (_stricmp(qual, "target") == 0)
+            armGpa = rr.TargetGpa;
+        else
+            armGpa = rr.PteGpa;
+        if (armGpa == 0) {
+            fprintf(stderr, "watch resolve: gpa de arm invalido (qual=%s)\n", qual);
+            return FALSE;
+        }
+        if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_ARM, armGpa, flags, &res))
+            return FALSE;
+        WatchPrintArmResult("arm", &res);
+        return res.Status == 0;
+    }
+
+    if (_stricmp(argv[2], "win32kfull") == 0) {
+        UINT64 offset = 0x1675E2ULL;
+        UINT32 pid = 0;
+        LPVOID drivers[1024];
+        DWORD needed = 0;
+        DWORD count, i;
+        UINT64 base = 0, va, armGpa;
+        char baseName[256];
+        HVLAB_WATCH_RESOLVE_RESULT rr;
+        if (argc >= 4 && argv[3][0] != 0)
+            offset = _strtoui64(argv[3], NULL, 0);
+        if (argc >= 5 && argv[4][0] != 0)
+            pid = (UINT32)strtoul(argv[4], NULL, 0);
+        flags = WatchFlagsFromArgs(argc - 3, argv + 3);
+        if (!EnumDeviceDrivers(drivers, sizeof(drivers), &needed) || needed == 0) {
+            fprintf(stderr, "watch win32kfull: EnumDeviceDrivers failed: %lu\n", GetLastError());
+            return FALSE;
+        }
+        count = needed / sizeof(LPVOID);
+        for (i = 0; i < count; ++i) {
+            if (GetDeviceDriverBaseNameA(drivers[i], baseName, sizeof(baseName)) == 0)
+                continue;
+            if (_stricmp(baseName, "win32kfull.sys") == 0) {
+                base = (UINT64)(ULONG_PTR)drivers[i];
+                break;
+            }
+        }
+        if (base == 0) {
+            fprintf(stderr, "watch win32kfull: modulo nao encontrado\n");
+            return FALSE;
+        }
+        va = base + offset;
+        printf("win32kfull base=%016llX va=%016llX pid=%u\n",
+               (unsigned long long)base, (unsigned long long)va, pid);
+        if (!WatchResolveIoctl(device, pid, va, &rr))
+            return FALSE;
+        printf("resolve: translated=%u target=%016llX pte=%016llX ptevalue=%016llX\n",
+               rr.Translated,
+               (unsigned long long)rr.TargetGpa,
+               (unsigned long long)rr.PteGpa,
+               (unsigned long long)rr.PteValue);
+        armGpa = rr.PteGpa ? rr.PteGpa : rr.TargetGpa;
+        if (armGpa == 0) {
+            fprintf(stderr, "watch win32kfull: nada para armar\n");
+            return FALSE;
+        }
+        if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_ARM, armGpa, flags, &res))
+            return FALSE;
+        WatchPrintArmResult("arm", &res);
+        return res.Status == 0;
+    }
+
+    // back-compat: watch <gpa> == arm
+    {
+        UINT64 gpa = _strtoui64(argv[2], NULL, 0);
+        if (!WatchIoctl(device, HVLAB_WATCH_OPERATION_ARM, gpa, 0, &res))
+            return FALSE;
+        WatchPrintArmResult("arm", &res);
+        return res.Status == 0;
+    }
 }
 
 static VOID Usage(VOID)
@@ -3500,7 +3779,8 @@ static VOID Usage(VOID)
         "  launch [cpu-bitmap] | launch resident [cpu-bitmap]\n"
         "  probe <nonzero-cpu> | identitytest\n"
         "  npt <query|reset|validate>\n"
-        "  watch <gpa|off>          (R3 write-watch: arm/disarm; ring no status)\n"
+        "  watch <off|arm <gpa> [freeze]|resolve <pid> <va> [pt|target] [freeze]\n"
+        "        |win32kfull [off] [pid] [freeze]|selftest [freeze]>\n"
         "  tpm <query|reset|validate|pcr>\n"
         "  secureboot <status|verify> | firmware-pcr <query>\n"
         "  state <save|load|verify>\n"
@@ -3627,8 +3907,7 @@ int main(int argc, char* argv[])
             goto Exit;
         }
     } else if (_stricmp(argv[1], "watch") == 0) {
-        if (argc != 3) { Usage(); goto Exit; }
-        result = CmdWatch(device, argv[2]) ? 0 : 1;
+        result = CmdWatch(device, argc, argv) ? 0 : 1;
     } else if (_stricmp(argv[1], "tpm") == 0) {
         result = CmdTpm(device, argc, argv);
         if (result != 0 && argc != 3)

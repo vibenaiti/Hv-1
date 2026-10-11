@@ -273,9 +273,13 @@ NTSTATUS HvHalNptResetTelemetry(VOID);
 VOID SvmNptQueryTelemetry(PHVLAB_NPT_RESULT result);
 NTSTATUS SvmNptResetTelemetry(VOID);
 VOID SvmNptSetValidationMode(BOOLEAN enabled);
-NTSTATUS SvmWatchArm(UINT64 gpa, PULONG cpuSlotsArmed);
+NTSTATUS SvmWatchArm(UINT64 gpa, ULONG flags, PULONG cpuSlotsArmed);
 VOID SvmWatchDisarmAll(VOID);
 VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap);
+NTSTATUS SvmWatchResolve(
+    UINT32 processId,
+    UINT64 va,
+    PHVLAB_WATCH_RESOLVE_RESULT result);
 VOID HvHalPhaseFQuery(_Inout_ PHVLAB_PHASEF_REPORT result);
 VOID HvHalPhaseFReset(VOID);
 VOID SvmPhaseFInitialize(VOID);
@@ -2935,7 +2939,7 @@ HvPhaseCDispatch(
         req = (PHVLAB_WATCH_REQUEST)buffer;
         res = (PHVLAB_WATCH_RESULT)buffer;
         if (req->Operation == HVLAB_WATCH_OPERATION_ARM) {
-            watchStatus = SvmWatchArm(req->Gpa, &slotsArmed);
+            watchStatus = SvmWatchArm(req->Gpa, req->Flags, &slotsArmed);
         } else if (req->Operation == HVLAB_WATCH_OPERATION_DISARM) {
             SvmWatchDisarmAll();
             slotsArmed = 0;
@@ -2957,6 +2961,29 @@ HvPhaseCDispatch(
         }
         status = NT_SUCCESS(watchStatus) ? STATUS_SUCCESS : watchStatus;
         Irp->IoStatus.Information = sizeof(HVLAB_WATCH_RESULT);
+        break;
+    }
+    case HVLAB_IOCTL_WATCH_RESOLVE: {
+        PHVLAB_WATCH_RESOLVE_REQUEST req;
+        PHVLAB_WATCH_RESOLVE_RESULT res;
+
+        if (inLen < sizeof(HVLAB_WATCH_RESOLVE_REQUEST) ||
+            outLen < sizeof(HVLAB_WATCH_RESOLVE_RESULT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        req = (PHVLAB_WATCH_RESOLVE_REQUEST)buffer;
+        res = (PHVLAB_WATCH_RESOLVE_RESULT)buffer;
+        {
+            HVLAB_WATCH_RESOLVE_RESULT tmp;
+            NTSTATUS resolveStatus;
+            resolveStatus = SvmWatchResolve(req->ProcessId, req->Va, &tmp);
+            *res = tmp;   // 24-byte request sobrescrita pelo resultado: tmp isolado
+            // ioctl sempre SUCCESS; status semantico no payload (o I/O
+            // manager nao copia o buffer de volta quando o status e erro)
+            status = STATUS_SUCCESS;
+        }
+        Irp->IoStatus.Information = sizeof(HVLAB_WATCH_RESOLVE_RESULT);
         break;
     }
     case HVLAB_IOCTL_CPUID: {
