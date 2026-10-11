@@ -849,7 +849,6 @@ VOID SvmWatchDisarmAll(VOID)
 
 VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap)
 {
-    ULONG i;
     if (!snap)
         return;
     snap->ArmedGpa = (UINT64)InterlockedCompareExchange64(&g_WatchArmedGpa, 0, 0);
@@ -862,19 +861,12 @@ VOID SvmWatchQuery(PHVLAB_WATCH_SNAPSHOT snap)
     snap->Reserved1 = 0;
     RtlCopyMemory(snap->Ring, (const void*)g_WatchRing, sizeof(snap->Ring));
 
-    // Design B (FIX-R3h): cada query RE-FECHA a janela RW de todos os
-    // slots armados ("rearm" sem TF/#DB). Grava so a PTE (memoria comum,
-    // segura de outra CPU); o strip torna-se efetivo no proximo ASID
-    // flush, que ja acontece em todo fast resume. O 1o escritor da
-    // proxima janela gera NPF novo e e' gravado no ring.
-    for (i = 0; i < HV_MAX_CPUS; ++i) {
-        PSVM_NPT_WATCH_SLOT s = &g_WatchSlots[i];
-        volatile LONG64* pte =
-            (volatile LONG64*)InterlockedCompareExchangePointer(&s->Pte, NULL, NULL);
-        LONG64 entry = InterlockedCompareExchange64(&s->Entry, 0, 0);
-        if (InterlockedCompareExchange(&s->Armed, 0, 0) != 0 && pte)
-            InterlockedExchange64(pte, (LONG64)(entry & ~(LONG64)SVM_NPT_RW));
-    }
+    // R3j: query = LEITOR PURO. O re-strip ciclico (R3h) provocou
+    // tempestade de NPF (8.5M/s) num PTE quente do win32kbase — apos
+    // ciclos strip/grant o grant deixou de pegar e o NPF por write
+    // derreteu a bancada ate o 0x50 (dump 5093). Sem re-strip: o grant
+    // do catch e' PERMANENTE ate disarm explicito (watch off). Rearm
+    // periodico = re-arm completo pelo script de soak (raro, sem flap).
 }
 
 static VOID SvmWatchRecord(
@@ -2185,25 +2177,29 @@ static __forceinline BOOLEAN SvmHandleNpf(
                 __assume(0);
             }
 
-            if (rearmPending == 0) {
+            // R3j: grant PERMANENTE e IDEMPOTENTE — reescrito em todo hit
+            // (na so no 1o). Se qualquer caminho futuro re-stripar a PTE,
+            // o proximo NPF se auto-cura aqui em vez de virar tempestade
+            // (dump 5093: re-strip sem reset de Rearm matou o re-grant e
+            // gerou 8.5M NPF/s). RearmCount conta apenas a 1a concessao
+            // da janela (semantica de "janelas de observacao").
+            {
                 volatile LONG64* wpte =
                     (volatile LONG64*)InterlockedCompareExchangePointer(
                         &wslot->Pte, NULL, NULL);
                 LONG64 wentry = InterlockedCompareExchange64(&wslot->Entry, 0, 0);
 
                 if (wpte)
-                    InterlockedExchange64(wpte, wentry);   // grant RW
-                InterlockedExchange(&wslot->Rearm, 1);
-                // Design B (FIX-R3h): SEM TF, SEM intercept #DB no catch.
-                // O rearm por TF+#DB vazou 5x 0x3B/0x80000004 no guest
-                // (dumps 5156/5281/5187/5078/5125) por caminhos que nao
-                // fecharam com R3d/e/f/g. A janela RW agora fecha pelo
-                // SvmWatchQuery (re-strip pos-query), que roda a cada ~10s
-                // via watchpoll; o 1o escritor de cada janela gera NPF
-                // novo e fica no ring. Zero #DB sintetico = zero vazamento.
-                InterlockedIncrement64(&g_WatchRearmCount);
+                    InterlockedExchange64(wpte, wentry);   // grant RW (idempotente)
+                if (rearmPending == 0) {
+                    InterlockedExchange(&wslot->Rearm, 1);
+                    InterlockedIncrement64(&g_WatchRearmCount);
+                }
             }
-            // rearmPending != 0: PTE ja tem RW; so loga o re-hit.
+            // Design B (FIX-R3h): SEM TF, SEM intercept #DB no catch.
+            // Os 5 vazamentos 0x3B/0x80000004 (dumps 5156/5281/5187/
+            // 5078/5125) morreram por construcao. R3j: janela fecha so
+            // com disarm explicito (watch off) ou re-arm completo.
             vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
             vmcb->Control.CleanBits = 0;
             return TRUE;
