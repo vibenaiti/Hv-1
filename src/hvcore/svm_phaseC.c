@@ -2497,8 +2497,18 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
             vmcb->Control.InterceptExceptions &= ~0x2ULL;  // #DB volta pro guest
             if (wpte)
                 InterlockedExchange64(wpte, wentry & ~(LONG64)SVM_NPT_RW);
-            if ((pending & (1ULL << 31)) && (((pending >> 8) & 7ULL) != 0ULL))
-                vmcb->Control.EventInj = pending;          // NMI/excecao atras do #DB
+            // Re-injeta evento PENDENTE atras do #DB (freeze-saga) — MAS
+            // NUNCA o proprio #DB consumido: num exit interceptado por #DB,
+            // ExitIntInfo = o proprio evento (type=3, vector=1). Re-injetar
+            // ele = entregar STATUS_SINGLE_STEP no guest (0x3B no csrss,
+            // dump 101126-5156). So re-injeta se valido, type!=0 e NAO for
+            // exatamente a excecao #DB que acabamos de consumir.
+            if ((pending & (1ULL << 31)) &&
+                (((pending >> 8) & 7ULL) != 0ULL) &&
+                !((((pending >> 8) & 7ULL) == 3ULL) &&
+                  ((pending & 0xFFULL) == 1ULL))) {
+                vmcb->Control.EventInj = pending;
+            }
             vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
             vmcb->Control.CleanBits = 0;
             action = SvmFastResume;
