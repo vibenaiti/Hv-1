@@ -11,6 +11,10 @@
 #include "npt/npt_runtime_api.h"
 #include "ept.h"
 
+#if defined(NPT_SHADOW_ENABLE)
+#include "svm/npt_shadow.h"
+#endif
+
 #define HV_TAG_VMCB  'BMSH'
 #define HV_TAG_HSAVE 'SMSH'
 #define HV_TAG_SVM   'CVSH'
@@ -2112,7 +2116,8 @@ static __forceinline BOOLEAN SvmHandleMsrShadow(
 
 static __forceinline BOOLEAN SvmHandleNpf(
     PSVM_VCPU p,
-    PVCPU vcpu)
+    PVCPU vcpu,
+    PGUEST_REGS regs)
 {
     PSVM_VMCB vmcb = p->Vmcb;
     UINT64 start = HvTelemetryNow();
@@ -2124,6 +2129,14 @@ static __forceinline BOOLEAN SvmHandleNpf(
     volatile LONG64* pte;
     LONG64 entry;
     LONG64 disabled;
+
+#if defined(NPT_SHADOW_ENABLE)
+    if (NptShadowHandleViolation(vcpu, regs, gpa, errorCode)) {
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+        vmcb->Control.CleanBits = 0;
+        return TRUE;
+    }
+#endif
 
     if (vcpu->CpuIndex < HV_MAX_CPUS) {
         UINT32 registerId;
@@ -2466,7 +2479,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
         break;
 
     case SVM_EXIT_NPF:
-        action = SvmHandleNpf(p, vcpu) ? SvmFastResume : SvmFastSlow;
+        action = SvmHandleNpf(p, vcpu, regs) ? SvmFastResume : SvmFastSlow;
         break;
 
     case SVM_EXIT_EXCEPTION_PF: {

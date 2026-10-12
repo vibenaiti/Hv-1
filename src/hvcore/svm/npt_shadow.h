@@ -67,6 +67,8 @@ typedef struct _NPT_SHADOW_STATE {
 } NPT_SHADOW_STATE, *PNPT_SHADOW_STATE;
 
 typedef struct _NPT_SHADOW_VCPU_STATE {
+    UINT32 Magic;
+    UINT32 Version;
     PEPT_STATE Npt;                 // NPT uses same PEPT_STATE structure
     PNPT_SHADOW_STATE ShadowState;
     BOOLEAN ShadowActive;
@@ -113,6 +115,7 @@ typedef struct _NPT_SHADOW_REGION_CONFIG {
 // ============================================================================
 // NPT Shadow API
 // ============================================================================
+extern volatile LONG g_NptShadowInitialized;
 NTSTATUS NptShadowInitialize(VOID);
 VOID NptShadowCleanup(VOID);
 PVOID NptShadowAllocPage(VOID);
@@ -134,6 +137,8 @@ NTSTATUS NptShadowUnregisterAll(VOID);
 BOOLEAN NptShadowHandleViolation(PVCPU vcpu, PGUEST_REGS regs, UINT64 gpa, UINT64 exitInfo1);
 BOOLEAN NptShadowIsSpoofedRegion(UINT64 gpa);
 VOID NptShadowGetStats(PNPT_SHADOW_STATS out);
+NTSTATUS NptShadowPeekPage(UINT64 gpa, PVOID outBuffer, UINT32 outLength);
+NTSTATUS NptShadowGetFirstRegion(PNPT_SHADOW_REGION outRegion);
 VOID NptShadowFlushTlb(UINT64 gpa);
 VOID NptShadowFlushAll(VOID);
 
@@ -141,5 +146,10 @@ VOID NptShadowFlushAll(VOID);
 NTSTATUS NptShadowVcpuInit(PVCPU vcpu);
 VOID NptShadowVcpuCleanup(PVCPU vcpu);
 BOOLEAN NptShadowHandleDb(PVCPU vcpu);
+
+// Arm all registered shadow regions on a freshly-rooted vCPU.
+// Removes read permission from the original PTEs so the first guest access
+// triggers an #NPF and the shadow engine swaps in the spoofed page.
+VOID NptShadowArmAllRegions(PVCPU vcpu);
 
 #endif // NPT_SHADOW_H

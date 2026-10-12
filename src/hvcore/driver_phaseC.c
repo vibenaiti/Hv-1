@@ -10,6 +10,18 @@
 #include "core/hvcore_types.h"
 #include "hv_svm.h"
 
+#if defined(HARDWARE_IDENTITY_ENABLE)
+#include "hardware_identity.h"
+#endif
+
+#if defined(NPT_SHADOW_ENABLE)
+#include "svm/npt_shadow.h"
+#endif
+
+#if defined(SMBIOS_SPOOF_ENABLE)
+#include "smbios.h"
+#endif
+
 // Debug: print IOCTL codes at compile time
 #define DBG_IOCTL_STATUS       HVLAB_IOCTL_STATUS
 #define DBG_IOCTL_CPUID        HVLAB_IOCTL_CPUID
@@ -1817,6 +1829,42 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         return status;
     }
 
+#if defined(HARDWARE_IDENTITY_ENABLE)
+    status = HicInit();
+    if (!NT_SUCCESS(status)) {
+        HvHalStop();
+        InterlockedExchange(&g_FirstBootDetected, 0);
+        InterlockedExchange64(&g_FirstBootTimestamp, 0);
+        return status;
+    }
+#endif
+
+#if defined(SMBIOS_SPOOF_ENABLE)
+    status = HicSmbiosGlobalInit();
+    if (!NT_SUCCESS(status)) {
+#if defined(HARDWARE_IDENTITY_ENABLE)
+        HicCleanup();
+#endif
+        HvHalStop();
+        InterlockedExchange(&g_FirstBootDetected, 0);
+        InterlockedExchange64(&g_FirstBootTimestamp, 0);
+        return status;
+    }
+#endif
+
+#if defined(NPT_SHADOW_ENABLE)
+    status = NptShadowInitialize();
+    if (!NT_SUCCESS(status)) {
+#if defined(HARDWARE_IDENTITY_ENABLE)
+        HicCleanup();
+#endif
+        HvHalStop();
+        InterlockedExchange(&g_FirstBootDetected, 0);
+        InterlockedExchange64(&g_FirstBootTimestamp, 0);
+        return status;
+    }
+#endif
+
     RtlZeroMemory(&g_ResourceLocks, sizeof(g_ResourceLocks));
     g_ResourceLocks.Version = HVLAB_PHASEG_VERSION;
     g_ResourceLocks.Size = sizeof(g_ResourceLocks);
@@ -2062,6 +2110,19 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
     SvmTpmSetValidationMode(FALSE);
     SvmWatchDisarmAll();   // R3: restaura PTEs antes do HAL derrubar os NPTs
     InterlockedExchange(&g_BootInitialized, 0);
+
+#if defined(NPT_SHADOW_ENABLE)
+    NptShadowCleanup();
+#endif
+
+#if defined(SMBIOS_SPOOF_ENABLE)
+    HicSmbiosGlobalCleanup();
+#endif
+
+#if defined(HARDWARE_IDENTITY_ENABLE)
+    HicCleanup();
+#endif
+
     HvHalStop();
     InterlockedExchange(&g_FirstBootDetected, 0);
     InterlockedExchange64(&g_FirstBootTimestamp, 0);
@@ -2858,6 +2919,68 @@ HvPhaseCDispatch(
         status = STATUS_SUCCESS;
         break;
     }
+
+#if defined(NPT_SHADOW_ENABLE)
+    case IOCTL_HV_NPT_SHADOW_STATS: {
+        __declspec(align(64)) HVLAB_NPT_SHADOW_STATS result;
+        NPT_SHADOW_STATS stats;
+        if (buffer == NULL || inLen != 0 || outLen < sizeof(result)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        NptShadowGetStats(&stats);
+        RtlZeroMemory(&result, sizeof(result));
+        result.Version = 1;
+        result.Size = sizeof(result);
+        result.Magic = stats.Magic;
+        result.Initialized =
+            InterlockedCompareExchange(&g_NptShadowInitialized, 0, 0) != 0;
+        result.TotalViolations = stats.TotalViolations;
+        result.ReadViolations = stats.ReadViolations;
+        result.WriteViolations = stats.WriteViolations;
+        result.ExecViolations = stats.ExecViolations;
+        result.ShadowSwaps = stats.ShadowSwaps;
+        result.ShadowRestores = stats.ShadowRestores;
+        result.TlbFlushes = stats.TlbFlushes;
+        result.DecoyInjections = stats.DecoyInjections;
+        result.PageCount = stats.PageCount;
+        result.RegionCount = stats.RegionCount;
+        result.TotalIntercepts = stats.TotalIntercepts;
+        {
+            NPT_SHADOW_REGION region;
+            if (NT_SUCCESS(NptShadowGetFirstRegion(&region))) {
+                result.Reserved[0] = region.GpaBase;
+                result.Reserved[1] =
+                    ((UINT64)region.Pages << 32) |
+                    (UINT64)region.Type;
+            }
+        }
+        RtlCopyMemory(buffer, &result, sizeof(result));
+        Irp->IoStatus.Information = sizeof(result);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
+    case IOCTL_HV_NPT_SHADOW_PEEK: {
+        HVLAB_NPT_SHADOW_PEEK result;
+        UINT64 gpa;
+        if (buffer == NULL || inLen != sizeof(UINT64) ||
+            outLen < sizeof(result)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        gpa = *(UINT64*)buffer;
+        status = NptShadowPeekPage(gpa, result.Data, sizeof(result.Data));
+        if (!NT_SUCCESS(status))
+            break;
+        result.Gpa = gpa & ~0xFFFULL;
+        RtlCopyMemory(buffer, &result, sizeof(result));
+        Irp->IoStatus.Information = sizeof(result);
+        status = STATUS_SUCCESS;
+        break;
+    }
+#endif
+
     case IOCTL_HV_BOOT_STATUS:
     case IOCTL_HV_BOOT_QUERY: {
         __declspec(align(64)) HVLAB_BOOT_STATUS bootStatus;

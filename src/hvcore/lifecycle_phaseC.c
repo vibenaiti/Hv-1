@@ -10,6 +10,18 @@
 #include "core/hvcore_types.h"
 #include "hv_svm.h"
 
+#if defined(NPT_SHADOW_ENABLE)
+#include "svm/npt_shadow.h"
+#endif
+
+#if defined(SMBIOS_SPOOF_ENABLE)
+#include "smbios.h"
+#endif
+
+#if defined(HARDWARE_IDENTITY_ENABLE)
+#include "hardware_identity.h"
+#endif
+
 // STATUS_ALREADY_STARTED não está no ntstatus.h — usar STATUS_ALREADY_COMMITTED
 #ifndef STATUS_ALREADY_STARTED
 #define STATUS_ALREADY_STARTED STATUS_ALREADY_COMMITTED
@@ -409,6 +421,20 @@ static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context)
         return code;
     }
 
+#if defined(NPT_SHADOW_ENABLE)
+    {
+        NTSTATUS nptShadowStatus = NptShadowVcpuInit(g_Hv.Vcpus[cpu]);
+        if (!NT_SUCCESS(nptShadowStatus)) {
+            g_Hv.WorkerCode[cpu] = (UINT32)nptShadowStatus;
+            InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_FAILED);
+            ctx->Result->WorkerCode[cpu] = (ULONG_PTR)nptShadowStatus;
+            ctx->Result->Stage[cpu] = HVLAB_PHASEC_STAGE_FAILED;
+            g_Hal->RootLeave(g_Hv.Vcpus[cpu]);
+            return (ULONG_PTR)nptShadowStatus;
+        }
+    }
+#endif
+
     InterlockedIncrement(&g_Hv.VmxOnCount);
     InterlockedIncrement64((volatile LONG64*)&g_Hv.PerCpuVmEntryCount[cpu]);
 
@@ -619,7 +645,36 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         status = STATUS_INVALID_PARAMETER;
         goto Exit;
     }
-    
+
+#if defined(HARDWARE_IDENTITY_ENABLE) && defined(SMBIOS_SPOOF_ENABLE)
+    // Discover the physical SMBIOS table and install the NPT shadow intercept
+    // for the selected hardware identity profile.  Must happen in PASSIVE after
+    // vCPU allocation but before any CPU enters root mode.
+    {
+        HV_SMBIOS_INFO smbiosInfo;
+        NTSTATUS smbiosStatus = HicSmbiosDiscover(&smbiosInfo);
+        if (NT_SUCCESS(smbiosStatus)) {
+            NTSTATUS loadStatus = HicLoadProfile(HIC_ERA_HIGH_END_2018);
+            if (NT_SUCCESS(loadStatus)) {
+                PHIC_HARDWARE_PROFILE profile = HicGetActiveProfile();
+                if (profile) {
+                    NTSTATUS interceptStatus = SmbiosInstallInterceptFromProfile(profile);
+                    if (!NT_SUCCESS(interceptStatus)) {
+                        KdPrint(("HvCore Phase C: SMBIOS intercept install failed status=%08X\n",
+                                 interceptStatus));
+                    }
+                } else {
+                    KdPrint(("HvCore Phase C: no active profile after HicLoadProfile\n"));
+                }
+            } else {
+                KdPrint(("HvCore Phase C: HicLoadProfile failed status=%08X\n", loadStatus));
+            }
+        } else {
+            KdPrint(("HvCore Phase C: HicSmbiosDiscover failed status=%08X\n", smbiosStatus));
+        }
+    }
+#endif
+
     // Run workers sequentially on each target CPU (serialized, via system
     // threads — CR3 do processo System, nao do caller; ver fix 0x1A 0x3453)
     status = STATUS_SUCCESS;
@@ -869,6 +924,13 @@ NTSTATUS HvStopMultiCpu(VOID)
     // DPC deste driver fique pendurado na fila quando o cleanup liberar os
     // vCPUs (DPC orfao -> ponteiro selvagem -> 0x50 pós-unload).
     KeFlushQueuedDpcs();
+
+#if defined(NPT_SHADOW_ENABLE)
+    for (ULONG i = 0; i < HV_MAX_CPUS; i++) {
+        if (g_Hv.Vcpus[i])
+            NptShadowVcpuCleanup(g_Hv.Vcpus[i]);
+    }
+#endif
 
     HvCleanupPassive();
     g_Hal = NULL;

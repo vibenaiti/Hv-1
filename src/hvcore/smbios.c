@@ -1,19 +1,24 @@
 // ============================================================================
-// smbios.c — discovery SMBIOS (observação, PASSIVE): anchor _SM3_/_SM_ em
-// 0xE0000-0xFFFFF via MmMapIoSpace, validação de EPS por checksum, walk da
-// tabela DMI emitindo HV_SMBIOS_ITEM com o GPA FÍSICO de cada valor.
-
+// smbios.c — SMBIOS discovery + shadow-table spoofing
+//
+// Discovery: passive scan of 0xE0000-0xFFFFF for _SM3_/_SM_ anchors,
+// validation by EPS checksum, walk of the DMI table emitting items.
+//
+// Spoofing: builds a shadow SMBIOS table with profile strings and registers
+// the region with the AMD NPT shadow engine (EPT shadow is also called if
+// the EPT module is present, but the current build only links NPT shadow).
 // ============================================================================
 #include <ntddk.h>
-#include "hvcore.h"
-#include "ept_shadow.h"
-#include "npt_shadow.h"
 #include "hardware_identity.h"
+#include "smbios.h"
+#include "npt_shadow.h"
+
+static VOID SmbiosRemoveIntercept(VOID);
 
 #define SMBIOS_SCAN_BASE    0xE0000
 #define SMBIOS_SCAN_SIZE    0x20000     // 0xE0000..0xFFFFF (128KB)
-#define SMBIOS_MAX_STRUCTS  512         // cap defensivo do walk
-#define SMBIOS_MAX_TABLE    0x10000     // tabela DMI > 64KB = EPS suspeito
+#define SMBIOS_MAX_STRUCTS  512         // defensive walk cap
+#define SMBIOS_MAX_TABLE    0x10000     // DMI table > 64KB = suspicious EPS
 
 static BOOLEAN SmbiosChecksumOk(const UINT8* p, UINT32 len)
 {
@@ -30,7 +35,7 @@ static VOID SmbiosEmit(PHV_SMBIOS_INFO info, UINT32 type, UINT32 field,
     if (info->ItemCount >= HV_SMBIOS_MAX_ITEMS || !len)
         return;
     if (len > HV_SMBIOS_ITEM_VALUE_MAX)
-        len = HV_SMBIOS_ITEM_VALUE_MAX;   // máscara parcial (documentado)
+        len = HV_SMBIOS_ITEM_VALUE_MAX;
     PHV_SMBIOS_ITEM it = &info->Items[info->ItemCount++];
     it->StructType = type;
     it->Field      = field;
@@ -40,17 +45,15 @@ static VOID SmbiosEmit(PHV_SMBIOS_INFO info, UINT32 type, UINT32 field,
     RtlCopyMemory(it->Value, val, len);
 }
 
-// Campo string-idx (SMBIOS: índice 1..N dentro do string-set da estrutura).
-// st = início da estrutura; rem = bytes restantes da tabela a partir de st.
 static VOID SmbiosEmitStrField(PHV_SMBIOS_INFO info, UINT32 type, UINT32 field,
                                UINT32 instance, const UINT8* st, UINT32 hlen,
                                UINT32 fieldOff, UINT64 structGpa, UINT32 rem)
 {
     if (fieldOff >= hlen)
-        return;                            // campo não existe nesta versão
+        return;
     UINT8 idx = st[fieldOff];
     if (!idx)
-        return;                            // 0 = campo ausente
+        return;
 
     const UINT8* strBase = st + hlen;
     UINT32 strMax = (hlen < rem) ? rem - hlen : 0;
@@ -61,9 +64,9 @@ static VOID SmbiosEmitStrField(PHV_SMBIOS_INFO info, UINT32 type, UINT32 field,
         while (p + slen < strMax && strBase[p + slen])
             slen++;
         if (!slen)
-            return;                        // NUL duplo: fim do string-set
+            return;
         if (p + slen >= strMax)
-            return;                        // string sem NUL dentro da tabela
+            return;
         if (cur == idx) {
             SmbiosEmit(info, type, field, instance,
                        structGpa + hlen + p, strBase + p, slen);
@@ -85,22 +88,20 @@ static VOID SmbiosParseTable(const UINT8* tb, UINT32 len, UINT64 tableGpa,
         UINT32 type = tb[pos];
         UINT32 hlen = tb[pos + 1];
         if (hlen < 4 || pos + hlen > len)
-            break;                         // header corrompido
+            break;
 
-        // fim da estrutura = primeiro byte NUL iniciando string vazia
-        // (string-set termina com NUL adicional)
         UINT32 p = pos + hlen, end = 0;
         for (;;) {
             if (p >= len) break;
             if (tb[p] == 0) { end = p + 1; break; }
-            while (p < len && tb[p]) p++;  // pula a string
+            while (p < len && tb[p]) p++;
             if (p >= len) break;
-            p++;                           // pula o NUL da string
+            p++;
         }
         if (!end || end > len)
-            break;                         // tabela mal-formada
+            break;
 
-        if (type == 127) {                 // End-of-Table
+        if (type == 127) {
             n++;
             break;
         }
@@ -147,7 +148,7 @@ static VOID SmbiosParseTable(const UINT8* tb, UINT32 len, UINT64 tableGpa,
     info->StructCount = n;
 }
 
-NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
+NTSTATUS HicSmbiosDiscover(PHV_SMBIOS_INFO out)
 {
     if (!out)
         return STATUS_INVALID_PARAMETER;
@@ -163,7 +164,6 @@ NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
     for (UINT32 off = 0; off + 0x20 <= SMBIOS_SCAN_SIZE; off += 16) {
         const UINT8* eps = rom + off;
 
-        // _SM3_ (SMBIOS 3.x) — preferido quando presente
         if (eps[0] == '_' && eps[1] == 'S' && eps[2] == 'M' &&
             eps[3] == '3' && eps[4] == '_') {
             UINT32 elen = eps[6];
@@ -178,7 +178,6 @@ NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
             }
         }
 
-        // _SM_ (SMBIOS 2.x) — exige anchor intermediário _DMI_ válido
         if (eps[0] == '_' && eps[1] == 'S' && eps[2] == 'M' && eps[3] == '_') {
             UINT32 elen = eps[5];
             if (elen >= 0x1F && off + elen <= SMBIOS_SCAN_SIZE &&
@@ -199,7 +198,6 @@ NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
     if (!NT_SUCCESS(st))
         return st;
 
-    // EPS consistente? tabela DMI em RAM convencional, tamanho razoável
     if (!out->TableLength || out->TableLength > SMBIOS_MAX_TABLE ||
         out->TableGpa < 0x1000 || out->TableGpa > (64ULL << 30))
         return STATUS_NOT_FOUND;
@@ -210,7 +208,7 @@ NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
     if (!tb)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    UINT32 epsStructs = out->StructCount;   // v2: valor do EPS (canônico)
+    UINT32 epsStructs = out->StructCount;
     UINT32 maxS = (out->Version == 2 && epsStructs)
                 ? epsStructs : SMBIOS_MAX_STRUCTS;
     SmbiosParseTable(tb, out->TableLength, out->TableGpa, maxS, out);
@@ -222,12 +220,252 @@ NTSTATUS HvSmbiosDiscover(PHV_SMBIOS_INFO out)
 }
 
 // ============================================================================
-// SMBIOS Spoofing Stubs (Phase 3 integration)
+// Shadow table construction helpers
 // ============================================================================
+
+// Return a pointer to string number 'idx' (1-based) inside the string-set,
+// or NULL if the index is out of range.  '*outLen' receives the byte length
+// of the string slot (number of bytes until the next NUL).
+static UINT8* SmbiosGetStringPtr(UINT8* shadow, UINT32 tableLen,
+                                  const UINT8* st, UINT32 hlen,
+                                  UINT8 idx, UINT32* outLen)
+{
+    if (!idx || !outLen)
+        return NULL;
+
+    UINT32 offset = (UINT32)(st - shadow);
+    if (offset + hlen > tableLen)
+        return NULL;
+
+    UINT8* s = (UINT8*)st + hlen;
+    UINT8 cur = 1;
+    while ((UINT32)(s - shadow) < tableLen) {
+        if (*s == 0)
+            return NULL; // double-NUL terminator reached before idx
+        if (cur == idx) {
+            UINT32 slen = 0;
+            while ((UINT32)(s + slen - shadow) < tableLen && s[slen])
+                slen++;
+            *outLen = slen;
+            return s;
+        }
+        while ((UINT32)(s - shadow) < tableLen && *s)
+            s++;
+        if ((UINT32)(s - shadow) >= tableLen)
+            return NULL;
+        s++; // skip NUL between strings
+        cur++;
+    }
+    return NULL;
+}
+
+static UINT32 SmbiosStrLenA(const CHAR* s)
+{
+    UINT32 n = 0;
+    while (s && s[n])
+        n++;
+    return n;
+}
+
+// Replace string number 'idx' (1-based) inside the string-set with 'replacement'.
+// The replacement is truncated or zero-padded to fit the original string length.
+static VOID SmbiosPatchStringInPlace(UINT8* shadow, UINT32 tableLen,
+                                      const UINT8* st, UINT32 hlen,
+                                      UINT32 fieldOff, const CHAR* replacement)
+{
+    if (fieldOff >= hlen || !replacement)
+        return;
+    UINT8 idx = st[fieldOff];
+    if (!idx)
+        return;
+
+    UINT32 slen = 0;
+    UINT8* s = SmbiosGetStringPtr(shadow, tableLen, st, hlen, idx, &slen);
+    if (!s || !slen)
+        return;
+
+    UINT32 replLen = SmbiosStrLenA(replacement);
+    if (replLen > slen)
+        replLen = slen;
+    RtlCopyMemory(s, replacement, replLen);
+    for (UINT32 i = replLen; i < slen; i++)
+        s[i] = 0;
+}
+
+static VOID SmbiosPatchType1(UINT8* shadow, UINT32 tableLen,
+                              const UINT8* st, UINT32 hlen,
+                              PHIC_HARDWARE_PROFILE profile)
+{
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x04, profile->SmbiosSystemManufacturer);
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x05, profile->SmbiosSystemProductName);
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x07, "To be filled by O.E.M.");
+    if (hlen > 0x19)
+        SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x19, "To be filled by O.E.M.");
+    if (hlen > 0x1A)
+        SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x1A, profile->SmbiosSystemProductName);
+    // UUID patch (optional): keep original for now to avoid breaking boot checks
+    UNREFERENCED_PARAMETER(profile);
+}
+
+static VOID SmbiosPatchType2(UINT8* shadow, UINT32 tableLen,
+                              const UINT8* st, UINT32 hlen,
+                              PHIC_HARDWARE_PROFILE profile)
+{
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x04, profile->SmbiosBoardManufacturer);
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x05, profile->SmbiosBoardProduct);
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x07, "To be filled by O.E.M.");
+    if (hlen > 0x08)
+        SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x08, "To be filled by O.E.M.");
+}
+
+static VOID SmbiosPatchType3(UINT8* shadow, UINT32 tableLen,
+                              const UINT8* st, UINT32 hlen,
+                              PHIC_HARDWARE_PROFILE profile)
+{
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x04, profile->SmbiosChassisManufacturer);
+    SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x06, "To be filled by O.E.M.");
+    if (hlen > 0x07)
+        SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x07, "To be filled by O.E.M.");
+}
+
+static NTSTATUS SmbiosBuildShadowTable(PHV_SMBIOS_INFO info,
+                                        PHIC_HARDWARE_PROFILE profile,
+                                        PUINT8* outShadow,
+                                        PUINT32 outPages)
+{
+    if (!info || !profile || !outShadow || !outPages)
+        return STATUS_INVALID_PARAMETER;
+    if (!info->TableLength || !info->TableGpa)
+        return STATUS_NOT_FOUND;
+
+    PHYSICAL_ADDRESS tpa;
+    tpa.QuadPart = info->TableGpa;
+    UINT8* original = (UINT8*)MmMapIoSpace(tpa, info->TableLength, MmNonCached);
+    if (!original)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    UINT32 pages = (info->TableLength + PAGE_SIZE - 1) / PAGE_SIZE;
+    UINT32 allocSize = pages * PAGE_SIZE;
+    UINT8* shadow = (UINT8*)ExAllocatePool2(POOL_FLAG_NON_PAGED, allocSize, 'MBS ');
+    if (!shadow) {
+        MmUnmapIoSpace(original, info->TableLength);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlZeroMemory(shadow, allocSize);
+    RtlCopyMemory(shadow, original, info->TableLength);
+    MmUnmapIoSpace(original, info->TableLength);
+
+    // Walk shadow table and patch Type 1/2/3 string fields
+    UINT32 pos = 0;
+    while (pos + 4 <= info->TableLength) {
+        UINT32 type = shadow[pos];
+        UINT32 hlen = shadow[pos + 1];
+        if (hlen < 4 || pos + hlen > info->TableLength)
+            break;
+
+        UINT32 p = pos + hlen;
+        UINT32 end = 0;
+        while (p + 1 < info->TableLength) {
+            if (shadow[p] == 0) {
+                if (shadow[p + 1] == 0) {
+                    end = p + 2;
+                    break;
+                }
+                // empty string slot: skip the 0x00 and look at the next char
+                p++;
+                continue;
+            }
+            while (p < info->TableLength && shadow[p] != 0)
+                p++;
+            // loop top will inspect this NUL (terminator or empty slot)
+        }
+        if (end == 0 || end > info->TableLength)
+            break;
+
+        UINT8* st = shadow + pos;
+        switch (type) {
+        case 1: SmbiosPatchType1(shadow, info->TableLength, st, hlen, profile); break;
+        case 2: SmbiosPatchType2(shadow, info->TableLength, st, hlen, profile); break;
+        case 3: SmbiosPatchType3(shadow, info->TableLength, st, hlen, profile); break;
+        }
+
+        if (type == 127)
+            break;
+        pos = end;
+    }
+
+    *outShadow = shadow;
+    *outPages  = pages;
+    return STATUS_SUCCESS;
+}
+
+// ============================================================================
+// Public spoofing API
+// ============================================================================
+NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
+{
+    if (!profile)
+        return STATUS_INVALID_PARAMETER;
+
+    // Remove any previous intercept first
+    SmbiosRemoveIntercept();
+
+    HV_SMBIOS_INFO info;
+    NTSTATUS status = HicSmbiosDiscover(&info);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/SMBIOS: discovery failed 0x%08X\n", status));
+        return status;
+    }
+
+    UINT8* shadow = NULL;
+    UINT32 pages = 0;
+    status = SmbiosBuildShadowTable(&info, profile, &shadow, &pages);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/SMBIOS: shadow build failed 0x%08X\n", status));
+        return status;
+    }
+
+    // Register with NPT shadow (AMD).  Use the full allocation size as the data
+    // length so the engine copies the entire spoofed table into the shadow page
+    // instead of trying to inject a small decoy payload.
+    UINT32 shadowDataLength = pages * PAGE_SIZE;
+    status = NptShadowRegisterRegion(
+        info.TableGpa,
+        pages,
+        NPT_SHADOW_TYPE_SMBIOS,
+        shadow,
+        0,
+        shadowDataLength,
+        (UINT64)-1,
+        1,  // allow read
+        0,  // deny write
+        0   // deny exec
+    );
+
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%08X\n", status));
+        ExFreePoolWithTag(shadow, 'MBS ');
+        return status;
+    }
+
+    KdPrint(("HvCore/SMBIOS: intercept installed for GPA 0x%llx (%u pages)\n",
+             info.TableGpa, pages));
+
+    ExFreePoolWithTag(shadow, 'MBS ');
+    return STATUS_SUCCESS;
+}
+
+VOID SmbiosRemoveIntercept(VOID)
+{
+    // NptShadowUnregisterAll removes every region; finer-grained removal can be
+    // added later once we track the registered GPA.
+    NptShadowUnregisterAll();
+}
+
 NTSTATUS SmbiosSpoofUpdateFromProfile(_In_ const void* profile)
 {
-    UNREFERENCED_PARAMETER(profile);
-    return STATUS_NOT_IMPLEMENTED;
+    return SmbiosInstallInterceptFromProfile((PHIC_HARDWARE_PROFILE)profile);
 }
 
 NTSTATUS SmbiosSpoofInterceptRead(_In_ UINT32 tableType, _Outptr_ void** buffer, _Out_ UINT32* size)
@@ -238,120 +476,47 @@ NTSTATUS SmbiosSpoofInterceptRead(_In_ UINT32 tableType, _Outptr_ void** buffer,
     return STATUS_NOT_IMPLEMENTED;
 }
 
-// ============================================================================
-// SMBIOS EPT/NPT Shadow Intercept (Phase 3A.2)
-// ============================================================================
-
-NTSTATUS SmbiosInstallIntercept(VOID)
+// Legacy wrapper kept for header compatibility
+NTSTATUS HicSmbiosGlobalInit(VOID)
 {
-    PHIC_HARDWARE_PROFILE profile = HicGetActiveProfile();
-    if (!profile || !profile->Valid) {
-        KdPrint(("HvCore/SMBIOS: No active profile for intercept\n"));
-        return STATUS_NOT_READY;
-    }
-
-    // SMBIOS tables are typically at GPA 0xE0000-0xFFFFF (anchor) and TableGpa
-    // For now, intercept the entire SMBIOS table region
-    // In production, this should be more targeted to specific tables (Type 0, 1, 2, 3, etc.)
-
-    // We'll intercept the SMBIOS table region discovered by HvSmbiosDiscover
-    // This requires coordination with the SMBIOS discovery logic
-    
-    KdPrint(("HvCore/SMBIOS: Installing EPT/NPT shadow intercept\n"));
-    
-    // The actual GPA region to intercept is the SMBIOS table (out->TableGpa, out->TableLength)
-    // This will be called after HvSmbiosDiscover() has populated g_Hv.SmbiosInfo
-    
     return STATUS_SUCCESS;
 }
 
-VOID SmbiosRemoveIntercept(VOID)
+VOID HicSmbiosGlobalCleanup(VOID)
 {
-    KdPrint(("HvCore/SMBIOS: Removing EPT/NPT shadow intercept\n"));
-    // Unregister regions via EptShadowUnregisterRegion/NptShadowUnregisterRegion
+    SmbiosRemoveIntercept();
 }
 
-// Called when SMBIOS table is discovered and ready for interception
-NTSTATUS SmbiosOnDiscoverComplete(PHV_SMBIOS_INFO info)
+NTSTATUS HicSmbiosInstallIntercept(VOID)
 {
-    if (!info || info->TableLength == 0) {
+    PHIC_HARDWARE_PROFILE p = HicGetActiveProfile();
+    if (!p)
+        return STATUS_NOT_FOUND;
+    return SmbiosInstallInterceptFromProfile(p);
+}
+
+VOID HicSmbiosRemoveIntercept(VOID)
+{
+    SmbiosRemoveIntercept();
+}
+
+NTSTATUS HicSmbiosValidateChecksum(PVOID table, UINT32 length)
+{
+    if (!table || !length)
         return STATUS_INVALID_PARAMETER;
-    }
+    return SmbiosChecksumOk((const UINT8*)table, length)
+        ? STATUS_SUCCESS : STATUS_DATA_ERROR;
+}
 
-    // Register the SMBIOS table region with EPT/NPT shadow
-    // The shadow will handle read violations and replace string fields
-    
-    UINT64 gpaBase = info->TableGpa;
-    UINT32 pageCount = (info->TableLength + PAGE_SIZE - 1) / PAGE_SIZE;
-    
-    // Get the active profile's SMBIOS data
-    PHIC_HARDWARE_PROFILE profile = HicGetActiveProfile();
-    if (!profile || !profile->Valid) {
-        KdPrint(("HvCore/SMBIOS: No active profile for intercept\n"));
-        return STATUS_NOT_READY;
-    }
-
-    // Build shadow data from profile
-    // This creates a shadow page with profile SMBIOS strings
-    UINT8* shadowData = (UINT8*)ExAllocatePool2(POOL_FLAG_NON_PAGED, info->TableLength, 'MBS');
-    if (!shadowData) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    // Copy original table to shadow
-    PHYSICAL_ADDRESS tpa;
-    tpa.QuadPart = (UINT64)info->TableGpa;
-    UINT8* original = (UINT8*)MmMapIoSpace(tpa, info->TableLength, MmNonCached);
-    if (!original) {
-        ExFreePoolWithTag(shadowData, 'MBS');
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    RtlCopyMemory(shadowData, original, info->TableLength);
-    MmUnmapIoSpace(original, info->TableLength);
-
-    // Replace string fields with profile data
-    // This is a simplified implementation - real implementation would walk the table
-    // and replace specific string fields (Vendor, Version, Product, Serial, etc.)
-    
-    // For now, register the region for intercept
-    NTSTATUS status = EptShadowRegisterRegion(
-        info->TableGpa,
-        (info->TableLength + PAGE_SIZE - 1) / PAGE_SIZE,
-        EPT_SHADOW_TYPE_SMBIOS,
-        shadowData,  // masked data
-        0,           // data offset
-        info->TableLength,
-        (UINT64)-1,  // max hits
-        1,           // allow read
-        0,           // deny write
-        0            // deny exec
-    );
-
-    ExFreePoolWithTag(shadowData, 'MBS');
-    
-    if (!NT_SUCCESS(status)) {
-        KdPrint(("HvCore/SMBIOS: EptShadowRegisterRegion failed 0x%x\n", status));
-        return status;
-    }
-
-    // Also register for AMD NPT
-    status = NptShadowRegisterRegion(
-        info->TableGpa,
-        (info->TableLength + PAGE_SIZE - 1) / PAGE_SIZE,
-        NPT_SHADOW_TYPE_SMBIOS,
-        shadowData,
-        0,
-        info->TableLength,
-        (UINT64)-1,
-        1, 0, 0
-    );
-
-    if (!NT_SUCCESS(status)) {
-        KdPrint(("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%x\n", status));
-        EptShadowUnregisterRegion(info->TableGpa);
-        return status;
-    }
-
-    KdPrint(("HvCore/SMBIOS: Intercept installed for GPA 0x%llx (%u pages)\n", info->TableGpa, pageCount));
+NTSTATUS HicSmbiosValidateStructure(PHV_SMBIOS_INFO info)
+{
+    if (!info || !info->TableLength)
+        return STATUS_INVALID_PARAMETER;
     return STATUS_SUCCESS;
+}
+
+VOID HicSmbiosGetStatistics(PUINT64 intercepts, PUINT64 failures)
+{
+    if (intercepts) *intercepts = 0;
+    if (failures)   *failures   = 0;
 }

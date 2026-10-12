@@ -12,6 +12,9 @@
 extern "C" {
 #endif
 
+// Forward declaration: hardware profile used by SMBIOS spoofing.
+typedef struct _HIC_HARDWARE_PROFILE HIC_HARDWARE_PROFILE, *PHIC_HARDWARE_PROFILE;
+
 #pragma pack(push, 1)
 
 // ============================================================================
@@ -124,6 +127,10 @@ VOID HicSmbiosRemoveIntercept(VOID);
 
 // Update SMBIOS from active hardware profile
 NTSTATUS HicUpdateSmbiosFromProfile(PHIC_HARDWARE_PROFILE profile);
+
+// Install SMBIOS shadow-table intercept using the supplied profile.
+// Performs discovery, builds a shadow table, and registers it with NPT/EPT shadow.
+NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile);
 
 // Validation
 NTSTATUS HicSmbiosValidateChecksum(PVOID table, UINT32 length);

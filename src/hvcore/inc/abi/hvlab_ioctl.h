@@ -93,9 +93,49 @@
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBAF, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define IOCTL_HV_HIC_BRIDGE_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBB0, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_HV_NPT_SHADOW_STATS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBB1, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define IOCTL_HV_NPT_SHADOW_PEEK \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0xBB2, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define HVLAB_NPT_SHADOW_PEEK_SIZE 4104U
 
 #define HVLAB_HIC_BRIDGE_VERSION                  1U
 #define HVLAB_HIC_BRIDGE_STATUS_SIZE              128U
+#define HVLAB_NPT_SHADOW_STATS_SIZE               128U
+
+#pragma pack(push, 1)
+typedef __declspec(align(64)) struct _HVLAB_NPT_SHADOW_STATS {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 Magic;
+    UINT32 Initialized;
+    UINT64 TotalViolations;
+    UINT64 ReadViolations;
+    UINT64 WriteViolations;
+    UINT64 ExecViolations;
+    UINT64 ShadowSwaps;
+    UINT64 ShadowRestores;
+    UINT64 TlbFlushes;
+    UINT64 DecoyInjections;
+    UINT64 PageCount;
+    UINT64 RegionCount;
+    UINT64 TotalIntercepts;
+    UINT64 Reserved[3];
+} HVLAB_NPT_SHADOW_STATS, *PHVLAB_NPT_SHADOW_STATS;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(HVLAB_NPT_SHADOW_STATS) == HVLAB_NPT_SHADOW_STATS_SIZE);
+C_ASSERT(__alignof(HVLAB_NPT_SHADOW_STATS) == 64);
+
+#pragma pack(push, 1)
+typedef struct _HVLAB_NPT_SHADOW_PEEK {
+    UINT64 Gpa;
+    UINT8  Data[4096];
+} HVLAB_NPT_SHADOW_PEEK, *PHVLAB_NPT_SHADOW_PEEK;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(HVLAB_NPT_SHADOW_PEEK) == HVLAB_NPT_SHADOW_PEEK_SIZE);
 
 #pragma pack(push, 1)
 typedef __declspec(align(64)) struct _HVLAB_HIC_BRIDGE_STATUS {

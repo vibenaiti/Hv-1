@@ -74,6 +74,9 @@ C_ASSERT(sizeof(HVLAB_WATCH_ENTRY) == 48);
 C_ASSERT(sizeof(HVLAB_WATCH_SNAPSHOT) == 3120);
 C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_REQUEST) == 24);
 C_ASSERT(sizeof(HVLAB_WATCH_RESOLVE_RESULT) == 96);
+C_ASSERT(sizeof(HVLAB_NPT_SHADOW_STATS) == HVLAB_NPT_SHADOW_STATS_SIZE);
+C_ASSERT(__alignof(HVLAB_NPT_SHADOW_STATS) == 64);
+C_ASSERT(sizeof(HVLAB_NPT_SHADOW_PEEK) == HVLAB_NPT_SHADOW_PEEK_SIZE);
 
 typedef struct _LATENCY_SUMMARY {
     double MinimumUs;
@@ -3450,6 +3453,85 @@ static int CmdAudit(HANDLE device, int argc, char** argv)
     return 1;
 }
 
+static int CmdShadowStats(HANDLE device)
+{
+    __declspec(align(64)) HVLAB_NPT_SHADOW_STATS stats;
+    DWORD bytes = 0;
+
+    ZeroMemory(&stats, sizeof(stats));
+    if (!DeviceIoControl(device, IOCTL_HV_NPT_SHADOW_STATS, NULL, 0,
+                         &stats, sizeof(stats), &bytes, NULL)) {
+        fprintf(stderr, "shadowstats: DeviceIoControl failed: %lu\n",
+                GetLastError());
+        return 1;
+    }
+    if (bytes != sizeof(stats) || stats.Version != 1U ||
+        stats.Size != sizeof(stats)) {
+        fprintf(stderr,
+                "shadowstats: ABI mismatch bytes=%lu version=%u size=%u\n",
+                bytes, stats.Version, stats.Size);
+        return 1;
+    }
+
+    printf("npt_shadow_stats initialized=%u magic=0x%08X "
+           "total_violations=%llu\n",
+           stats.Initialized, stats.Magic,
+           (unsigned long long)stats.TotalViolations);
+    printf("  read=%llu write=%llu exec=%llu\n",
+           (unsigned long long)stats.ReadViolations,
+           (unsigned long long)stats.WriteViolations,
+           (unsigned long long)stats.ExecViolations);
+    printf("  swaps=%llu restores=%llu tlb_flushes=%llu decoys=%llu\n",
+           (unsigned long long)stats.ShadowSwaps,
+           (unsigned long long)stats.ShadowRestores,
+           (unsigned long long)stats.TlbFlushes,
+           (unsigned long long)stats.DecoyInjections);
+    printf("  pages=%llu regions=%llu total_intercepts=%llu\n",
+           (unsigned long long)stats.PageCount,
+           (unsigned long long)stats.RegionCount,
+           (unsigned long long)stats.TotalIntercepts);
+    if (stats.RegionCount > 0) {
+        printf("  first_region gpa=0x%llX pages=%u type=%u\n",
+               (unsigned long long)stats.Reserved[0],
+               (UINT32)(stats.Reserved[1] >> 32),
+               (UINT32)(stats.Reserved[1] & 0xFFFFFFFFULL));
+    }
+    return 0;
+}
+
+static int CmdShadowPeek(HANDLE device, const char* gpaArg)
+{
+    HVLAB_NPT_SHADOW_PEEK result;
+    DWORD bytes = 0;
+    UINT64 gpa = strtoull(gpaArg, NULL, 0);
+
+    if (!DeviceIoControl(device, IOCTL_HV_NPT_SHADOW_PEEK,
+                         &gpa, sizeof(gpa),
+                         &result, sizeof(result), &bytes, NULL)) {
+        fprintf(stderr, "shadowpeek: DeviceIoControl failed: %lu\n",
+                GetLastError());
+        return 1;
+    }
+    if (bytes != sizeof(result)) {
+        fprintf(stderr, "shadowpeek: ABI mismatch bytes=%lu\n", bytes);
+        return 1;
+    }
+
+    printf("shadowpeek gpa=0x%llX\n", (unsigned long long)result.Gpa);
+    for (UINT32 i = 0; i < 4096; i += 16) {
+        printf("  %04X  ", i);
+        for (UINT32 j = 0; j < 16 && i + j < 4096; j++)
+            printf("%02X ", result.Data[i + j]);
+        printf(" ");
+        for (UINT32 j = 0; j < 16 && i + j < 4096; j++) {
+            UINT8 c = result.Data[i + j];
+            putchar((c >= 0x20 && c < 0x7F) ? c : '.');
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
 static BOOL WatchIoctl(HANDLE device, UINT32 op, UINT64 gpa, ULONG flags,
                        HVLAB_WATCH_RESULT* res)
 {
@@ -3833,6 +3915,8 @@ static VOID Usage(VOID)
         "  secureboot <status|verify> | firmware-pcr <query>\n"
         "  state <save|load|verify>\n"
         "  audit <report|memory-map|latency-histogram>\n"
+        "  shadowstats\n"
+        "  shadowpeek <gpa>\n"
         "  phasef <query|validate|sync|events|teardown>\n"
         "  phasef config <0..2> <0..2> <window-us> <repeat> <rate>\n"
         "  phasef stress <1..3600 seconds>\n"
@@ -3976,6 +4060,12 @@ int main(int argc, char* argv[])
         result = CmdAudit(device, argc, argv);
         if (result != 0 && argc != 3)
             Usage();
+    } else if (_stricmp(argv[1], "shadowstats") == 0) {
+        if (argc != 2) { Usage(); goto Exit; }
+        result = CmdShadowStats(device);
+    } else if (_stricmp(argv[1], "shadowpeek") == 0) {
+        if (argc != 3) { Usage(); goto Exit; }
+        result = CmdShadowPeek(device, argv[2]);
     } else if (_stricmp(argv[1], "phasef") == 0) {
         result = CmdPhaseF(device, argc, argv);
     } else if (_stricmp(argv[1], "phaseg") == 0) {

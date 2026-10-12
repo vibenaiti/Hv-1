@@ -21,7 +21,7 @@
 // ============================================================================
 static NPT_SHADOW_PAGE    g_NptShadowPages[NPT_SHADOW_MAX_PAGES];
 static NPT_SHADOW_REGION  g_NptShadowRegions[NPT_SHADOW_MAX_REGIONS];
-static volatile LONG      g_NptShadowInitialized = 0;
+volatile LONG             g_NptShadowInitialized = 0;
 static volatile INT64     g_NptTscOffsetGlobal = 0;
 static volatile LONG      g_NptTscCompensationActive = 1;
 static NPT_SHADOW_STATS   g_NptShadowStats = { 0 };
@@ -56,6 +56,13 @@ static BOOLEAN NptShadowDecodeInstruction(UINT8* ip, INT* width, INT* isWrite, I
 #define NPT_READ        (NPT_PRESENT)
 #define NPT_WRITE       (NPT_RW)
 #define NPT_EXECUTE     0ULL  // NX=0 means executable
+
+// AMD SVM #NPF EXITINFO1 bits
+#define SVM_NPF_P       (1ULL << 0)   // protection violation / not present
+#define SVM_NPF_W       (1ULL << 1)   // write access
+#define SVM_NPF_US      (1ULL << 2)   // user/supervisor (reserved in NPT)
+#define SVM_NPF_RSV     (1ULL << 3)   // reserved bit violation
+#define SVM_NPF_ID      (1ULL << 4)   // instruction fetch
 
 #define NPT_PERMS_RO    (NPT_READ | NPT_US | NPT_MT_WB | NPT_NX)  // Read-only, NX=1
 #define NPT_PERMS_RW    (NPT_READ | NPT_WRITE | NPT_US | NPT_MT_WB | NPT_NX) // RW, NX=1
@@ -96,6 +103,8 @@ VOID NptShadowCleanup(VOID)
         }
     }
 
+    RtlZeroMemory(g_NptShadowPages, sizeof(g_NptShadowPages));
+    RtlZeroMemory(g_NptShadowRegions, sizeof(g_NptShadowRegions));
     g_NptShadowInitialized = 0;
     KdPrint(("HvCore/NPT-SHADOW: Cleanup complete\n"));
 }
@@ -185,7 +194,7 @@ NTSTATUS NptShadowRegisterRegion(
         return STATUS_INVALID_PARAMETER;
     if (!maskedData && dataLength > 0)
         return STATUS_INVALID_PARAMETER;
-    if (dataLength > 64)
+    if (dataLength > (UINT64)pages * PAGE_SIZE)
         return STATUS_INVALID_PARAMETER;
 
     // Check overlap
@@ -209,13 +218,17 @@ NTSTATUS NptShadowRegisterRegion(
 
         NPT_SHADOW_PAGE* sp = NptShadowGetFreePage();
         if (!sp) {
-            // Rollback
+            // Rollback pages already partially allocated for this region.
             for (UINT32 p = 0; p < pg; p++) {
                 UINT64 rollbackGpa = gpaBase + (UINT64)p * PAGE_SIZE;
                 NPT_SHADOW_PAGE* rsp = (NPT_SHADOW_PAGE*)NptShadowFindPage(rollbackGpa);
                 if (rsp) {
-                    if (rsp->ShadowVa) NptShadowFreePage(rsp->ShadowVa);
+                    if (rsp->ShadowVa) {
+                        NptShadowFreePage(rsp->ShadowVa);
+                        rsp->ShadowVa = NULL;
+                    }
                     rsp->Gpa = 0;
+                    rsp->ShadowPte = 0;
                     InterlockedDecrement64((LONG64*)&g_NptShadowStats.PageCount);
                 }
             }
@@ -225,19 +238,58 @@ NTSTATUS NptShadowRegisterRegion(
         PVOID shadowVa = NptShadowAllocPage();
         if (!shadowVa) {
             sp->Gpa = 0;
+            // Rollback pages already allocated for this region.
+            for (UINT32 p = 0; p < pg; p++) {
+                UINT64 rollbackGpa = gpaBase + (UINT64)p * PAGE_SIZE;
+                NPT_SHADOW_PAGE* rsp = (NPT_SHADOW_PAGE*)NptShadowFindPage(rollbackGpa);
+                if (rsp) {
+                    if (rsp->ShadowVa) {
+                        NptShadowFreePage(rsp->ShadowVa);
+                        rsp->ShadowVa = NULL;
+                    }
+                    rsp->Gpa = 0;
+                    rsp->ShadowPte = 0;
+                    InterlockedDecrement64((LONG64*)&g_NptShadowStats.PageCount);
+                }
+            }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        // Copy maskedData into decoy if it falls in this page
-        UINT64 pageOffset = pg * PAGE_SIZE;
-        if (dataLength > 0 && dataOffset < pageOffset + PAGE_SIZE &&
-            dataOffset + dataLength > pageOffset) {
-            UINT64 copyOffset = (dataOffset > pageOffset) ? dataOffset - pageOffset : 0;
-            UINT32 copyLen = (UINT32)min((UINT64)dataLength, pageOffset + PAGE_SIZE - dataOffset);
-            if (copyOffset + copyLen <= PAGE_SIZE) {
-                RtlCopyMemory((PUCHAR)shadowVa + copyOffset,
-                              maskedData + (copyOffset > dataOffset ? 0 : dataOffset - pageOffset),
-                              copyLen);
+        // Copy maskedData into shadow page.  Supports both small decoy payloads
+        // (<= 64 bytes) and full-page shadow copies (e.g. SMBIOS tables).
+        if (dataLength > 0) {
+            UINT64 pageOffset = (UINT64)pg * PAGE_SIZE;
+            UINT64 srcStart = pageOffset;
+            UINT64 copyOffset = 0;
+
+            if (dataOffset > pageOffset) {
+                srcStart = 0;
+                copyOffset = dataOffset - pageOffset;
+            }
+
+            UINT64 pageEnd = pageOffset + PAGE_SIZE;
+            UINT64 dataEnd = dataOffset + dataLength;
+            if (dataOffset >= pageEnd || dataEnd <= pageOffset) {
+                // No data for this page
+            } else {
+                if (dataOffset > pageOffset) {
+                    pageOffset = dataOffset;
+                }
+                UINT64 clampedEnd = (dataEnd < pageEnd) ? dataEnd : pageEnd;
+                UINT32 copyLen = (UINT32)(clampedEnd - pageOffset);
+                if (copyLen > 0 && copyOffset + copyLen <= PAGE_SIZE) {
+                    RtlCopyMemory((PUCHAR)shadowVa + copyOffset,
+                                  maskedData + (pageOffset - srcStart),
+                                  copyLen);
+                }
+            }
+
+            if (dataLength >= PAGE_SIZE) {
+                // Full-page shadow mode: swap the entire page, no decoy injection.
+                sp->DataOffset = (UINT64)pg * PAGE_SIZE;
+                sp->DataLength = PAGE_SIZE;
+            } else {
+                // Decoy mode: inject specific bytes into destination register.
                 sp->DataOffset = dataOffset;
                 sp->DataLength = dataLength;
             }
@@ -294,8 +346,13 @@ NTSTATUS NptShadowUnregisterRegion(UINT64 gpaBase)
                     __invlpg((void*)pageGpa);
                 }
             }
-            if (sp->ShadowVa) NptShadowFreePage(sp->ShadowVa);
+            if (sp->ShadowVa) {
+                NptShadowFreePage(sp->ShadowVa);
+                sp->ShadowVa = NULL;
+            }
             sp->Gpa = 0;
+            sp->ShadowPte = 0;
+            sp->OrigPte = 0;
             InterlockedDecrement64((LONG64*)&g_NptShadowStats.PageCount);
         }
     }
@@ -340,6 +397,9 @@ NTSTATUS NptShadowVcpuInit(PVCPU vcpu)
 
     vcpu->NptShadowState = shadowState;
 
+    // Arm regions registered before this vCPU entered root mode.
+    NptShadowArmAllRegions(vcpu);
+
     return STATUS_SUCCESS;
 }
 
@@ -358,6 +418,46 @@ VOID NptShadowVcpuCleanup(PVCPU vcpu)
 
     ExFreePoolWithTag(vcpu->NptShadowState, NPT_SHADOW_TAG);
     vcpu->NptShadowState = NULL;
+}
+
+VOID NptShadowArmAllRegions(PVCPU vcpu)
+{
+    if (!vcpu || !g_NptShadowInitialized)
+        return;
+
+    PSVM_VCPU p = SVM_PRIV(vcpu);
+    if (!p || !p->Npt)
+        return;
+
+    for (ULONG r = 0; r < NPT_SHADOW_MAX_REGIONS; r++) {
+        const NPT_SHADOW_REGION* region = &g_NptShadowRegions[r];
+        if (!region->Active)
+            continue;
+
+        for (UINT32 pg = 0; pg < region->Pages; pg++) {
+            UINT64 pageGpa = region->GpaBase + (UINT64)pg * PAGE_SIZE;
+            NPT_SHADOW_PAGE* sp = (NPT_SHADOW_PAGE*)NptShadowFindPage(pageGpa);
+            if (!sp)
+                continue;
+
+            UINT64* pte = NptGetPte(p->Npt, pageGpa);
+            if (!pte)
+                continue;
+
+            // Capture original PTE on first arming; clear present bit to force
+            // an #NPF on the next guest read.
+            if (!sp->OrigPte)
+                sp->OrigPte = *pte;
+
+            UINT64 disabled = *pte & ~NPT_PRESENT;
+            *pte = disabled;
+            __invlpg((void*)pageGpa);
+
+            InterlockedIncrement64((LONG64*)&g_NptShadowStats.TlbFlushes);
+        }
+    }
+
+    KdPrint(("HvCore/NPT-SHADOW: armed regions on CPU%u\n", vcpu->CpuIndex));
 }
 
 // ============================================================================
@@ -517,6 +617,13 @@ static VOID NptShadowInjectSpoofedData(
     UINT64 rip = p->Vmcb->State.Rip;
     INT width = 0, isWrite = 0, regIdx = 0;
     BOOLEAN zx = FALSE;
+
+    // Full-page shadow: the swapped shadow page already contains the spoofed
+    // data; the guest will re-execute the access and read it directly.
+    if (sp->DataLength >= PAGE_SIZE) {
+        InterlockedIncrement64((LONG64*)&g_NptShadowStats.DecoyInjections);
+        return;
+    }
 
     if (!NptShadowDecodeInstruction((UINT8*)rip, &width, &isWrite, &regIdx, &zx)) {
         InterlockedIncrement64((LONG64*)&g_NptShadowStats.DecoyInjections);
@@ -776,4 +883,32 @@ BOOLEAN NptShadowIsSpoofedRegion(UINT64 gpa)
 {
     UINT64 pageGpa = gpa & ~0xFFFULL;
     return NptShadowFindPage(pageGpa) != NULL;
+}
+
+NTSTATUS NptShadowPeekPage(UINT64 gpa, PVOID outBuffer, UINT32 outLength)
+{
+    if (!outBuffer || outLength < PAGE_SIZE)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    UINT64 pageGpa = gpa & ~0xFFFULL;
+    const NPT_SHADOW_PAGE* sp = NptShadowFindPage(pageGpa);
+    if (!sp || !sp->ShadowVa)
+        return STATUS_NOT_FOUND;
+
+    RtlCopyMemory(outBuffer, sp->ShadowVa, PAGE_SIZE);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS NptShadowGetFirstRegion(PNPT_SHADOW_REGION outRegion)
+{
+    if (!outRegion)
+        return STATUS_INVALID_PARAMETER;
+
+    for (ULONG i = 0; i < NPT_SHADOW_MAX_REGIONS; i++) {
+        if (g_NptShadowRegions[i].Active) {
+            *outRegion = g_NptShadowRegions[i];
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_NOT_FOUND;
 }
