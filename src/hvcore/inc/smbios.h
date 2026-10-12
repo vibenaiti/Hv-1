@@ -132,6 +132,13 @@ NTSTATUS HicUpdateSmbiosFromProfile(PHIC_HARDWARE_PROFILE profile);
 // Performs discovery, builds a shadow table, and registers it with NPT/EPT shadow.
 NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile);
 
+// Build a raw (headerless) spoofed SMBIOS table from the active profile.
+// Caller must free *outTable with SmbiosFreeRawTable().
+NTSTATUS SmbiosBuildRawTable(PHIC_HARDWARE_PROFILE profile,
+                              PUINT8* outTable,
+                              PUINT32 outLength);
+VOID SmbiosFreeRawTable(PUINT8 table);
+
 // Validation
 NTSTATUS HicSmbiosValidateChecksum(PVOID table, UINT32 length);
 NTSTATUS HicSmbiosValidateStructure(PHV_SMBIOS_INFO info);

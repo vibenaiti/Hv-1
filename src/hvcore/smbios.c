@@ -328,6 +328,89 @@ static VOID SmbiosPatchType3(UINT8* shadow, UINT32 tableLen,
         SmbiosPatchStringInPlace(shadow, tableLen, st, hlen, 0x07, "To be filled by O.E.M.");
 }
 
+// Build a raw (headerless) spoofed SMBIOS table using the supplied profile.
+// Caller must free *outTable with SmbiosFreeRawTable().
+NTSTATUS SmbiosBuildRawTable(PHIC_HARDWARE_PROFILE profile,
+                              PUINT8* outTable,
+                              PUINT32 outLength)
+{
+    if (!profile || !outTable || !outLength)
+        return STATUS_INVALID_PARAMETER;
+
+    HV_SMBIOS_INFO info;
+    NTSTATUS status = HicSmbiosDiscover(&info);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (!info.TableLength || !info.TableGpa)
+        return STATUS_NOT_FOUND;
+
+    PHYSICAL_ADDRESS tpa;
+    tpa.QuadPart = info.TableGpa;
+    UINT8* original = (UINT8*)MmMapIoSpace(tpa, info.TableLength, MmNonCached);
+    if (!original)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    UINT8* table = (UINT8*)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                           info.TableLength,
+                                           'MBS ');
+    if (!table) {
+        MmUnmapIoSpace(original, info.TableLength);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    RtlCopyMemory(table, original, info.TableLength);
+    MmUnmapIoSpace(original, info.TableLength);
+
+    // Walk table and patch Type 1/2/3 string fields
+    UINT32 pos = 0;
+    while (pos + 4 <= info.TableLength) {
+        UINT32 type = table[pos];
+        UINT32 hlen = table[pos + 1];
+        if (hlen < 4 || pos + hlen > info.TableLength)
+            break;
+
+        UINT32 p = pos + hlen;
+        UINT32 end = 0;
+        while (p + 1 < info.TableLength) {
+            if (table[p] == 0) {
+                if (table[p + 1] == 0) {
+                    end = p + 2;
+                    break;
+                }
+                // empty string slot: skip the 0x00 and look at the next char
+                p++;
+                continue;
+            }
+            while (p < info.TableLength && table[p] != 0)
+                p++;
+            // loop top will inspect this NUL (terminator or empty slot)
+        }
+        if (end == 0 || end > info.TableLength)
+            break;
+
+        UINT8* st = table + pos;
+        switch (type) {
+        case 1: SmbiosPatchType1(table, info.TableLength, st, hlen, profile); break;
+        case 2: SmbiosPatchType2(table, info.TableLength, st, hlen, profile); break;
+        case 3: SmbiosPatchType3(table, info.TableLength, st, hlen, profile); break;
+        }
+
+        if (type == 127)
+            break;
+        pos = end;
+    }
+
+    *outTable = table;
+    *outLength = info.TableLength;
+    return STATUS_SUCCESS;
+}
+
+VOID SmbiosFreeRawTable(PUINT8 table)
+{
+    if (table)
+        ExFreePoolWithTag(table, 'MBS ');
+}
+
 static NTSTATUS SmbiosBuildShadowTable(PHV_SMBIOS_INFO info,
                                         PHIC_HARDWARE_PROFILE profile,
                                         PUINT8* outShadow,
@@ -338,62 +421,27 @@ static NTSTATUS SmbiosBuildShadowTable(PHV_SMBIOS_INFO info,
     if (!info->TableLength || !info->TableGpa)
         return STATUS_NOT_FOUND;
 
-    PHYSICAL_ADDRESS tpa;
-    tpa.QuadPart = info->TableGpa;
-    UINT8* original = (UINT8*)MmMapIoSpace(tpa, info->TableLength, MmNonCached);
-    if (!original)
-        return STATUS_INSUFFICIENT_RESOURCES;
+    PUINT8 raw = NULL;
+    UINT32 rawLen = 0;
+    NTSTATUS status = SmbiosBuildRawTable(profile, &raw, &rawLen);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (rawLen != info->TableLength) {
+        SmbiosFreeRawTable(raw);
+        return STATUS_DATA_ERROR;
+    }
 
     UINT32 pages = (info->TableLength + PAGE_SIZE - 1) / PAGE_SIZE;
     UINT32 allocSize = pages * PAGE_SIZE;
     UINT8* shadow = (UINT8*)ExAllocatePool2(POOL_FLAG_NON_PAGED, allocSize, 'MBS ');
     if (!shadow) {
-        MmUnmapIoSpace(original, info->TableLength);
+        SmbiosFreeRawTable(raw);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     RtlZeroMemory(shadow, allocSize);
-    RtlCopyMemory(shadow, original, info->TableLength);
-    MmUnmapIoSpace(original, info->TableLength);
-
-    // Walk shadow table and patch Type 1/2/3 string fields
-    UINT32 pos = 0;
-    while (pos + 4 <= info->TableLength) {
-        UINT32 type = shadow[pos];
-        UINT32 hlen = shadow[pos + 1];
-        if (hlen < 4 || pos + hlen > info->TableLength)
-            break;
-
-        UINT32 p = pos + hlen;
-        UINT32 end = 0;
-        while (p + 1 < info->TableLength) {
-            if (shadow[p] == 0) {
-                if (shadow[p + 1] == 0) {
-                    end = p + 2;
-                    break;
-                }
-                // empty string slot: skip the 0x00 and look at the next char
-                p++;
-                continue;
-            }
-            while (p < info->TableLength && shadow[p] != 0)
-                p++;
-            // loop top will inspect this NUL (terminator or empty slot)
-        }
-        if (end == 0 || end > info->TableLength)
-            break;
-
-        UINT8* st = shadow + pos;
-        switch (type) {
-        case 1: SmbiosPatchType1(shadow, info->TableLength, st, hlen, profile); break;
-        case 2: SmbiosPatchType2(shadow, info->TableLength, st, hlen, profile); break;
-        case 3: SmbiosPatchType3(shadow, info->TableLength, st, hlen, profile); break;
-        }
-
-        if (type == 127)
-            break;
-        pos = end;
-    }
+    RtlCopyMemory(shadow, raw, info->TableLength);
+    SmbiosFreeRawTable(raw);
 
     *outShadow = shadow;
     *outPages  = pages;

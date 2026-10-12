@@ -20,6 +20,7 @@
 
 #if defined(SMBIOS_SPOOF_ENABLE)
 #include "smbios.h"
+#include "smbios_hook.h"
 #endif
 
 // Debug: print IOCTL codes at compile time
@@ -1865,6 +1866,14 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     }
 #endif
 
+#if defined(SMBIOS_SPOOF_ENABLE) && defined(SMBIOS_KERNEL_HOOK_ENABLE)
+    status = SmbiosHookInit();
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/SMBIOS-HOOK: init failed 0x%08X\n", status));
+        // Non-fatal: NPT shadow intercept still works.
+    }
+#endif
+
     RtlZeroMemory(&g_ResourceLocks, sizeof(g_ResourceLocks));
     g_ResourceLocks.Version = HVLAB_PHASEG_VERSION;
     g_ResourceLocks.Size = sizeof(g_ResourceLocks);
@@ -2115,6 +2124,9 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
     NptShadowCleanup();
 #endif
 
+#if defined(SMBIOS_SPOOF_ENABLE) && defined(SMBIOS_KERNEL_HOOK_ENABLE)
+    SmbiosHookCleanup();
+#endif
 #if defined(SMBIOS_SPOOF_ENABLE)
     HicSmbiosGlobalCleanup();
 #endif

@@ -39,9 +39,11 @@ if exist out\HvCore.pdb del /q out\HvCore.pdb
 if exist out\HvCore.map del /q out\HvCore.map
 if exist out\hvctl.exe del /q out\hvctl.exe
 
-echo [1/3] assembling svm_arch.asm...
+echo [1/3] assembling svm_arch.asm + smbios_hook_asm.asm...
 "%BIN%\ml64.exe" /nologo /c /Foout\svm_arch.obj ..\hvcore\svm\svm_arch.asm
 if errorlevel 1 (echo [ERROR] ml64 svm_arch & exit /b 1)
+"%BIN%\ml64.exe" /nologo /c /Foout\smbios_hook_asm.obj ..\hvcore\svm\smbios_hook_asm.asm
+if errorlevel 1 (echo [ERROR] ml64 smbios_hook_asm & exit /b 1)
 
 REM Compile kernel sources
 set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm
@@ -84,6 +86,8 @@ echo [5/6] compiling hardware identity + SMBIOS modules...
 if errorlevel 1 (echo [ERROR] hardware_identity.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\smbios.obj /c ..\hvcore\smbios.c
 if errorlevel 1 (echo [ERROR] smbios.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\smbios_hook.obj /c ..\hvcore\smbios_hook.c
+if errorlevel 1 (echo [ERROR] smbios_hook.c & exit /b 1)
 
 echo [6/6] linking HvCore_v2.sys...
 "%BIN%\link.exe" /nologo /driver /entry:DriverEntry /subsystem:native ^
@@ -91,8 +95,8 @@ echo [6/6] linking HvCore_v2.sys...
   /debug /pdb:out\HvCore.pdb /map:out\HvCore.map /mapinfo:exports ^
   /out:out\HvCore_v2.sys ^
   out\driver.obj out\hal.obj out\lifecycle_phaseC.obj out\svm.obj out\npt.obj out\svm_contract.obj ^
-  out\npt_shadow.obj out\hardware_identity.obj out\smbios.obj ^
-  out\svm_arch.obj ^
+  out\npt_shadow.obj out\hardware_identity.obj out\smbios.obj out\smbios_hook.obj ^
+  out\svm_arch.obj out\smbios_hook_asm.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^
   /LIBPATH:%LIBKM% ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib
