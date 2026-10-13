@@ -29,6 +29,7 @@ typedef enum _HIC_HARDWARE_ERA {
     HIC_ERA_MODERN_HIGH_END_2022 = 3,
     HIC_ERA_WORKSTATION_2020    = 4,
     HIC_ERA_LAPTOP_2021         = 5,
+    HIC_ERA_UNKNOWN             = 0xFE,
     HIC_ERA_CUSTOM              = 0xFF,
 } HIC_HARDWARE_ERA;
 
@@ -245,6 +246,7 @@ NTSTATUS HicLoadProfile(HIC_HARDWARE_ERA era);
 NTSTATUS HicUnloadProfile(VOID);
 NTSTATUS HicSetActiveProfile(UINT32 index);
 PHIC_HARDWARE_PROFILE HicGetActiveProfile(VOID);
+HIC_HARDWARE_ERA HicGetActiveEra(VOID);
 
 // Component accessors
 PHIC_CPU_PROFILE HicGetCpuProfile(VOID);

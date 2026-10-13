@@ -48,6 +48,9 @@
 // R3: diagnostic status do PCI spoof (target, enabled, counters).
 #define HVLAB_IOCTL_PCI_SPOOF_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 16, METHOD_BUFFERED, FILE_READ_ACCESS)
+// R3: load a different HIC hardware era profile (DORMANT state only).
+#define HVLAB_IOCTL_LOAD_HIC_PROFILE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 17, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -1026,6 +1029,21 @@ typedef struct _HVLAB_PCI_SPOOF_STATUS {
     UINT32 ConfigSpaceValid;
     UINT32 Reserved1;
 } HVLAB_PCI_SPOOF_STATUS, *PHVLAB_PCI_SPOOF_STATUS;
+
+// R3: load a different HIC hardware era profile (DORMANT state only).
+typedef struct _HVLAB_LOAD_HIC_PROFILE_REQUEST {
+    UINT32 Version;
+    UINT32 Era;          // HIC_HARDWARE_ERA (0-5)
+    UINT32 Reserved0;
+    UINT32 Reserved1;
+} HVLAB_LOAD_HIC_PROFILE_REQUEST, *PHVLAB_LOAD_HIC_PROFILE_REQUEST;
+
+typedef struct _HVLAB_LOAD_HIC_PROFILE_RESULT {
+    UINT32 Version;
+    INT32  Status;
+    UINT32 ActiveEra;
+    UINT32 Reserved;
+} HVLAB_LOAD_HIC_PROFILE_RESULT, *PHVLAB_LOAD_HIC_PROFILE_RESULT;
 
 #endif
 

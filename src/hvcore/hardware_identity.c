@@ -244,6 +244,37 @@ static VOID HicPopulateByEra(HIC_HARDWARE_ERA era, PHIC_HARDWARE_PROFILE p)
 // -----------------------------------------------------------------------------
 // Lifecycle
 // -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// MSR identity rules derived from the active HIC era.
+// Only full-replace rules are emitted; partial rules are skipped because the
+// SVM VMEXIT hot path currently does not read native MSRs (avoids #GP).
+// -----------------------------------------------------------------------------
+VOID HicGetMsrRulesForEra(
+    _In_ HIC_HARDWARE_ERA era,
+    _Out_writes_(HVLAB_IDENTITY_MAX_MSR_RULES) HVLAB_IDENTITY_MSR_RULE* rules,
+    _Out_ PULONG ruleCount)
+{
+    HVLAB_IDENTITY_MSR_RULE rule;
+
+    RtlZeroMemory(rules,
+                  HVLAB_IDENTITY_MAX_MSR_RULES * sizeof(rules[0]));
+    *ruleCount = 0;
+
+    // IA32_TSC_AUX (0xC0000103) — per-core/auxiliary value.  Spoof to a
+    // deterministic constant derived from the era so all CPUs tell the same
+    // story without touching the physical MSR.
+    RtlZeroMemory(&rule, sizeof(rule));
+    rule.Msr = 0xC0000103U;
+    rule.Flags = HVLAB_IDENTITY_MSR_TRANSFORM_READ |
+                 HVLAB_IDENTITY_MSR_TRANSFORM_WRITE;
+    rule.ReadMask = ~0ULL;
+    rule.ReadReplace = 0xA5A50000ULL | (UINT64)(era + 1);
+    rule.WriteMask = ~0ULL;
+    rule.WriteReplace = rule.ReadReplace;
+    rules[0] = rule;
+    *ruleCount = 1;
+}
+
 NTSTATUS HicInit(VOID)
 {
     if (g_HicState.Initialized)
@@ -377,6 +408,15 @@ PHIC_HARDWARE_PROFILE HicGetActiveProfile(VOID)
     if (g_HicState.ActiveProfileIndex >= g_HicState.ProfileCount)
         return NULL;
     return &g_HicState.Profiles[g_HicState.ActiveProfileIndex];
+}
+
+HIC_HARDWARE_ERA HicGetActiveEra(VOID)
+{
+    if (!g_HicState.Initialized || !g_HicState.ProfileActive)
+        return HIC_ERA_UNKNOWN;
+    if (g_HicState.ActiveProfileIndex >= g_HicState.ProfileCount)
+        return HIC_ERA_UNKNOWN;
+    return g_HicState.Profiles[g_HicState.ActiveProfileIndex].Era;
 }
 
 PHIC_CPU_PROFILE HicGetCpuProfile(VOID)

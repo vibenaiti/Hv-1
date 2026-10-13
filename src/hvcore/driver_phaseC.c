@@ -551,6 +551,21 @@ static VOID HvIdentitySnapshotMsr(_Out_ PHVLAB_IDENTITY_PROFILE snapshot)
     HvPhaseGReleaseLock(&g_ResourceLocks.Msr, HVLAB_PHASEG_LOCK_MSR, oldIrql);
 }
 
+// Exportado para svm_phaseC.c: copia regras de MSR do perfil HIC ativo para
+// armazenamento local por-vCPU.  Chamada apenas em PASSIVE_LEVEL.
+VOID HvIdentityCopyMsrRulesForSvm(
+    _Out_writes_(HVLAB_IDENTITY_MAX_MSR_RULES) HVLAB_IDENTITY_MSR_RULE* rules,
+    _Out_ PULONG count)
+{
+    HVLAB_IDENTITY_PROFILE snapshot;
+
+    HvIdentitySnapshotMsr(&snapshot);
+    *count = snapshot.MsrRuleCount <= HVLAB_IDENTITY_MAX_MSR_RULES
+        ? snapshot.MsrRuleCount : HVLAB_IDENTITY_MAX_MSR_RULES;
+    RtlCopyMemory(rules, snapshot.MsrRules,
+                  (*count) * sizeof(rules[0]));
+}
+
 static VOID HvIdentitySnapshotFirmware(_Out_ PHVLAB_IDENTITY_PROFILE snapshot)
 {
     const HVLAB_IDENTITY_PROFILE* active;
@@ -682,6 +697,89 @@ static NTSTATUS HvIdentitySelectProfile(
     }
     HvIdentityFillResult(result, status, active);
     HvIdentityReleaseAll(oldIrql);
+    return status;
+}
+
+// -----------------------------------------------------------------------------
+// HIC hardware-era profile loader (gap #2: replaces hardcoded era).
+// Only allowed while the hypervisor is DORMANT (no resident guest) because
+// SMBIOS/PCI spoofing reconfigures NPT shadow regions and the PCI config cache.
+// -----------------------------------------------------------------------------
+static NTSTATUS HvLoadHicProfile(
+    _In_ const HVLAB_LOAD_HIC_PROFILE_REQUEST* request,
+    _Out_ PHVLAB_LOAD_HIC_PROFILE_RESULT result)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    HIC_HARDWARE_ERA era;
+
+    if (request == NULL || result == NULL)
+        return STATUS_INVALID_PARAMETER;
+
+    RtlZeroMemory(result, sizeof(*result));
+    result->Version = HVLAB_IDENTITY_PROFILE_VERSION;
+
+    if (request->Version != 1U ||
+        request->Reserved0 != 0 ||
+        request->Reserved1 != 0) {
+        result->Status = (INT32)STATUS_INVALID_PARAMETER;
+        result->ActiveEra = (UINT32)HIC_ERA_UNKNOWN;
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Only safe while no guest is resident.  NptShadowUnregisterAll touches
+    // per-vCPU NPT page tables and must not race a running VMRUN.
+    if (InterlockedCompareExchange((volatile LONG*)&g_Hv.State,
+                                   HvStateOff, HvStateOff) != HvStateOff) {
+        result->Status = (INT32)STATUS_DEVICE_BUSY;
+        result->ActiveEra = (UINT32)HicGetActiveEra();
+        return STATUS_DEVICE_BUSY;
+    }
+
+    era = (HIC_HARDWARE_ERA)request->Era;
+    if (era >= HIC_MAX_PROFILES && era != HIC_ERA_CUSTOM) {
+        result->Status = (INT32)STATUS_INVALID_PARAMETER;
+        result->ActiveEra = (UINT32)HicGetActiveEra();
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (era == HIC_ERA_CUSTOM) {
+        result->Status = (INT32)STATUS_NOT_IMPLEMENTED;
+        result->ActiveEra = (UINT32)HicGetActiveEra();
+        return STATUS_NOT_IMPLEMENTED;
+    }
+
+    HicUnloadProfile();
+    status = HicLoadProfile(era);
+
+    // Synchronize the HIC-derived MSR identity rules into the active
+    // HVLAB_IDENTITY_PROFILE so the SVM MSRPM arms them on next launch.
+    if (NT_SUCCESS(status)) {
+        HVLAB_IDENTITY_PROFILE candidate;
+        const HVLAB_IDENTITY_PROFILE* active;
+        LONG activeSlot, nextSlot;
+        KIRQL oldIrql;
+        ULONG ruleCount;
+
+        HvIdentityAcquireAll(&oldIrql);
+        active = HvIdentityActiveProfileNoLock();
+        RtlCopyMemory(&candidate, active, sizeof(candidate));
+        candidate.Generation++;
+        HicGetMsrRulesForEra(era, candidate.MsrRules, &ruleCount);
+        candidate.MsrRuleCount = ruleCount;
+
+        status = HvIdentityValidateProfile(&candidate);
+        if (NT_SUCCESS(status)) {
+            activeSlot = ReadNoFence(&g_IdentityActiveSlot) & 1;
+            nextSlot = activeSlot ^ 1;
+            RtlCopyMemory(&g_IdentityProfiles[nextSlot].Profile,
+                          &candidate, sizeof(candidate));
+            KeMemoryBarrier();
+            InterlockedExchange(&g_IdentityActiveSlot, nextSlot);
+        }
+        HvIdentityReleaseAll(oldIrql);
+    }
+
+    result->Status = (INT32)status;
+    result->ActiveEra = (UINT32)HicGetActiveEra();
     return status;
 }
 
@@ -3466,6 +3564,21 @@ HvPhaseCDispatch(
         result->TscOffset = policy.TscOffset;
         SvmPhaseDQuery(result);
         Irp->IoStatus.Information = sizeof(*result);
+        break;
+    }
+    case HVLAB_IOCTL_LOAD_HIC_PROFILE: {
+        HVLAB_LOAD_HIC_PROFILE_REQUEST request;
+        HVLAB_LOAD_HIC_PROFILE_RESULT result;
+
+        if (!buffer || inLen != sizeof(request) ||
+            outLen < sizeof(result)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        RtlCopyMemory(&request, buffer, sizeof(request));
+        status = HvLoadHicProfile(&request, &result);
+        RtlCopyMemory(buffer, &result, sizeof(result));
+        Irp->IoStatus.Information = sizeof(result);
         break;
     }
     case IOCTL_HV_TACTICAL_INJECT_ANOMALY:

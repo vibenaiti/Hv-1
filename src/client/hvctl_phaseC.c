@@ -3884,6 +3884,36 @@ static int CmdPciSpoofStatus(HANDLE device)
     return 0;
 }
 
+static int CmdHicEra(HANDLE device, const char* eraArg)
+{
+    HVLAB_LOAD_HIC_PROFILE_REQUEST request;
+    HVLAB_LOAD_HIC_PROFILE_RESULT result;
+    DWORD bytes = 0;
+    ULONG era = strtoul(eraArg, NULL, 0);
+
+    if (era > 5 && era != 0xFF) {
+        fprintf(stderr, "hic-era: era must be 0..5 or 0xFF (custom not yet supported)\n");
+        return 1;
+    }
+
+    ZeroMemory(&request, sizeof(request));
+    request.Version = 1U;
+    request.Era = (UINT32)era;
+
+    if (!DeviceIoControl(device, HVLAB_IOCTL_LOAD_HIC_PROFILE,
+                         &request, sizeof(request),
+                         &result, sizeof(result), &bytes, NULL) ||
+        bytes != sizeof(result)) {
+        fprintf(stderr, "hic-era: DeviceIoControl failed %lu\n", GetLastError());
+        return 1;
+    }
+
+    printf("hic-era: requested=%u active=%u status=0x%08X (%s)\n",
+           request.Era, result.ActiveEra, (UINT32)result.Status,
+           result.Status == 0 ? "SUCCESS" : "FAILED");
+    return result.Status == 0 ? 0 : 1;
+}
+
 static VOID Usage(VOID)
 {
     fprintf(stderr,
@@ -3896,6 +3926,7 @@ static VOID Usage(VOID)
         "  probe <nonzero-cpu> | identitytest\n"
         "  pci-cfg <bus> <dev> <func> <offset> <width> [write-value]\n"
         "  pci-status\n"
+        "  hic-era <0..5|0xFF>\n"
         "  npt <query|reset|validate>\n"
         "  watch <off|arm <gpa> [freeze]|resolve <pid> <va> [pt|target] [freeze]\n"
         "        |win32kfull [off] [pid] [freeze]|selftest [freeze]>\n"
@@ -4082,6 +4113,9 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "pci-status") == 0) {
         if (argc != 2) { Usage(); goto Exit; }
         result = CmdPciSpoofStatus(device);
+    } else if (_stricmp(argv[1], "hic-era") == 0) {
+        if (argc != 3) { Usage(); goto Exit; }
+        result = CmdHicEra(device, argv[2]);
     } else if (_stricmp(argv[1], "edid") == 0) {
         result = ProbeEdid(TRUE) ? 0 : 1;
     } else {

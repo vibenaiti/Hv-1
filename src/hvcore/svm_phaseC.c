@@ -1266,6 +1266,14 @@ static VOID SvmBuildFastPolicy(
                   policy->CpuidRuleCount * sizeof(policy->CpuidRules[0]));
 }
 
+// Copy active HIC identity MSR rules into the vCPU-local cache.
+// Called only at PASSIVE_LEVEL while identity rules are stable.
+static VOID SvmBuildIdentityMsrPolicy(_Inout_ PSVM_VCPU p)
+{
+    HvIdentityCopyMsrRulesForSvm(p->IdentityMsrRules,
+                                 &p->IdentityMsrRuleCount);
+}
+
 static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
 {
     ULONG bitCount = 0;
@@ -1306,15 +1314,41 @@ static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
 
 VOID SvmBuildMsrpm(
     _Out_writes_bytes_(0x4000) PVOID msrpm,
-    _In_ const HVLAB_CONFIG_PROFILE* profile)
+    _In_reads_opt_(identityMsrRuleCount) const HVLAB_IDENTITY_MSR_RULE* identityMsrRules,
+    _In_ ULONG identityMsrRuleCount)
 {
     PUCHAR bitmap = (PUCHAR)msrpm;
-    UNREFERENCED_PARAMETER(profile);
+    ULONG i;
 
     RtlZeroMemory(bitmap, 0x4000);
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, TRUE);
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_APIC_BASE, TRUE, TRUE);
     (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_EFER, TRUE, TRUE);
+
+    // Generic HIC identity MSR rules: only fully-masked (full-replace) rules
+    // are armed.  Partial-mask rules would require reading the native MSR in
+    // the VMEXIT hot path, which risks #GP on guest-controlled MSRs; leave
+    // those unintercepted until a safe native-MSR read path exists.
+    if (identityMsrRules) {
+        for (i = 0; i < identityMsrRuleCount; ++i) {
+            const HVLAB_IDENTITY_MSR_RULE* rule = &identityMsrRules[i];
+            BOOLEAN interceptRead = FALSE;
+            BOOLEAN interceptWrite = FALSE;
+
+            if ((rule->Flags & HVLAB_IDENTITY_MSR_TRANSFORM_READ) != 0 &&
+                rule->ReadMask == ~0ULL) {
+                interceptRead = TRUE;
+            }
+            if ((rule->Flags & HVLAB_IDENTITY_MSR_TRANSFORM_WRITE) != 0 &&
+                rule->WriteMask == ~0ULL) {
+                interceptWrite = TRUE;
+            }
+            if (interceptRead || interceptWrite) {
+                (VOID)SvmSetMsrIntercept(bitmap, rule->Msr,
+                                         interceptRead, interceptWrite);
+            }
+        }
+    }
 
     {
         ULONG validation = SvmValidateMsrpm(bitmap);
@@ -1345,11 +1379,15 @@ NTSTATUS SvmRebuildMsrpmForAllVcpus(
             // bitmap rasgado. FastPolicy (por-valor, lido no exit) pode ser
             // atualizado; o bitmap vira dirty-flag consumida no proprio exit.
             LONG stage = g_Hv.ProbeStage[i];
+            // Refresh the identity MSR policy from the active HIC profile before
+            // rebuilding the MSRPM.  Safe: this loop runs at PASSIVE_LEVEL.
+            SvmBuildIdentityMsrPolicy(p);
             if (stage == HVLAB_PHASEC_STAGE_RESIDENT ||
                 stage == HVLAB_PHASEC_STAGE_EJECTING) {
                 InterlockedExchange(&p->MsrpmDirty, 1);
             } else {
-                SvmBuildMsrpm(p->Msrpm, profile);
+                SvmBuildMsrpm(p->Msrpm, p->IdentityMsrRules,
+                              p->IdentityMsrRuleCount);
             }
             SvmBuildFastPolicy(&p->FastPolicy, profile);
         }
@@ -1396,6 +1434,7 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
     RtlZeroMemory(p->Profile, sizeof(*p->Profile));
     p->Profile->Capacity = SVM_PROFILE_SAMPLE_LIMIT;
     SvmBuildFastPolicy(&p->FastPolicy, HvActiveConfigProfile());
+    SvmBuildIdentityMsrPolicy(p);
 
     // VMCB (1 page, 4KB aligned)
     p->Vmcb = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, HV_TAG_VMCB);
@@ -1464,7 +1503,7 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
     p->Msrpm = MmAllocateContiguousMemory(0x4000, maxPa);
     if (!p->Msrpm)
         goto fail;
-    SvmBuildMsrpm(p->Msrpm, HvActiveConfigProfile());
+    SvmBuildMsrpm(p->Msrpm, p->IdentityMsrRules, p->IdentityMsrRuleCount);
     p->MsrpmPa = (UINT64)MmGetPhysicalAddress(p->Msrpm).QuadPart;
 
 #if defined(PCI_SPOOF_ENABLE)
@@ -2088,15 +2127,70 @@ static __forceinline BOOLEAN SvmHandleCpuidPassThrough(
     return TRUE;
 }
 
+static __forceinline const HVLAB_IDENTITY_MSR_RULE* SvmFindIdentityMsrRule(
+    _In_ PSVM_VCPU p,
+    _In_ UINT32 msr)
+{
+    ULONG i;
+    for (i = 0; i < p->IdentityMsrRuleCount; ++i) {
+        if (p->IdentityMsrRules[i].Msr == msr)
+            return &p->IdentityMsrRules[i];
+    }
+    return NULL;
+}
+
+// Apply a full-replace HIC identity MSR rule.  Only rules with ReadMask/
+// WriteMask == ~0 are armed by SvmBuildMsrpm, so the native MSR value is not
+// required and we never risk a #GP from a guest-controlled MSR read.
+static __forceinline BOOLEAN SvmApplyIdentityMsrRule(
+    _Inout_ PSVM_VCPU p,
+    _Inout_ PGUEST_REGS regs,
+    _In_ const HVLAB_IDENTITY_MSR_RULE* rule,
+    _In_ BOOLEAN write)
+{
+    if (!write) {
+        UINT64 value;
+        if ((rule->Flags & HVLAB_IDENTITY_MSR_TRANSFORM_READ) == 0)
+            return FALSE;
+        value = (0ULL & ~rule->ReadMask) |
+                (rule->ReadReplace & rule->ReadMask);
+        regs->Rax = (UINT32)value;
+        regs->Rdx = (UINT32)(value >> 32);
+        p->Vmcb->State.Rax = regs->Rax;
+        InterlockedIncrement64(&p->MsrReadCount);
+        InterlockedIncrement64(&g_PhaseDMsrReadCount);
+    } else {
+        UINT64 guestValue;
+        UINT64 hostValue;
+        if ((rule->Flags & HVLAB_IDENTITY_MSR_TRANSFORM_WRITE) == 0)
+            return FALSE;
+        guestValue = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
+        hostValue = (guestValue & ~rule->WriteMask) |
+                    (rule->WriteReplace & rule->WriteMask);
+        // Swallow the write: do not touch the physical MSR.  The read path
+        // returns the constant ReadReplace, so the guest observes the spoofed
+        // value regardless of what it wrote.
+        UNREFERENCED_PARAMETER(hostValue);
+        InterlockedIncrement64(&p->MsrWriteCount);
+        InterlockedIncrement64(&g_PhaseDMsrWriteCount);
+    }
+    SvmAdvanceGuestRip(p);
+    return TRUE;
+}
+
 static __forceinline BOOLEAN SvmHandleMsrShadow(
     PSVM_VCPU p, PGUEST_REGS regs)
 {
     UINT32 msr = (UINT32)regs->Rcx;
     BOOLEAN write = (p->Vmcb->Control.ExitInfo1 != 0);
+    const HVLAB_IDENTITY_MSR_RULE* rule;
     UINT64 value;
 
     if (msr != MSR_IA32_TSC && msr != MSR_IA32_APIC_BASE &&
         msr != MSR_AMD_EFER) {
+        rule = SvmFindIdentityMsrRule(p, msr);
+        if (rule)
+            return SvmApplyIdentityMsrRule(p, regs, rule, write);
         return FALSE;
     }
 
@@ -2482,7 +2576,8 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     // vCPU em root mode (GIF=0, sem concorrente neste bitmap). O re-apply
     // cross-CPU so marca a flag — nunca toca o buffer de outro CPU residente.
     if (p->MsrpmDirty && p->Msrpm) {
-        SvmBuildMsrpm(p->Msrpm, NULL);
+        SvmBuildMsrpm(p->Msrpm, p->IdentityMsrRules,
+                      p->IdentityMsrRuleCount);
         InterlockedExchange(&p->MsrpmDirty, 0);
     }
 
