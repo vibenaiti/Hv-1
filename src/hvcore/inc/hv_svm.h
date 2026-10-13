@@ -375,6 +375,12 @@ typedef struct _SVM_VCPU {
     // o native return do eject). Exit irrecuperavel nesse estado NAO pode
     // restaurar o frame de launch (o worker ja voltou) — vira bugcheck.
     UINT32 ResidentActive;
+
+    // Generic MSR identity rules copied from the active HIC profile at
+    // PASSIVE_LEVEL.  The VMEXIT hot path applies these instead of touching
+    // the global identity profile.
+    ULONG IdentityMsrRuleCount;
+    HVLAB_IDENTITY_MSR_RULE IdentityMsrRules[HVLAB_IDENTITY_MAX_MSR_RULES];
 } SVM_VCPU, *PSVM_VCPU;
 
 #define SVM_PRIV(v) ((PSVM_VCPU)(v)->BackendPrivate)
@@ -390,9 +396,16 @@ BOOLEAN SvmSetMsrIntercept(
 
 VOID SvmBuildMsrpm(
     _Out_writes_bytes_(0x4000) PVOID msrpm,
-    _In_ const HVLAB_CONFIG_PROFILE* profile);
+    _In_reads_opt_(identityMsrRuleCount) const HVLAB_IDENTITY_MSR_RULE* identityMsrRules,
+    _In_ ULONG identityMsrRuleCount);
 NTSTATUS SvmRebuildMsrpmForAllVcpus(
     _In_ const HVLAB_CONFIG_PROFILE* profile);
+
+// Copy the active HIC identity MSR rules into SVM vCPU-local storage.
+// Must be called at PASSIVE_LEVEL while the identity profile is stable.
+VOID HvIdentityCopyMsrRulesForSvm(
+    _Out_writes_(HVLAB_IDENTITY_MAX_MSR_RULES) HVLAB_IDENTITY_MSR_RULE* rules,
+    _Out_ PULONG count);
 
 VOID HvPhaseDReadMsrTscPolicy(_Out_ PHV_MSR_TSC_POLICY policy);
 VOID SvmPhaseDQuery(_Inout_ PHVLAB_MSR_TSC_RESULT result);

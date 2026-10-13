@@ -88,6 +88,7 @@ typedef struct _HIC_PCI_SPOOF_STATE {
     UINT64      SpoofWriteCount;
     UINT64      SyncCount;
     UINT64      InitCount;
+    UINT32      ProfileEra;
 
     LONG        ActiveConfigSpace;  // 0 or 1; index into ConfigSpace[]
     UINT8       ConfigSpace[2][HIC_PCI_CONFIG_SPACE_SIZE];
@@ -282,6 +283,7 @@ NTSTATUS HicPciSpoofSyncProfile(VOID)
     KeAcquireSpinLock(&s->Lock, &oldIrql);
 
     s->SyncCount++;
+    s->ProfileEra = (UINT32)HicGetActiveEra();
     s->ScanResult = 1; // not initialized / disabled
     s->Enabled = FALSE;
     if (!profile) {
@@ -363,6 +365,7 @@ VOID HicPciSpoofQueryStatus(_Out_ PHIC_PCI_SPOOF_STATUS status)
     status->SpoofWriteCount = s->SpoofWriteCount;
     status->SyncCount = s->SyncCount;
     status->InitCount = s->InitCount;
+    status->ProfileEra = s->ProfileEra;
     status->ConfigSpaceValid = s->Enabled &&
         (InterlockedCompareExchange(&s->ActiveConfigSpace, 0, 0) >= 0);
 }

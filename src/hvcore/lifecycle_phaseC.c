@@ -629,7 +629,10 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         HV_SMBIOS_INFO smbiosInfo;
         NTSTATUS smbiosStatus = HicSmbiosDiscover(&smbiosInfo);
         if (NT_SUCCESS(smbiosStatus)) {
-            NTSTATUS loadStatus = HicLoadProfile(HIC_ERA_HIGH_END_2018);
+            HIC_HARDWARE_ERA activeEra = HicGetActiveEra();
+            if (activeEra == HIC_ERA_UNKNOWN)
+                activeEra = HIC_ERA_HIGH_END_2018;
+            NTSTATUS loadStatus = HicLoadProfile(activeEra);
             if (NT_SUCCESS(loadStatus)) {
                 PHIC_HARDWARE_PROFILE profile = HicGetActiveProfile();
                 if (profile) {

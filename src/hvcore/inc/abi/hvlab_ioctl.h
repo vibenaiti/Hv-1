@@ -1027,7 +1027,7 @@ typedef struct _HVLAB_PCI_SPOOF_STATUS {
     UINT64 SyncCount;
     UINT64 InitCount;
     UINT32 ConfigSpaceValid;
-    UINT32 Reserved1;
+    UINT32 ProfileEra;
 } HVLAB_PCI_SPOOF_STATUS, *PHVLAB_PCI_SPOOF_STATUS;
 
 // R3: load a different HIC hardware era profile (DORMANT state only).

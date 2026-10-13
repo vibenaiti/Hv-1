@@ -4116,6 +4116,7 @@ HvPhaseCDispatch(
             out.SyncCount = st.SyncCount;
             out.InitCount = st.InitCount;
             out.ConfigSpaceValid = st.ConfigSpaceValid;
+            out.ProfileEra = st.ProfileEra;
         }
 #else
         out.Enabled = 0;

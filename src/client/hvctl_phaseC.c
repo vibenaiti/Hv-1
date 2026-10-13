@@ -3874,13 +3874,14 @@ static int CmdPciSpoofStatus(HANDLE device)
            status.SpoofVendorId, status.SpoofDeviceId,
            status.ProfileVendorId, status.ProfileDeviceId,
            status.ScanResult);
-    printf("  intercepts=%llu reads=%llu writes=%llu sync=%llu init=%llu cache=%u\n",
+    printf("  intercepts=%llu reads=%llu writes=%llu sync=%llu init=%llu cache=%u era=%u\n",
            (unsigned long long)status.InterceptCount,
            (unsigned long long)status.SpoofReadCount,
            (unsigned long long)status.SpoofWriteCount,
            (unsigned long long)status.SyncCount,
            (unsigned long long)status.InitCount,
-           status.ConfigSpaceValid ? 1 : 0);
+           status.ConfigSpaceValid ? 1 : 0,
+           status.ProfileEra);
     return 0;
 }
 

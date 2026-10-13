@@ -5,6 +5,7 @@
 
 #include <ntddk.h>
 #include "core/hvcore_types.h"
+#include "abi/hvlab_ioctl.h"
 
 // -----------------------------------------------------------------------------
 // Constants
@@ -253,6 +254,11 @@ PHIC_CPU_PROFILE HicGetCpuProfile(VOID);
 PHIC_GPU_PROFILE HicGetGpuProfile(VOID);
 PHIC_MONITOR_PROFILE HicGetMonitorProfile(VOID);
 PHIC_NETWORK_PROFILE HicGetNetworkProfile(VOID);
+
+VOID HicGetMsrRulesForEra(
+    _In_ HIC_HARDWARE_ERA era,
+    _Out_writes_(HVLAB_IDENTITY_MAX_MSR_RULES) HVLAB_IDENTITY_MSR_RULE* rules,
+    _Out_ PULONG ruleCount);
 
 // -----------------------------------------------------------------------------
 // EDID Engine

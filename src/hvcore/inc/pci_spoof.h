@@ -43,9 +43,12 @@ typedef struct _HIC_PCI_SPOOF_STATUS {
     UINT64   InterceptCount;
     UINT64   SpoofReadCount;
     UINT64   SpoofWriteCount;
-    UINT64   SyncCount;
-    UINT64   InitCount;
-    BOOLEAN  ConfigSpaceValid;
+    UINT64      SyncCount;
+    UINT64      InitCount;
+    UINT32      ProfileEra;     // era used for the last sync
+    BOOLEAN     ConfigSpaceValid;
+    UINT8       Reserved0;
+    UINT16      Reserved1;
 } HIC_PCI_SPOOF_STATUS, *PHIC_PCI_SPOOF_STATUS;
 
 VOID HicPciSpoofQueryStatus(_Out_ PHIC_PCI_SPOOF_STATUS status);
