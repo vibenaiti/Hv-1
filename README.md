@@ -12,6 +12,7 @@ O projeto implementa um driver kernel-mode (`HvCore_v2.sys`) e ferramentas de co
 - **EDID** — spoofing de identidade de monitor.
 - **TSC/MSR** — intercept de `MSR_IA32_TSC`, `APIC_BASE` e `EFER` com offset programável por vCPU.
 - **MAC** — NDIS Lightweight Filter (`MacSpoof`) para spoofing de endereço MAC, com registry callback e persistência via `NetworkAddress`.
+- **Disk** — DiskSpoof ( UpperFilters em instância USBSTOR específica) para spoofing de serial de disco removível, sem tocar no boot disk.
 
 ## Arquitetura
 
@@ -61,6 +62,17 @@ Para MAC spoofing após instalar o LWF via `netcfg`:
 ```powershell
 msctl.ps1
 ```
+
+### DiskSpoof (dispositivo USBSTOR específico)
+
+Build: `src\build\build-diskspoof.bat` (quando presente).  
+Deploy em um pendrive por instância:
+
+```powershell
+scripts\diskspoof\ds-deploy-device.ps1 -InstanceId '<USBSTOR instance id>'
+```
+
+O filtro é aplicado via `UpperFilters` **apenas na instância alvo**; a classe `DiskDrive` e o boot disk nunca são tocados.
 
 ## Disclaimer
 
