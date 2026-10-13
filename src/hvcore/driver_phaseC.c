@@ -4,6 +4,7 @@
 // ============================================================================
 #include <ntddk.h>
 #include <ntstrsafe.h>
+#include <intrin.h>
 #include "abi/hvlab_ioctl.h"
 #include "hardware/hv_hal.h"
 #include "lifecycle/lifecycle_runtime_api.h"
@@ -12,6 +13,9 @@
 
 #if defined(HARDWARE_IDENTITY_ENABLE)
 #include "hardware_identity.h"
+#if defined(PCI_SPOOF_ENABLE)
+#include "pci_spoof.h"
+#endif
 #endif
 
 #if defined(NPT_SHADOW_ENABLE)
@@ -3929,6 +3933,86 @@ HvPhaseCDispatch(
         }
         break;
     }
+    case HVLAB_IOCTL_PCI_CFG: {
+        HVLAB_PCI_CFG_REQUEST request;
+        HVLAB_PCI_CFG_RESULT result = {0};
+        if (!buffer || inLen != sizeof(request) || outLen != sizeof(result)) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        RtlCopyMemory(&request, buffer, sizeof(request));
+        if (request.Bus > 0xFF || request.Device > 31 || request.Function > 7 ||
+            request.Offset > 0xFF || (request.Offset & (request.Width - 1)) != 0 ||
+            (request.Width != 1 && request.Width != 2 && request.Width != 4)) {
+            result.Status = 1;
+        } else {
+            UINT32 address = 0x80000000u
+                           | ((request.Bus & 0xFFu) << 16)
+                           | ((request.Device & 0x1Fu) << 11)
+                           | ((request.Function & 0x07u) << 8)
+                           | (request.Offset & 0xFCu);
+            __outdword(0xCF8u, address);
+            _mm_mfence();
+            if (request.Write) {
+                switch (request.Width) {
+                case 1: __outbyte(0xCFCu + (request.Offset & 3), (UCHAR)request.WriteValue); break;
+                case 2: __outword(0xCFCu + (request.Offset & 2), (USHORT)request.WriteValue); break;
+                case 4: __outdword(0xCFCu, request.WriteValue); break;
+                }
+                result.Value = request.WriteValue;
+            } else {
+                switch (request.Width) {
+                case 1: result.Value = __inbyte(0xCFCu + (request.Offset & 3)); break;
+                case 2: result.Value = __inword(0xCFCu + (request.Offset & 2)); break;
+                case 4: result.Value = __indword(0xCFCu); break;
+                }
+            }
+            result.Status = 0;
+        }
+        RtlCopyMemory(buffer, &result, sizeof(result));
+        Irp->IoStatus.Information = sizeof(result);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case HVLAB_IOCTL_PCI_SPOOF_STATUS: {
+        HVLAB_PCI_SPOOF_STATUS out = {0};
+        if (!buffer || outLen < sizeof(out)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        out.Version = 1;
+        out.Size = sizeof(out);
+#if defined(PCI_SPOOF_ENABLE)
+        {
+            HIC_PCI_SPOOF_STATUS st;
+            HicPciSpoofQueryStatus(&st);
+            out.Enabled = st.Enabled ? 1 : 0;
+            out.TargetBus = st.TargetBus;
+            out.TargetDevice = st.TargetDevice;
+            out.TargetFunction = st.TargetFunction;
+            out.RealVendorId = st.RealVendorId;
+            out.RealDeviceId = st.RealDeviceId;
+            out.SpoofVendorId = st.SpoofVendorId;
+            out.SpoofDeviceId = st.SpoofDeviceId;
+            out.ProfileVendorId = st.ProfileVendorId;
+            out.ProfileDeviceId = st.ProfileDeviceId;
+            out.ScanResult = st.ScanResult;
+            out.InterceptCount = st.InterceptCount;
+            out.SpoofReadCount = st.SpoofReadCount;
+            out.SpoofWriteCount = st.SpoofWriteCount;
+            out.SyncCount = st.SyncCount;
+            out.InitCount = st.InitCount;
+            out.ConfigSpaceValid = st.ConfigSpaceValid;
+        }
+#else
+        out.Enabled = 0;
+#endif
+        RtlCopyMemory(buffer, &out, sizeof(out));
+        Irp->IoStatus.Information = sizeof(out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+
     default:
         KdPrint(("HvCore Phase C: Unknown IOCTL=0x%08X, expected: STATUS=0x%08X, CPUID=0x%08X, LAUNCH=0x%08X, TEST=0x%08X\\n",
                  code, HVLAB_IOCTL_STATUS, HVLAB_IOCTL_CPUID, HVLAB_IOCTL_LAUNCH, HVLAB_IOCTL_TEST_SUPPORT));

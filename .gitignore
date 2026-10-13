@@ -3,6 +3,7 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/DISCLAIMER.md
 !/PRE_PKI_SCOPE.md
 !/post_reboot_validate_h5.ps1
 !/src/

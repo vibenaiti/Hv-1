@@ -3,16 +3,23 @@ REM ==========================================================================
 REM build-phaseC-spoof.bat — Phase C + hardware-identity spoofing modules
 REM Adds SMBIOS/PCI/identity support on top of the SafeLab SVM backend.
 REM Target: HvCore_v2.sys + hvctl_phaseC.exe
+REM
+REM Override defaults via environment variables:
+REM   WDK_ROOT          (default: C:\hv\wdk)
+REM   MSVC_ROOT         (default: C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC)
 REM ==========================================================================
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d %~dp0
 
-set WDK=C:\hv\wdk\Microsoft.Windows.WDK.x64.10.0.28000.2526\c
-set SDK=C:\hv\wdk\Microsoft.Windows.SDK.CPP.10.0.28000.1721\c
-set SDKX64=C:\hv\wdk\Microsoft.Windows.SDK.CPP.x64.10.0.28000.1721\c
+if not defined WDK_ROOT set WDK_ROOT=C:\hv\wdk
+if not defined MSVC_ROOT set MSVC_ROOT=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC
 set VER=10.0.28000.0
-set VCDIR=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC
-for /d %%i in ("%VCDIR%\*") do set MSVC=%%i
+
+set WDK=%WDK_ROOT%\Microsoft.Windows.WDK.x64.10.0.28000.2526\c
+set SDK=%WDK_ROOT%\Microsoft.Windows.SDK.CPP.10.0.28000.1721\c
+set SDKX64=%WDK_ROOT%\Microsoft.Windows.SDK.CPP.x64.10.0.28000.1721\c
+
+for /d %%i in ("%MSVC_ROOT%\*") do set MSVC=%%i
 if not defined MSVC (echo [ERROR] MSVC not found & exit /b 1)
 set BIN=%MSVC%\bin\Hostx64\x64
 set LIBKM=%WDK%\Lib\%VER%\km\x64
@@ -47,7 +54,7 @@ if errorlevel 1 (echo [ERROR] ml64 smbios_hook_asm & exit /b 1)
 
 REM Compile kernel sources
 set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm
-set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1
+set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1
 
 echo [2/6] compiling driver + HAL + lifecycle_phaseC...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\driver.obj /c ..\hvcore\driver_phaseC.c
@@ -66,6 +73,8 @@ if errorlevel 1 (echo [ERROR] svm/npt.c & exit /b 1)
 if errorlevel 1 (echo [ERROR] svm/contract.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\npt_shadow.obj /c ..\hvcore\svm\npt_shadow.c
 if errorlevel 1 (echo [ERROR] svm/npt_shadow.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\pci_spoof.obj /c ..\hvcore\svm\pci_spoof.c
+if errorlevel 1 (echo [ERROR] svm/pci_spoof.c & exit /b 1)
 
 echo [4/6] compiling SafeLab descriptors...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\hal_descriptor.obj /c ..\hvcore\core\hal_descriptor.c
@@ -95,7 +104,7 @@ echo [6/6] linking HvCore_v2.sys...
   /debug /pdb:out\HvCore.pdb /map:out\HvCore.map /mapinfo:exports ^
   /out:out\HvCore_v2.sys ^
   out\driver.obj out\hal.obj out\lifecycle_phaseC.obj out\svm.obj out\npt.obj out\svm_contract.obj ^
-  out\npt_shadow.obj out\hardware_identity.obj out\smbios.obj out\smbios_hook.obj ^
+  out\npt_shadow.obj out\pci_spoof.obj out\hardware_identity.obj out\smbios.obj out\smbios_hook.obj ^
   out\svm_arch.obj out\smbios_hook_asm.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^

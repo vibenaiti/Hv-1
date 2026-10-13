@@ -15,6 +15,10 @@
 #include "svm/npt_shadow.h"
 #endif
 
+#if defined(PCI_SPOOF_ENABLE)
+#include "pci_spoof.h"
+#endif
+
 #define HV_TAG_VMCB  'BMSH'
 #define HV_TAG_HSAVE 'SMSH'
 #define HV_TAG_SVM   'CVSH'
@@ -1463,6 +1467,19 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
     SvmBuildMsrpm(p->Msrpm, HvActiveConfigProfile());
     p->MsrpmPa = (UINT64)MmGetPhysicalAddress(p->Msrpm).QuadPart;
 
+#if defined(PCI_SPOOF_ENABLE)
+    if (HicPciSpoofEnabled()) {
+        p->Iopm = MmAllocateContiguousMemory(HIC_PCI_SPOOF_IOPM_SIZE, maxPa);
+        if (!p->Iopm)
+            goto fail;
+        HicPciSpoofConfigureIopm(p->Iopm, HIC_PCI_SPOOF_IOPM_SIZE);
+        p->IopmPa = (UINT64)MmGetPhysicalAddress(p->Iopm).QuadPart;
+    } else {
+        p->Iopm = NULL;
+        p->IopmPa = 0;
+    }
+#endif
+
     p->RootActive = FALSE;
     vcpu->BackendPrivate = p;
     InterlockedIncrement(&g_PhaseDActiveCpuCount);
@@ -1495,6 +1512,9 @@ VOID SvmVcpuFree(PVCPU vcpu)
     SvmNptDisarmTpmSlot(vcpu->CpuIndex);
     SvmWatchDisarmSlot(vcpu->CpuIndex);
     if (p->Msrpm) MmFreeContiguousMemory(p->Msrpm);
+#if defined(PCI_SPOOF_ENABLE)
+    if (p->Iopm) MmFreeContiguousMemory(p->Iopm);
+#endif
     if (p->Npt) HvHalNptDestroy(p->Npt);
     if (p->HostSave) ExFreePoolWithTag(p->HostSave, HV_TAG_HSAVE);
     if (p->Vmcb) ExFreePoolWithTag(p->Vmcb, HV_TAG_VMCB);
@@ -1700,6 +1720,12 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     }
     vmcb->Control.CleanBits = 0;
     vmcb->Control.MsrpmBasePa = p->MsrpmPa;
+#if defined(PCI_SPOOF_ENABLE)
+    if (p->Iopm && p->IopmPa != 0) {
+        vmcb->Control.IopmBasePa = p->IopmPa;
+        vmcb->Control.InterceptMisc1 |= SVM_INTERCEPT1_IOIO_PROT;
+    }
+#endif
     {
         UINT64 programBegin = __rdtsc();
         UINT64 programEnd;
@@ -2584,6 +2610,18 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
         }
         break;
     }
+
+#if defined(PCI_SPOOF_ENABLE)
+    case SVM_EXIT_IOIO:
+        if (HicPciSpoofHandleIoio(p, regs,
+                                  vmcb->Control.ExitInfo1,
+                                  vmcb->Control.ExitInfo2)) {
+            action = SvmFastResume;
+        } else {
+            action = SvmFastSlow;
+        }
+        break;
+#endif
 
     case SVM_EXIT_VMMCALL:
         // Fase R1: eject vai p/ o slow path (acao terminal NATIVE_RETURN).

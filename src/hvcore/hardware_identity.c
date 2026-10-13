@@ -9,6 +9,15 @@
 #include "hardware_identity.h"
 #include "smbios.h"
 
+#if defined(PCI_SPOOF_ENABLE)
+#include "pci_spoof.h"
+#endif
+
+// Forward declarations for phase 3B/3C intercept lifecycle helpers.
+static NTSTATUS PciInstallIntercept(VOID);
+static VOID     PciRemoveIntercept(VOID);
+static NTSTATUS PciOnProfileLoad(PHIC_HARDWARE_PROFILE profile);
+
 HIC_GLOBAL_STATE g_HicState = { 0 };
 
 // -----------------------------------------------------------------------------
@@ -248,6 +257,11 @@ NTSTATUS HicInit(VOID)
     g_HicState.ProfileActive = FALSE;
 
     g_HicState.Initialized = TRUE;
+
+#if defined(PCI_SPOOF_ENABLE)
+    HicPciSpoofGlobalInit();
+#endif
+
     KdPrint(("HvCore/HIC: initialized\n"));
     return STATUS_SUCCESS;
 }
@@ -258,6 +272,11 @@ VOID HicCleanup(VOID)
         return;
 
     HicUnloadProfile();
+
+#if defined(PCI_SPOOF_ENABLE)
+    HicPciSpoofGlobalCleanup();
+#endif
+
     RtlZeroMemory(&g_HicState, sizeof(g_HicState));
 }
 
@@ -320,6 +339,12 @@ NTSTATUS HicLoadProfile(HIC_HARDWARE_ERA era)
     if (!NT_SUCCESS(status)) {
         KdPrint(("HvCore/HIC: SMBIOS intercept install failed 0x%08X\n", status));
     }
+
+    status = PciOnProfileLoad(target);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: PCI profile sync failed 0x%08X\n", status));
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -328,6 +353,7 @@ NTSTATUS HicUnloadProfile(VOID)
     if (!g_HicState.Initialized)
         return STATUS_UNSUCCESSFUL;
 
+    PciRemoveIntercept();
     HicRemoveEdidIntercept();
     HicRemoveNetworkIntercepts();
     HicSmbiosRemoveIntercept();
@@ -617,10 +643,28 @@ NTSTATUS TpmOnProfileLoad(PHIC_HARDWARE_PROFILE profile)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS PciInstallIntercept(VOID) { return STATUS_SUCCESS; }
-VOID     PciRemoveIntercept(VOID)  { }
-NTSTATUS PciOnProfileLoad(PHIC_HARDWARE_PROFILE profile)
+static NTSTATUS PciInstallIntercept(VOID)
+{
+#if defined(PCI_SPOOF_ENABLE)
+    return HicPciSpoofGlobalInit();
+#else
+    return STATUS_SUCCESS;
+#endif
+}
+
+static VOID PciRemoveIntercept(VOID)
+{
+#if defined(PCI_SPOOF_ENABLE)
+    HicPciSpoofGlobalCleanup();
+#endif
+}
+
+static NTSTATUS PciOnProfileLoad(PHIC_HARDWARE_PROFILE profile)
 {
     UNREFERENCED_PARAMETER(profile);
+#if defined(PCI_SPOOF_ENABLE)
+    return HicPciSpoofSyncProfile();
+#else
     return STATUS_SUCCESS;
+#endif
 }

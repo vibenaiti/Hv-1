@@ -59,6 +59,7 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_INTERCEPT2_INVLPGA      (1U << 13)
 #define SVM_EXIT_INTR               0x60ULL
 #define SVM_EXIT_CPUID              0x72ULL
+#define SVM_EXIT_IOIO               0x7BULL
 #define SVM_EXIT_MSR                0x7CULL
 #define SVM_EXIT_VMRUN              0x80ULL
 #define SVM_EXIT_VMMCALL            0x81ULL
@@ -353,6 +354,7 @@ typedef struct _SVM_VCPU {
     volatile LONG64 MsrWriteCount;
     volatile LONG64 TscWriteCount;
     UINT64 LastGuestTsc;
+    UINT32 LastPciCf8;        // PCI config address latch for SVM I/O intercept
     BOOLEAN Nrips;
     BOOLEAN RootActive;
     UCHAR Reserved[6];

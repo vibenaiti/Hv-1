@@ -1,9 +1,0 @@
-$b = Get-CimInstance Win32_BaseBoard
-$p = Get-CimInstance Win32_ComputerSystemProduct
-$s = Get-CimInstance Win32_BIOS
-Write-Output ("BaseBoard.Manufacturer = " + $b.Manufacturer)
-Write-Output ("BaseBoard.Product      = " + $b.Product)
-Write-Output ("BaseBoard.SerialNumber = " + $b.SerialNumber)
-Write-Output ("SystemProduct.UUID     = " + $p.UUID)
-Write-Output ("SystemProduct.IdentNbr = " + $p.IdentifyingNumber)
-Write-Output ("BIOS.SerialNumber      = " + $s.SerialNumber)

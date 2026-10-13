@@ -57,7 +57,7 @@ DisplayName    = %MacSpoofDesc%
 ServiceType    = 1
 StartType      = 1
 ErrorControl   = 1
-ServiceBinary  = %12%\\macspoof.sys
+ServiceBinary  = %12%\macspoof.sys
 LoadOrderGroup = NDIS
 Description    = %MacSpoofDesc%
 

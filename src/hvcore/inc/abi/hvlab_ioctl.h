@@ -42,6 +42,12 @@
 // R3: resolucao VA->GPA (attach no processo, walk manual das page tables).
 #define HVLAB_IOCTL_WATCH_RESOLVE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 14, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+// R3: leitura/escrita direta de PCI config space via CF8/CFC (para validacao do intercept).
+#define HVLAB_IOCTL_PCI_CFG \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 15, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+// R3: diagnostic status do PCI spoof (target, enabled, counters).
+#define HVLAB_IOCTL_PCI_SPOOF_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 16, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -978,6 +984,48 @@ typedef struct _HVLAB_EDID_RESULT {
 
 #undef HVLAB_IDENTITY_VALUE_RESULT_FIELDS
 #endif
+
+// R3: PCI config-space direct access request (CF8/CFC).
+typedef struct _HVLAB_PCI_CFG_REQUEST {
+    UINT32 Bus;
+    UINT32 Device;
+    UINT32 Function;
+    UINT32 Offset;
+    UINT32 Width;          // 1, 2 or 4
+    UINT32 WriteValue;     // valid if Write == TRUE
+    BOOLEAN Write;
+    UINT8  Reserved[7];
+} HVLAB_PCI_CFG_REQUEST, *PHVLAB_PCI_CFG_REQUEST;
+
+typedef struct _HVLAB_PCI_CFG_RESULT {
+    UINT32 Value;
+    UINT32 Status;         // 0 = success, 1 = invalid parameter, 2 = hardware error
+} HVLAB_PCI_CFG_RESULT, *PHVLAB_PCI_CFG_RESULT;
+
+// R3: diagnostic status do PCI spoof (returned by HVLAB_IOCTL_PCI_SPOOF_STATUS).
+typedef struct _HVLAB_PCI_SPOOF_STATUS {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 Enabled;
+    UINT8  TargetBus;
+    UINT8  TargetDevice;
+    UINT8  TargetFunction;
+    UINT8  Reserved0;
+    UINT16 RealVendorId;
+    UINT16 RealDeviceId;
+    UINT16 SpoofVendorId;
+    UINT16 SpoofDeviceId;
+    UINT16 ProfileVendorId;
+    UINT16 ProfileDeviceId;
+    UINT32 ScanResult;
+    UINT64 InterceptCount;
+    UINT64 SpoofReadCount;
+    UINT64 SpoofWriteCount;
+    UINT64 SyncCount;
+    UINT64 InitCount;
+    UINT32 ConfigSpaceValid;
+    UINT32 Reserved1;
+} HVLAB_PCI_SPOOF_STATUS, *PHVLAB_PCI_SPOOF_STATUS;
 
 #endif
 

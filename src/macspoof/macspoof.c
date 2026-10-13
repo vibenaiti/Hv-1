@@ -50,8 +50,14 @@ typedef struct _MS_GLOBALS {
     ULONG InterceptCount;
     UCHAR SpoofedMac[MS_MAC_ADDR_LEN];
     UCHAR OriginalMac[MS_MAC_ADDR_LEN];
+    WCHAR OriginalNetworkAddress[13]; /* 12 hex chars + null */
+    BOOLEAN OriginalNetworkAddressSaved;
     FAST_MUTEX StateLock;
     LARGE_INTEGER Cookie;
+    NTSTATUS RegistryCallbackStatus;
+    ULONG CallbackCallCount;
+    ULONG CallbackQueryCount;
+    ULONG CallbackMatchCount;
 } MS_GLOBALS, *PMS_GLOBALS;
 
 static MS_GLOBALS g_Ms;
@@ -65,6 +71,8 @@ static NDIS_STATUS MsNdisFilterRegister(PDRIVER_OBJECT Driver);
 VOID MsNdisFilterUnregister(VOID);
 static NTSTATUS MsComplete(PIRP irp, NTSTATUS status, ULONG_PTR bytes);
 static NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes);
+static NTSTATUS MsEnumerateSetNetworkAddress(VOID);
+static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID);
 
 /* NDIS filter callbacks */
 static NDIS_STATUS MsNdisFilterAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE FilterDriverContext, PNDIS_FILTER_ATTACH_PARAMETERS AttachParameters);
@@ -150,8 +158,9 @@ NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes)
     else if (code == MS_IOCTL_ENABLE) required = 0;
     else if (code == MS_IOCTL_DISABLE) required = 0;
     else return STATUS_INVALID_DEVICE_REQUEST;
-    /* Both recognized IOCTLs are METHOD_BUFFERED, with no input payload. */
-    if (inLength != 0 && code != MS_IOCTL_SET_MAC && code != MS_IOCTL_ENABLE) return STATUS_INVALID_PARAMETER;
+    if (code == MS_IOCTL_SET_MAC && inLength < sizeof(MS_SET_MAC_INPUT)) return STATUS_BUFFER_TOO_SMALL;
+    if (code == MS_IOCTL_ENABLE && inLength < sizeof(MS_ENABLE_INPUT)) return STATUS_BUFFER_TOO_SMALL;
+    if (code != MS_IOCTL_SET_MAC && code != MS_IOCTL_ENABLE && inLength != 0) return STATUS_INVALID_PARAMETER;
     if (outLength < required) return STATUS_BUFFER_TOO_SMALL;
     if (buffer == NULL && required > 0) return STATUS_INVALID_PARAMETER;
     if (code == MS_IOCTL_PING) {
@@ -166,6 +175,10 @@ NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes)
         out->NdisHookActive =
             InterlockedCompareExchange(&g_Ms.NdisHookActive, 0, 0) != 0;
         out->InterceptCount = g_Ms.InterceptCount;
+        out->RegistryCallbackStatus = g_Ms.RegistryCallbackStatus;
+        out->CallbackCallCount = g_Ms.CallbackCallCount;
+        out->CallbackQueryCount = g_Ms.CallbackQueryCount;
+        out->CallbackMatchCount = g_Ms.CallbackMatchCount;
         RtlCopyMemory(out->SpoofedMac, g_Ms.SpoofedMac, MS_MAC_ADDR_LEN);
         RtlCopyMemory(out->OriginalMac, g_Ms.OriginalMac, MS_MAC_ADDR_LEN);
     } else if (code == MS_IOCTL_SET_MAC) {
@@ -174,9 +187,16 @@ NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes)
         g_Ms.Enabled = TRUE;
     } else if (code == MS_IOCTL_ENABLE) {
         MS_ENABLE_INPUT *in = (MS_ENABLE_INPUT *)buffer;
-        g_Ms.Enabled = in->Enable;
+        if (in->Enable) {
+            g_Ms.Enabled = TRUE;
+            MsEnumerateSetNetworkAddress();
+        } else {
+            g_Ms.Enabled = FALSE;
+            MsEnumerateRestoreNetworkAddress();
+        }
     } else if (code == MS_IOCTL_DISABLE) {
         g_Ms.Enabled = FALSE;
+        MsEnumerateRestoreNetworkAddress();
     }
     *bytes = required;
     return STATUS_SUCCESS;
@@ -236,6 +256,206 @@ VOID MsUnregisterControlDevice(VOID)
 }
 
 /* ============================================================================
+ * Registry persistence: actually write/restore NetworkAddress
+ * ============================================================================ */
+
+static UNICODE_STRING g_NetClassKey = RTL_CONSTANT_STRING(
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
+    L"{4d36e972-e325-11ce-bfc1-08002be10318}");
+static UNICODE_STRING g_NetworkAddressValue = RTL_CONSTANT_STRING(L"NetworkAddress");
+
+static NTSTATUS MsEnumerateSetNetworkAddress(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    ULONG index;
+    PKEY_BASIC_INFORMATION basicInfo = NULL;
+    ULONG basicLen = 256;
+    BOOLEAN any = FALSE;
+
+    InitializeObjectAttributes(&oa, &g_NetClassKey,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwOpenKey(&key, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(status)) {
+        MS_TRACE(MS_TRACE_LEVEL_WARNING, "MsEnumerateSet: open class key failed 0x%08X\n", status);
+        return status;
+    }
+
+    basicInfo = (PKEY_BASIC_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, basicLen, MS_TAG);
+    if (!basicInfo) {
+        ZwClose(key);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    for (index = 0; ; ++index) {
+        ULONG resultLen = 0;
+        UNICODE_STRING subName;
+        OBJECT_ATTRIBUTES subOa;
+        HANDLE subKey = NULL;
+        WCHAR spoofAddr[13];
+        static const WCHAR hexDigits[] = L"0123456789ABCDEF";
+        PKEY_VALUE_PARTIAL_INFORMATION valueInfo = NULL;
+        ULONG valueLen = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 32 * sizeof(WCHAR);
+
+        status = ZwEnumerateKey(key, index, KeyBasicInformation,
+                                basicInfo, basicLen, &resultLen);
+        if (status == STATUS_NO_MORE_ENTRIES) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        subName.Buffer = basicInfo->Name;
+        subName.Length = (USHORT)basicInfo->NameLength;
+        subName.MaximumLength = (USHORT)basicInfo->NameLength;
+
+        InitializeObjectAttributes(&subOa, &subName,
+                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   key, NULL);
+        status = ZwOpenKey(&subKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &subOa);
+        if (!NT_SUCCESS(status)) {
+            continue;
+        }
+
+        valueInfo = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, valueLen, MS_TAG);
+        if (valueInfo) {
+            status = ZwQueryValueKey(subKey, &g_NetworkAddressValue,
+                                     KeyValuePartialInformation,
+                                     valueInfo, valueLen, &resultLen);
+            if (NT_SUCCESS(status) && valueInfo->Type == REG_SZ) {
+                if (!g_Ms.OriginalNetworkAddressSaved) {
+                    RtlZeroMemory(g_Ms.OriginalNetworkAddress, sizeof(g_Ms.OriginalNetworkAddress));
+                    RtlCopyMemory(g_Ms.OriginalNetworkAddress,
+                                  valueInfo->Data,
+                                  min(valueInfo->DataLength, sizeof(g_Ms.OriginalNetworkAddress) - sizeof(WCHAR)));
+                    g_Ms.OriginalNetworkAddressSaved = TRUE;
+                    MS_TRACE(MS_TRACE_LEVEL_INFO, "Saved original NetworkAddress\n");
+                }
+
+                spoofAddr[0]  = hexDigits[(g_Ms.SpoofedMac[0] >> 4) & 0xF];
+                spoofAddr[1]  = hexDigits[g_Ms.SpoofedMac[0] & 0xF];
+                spoofAddr[2]  = hexDigits[(g_Ms.SpoofedMac[1] >> 4) & 0xF];
+                spoofAddr[3]  = hexDigits[g_Ms.SpoofedMac[1] & 0xF];
+                spoofAddr[4]  = hexDigits[(g_Ms.SpoofedMac[2] >> 4) & 0xF];
+                spoofAddr[5]  = hexDigits[g_Ms.SpoofedMac[2] & 0xF];
+                spoofAddr[6]  = hexDigits[(g_Ms.SpoofedMac[3] >> 4) & 0xF];
+                spoofAddr[7]  = hexDigits[g_Ms.SpoofedMac[3] & 0xF];
+                spoofAddr[8]  = hexDigits[(g_Ms.SpoofedMac[4] >> 4) & 0xF];
+                spoofAddr[9]  = hexDigits[g_Ms.SpoofedMac[4] & 0xF];
+                spoofAddr[10] = hexDigits[(g_Ms.SpoofedMac[5] >> 4) & 0xF];
+                spoofAddr[11] = hexDigits[g_Ms.SpoofedMac[5] & 0xF];
+                spoofAddr[12] = L'\0';
+
+                status = ZwSetValueKey(subKey, &g_NetworkAddressValue, 0, REG_SZ,
+                                       spoofAddr, 13 * sizeof(WCHAR));
+                if (NT_SUCCESS(status)) {
+                    any = TRUE;
+                    MS_TRACE(MS_TRACE_LEVEL_INFO, "Wrote spoof NetworkAddress\n");
+                } else {
+                    MS_TRACE(MS_TRACE_LEVEL_WARNING, "ZwSetValueKey failed 0x%08X\n", status);
+                }
+            }
+            ExFreePoolWithTag(valueInfo, MS_TAG);
+        }
+
+        ZwClose(subKey);
+    }
+
+    ExFreePoolWithTag(basicInfo, MS_TAG);
+    ZwClose(key);
+
+    return any ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    ULONG index;
+    PKEY_BASIC_INFORMATION basicInfo = NULL;
+    ULONG basicLen = 256;
+    BOOLEAN any = FALSE;
+
+    if (!g_Ms.OriginalNetworkAddressSaved) {
+        return STATUS_SUCCESS;
+    }
+
+    InitializeObjectAttributes(&oa, &g_NetClassKey,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwOpenKey(&key, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    basicInfo = (PKEY_BASIC_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, basicLen, MS_TAG);
+    if (!basicInfo) {
+        ZwClose(key);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    for (index = 0; ; ++index) {
+        ULONG resultLen = 0;
+        UNICODE_STRING subName;
+        OBJECT_ATTRIBUTES subOa;
+        HANDLE subKey = NULL;
+        PKEY_VALUE_PARTIAL_INFORMATION valueInfo = NULL;
+        ULONG valueLen = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 32 * sizeof(WCHAR);
+
+        status = ZwEnumerateKey(key, index, KeyBasicInformation,
+                                basicInfo, basicLen, &resultLen);
+        if (status == STATUS_NO_MORE_ENTRIES) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+
+        subName.Buffer = basicInfo->Name;
+        subName.Length = (USHORT)basicInfo->NameLength;
+        subName.MaximumLength = (USHORT)basicInfo->NameLength;
+
+        InitializeObjectAttributes(&subOa, &subName,
+                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   key, NULL);
+        status = ZwOpenKey(&subKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &subOa);
+        if (!NT_SUCCESS(status)) {
+            continue;
+        }
+
+        valueInfo = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, valueLen, MS_TAG);
+        if (valueInfo) {
+            status = ZwQueryValueKey(subKey, &g_NetworkAddressValue,
+                                     KeyValuePartialInformation,
+                                     valueInfo, valueLen, &resultLen);
+            if (NT_SUCCESS(status) && valueInfo->Type == REG_SZ) {
+                status = ZwSetValueKey(subKey, &g_NetworkAddressValue, 0, REG_SZ,
+                                       g_Ms.OriginalNetworkAddress,
+                                       (ULONG)(wcslen(g_Ms.OriginalNetworkAddress) + 1) * sizeof(WCHAR));
+                if (NT_SUCCESS(status)) {
+                    any = TRUE;
+                }
+            }
+            ExFreePoolWithTag(valueInfo, MS_TAG);
+        }
+
+        ZwClose(subKey);
+    }
+
+    ExFreePoolWithTag(basicInfo, MS_TAG);
+    ZwClose(key);
+    g_Ms.OriginalNetworkAddressSaved = FALSE;
+
+    return any ? STATUS_SUCCESS : STATUS_SUCCESS;
+}
+
+/* ============================================================================
  * Driver Entry / Unload
  * ============================================================================ */
 
@@ -261,7 +481,18 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     
     // Initialize synchronization
     ExInitializeFastMutex(&g_Ms.StateLock);
-    
+
+    MS_TRACE(MS_TRACE_LEVEL_INFO, "Registering registry callback...\n");
+    status = CmRegisterCallback(MsRegistryCallback, NULL, &g_Ms.Cookie);
+    g_Ms.RegistryCallbackStatus = status;
+    if (!NT_SUCCESS(status)) {
+        MS_TRACE(MS_TRACE_LEVEL_WARNING, "CmRegisterCallback failed: 0x%08X (continuing)\n", status);
+        g_Ms.RegistryCallbackActive = FALSE;
+    } else {
+        MS_TRACE(MS_TRACE_LEVEL_INFO, "Registry callback registered OK\n");
+        g_Ms.RegistryCallbackActive = TRUE;
+    }
+    status = STATUS_SUCCESS;
 
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Creating control device via NDIS...\n");
     status = MsRegisterControlDevice();
@@ -287,65 +518,67 @@ static NTSTATUS MsRegistryCallback(PVOID CallbackContext, PVOID Argument1, PVOID
 {
     REG_NOTIFY_CLASS notifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)Argument1;
     PVOID argument2 = Argument2;
+    PREG_QUERY_VALUE_KEY_INFORMATION info;
+    UNICODE_STRING valueName = {0};
+    UNICODE_STRING networkAddressName = RTL_CONSTANT_STRING(L"NetworkAddress");
     
     UNREFERENCED_PARAMETER(CallbackContext);
+    
+    InterlockedIncrement((PLONG)&g_Ms.CallbackCallCount);
     
     /* Only interested in PreQueryValueKey for NetworkAddress */
     if (notifyClass != RegNtPreQueryValueKey) {
         return STATUS_SUCCESS;
     }
     
+    InterlockedIncrement((PLONG)&g_Ms.CallbackQueryCount);
+    
     if (!g_Ms.Enabled) {
         return STATUS_SUCCESS;
     }
     
-    PREG_QUERY_VALUE_KEY_INFORMATION info = (PREG_QUERY_VALUE_KEY_INFORMATION)argument2;
+    info = (PREG_QUERY_VALUE_KEY_INFORMATION)argument2;
     if (!info) {
         return STATUS_SUCCESS;
     }
     
     /* Check if this is a NetworkAddress query */
-    UNICODE_STRING valueName = {0};
     if (info->ValueName && info->ValueName->Length > 0) {
         valueName = *info->ValueName;
     }
     
-    UNICODE_STRING networkAddressName = RTL_CONSTANT_STRING(L"NetworkAddress");
     if (!RtlEqualUnicodeString(&valueName, &networkAddressName, TRUE)) {
         return STATUS_SUCCESS;
     }
     
+    InterlockedIncrement((PLONG)&g_Ms.CallbackMatchCount);
+    
     /* Verify output buffer is large enough */
-    if (info->Length < MS_MAC_STR_LEN * sizeof(WCHAR)) {
+    if (info->Length < 13 * sizeof(WCHAR)) {
         return STATUS_SUCCESS;
     }
     
 
-    WCHAR macStr[MS_MAC_STR_LEN];
+    WCHAR macStr[13]; /* 12 hex chars + null */
     static const WCHAR hexDigits[] = L"0123456789ABCDEF";
-    macStr[0] = hexDigits[(g_Ms.SpoofedMac[0] >> 4) & 0xF];
-    macStr[1] = hexDigits[g_Ms.SpoofedMac[0] & 0xF];
-    macStr[2] = L'-';
-    macStr[3] = hexDigits[(g_Ms.SpoofedMac[1] >> 4) & 0xF];
-    macStr[4] = hexDigits[g_Ms.SpoofedMac[1] & 0xF];
-    macStr[5] = L'-';
-    macStr[6] = hexDigits[(g_Ms.SpoofedMac[2] >> 4) & 0xF];
-    macStr[7] = hexDigits[g_Ms.SpoofedMac[2] & 0xF];
-    macStr[8] = L'-';
-    macStr[9] = hexDigits[(g_Ms.SpoofedMac[3] >> 4) & 0xF];
-    macStr[10] = hexDigits[g_Ms.SpoofedMac[3] & 0xF];
-    macStr[11] = L'-';
-    macStr[12] = hexDigits[(g_Ms.SpoofedMac[4] >> 4) & 0xF];
-    macStr[13] = hexDigits[g_Ms.SpoofedMac[4] & 0xF];
-    macStr[14] = L'-';
-    macStr[15] = hexDigits[(g_Ms.SpoofedMac[5] >> 4) & 0xF];
-    macStr[16] = hexDigits[g_Ms.SpoofedMac[5] & 0xF];
-    macStr[17] = L'\0';
-    
-    /* Copy to output buffer */
-    RtlCopyMemory(info->KeyValueInformation, macStr, MS_MAC_STR_LEN * sizeof(WCHAR));
+    macStr[0]  = hexDigits[(g_Ms.SpoofedMac[0] >> 4) & 0xF];
+    macStr[1]  = hexDigits[g_Ms.SpoofedMac[0] & 0xF];
+    macStr[2]  = hexDigits[(g_Ms.SpoofedMac[1] >> 4) & 0xF];
+    macStr[3]  = hexDigits[g_Ms.SpoofedMac[1] & 0xF];
+    macStr[4]  = hexDigits[(g_Ms.SpoofedMac[2] >> 4) & 0xF];
+    macStr[5]  = hexDigits[g_Ms.SpoofedMac[2] & 0xF];
+    macStr[6]  = hexDigits[(g_Ms.SpoofedMac[3] >> 4) & 0xF];
+    macStr[7]  = hexDigits[g_Ms.SpoofedMac[3] & 0xF];
+    macStr[8]  = hexDigits[(g_Ms.SpoofedMac[4] >> 4) & 0xF];
+    macStr[9]  = hexDigits[g_Ms.SpoofedMac[4] & 0xF];
+    macStr[10] = hexDigits[(g_Ms.SpoofedMac[5] >> 4) & 0xF];
+    macStr[11] = hexDigits[g_Ms.SpoofedMac[5] & 0xF];
+    macStr[12] = L'\0';
+
+    /* Copy to output buffer (no dashes) */
+    RtlCopyMemory(info->KeyValueInformation, macStr, 13 * sizeof(WCHAR));
     if (info->ResultLength) {
-        *(info->ResultLength) = MS_MAC_STR_LEN * sizeof(WCHAR);
+        *(info->ResultLength) = 13 * sizeof(WCHAR);
     }
     
     InterlockedIncrement((PLONG)&g_Ms.InterceptCount);
@@ -359,11 +592,19 @@ VOID MsUnload(PDRIVER_OBJECT Driver)
     MS_TRACE_ENTER("MsUnload");
     UNREFERENCED_PARAMETER(Driver);
     
-    MS_TRACE(MS_TRACE_LEVEL_INFO, "Unloading NDIS filter...\n");
-    MsNdisFilterUnregister();
+    if (g_Ms.RegistryCallbackActive) {
+        MS_TRACE(MS_TRACE_LEVEL_INFO, "Unregistering registry callback...\n");
+        CmUnRegisterCallback(g_Ms.Cookie);
+        g_Ms.RegistryCallbackActive = FALSE;
+    }
     
+    /* Control device was registered against FilterDriverHandle;
+       deregister it before the filter driver itself. */
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Unregistering control device...\n");
     MsUnregisterControlDevice();
+    
+    MS_TRACE(MS_TRACE_LEVEL_INFO, "Unloading NDIS filter...\n");
+    MsNdisFilterUnregister();
     
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Unload complete\n");
     MS_TRACE_EXIT("MsUnload", STATUS_SUCCESS);
@@ -381,8 +622,8 @@ static NDIS_STATUS MsNdisFilterRegister(PDRIVER_OBJECT Driver)
     MS_TRACE_ENTER("MsNdisFilterRegister");
 
     fc.Header.Type = NDIS_OBJECT_TYPE_FILTER_DRIVER_CHARACTERISTICS;
-    fc.Header.Revision = NDIS_FILTER_CHARACTERISTICS_REVISION_1;
-    fc.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_1;
+    fc.Header.Revision = NDIS_FILTER_CHARACTERISTICS_REVISION_2;
+    fc.Header.Size = NDIS_SIZEOF_FILTER_DRIVER_CHARACTERISTICS_REVISION_2;
     fc.MajorNdisVersion = NDIS_FILTER_MAJOR_VERSION;
     fc.MinorNdisVersion = NDIS_FILTER_MINOR_VERSION;
     fc.MajorDriverVersion = 1;

@@ -620,36 +620,11 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         HvArmResidentWatchdog();
     }
 
-    // Pre-allocate VCPUs for all target CPUs
-    for (ULONG cpu = 0; cpu < maxCpu; cpu++) {
-        if (Request->TargetCpuBitmap & ((UINT64)1 << cpu)) {
-            NTSTATUS allocStatus;
-            PVCPU v = HvAllocVcpu(cpu, &allocStatus);
-            if (!v) {
-                status = allocStatus;
-                goto Exit;
-            }
-            g_Hv.Vcpus[cpu] = v;
-            g_Hv.WorkerCode[cpu] = 0;
-            g_Hv.LaunchError[cpu] = 0;
-            g_Hv.ProbeExitCode[cpu] = 0;
-            g_Hv.ProbeExitInfo1[cpu] = 0;
-            g_Hv.ProbeExitInfo2[cpu] = 0;
-            g_Hv.ProbeGuestRip[cpu] = 0;
-            InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_ALLOCATED);
-            activeCount++;
-        }
-    }
-    
-    if (activeCount == 0) {
-        status = STATUS_INVALID_PARAMETER;
-        goto Exit;
-    }
-
+    // Discover the physical SMBIOS table and load the hardware identity profile
+    // BEFORE vCPU allocation so that PCI spoof target detection (and any other
+    // profile-dependent per-vCPU state) is already resolved when VMCBs/IOPMs are
+    // built.
 #if defined(HARDWARE_IDENTITY_ENABLE) && defined(SMBIOS_SPOOF_ENABLE)
-    // Discover the physical SMBIOS table and install the NPT shadow intercept
-    // for the selected hardware identity profile.  Must happen in PASSIVE after
-    // vCPU allocation but before any CPU enters root mode.
     {
         HV_SMBIOS_INFO smbiosInfo;
         NTSTATUS smbiosStatus = HicSmbiosDiscover(&smbiosInfo);
@@ -674,6 +649,32 @@ NTSTATUS HvStartMultiCpu(const HVLAB_PHASEC_LAUNCH_REQUEST_V2* Request,
         }
     }
 #endif
+
+    // Pre-allocate VCPUs for all target CPUs
+    for (ULONG cpu = 0; cpu < maxCpu; cpu++) {
+        if (Request->TargetCpuBitmap & ((UINT64)1 << cpu)) {
+            NTSTATUS allocStatus;
+            PVCPU v = HvAllocVcpu(cpu, &allocStatus);
+            if (!v) {
+                status = allocStatus;
+                goto Exit;
+            }
+            g_Hv.Vcpus[cpu] = v;
+            g_Hv.WorkerCode[cpu] = 0;
+            g_Hv.LaunchError[cpu] = 0;
+            g_Hv.ProbeExitCode[cpu] = 0;
+            g_Hv.ProbeExitInfo1[cpu] = 0;
+            g_Hv.ProbeExitInfo2[cpu] = 0;
+            g_Hv.ProbeGuestRip[cpu] = 0;
+            InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_ALLOCATED);
+            activeCount++;
+        }
+    }
+
+    if (activeCount == 0) {
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
 
     // Run workers sequentially on each target CPU (serialized, via system
     // threads — CR3 do processo System, nao do caller; ver fix 0x1A 0x3453)
