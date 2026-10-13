@@ -2,7 +2,7 @@ param([Parameter(Mandatory=$true)][string]$InstanceId)
 $ErrorActionPreference = "Stop"
 $devKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR"
 $target = Get-ChildItem $devKey -Recurse -ErrorAction SilentlyContinue |
-    Where-Object { $_.PSChildName -eq $InstanceId } |
+    Where-Object { $_.PSChildName -like "*$InstanceId*" } |
     Select-Object -First 1
 if (-not $target) { throw "Instancia $InstanceId nao encontrada em USBSTOR" }
 $regPath = $target.ToString() -replace '^HKEY_LOCAL_MACHINE', 'HKLM:'

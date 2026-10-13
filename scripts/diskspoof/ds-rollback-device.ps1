@@ -7,7 +7,7 @@ $ErrorActionPreference = "Continue"
 
 $devKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR"
 $target = Get-ChildItem $devKey -Recurse -ErrorAction SilentlyContinue |
-    Where-Object { $_.PSChildName -eq $InstanceId } |
+    Where-Object { $_.PSChildName -like "*$InstanceId*" } |
     Select-Object -First 1
 if (-not $target) { Write-Host "Instancia $InstanceId nao encontrada"; exit 1 }
 $regPath = $target.ToString() -replace '^HKEY_LOCAL_MACHINE', 'HKLM:'
@@ -22,7 +22,7 @@ if ($existing) {
 } else { "UpperFilters nao existia" }
 
 # Reenumerar para descarregar o filtro deste stack
-$devId = "USBSTOR\Disk&" + ($regPath -split '\\')[-2] + "\" + ($regPath -split '\\')[-1]
+$devId = "USBSTOR\" + ($regPath -split '\\')[-2] + "\" + ($regPath -split '\\')[-1]
 pnputil /restart-device "$devId" 2>&1 | Select-Object -Last 2 | Write-Host
 
 # Para e remove o servico

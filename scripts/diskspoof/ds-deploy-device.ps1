@@ -1,16 +1,16 @@
-param([Parameter(Mandatory=$true)][string]$InstanceId)
+﻿param([Parameter(Mandatory=$true)][string]$InstanceId)
 <#
 Deploy seguro do DiskSpoof em UM pendrive especifico (por instancia USBSTOR).
 NUNCA toca na classe DiskDrive nem no boot disk.
 #>
 $ErrorActionPreference = "Stop"
-$repoSys = ""$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys"
+$repoSys = "$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys"
 $dst = "C:\Windows\system32\drivers\DiskSpoof.sys"
 
 # 1. Encontra a chave do dispositivo
 $devKey = "HKLM:\SYSTEM\CurrentControlSet\Enum\USBSTOR"
 $target = Get-ChildItem $devKey -Recurse -ErrorAction SilentlyContinue |
-    Where-Object { $_.PSChildName -eq $InstanceId } |
+    Where-Object { $_.PSChildName -like "*$InstanceId*" } |
     Select-Object -First 1
 if (-not $target) { throw "Instancia $InstanceId nao encontrada em USBSTOR" }
 $regPath = $target.ToString() -replace '^HKEY_LOCAL_MACHINE', 'HKLM:'
