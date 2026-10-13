@@ -38,7 +38,7 @@ public class DsProfileLoader {
         public uint PciOverrideCount;
         [MarshalAs(UnmanagedType.ByValArray, SizeConst=16*8)] public byte[] PciOverrides;
         public uint MsrOverrideCount;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst=16*24)] public byte[] MsrOverrides;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst=16*20)] public byte[] MsrOverrides;
     }
 
     static uint Crc32(byte[] data, int offset, int len) {

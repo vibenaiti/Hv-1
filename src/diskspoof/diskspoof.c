@@ -81,6 +81,8 @@ typedef struct _SPOOF_STATUS {
     UINT64  AddDeviceOk;        // attach completo com sucesso
     UINT64  AddDeviceFail;      // falhas (create ou attach)
     UINT32  LastAddDeviceStatus;// último NTSTATUS de falha (0 se nunca falhou)
+    UINT32  LastProfileValidateFail; // 1=len 2=magic 3=ver 4=size 5=crc
+    UINT32  ProfileStructSize;
 } SPOOF_STATUS, *PSPOOF_STATUS;
 #pragma pack(pop)
 
@@ -151,6 +153,7 @@ static UINT64      g_AddDeviceCalls;
 static UINT64      g_AddDeviceOk;
 static UINT64      g_AddDeviceFail;
 static UINT32      g_LastAddDeviceStatus;
+static UINT32      g_LastProfileValidateFail;
 
 // {7C9E2A10-3F4B-4E1D-9A2C-5D8B6F0E1A3D} — GUID próprio p/ o CDO
 static const GUID GUID_DEVCLASS_DISKSPOOF =
@@ -173,11 +176,13 @@ static UINT32 DsCrc32(const UINT8* data, SIZE_T len)
 
 static BOOLEAN ProfileValidate(PHW_PROFILE p, UINT32 inputLen)
 {
-    if (inputLen < sizeof(HW_PROFILE)) return FALSE;
-    if (p->Magic != HW_PROFILE_MAGIC) return FALSE;
-    if (p->Version != HW_PROFILE_VERSION) return FALSE;
-    if (p->Size != sizeof(HW_PROFILE)) return FALSE;
-    if (p->Checksum != DsCrc32((PUCHAR)p + 16, p->Size - 16)) return FALSE;
+    g_LastProfileValidateFail = 0;
+    if (inputLen < sizeof(HW_PROFILE)) { g_LastProfileValidateFail = 1; return FALSE; }
+    if (p->Magic != HW_PROFILE_MAGIC) { g_LastProfileValidateFail = 2; return FALSE; }
+    if (p->Version != HW_PROFILE_VERSION) { g_LastProfileValidateFail = 3; return FALSE; }
+    if (p->Size != sizeof(HW_PROFILE)) { g_LastProfileValidateFail = 4; return FALSE; }
+    UINT32 crc = DsCrc32((PUCHAR)p + 16, p->Size - 16);
+    if (p->Checksum != crc) { g_LastProfileValidateFail = 5; return FALSE; }
     p->BaseboardSerial[63] = 0; p->ChassisSerial[63] = 0;
     p->BiosVersion[63] = 0;     p->DiskSerial[31] = 0;
     return TRUE;
@@ -533,6 +538,8 @@ static NTSTATUS DsControlIoctl(PDEVICE_OBJECT dev, PIRP irp)
         s->AddDeviceOk         = g_AddDeviceOk;
         s->AddDeviceFail       = g_AddDeviceFail;
         s->LastAddDeviceStatus = g_LastAddDeviceStatus;
+        s->LastProfileValidateFail = g_LastProfileValidateFail;
+        s->ProfileStructSize = sizeof(HW_PROFILE);
         KeReleaseSpinLock(&g_SerialLock, irql);
         info = sizeof(SPOOF_STATUS);
         break;

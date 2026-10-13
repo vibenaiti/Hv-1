@@ -22,6 +22,8 @@ public class DsStatus {
     public ulong AddDeviceOk;
     public ulong AddDeviceFail;
     public uint LastAddDeviceStatus;
+    public uint LastProfileValidateFail;
+    public uint ProfileStructSize;
   }
   public static int Query() {
     IntPtr h = CreateFileW("\\\\.\\DiskSpoofCtl", R|W, 0, IntPtr.Zero, OPEN, 0, IntPtr.Zero);
@@ -37,6 +39,7 @@ public class DsStatus {
       Console.WriteLine("SpoofEnabled=" + s.SpoofEnabled);
       Console.WriteLine("AddDeviceCalls=" + s.AddDeviceCalls + " Ok=" + s.AddDeviceOk + " Fail=" + s.AddDeviceFail + " LastSt=" + s.LastAddDeviceStatus);
       Console.WriteLine("PatchCount Q=" + s.PatchCount[0] + " A=" + s.PatchCount[1] + " N=" + s.PatchCount[2] + " S=" + s.PatchCount[3]);
+      Console.WriteLine("LastProfileValidateFail=" + s.LastProfileValidateFail + " ProfileStructSize=" + s.ProfileStructSize);
       return 0;
     } finally { CloseHandle(h); }
   }
