@@ -13,8 +13,8 @@ if ($sig) {
 ""
 "=== file hashes ==="
 Get-FileHash $sys -Algorithm SHA256 | Select-Object Algorithm, Hash
-if (Test-Path 'C:\Users\Administrator\Documents\kimi\tasks\2026-10-08\20-32-48-09dee133\Hv-1\src\build\out\DiskSpoof.sys') {
-    Get-FileHash 'C:\Users\Administrator\Documents\kimi\tasks\2026-10-08\20-32-48-09dee133\Hv-1\src\build\out\DiskSpoof.sys' -Algorithm SHA256 | Select-Object Algorithm, Hash
+if (Test-Path '"$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys') {
+    Get-FileHash '"$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys' -Algorithm SHA256 | Select-Object Algorithm, Hash
 }
 ""
 "=== System event log (last 5 DiskSpoof errors) ==="

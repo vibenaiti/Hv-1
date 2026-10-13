@@ -1,7 +1,7 @@
 $paths = @(
     'C:\hv\src\build\out-exp0\DiskSpoof.sys',
     'C:\hv\src\build\out-exp1\DiskSpoof.sys',
-    'C:\Users\Administrator\Documents\kimi\tasks\2026-10-08\20-32-48-09dee133\Hv-1\src\build\out\DiskSpoof.sys',
+    '"$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys',
     'C:\Windows\system32\drivers\DiskSpoof.sys'
 )
 $rows = foreach ($p in $paths) {

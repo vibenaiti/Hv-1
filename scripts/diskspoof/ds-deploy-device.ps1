@@ -4,7 +4,7 @@ Deploy seguro do DiskSpoof em UM pendrive especifico (por instancia USBSTOR).
 NUNCA toca na classe DiskDrive nem no boot disk.
 #>
 $ErrorActionPreference = "Stop"
-$repoSys = "C:\Users\Administrator\Documents\kimi\tasks\2026-10-08\20-32-48-09dee133\Hv-1\src\build\out\DiskSpoof.sys"
+$repoSys = ""$PSScriptRoot\..\..\src\build\out\DiskSpoof.sys"
 $dst = "C:\Windows\system32\drivers\DiskSpoof.sys"
 
 # 1. Encontra a chave do dispositivo
