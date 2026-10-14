@@ -24,7 +24,6 @@
 
 #if defined(SMBIOS_SPOOF_ENABLE)
 #include "smbios.h"
-#include "smbios_hook.h"
 #endif
 
 // Debug: print IOCTL codes at compile time

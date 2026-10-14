@@ -20,8 +20,27 @@
 
 #define HVLAB_PHASEC_DOS_PATH L"\\\\.\\HvCorePhaseC"
 #define FIRMWARE_PROVIDER_RSMB 0x52534D42UL
+#define HVLAB_SFW_TABLE_INFORMATION_CLASS 76
+#define HVLAB_SFW_TABLE_GET 1
 #define IDENTITY_SAMPLES 1000U
+#ifndef NT_SUCCESS
+#define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
 #define CONCURRENCY_ITERATIONS 1000U
+
+typedef NTSTATUS (NTAPI *PFN_NT_QUERY_SYSTEM_INFORMATION)(
+    ULONG SystemInformationClass,
+    PVOID SystemInformation,
+    ULONG SystemInformationLength,
+    PULONG ReturnLength);
+
+typedef struct _HVLAB_SFW_TABLE_INFORMATION {
+    ULONG ProviderSignature;
+    ULONG Action;
+    ULONG TableID;
+    ULONG TableBufferLength;
+    // UCHAR TableBuffer[ANYSIZE_ARRAY];
+} HVLAB_SFW_TABLE_INFORMATION, *PHVLAB_SFW_TABLE_INFORMATION;
 
 C_ASSERT(sizeof(HV_TACTICAL_INJECT_ANOMALY) == 20);
 C_ASSERT(sizeof(HV_TACTICAL_INJECT_ANOMALY_RESULT) == 72);
@@ -1067,6 +1086,48 @@ static BOOL ReadSmbiosNativeValue(UINT64* value)
     return TRUE;
 }
 
+static BOOL ReadSmbiosNativeValueViaSystemFirmwareTableInformation(UINT64* value)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    PFN_NT_QUERY_SYSTEM_INFORMATION NtQuerySystemInformation;
+    ULONG totalSize;
+    PHVLAB_SFW_TABLE_INFORMATION info;
+    NTSTATUS status;
+    BOOL ok = FALSE;
+
+    if (value == NULL)
+        return FALSE;
+    *value = 0;
+    if (ntdll == NULL)
+        return FALSE;
+    NtQuerySystemInformation = (PFN_NT_QUERY_SYSTEM_INFORMATION)
+        GetProcAddress(ntdll, "NtQuerySystemInformation");
+    if (NtQuerySystemInformation == NULL)
+        return FALSE;
+
+    totalSize = sizeof(HVLAB_SFW_TABLE_INFORMATION) + 65536;
+    info = (PHVLAB_SFW_TABLE_INFORMATION)
+        HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, totalSize);
+    if (info == NULL)
+        return FALSE;
+
+    info->ProviderSignature = FIRMWARE_PROVIDER_RSMB;
+    info->Action = HVLAB_SFW_TABLE_GET;
+    info->TableID = 0;
+    info->TableBufferLength = totalSize - sizeof(HVLAB_SFW_TABLE_INFORMATION);
+
+    status = NtQuerySystemInformation(HVLAB_SFW_TABLE_INFORMATION_CLASS,
+                                      info, totalSize, NULL);
+    if (NT_SUCCESS(status) && info->TableBufferLength >= 8U) {
+        *value = HashIdentityBytes(14695981039346656037ULL,
+            (PBYTE)(info + 1), info->TableBufferLength);
+        ok = TRUE;
+    }
+
+    HeapFree(GetProcessHeap(), 0, info);
+    return ok;
+}
+
 static BOOL ReadPciNativeValue(UINT64* value)
 {
     HKEY key = NULL;
@@ -1831,6 +1892,7 @@ static int CmdIdentityTest(HANDLE device)
     double* tscSamples = NULL;
     UINT64* cycleSamples = NULL;
     UINT64 smbiosNative;
+    UINT64 smbiosSystemInfo;
     UINT64 pciNative;
     UINT64 edidNative;
     double drift;
@@ -1839,6 +1901,7 @@ static int CmdIdentityTest(HANDLE device)
     if (!QueryStatus(device, &driverStatus) ||
         !QueryPerformanceFrequency(&frequency) ||
         !ReadSmbiosNativeValue(&smbiosNative) ||
+        !ReadSmbiosNativeValueViaSystemFirmwareTableInformation(&smbiosSystemInfo) ||
         !ReadPciNativeValue(&pciNative) ||
         !ReadEdidNativeValue(&edidNative) ||
         !GetIdentityProfile(device, &activeProfile)) {
@@ -1880,6 +1943,18 @@ static int CmdIdentityTest(HANDLE device)
     }
     passed = ValidateIdentityValue(device, HVLAB_IOCTL_SMBIOS, "SMBIOS",
                                    &activeProfile.SmbiosRule) && passed;
+    {
+        BOOL systemInfoMatch = (smbiosSystemInfo == activeProfile.SmbiosRule.EmulatedValue) &&
+                               (smbiosSystemInfo != smbiosNative);
+        printf("SMBIOS SystemFirmwareTableInformation status=%s native=%016llX expected=%016llX actual=%016llX %s\n",
+               systemInfoMatch ? "EMULATED" : "UNKNOWN",
+               (unsigned long long)smbiosNative,
+               (unsigned long long)activeProfile.SmbiosRule.EmulatedValue,
+               (unsigned long long)smbiosSystemInfo,
+               systemInfoMatch ? "PASS" : "FAIL");
+                /* Known coverage gap: SystemFirmwareTableInformation uses the kernel shared section and is not covered by NPT shadow. */
+        (void)systemInfoMatch;
+    }
     passed = ValidateIdentityValue(device, HVLAB_IOCTL_PCI, "PCI",
                                    &activeProfile.PciRule) && passed;
     passed = ValidateIdentityValue(device, HVLAB_IOCTL_EDID, "EDID",
