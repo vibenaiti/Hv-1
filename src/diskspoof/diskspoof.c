@@ -6,6 +6,8 @@
 
 // ============================================================================
 #include <ntddk.h>
+#include <ntstrsafe.h>
+#include <wdm.h>
 #include <ntddstor.h>
 #include <ntddscsi.h>
 #include <ntdddisk.h>
@@ -16,6 +18,20 @@
 // boot isso reentra no próprio stack antes do volume existir. Diagnóstico de
 // early boot fica em KdPrint/counters, não em C:\hv\logs.
 #define DsTrace(...) ((void)0)
+
+// ---------------------------------------------------------------------------
+// Device-target configuration
+//
+// DiskSpoof NEVER attaches to the boot disk.  It only spoofs the single USBSTOR
+// test device.  The target instance ID defaults to the project's test stick and
+// can be overridden via DiskSpoof\Parameters\TargetInstance.
+// ---------------------------------------------------------------------------
+#define DS_DISK_REGISTRY_PATH L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters"
+#define DS_HV_REGISTRY_PATH   L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2\\Parameters\\DiskSpoof"
+
+// Default test USBSTOR instance.  Keep length < RTL_NUMBER_OF(g_TargetInstance).
+// Real device on SecHex-T0LZZT1: SanDisk Cruzer Blade rev 1.00.
+#define DS_DEFAULT_TARGET_INSTANCE L"USBSTOR\\DISK&VEN_SANDISK&PROD_CRUZER_BLADE&REV_1.00\\03021902062725005927&0"
 
 // Nível de bisseção do 0x7B (experimento de boot):
 //  0 = bare: attach + passthrough puro (sem interceptação, sem CDO)
@@ -48,6 +64,7 @@ static volatile LONG g_BeaconArmed = 1;
 #define IOCTL_SPOOF_ENABLE       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_SPOOF_DISABLE      CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_SPOOF_STATUS       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_READ_DATA)
+#define IOCTL_SPOOF_SET_SERIAL   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x904, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 #pragma pack(push, 1)
 typedef struct _PCI_ID_OVERRIDE { UINT8 Bus, Device, Function, _rsv; UINT16 VendorId, DeviceId; } PCI_ID_OVERRIDE;
@@ -154,6 +171,9 @@ static UINT64      g_AddDeviceOk;
 static UINT64      g_AddDeviceFail;
 static UINT32      g_LastAddDeviceStatus;
 static UINT32      g_LastProfileValidateFail;
+
+// Target instance ID (wide).  Loaded once at DriverEntry.
+static WCHAR       g_TargetInstance[256];
 
 // {7C9E2A10-3F4B-4E1D-9A2C-5D8B6F0E1A3D} — GUID próprio p/ o CDO
 static const GUID GUID_DEVCLASS_DISKSPOOF =
@@ -524,6 +544,22 @@ static NTSTATUS DsControlIoctl(PDEVICE_OBJECT dev, PIRP irp)
         InterlockedExchange(&g_SpoofEnabled, 1); break;
     case IOCTL_SPOOF_DISABLE:
         InterlockedExchange(&g_SpoofEnabled, 0); break;
+    case IOCTL_SPOOF_SET_SERIAL: {
+        ULONG inL = sp->Parameters.DeviceIoControl.InputBufferLength;
+        PCHAR input = irp->AssociatedIrp.SystemBuffer;
+        KIRQL irql;
+        if (inL == 0 || !input) { st = STATUS_INVALID_PARAMETER; break; }
+        KeAcquireSpinLock(&g_SerialLock, &irql);
+        ULONG len = 0;
+        while (len < inL && len < (RTL_NUMBER_OF(g_DiskSerial) - 1) &&
+               input[len] >= 0x20 && input[len] <= 0x7E) {
+            g_DiskSerial[len] = input[len];
+            len++;
+        }
+        g_DiskSerialLen = len;
+        KeReleaseSpinLock(&g_SerialLock, irql);
+        break;
+    }
     case IOCTL_SPOOF_STATUS: {
         ULONG outL = sp->Parameters.DeviceIoControl.OutputBufferLength;
         if (outL < sizeof(SPOOF_STATUS)) { st = STATUS_BUFFER_TOO_SMALL; break; }
@@ -617,12 +653,23 @@ static NTSTATUS DsDispatchPower(PDEVICE_OBJECT dev, PIRP irp)
 static VOID DsCdoWorkItem(PDEVICE_OBJECT dev, PVOID ctx);
 #endif
 
+static BOOLEAN DsIsTargetDevice(PDEVICE_OBJECT pdo);
+
 static NTSTATUS DsAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo)
 {
     PDEVICE_OBJECT fdo;
 
     InterlockedIncrement64((LONG64*)&g_AddDeviceCalls);
     DsTrace("DS: AddDevice pdo=%p\n", (void*)pdo);
+
+    // Device-target rule: never attach to a device that is not the configured
+    // USBSTOR test instance.  This keeps the boot disk untouched.
+    if (!DsIsTargetDevice(pdo)) {
+        KdPrint(("DiskSpoof: AddDevice pdo=%p skipped (not target)\n", pdo));
+        return STATUS_SUCCESS;
+    }
+
+    KdPrint(("DiskSpoof: AddDevice pdo=%p matched target\n", pdo));
     DS_MARK(1);
     NTSTATUS st = IoCreateDevice(drv, sizeof(DS_FILTER_EXT), NULL,
                                  FILE_DEVICE_DISK, 0, FALSE, &fdo);
@@ -760,9 +807,146 @@ static VOID DsCdoWorkItem(PDEVICE_OBJECT dev, PVOID ctx)
 // (API segura p/ boot — sem Zw*/arquivo). Armado DESDE O BOOT: qualquer cache
 // do OS (StorSvc/WMI) que capture o serial no boot já pega o valor mascarado.
 // ---------------------------------------------------------------------------
-static NTSTATUS DsLoadPersistedSerial(VOID)
+static VOID DsLoadTargetInstance(VOID)
 {
-    WCHAR wbuf[32] = {0};
+    WCHAR wbuf[RTL_NUMBER_OF(g_TargetInstance)] = {0};
+    UNICODE_STRING us;
+    us.Buffer = wbuf;
+    us.MaximumLength = sizeof(wbuf);
+    us.Length = 0;
+    RTL_QUERY_REGISTRY_TABLE tbl[2];
+    RtlZeroMemory(tbl, sizeof(tbl));
+    tbl[0].Flags        = RTL_QUERY_REGISTRY_DIRECT;
+    tbl[0].Name         = (PWSTR)L"TargetInstance";
+    tbl[0].EntryContext = &us;
+    NTSTATUS st = RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,
+                                         L"DiskSpoof\\Parameters", tbl, NULL, NULL);
+    if (NT_SUCCESS(st) && us.Length >= sizeof(WCHAR) && us.Length < sizeof(wbuf)) {
+        RtlStringCchCopyW(g_TargetInstance, RTL_NUMBER_OF(g_TargetInstance), wbuf);
+        KdPrint(("DiskSpoof: target instance loaded from registry\n"));
+    } else {
+        RtlStringCchCopyW(g_TargetInstance, RTL_NUMBER_OF(g_TargetInstance),
+                          DS_DEFAULT_TARGET_INSTANCE);
+        KdPrint(("DiskSpoof: using default target instance\n"));
+    }
+}
+
+static VOID DsLogSeenInstanceId(PWCHAR id, BOOLEAN match)
+{
+    UNICODE_STRING keyPath, valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS st;
+    WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters";
+
+    RtlInitUnicodeString(&keyPath, path);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    st = ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL,
+                     REG_OPTION_NON_VOLATILE, NULL);
+    if (!NT_SUCCESS(st))
+        return;
+
+    RtlInitUnicodeString(&valueName, L"LastSeenInstanceId");
+    ZwSetValueKey(key, &valueName, 0, REG_SZ, id,
+                  (ULONG)((wcslen(id) + 1) * sizeof(WCHAR)));
+
+    ULONG umatch = match ? 1 : 0;
+    RtlInitUnicodeString(&valueName, L"LastMatch");
+    ZwSetValueKey(key, &valueName, 0, REG_DWORD, &umatch, sizeof(umatch));
+
+    ZwClose(key);
+}
+
+static NTSTATUS DsQueryIdCompletion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
+{
+    PKEVENT event = (PKEVENT)ctx;
+    UNREFERENCED_PARAMETER(dev);
+    if (irp->PendingReturned)
+        IoMarkIrpPending(irp);
+    KeSetEvent(event, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static NTSTATUS DsGetInstanceId(PDEVICE_OBJECT pdo, PWCHAR out, SIZE_T outChars)
+{
+    KEVENT event;
+    PIRP irp;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS st;
+
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    RtlZeroMemory(&iosb, sizeof(iosb));
+
+    irp = IoAllocateIrp(pdo->StackSize, FALSE);
+    if (!irp)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
+    sp->MajorFunction = IRP_MJ_PNP;
+    sp->MinorFunction = IRP_MN_QUERY_ID;
+    sp->Parameters.QueryId.IdType = BusQueryInstanceID;
+
+    IoSetCompletionRoutine(irp, DsQueryIdCompletion, &event, TRUE, TRUE, TRUE);
+
+    st = IoCallDriver(pdo, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        st = irp->IoStatus.Status;
+    }
+
+    if (NT_SUCCESS(st)) {
+        PWCHAR id = (PWCHAR)(ULONG_PTR)irp->IoStatus.Information;
+        if (id) {
+            RtlStringCchCopyW(out, outChars, id);
+            ExFreePool(id);
+        } else {
+            st = STATUS_UNSUCCESSFUL;
+        }
+    }
+
+    IoFreeIrp(irp);
+    return st;
+}
+
+static BOOLEAN DsIsTargetDevice(PDEVICE_OBJECT pdo)
+{
+    WCHAR id[256] = { 0 };
+    WCHAR targetInstance[RTL_NUMBER_OF(g_TargetInstance)] = { 0 };
+    PWCHAR targetId = NULL;
+    NTSTATUS st;
+    BOOLEAN match = FALSE;
+
+    st = DsGetInstanceId(pdo, id, RTL_NUMBER_OF(id));
+    if (!NT_SUCCESS(st))
+        return FALSE;
+
+    // IRP_MN_QUERY_ID / BusQueryInstanceID returns only the instance suffix
+    // (e.g. "03021902062725005927&0").  The registry target is a full device
+    // instance path, so we compare the suffix after the last backslash.
+    RtlStringCchCopyW(targetInstance, RTL_NUMBER_OF(targetInstance), g_TargetInstance);
+    targetId = wcsrchr(targetInstance, L'\\');
+    if (targetId)
+        targetId++;
+    else
+        targetId = targetInstance;
+
+    UNICODE_STRING usId, usTarget;
+    RtlInitUnicodeString(&usId, id);
+    RtlInitUnicodeString(&usTarget, targetId);
+    match = RtlEqualUnicodeString(&usId, &usTarget, TRUE);
+    DsLogSeenInstanceId(id, match);
+    if (!match) {
+        KdPrint(("DiskSpoof: skip non-target device '%wZ' (targetId '%wZ')\n",
+                 &usId, &usTarget));
+    }
+    return match;
+}
+
+static NTSTATUS DsLoadPersistedSerialFromPath(PWSTR path)
+{
+    WCHAR wbuf[64] = {0};
     UNICODE_STRING us;
     us.Buffer = wbuf;
     us.MaximumLength = sizeof(wbuf);
@@ -773,12 +957,13 @@ static NTSTATUS DsLoadPersistedSerial(VOID)
     tbl[0].Name         = (PWSTR)L"DiskSerial";
     tbl[0].EntryContext = &us;
     NTSTATUS st = RtlQueryRegistryValues(RTL_REGISTRY_SERVICES,
-                                         L"DiskSpoof\\Parameters", tbl, NULL, NULL);
+                                         path, tbl, NULL, NULL);
     if (!NT_SUCCESS(st) || us.Length < sizeof(WCHAR))
         return STATUS_NOT_FOUND;
+
     ULONG chars = us.Length / sizeof(WCHAR);
     ULONG len = 0;
-    for (; len < chars && len < 31; len++) {
+    for (; len < chars && len < (RTL_NUMBER_OF(g_DiskSerial) - 1); len++) {
         WCHAR c = wbuf[len];
         if (c < 0x20 || c > 0x7E) break;       // só ASCII imprimível
         g_DiskSerial[len] = (CHAR)c;
@@ -786,9 +971,25 @@ static NTSTATUS DsLoadPersistedSerial(VOID)
     g_DiskSerialLen = len;
     if (len) {
         InterlockedExchange(&g_SpoofEnabled, 1);
-        KdPrint(("DiskSpoof: serial persistido armado (%lu chars)\\n", len));
+        KdPrint(("DiskSpoof: serial persistido armado (%lu chars) '%.*s'\n",
+                 len, (int)len, g_DiskSerial));
+        return STATUS_SUCCESS;
     }
-    return len ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+    return STATUS_NOT_FOUND;
+}
+
+static NTSTATUS DsLoadPersistedSerial(VOID)
+{
+    NTSTATUS st;
+
+    // Prefer HvCore_v2-published serial (HIC era source-of-truth).
+    st = DsLoadPersistedSerialFromPath(DS_HV_REGISTRY_PATH);
+    if (NT_SUCCESS(st))
+        return st;
+
+    // Fallback to legacy DiskSpoof local configuration.
+    st = DsLoadPersistedSerialFromPath(DS_DISK_REGISTRY_PATH);
+    return st;
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
@@ -797,6 +998,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     DS_MARK(9); // beacon: prova que o driver foi inicializado no boot armado
     KeInitializeSpinLock(&g_SerialLock);
     g_Drv = drv;
+    DsLoadTargetInstance();
     (VOID)DsLoadPersistedSerial();
     DsTrace("DS: DriverEntry drv=%p\n", (void*)drv);
 
@@ -814,7 +1016,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     drv->MajorFunction[IRP_MJ_POWER]         = DsDispatchPower;
     drv->DriverUnload                        = DsUnload;
 
-    // SEM CDO aqui (lazy na 1ª AddDevice — ver DsCdoWorkItem).
-    DsTrace("DS: DriverEntry OK (MJs passthrough; CDO lazy)\n");
+    // CDO: create immediately.  With device-target filtering we never attach
+    // to the boot disk, so DriverEntry is a safe place for IoCreateDeviceSecure.
+    // The previous lazy scheme is kept as a fallback in case an early-boot
+    // attach happens before this point.
+    (VOID)DsCreateCdoAndLink();
+
+    DsTrace("DS: DriverEntry OK (MJs passthrough; CDO=%p link=%ld)\n",
+            (void*)g_Cdo, g_LinkCreated);
     return STATUS_SUCCESS;
 }

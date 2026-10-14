@@ -255,6 +255,11 @@ PHIC_GPU_PROFILE HicGetGpuProfile(VOID);
 PHIC_MONITOR_PROFILE HicGetMonitorProfile(VOID);
 PHIC_NETWORK_PROFILE HicGetNetworkProfile(VOID);
 
+// Disk identity helpers for cross-driver storage-filter spoofing.
+NTSTATUS HicGenerateDiskSerial(HIC_HARDWARE_ERA era, PCHAR outSerial, SIZE_T outLen);
+NTSTATUS HicInstallDiskIntercepts(VOID);
+VOID HicRemoveDiskIntercepts(VOID);
+
 VOID HicGetMsrRulesForEra(
     _In_ HIC_HARDWARE_ERA era,
     _Out_writes_(HVLAB_IDENTITY_MAX_MSR_RULES) HVLAB_IDENTITY_MSR_RULE* rules,

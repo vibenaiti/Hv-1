@@ -19,6 +19,32 @@
 
 #pragma comment(lib, "Psapi.lib")
 
+// DiskSpoof CDO interface (kept self-contained; matches diskspoof.c).
+#define DS_WIN32_NAME          L"\\\\.\\DiskSpoofCtl"
+#define DS_IOCTL_SET_SERIAL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x904, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DS_IOCTL_ENABLE        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x901, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DS_IOCTL_DISABLE       CTL_CODE(FILE_DEVICE_UNKNOWN, 0x902, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define DS_IOCTL_STATUS        CTL_CODE(FILE_DEVICE_UNKNOWN, 0x903, METHOD_BUFFERED, FILE_READ_DATA)
+#define DS_MAX_SERIAL_LEN      32
+
+#pragma pack(push, 1)
+typedef struct _DS_STATUS_OUTPUT {
+    UINT32  VirtualizedCpus;
+    UINT8   SpoofEnabled;
+    UINT64  ExitCounts[64];
+    UINT64  EptSwaps;
+    UINT64  TscReads;
+    UINT64  PatchCount[4];
+    UINT64  NvmeArmFailures;
+    UINT64  AddDeviceCalls;
+    UINT64  AddDeviceOk;
+    UINT64  AddDeviceFail;
+    UINT32  LastAddDeviceStatus;
+    UINT32  LastProfileValidateFail;
+    UINT32  ProfileStructSize;
+} DS_STATUS_OUTPUT, *PDS_STATUS_OUTPUT;
+#pragma pack(pop)
+
 #define HVLAB_PHASEC_DOS_PATH L"\\\\.\\HvCorePhaseC"
 #define FIRMWARE_PROVIDER_RSMB 0x52534D42UL
 #define HVLAB_SFW_TABLE_INFORMATION_CLASS 76
@@ -54,6 +80,7 @@ C_ASSERT(sizeof(HVLAB_SMBIOS_RESULT) == 32);
 C_ASSERT(sizeof(HVLAB_PCI_RESULT) == 32);
 C_ASSERT(sizeof(HVLAB_EDID_RESULT) == 32);
 C_ASSERT(sizeof(HVLAB_MAC_STATUS) == 20);
+C_ASSERT(sizeof(HVLAB_DISK_SPOOF_STATUS) == 48);
 C_ASSERT(sizeof(HVLAB_MSR_TSC_REQUEST) == HVLAB_MSR_TSC_REQUEST_SIZE);
 C_ASSERT(sizeof(HVLAB_MSR_TSC_RESULT) == HVLAB_MSR_TSC_RESULT_SIZE);
 C_ASSERT(sizeof(HVLAB_NPT_REQUEST) == HVLAB_NPT_REQUEST_SIZE);
@@ -1855,6 +1882,8 @@ static BOOL ValidateUnknownIdentityStatus(
     return passed;
 }
 
+static BOOL QueryHicDiskStatus(HANDLE device, HVLAB_DISK_SPOOF_STATUS* status);
+
 static BOOL ValidateHicMac(HANDLE device)
 {
     HVLAB_MAC_STATUS status;
@@ -1881,6 +1910,24 @@ static BOOL ValidateHicMac(HANDLE device)
            unicast ? "yes" : "no", nonzero ? "yes" : "no",
            (unicast && nonzero) ? "PASS" : "FAIL");
     return unicast && nonzero;
+}
+
+static BOOL ValidateHicDisk(HANDLE device)
+{
+    HVLAB_DISK_SPOOF_STATUS status;
+    BOOL nonEmpty;
+
+    if (!QueryHicDiskStatus(device, &status)) {
+        printf("HIC disk status query: FAIL\n");
+        return FALSE;
+    }
+
+    nonEmpty = status.DiskSerial[0] != '\0';
+    printf("HIC disk era=%u serial=%.32s nonEmpty=%s: %s\n",
+           status.Era, status.DiskSerial,
+           nonEmpty ? "yes" : "no",
+           nonEmpty ? "PASS" : "FAIL");
+    return nonEmpty;
 }
 
 static BOOL MeasureTransformationLatency(HANDLE device, DWORD code,
@@ -1994,6 +2041,7 @@ static int CmdIdentityTest(HANDLE device)
     passed = ValidateUnknownIdentityStatus(device, &activeProfile.SmbiosRule) &&
              passed;
     passed = ValidateHicMac(device) && passed;
+    passed = ValidateHicDisk(device) && passed;
 
     cycleSamples = (UINT64*)HeapAlloc(GetProcessHeap(), 0,
                                       IDENTITY_SAMPLES * sizeof(cycleSamples[0]));
@@ -4119,6 +4167,123 @@ Cleanup:
     return rc;
 }
 
+static BOOL QueryHicDiskStatus(HANDLE device, HVLAB_DISK_SPOOF_STATUS* status)
+{
+    DWORD bytes = 0;
+    ZeroMemory(status, sizeof(*status));
+    if (!DeviceIoControl(device, HVLAB_IOCTL_DISK_SPOOF_STATUS,
+                         NULL, 0, status, sizeof(*status), &bytes, NULL)) {
+        fprintf(stderr, "HVLAB_IOCTL_DISK_SPOOF_STATUS failed: %lu\n",
+                GetLastError());
+        return FALSE;
+    }
+    return bytes == sizeof(*status) &&
+           status->Size == sizeof(*status) &&
+           status->Version == HVLAB_DISK_SPOOF_STATUS_VERSION;
+}
+
+static HANDLE OpenDiskSpoofDevice(VOID)
+{
+    return CreateFileW(DS_WIN32_NAME,
+                       GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+}
+
+static int CmdHicDisk(HANDLE device)
+{
+    HVLAB_DISK_SPOOF_STATUS status;
+    if (!QueryHicDiskStatus(device, &status)) {
+        fprintf(stderr, "hic-disk: failed to query HIC disk status\n");
+        return 1;
+    }
+    printf("hic-disk: era=%u serial=%.32s status=%08X\n",
+           status.Era, status.DiskSerial, status.Status);
+    return 0;
+}
+
+static int CmdDiskSpoof(HANDLE device, int argc, char* argv[])
+{
+    const char* sub = (argc >= 3) ? argv[2] : "apply";
+    HANDLE ds = INVALID_HANDLE_VALUE;
+    DWORD bytes = 0;
+    int rc = 0;
+
+    ds = OpenDiskSpoofDevice();
+    if (ds == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "disk-spoof: failed to open %S (error=%lu). "
+                "Is the DiskSpoof service installed and running?\n",
+                DS_WIN32_NAME, GetLastError());
+        return 1;
+    }
+
+    if (_stricmp(sub, "status") == 0) {
+        DS_STATUS_OUTPUT status;
+        ZeroMemory(&status, sizeof(status));
+        if (!DeviceIoControl(ds, DS_IOCTL_STATUS,
+                             NULL, 0, &status, sizeof(status), &bytes, NULL) ||
+            bytes != sizeof(status)) {
+            fprintf(stderr, "disk-spoof status: DeviceIoControl failed %lu\n",
+                    GetLastError());
+            rc = 1;
+        } else {
+            printf("disk-spoof status: enabled=%u addDeviceCalls=%llu "
+                   "addDeviceOk=%llu addDeviceFail=%llu "
+                   "patch[QPROP/ATA/NVMe/SMART]=%llu/%llu/%llu/%llu\n",
+                   status.SpoofEnabled,
+                   (unsigned long long)status.AddDeviceCalls,
+                   (unsigned long long)status.AddDeviceOk,
+                   (unsigned long long)status.AddDeviceFail,
+                   (unsigned long long)status.PatchCount[0],
+                   (unsigned long long)status.PatchCount[1],
+                   (unsigned long long)status.PatchCount[2],
+                   (unsigned long long)status.PatchCount[3]);
+        }
+    } else if (_stricmp(sub, "disable") == 0) {
+        if (!DeviceIoControl(ds, DS_IOCTL_DISABLE,
+                             NULL, 0, NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "disk-spoof disable: DeviceIoControl failed %lu\n",
+                    GetLastError());
+            rc = 1;
+        } else {
+            printf("disk-spoof: disabled\n");
+        }
+    } else if (_stricmp(sub, "apply") == 0) {
+        HVLAB_DISK_SPOOF_STATUS hic;
+        CHAR serial[DS_MAX_SERIAL_LEN];
+        if (!QueryHicDiskStatus(device, &hic)) {
+            fprintf(stderr, "disk-spoof apply: failed to query HIC disk status\n");
+            rc = 1;
+            goto Cleanup;
+        }
+        ZeroMemory(serial, sizeof(serial));
+        RtlCopyMemory(serial, hic.DiskSerial, DS_MAX_SERIAL_LEN);
+        if (!DeviceIoControl(ds, DS_IOCTL_SET_SERIAL,
+                             serial, sizeof(serial), NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "disk-spoof apply: DS_IOCTL_SET_SERIAL failed %lu\n",
+                    GetLastError());
+            rc = 1;
+            goto Cleanup;
+        }
+        if (!DeviceIoControl(ds, DS_IOCTL_ENABLE,
+                             NULL, 0, NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "disk-spoof apply: DS_IOCTL_ENABLE failed %lu\n",
+                    GetLastError());
+            rc = 1;
+            goto Cleanup;
+        }
+        printf("disk-spoof: applied HIC era=%u serial=%.32s\n",
+               hic.Era, hic.DiskSerial);
+    } else {
+        fprintf(stderr, "disk-spoof: unknown subcommand '%s'\n", sub);
+        rc = 1;
+    }
+
+Cleanup:
+    CloseHandle(ds);
+    return rc;
+}
+
 static int CmdHicEra(HANDLE device, const char* eraArg)
 {
     HVLAB_LOAD_HIC_PROFILE_REQUEST request;
@@ -4163,7 +4328,9 @@ static VOID Usage(VOID)
         "  pci-status\n"
         "  hic-era <0..5|0xFF>\n"
         "  hic-mac\n"
+        "  hic-disk\n"
         "  mac-spoof [apply|status|disable]\n"
+        "  disk-spoof [apply|status|disable]\n"
         "  npt <query|reset|validate>\n"
         "  watch <off|arm <gpa> [freeze]|resolve <pid> <va> [pt|target] [freeze]\n"
         "        |win32kfull [off] [pid] [freeze]|selftest [freeze]>\n"
@@ -4356,9 +4523,15 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "hic-mac") == 0) {
         if (argc != 2) { Usage(); goto Exit; }
         result = CmdHicMac(device);
+    } else if (_stricmp(argv[1], "hic-disk") == 0) {
+        if (argc != 2) { Usage(); goto Exit; }
+        result = CmdHicDisk(device);
     } else if (_stricmp(argv[1], "mac-spoof") == 0) {
         if (argc > 3) { Usage(); goto Exit; }
         result = CmdMacSpoof(device, argc, argv);
+    } else if (_stricmp(argv[1], "disk-spoof") == 0) {
+        if (argc > 3) { Usage(); goto Exit; }
+        result = CmdDiskSpoof(device, argc, argv);
     } else if (_stricmp(argv[1], "edid") == 0) {
         result = ProbeEdid(TRUE) ? 0 : 1;
     } else {

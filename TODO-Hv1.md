@@ -6,7 +6,8 @@
 - [x] **MSR/TSC spoofing (era-aware)** — implementado e validado.
 - [x] **R1 multi-CPU bisect harness** — implementado e validado.
 - [x] **MAC spoofing**
-- [ ] **Soak bisect com janelas maiores/carga agressiva (H1 freeze reproduction)**
+- [x] **DiskSpoof device-target + HIC integration** — filtro de storage spoofa apenas o USBSTOR de teste, serial vem do perfil HIC via registro.
+- [ ] **Soak bisect com janelas maiores/carga agressiva (H1 freeze reproduction)** — infraestrutura implementada, release v0.11 **suspensa** até investigação do BSOD H1 (PAGE_FAULT_IN_NONPAGED_AREA execute em win32kbase/win32kfull).
 
 ## Notas
 

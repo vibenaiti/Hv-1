@@ -35,6 +35,19 @@ static const HIC_OUI_ENTRY g_HicOuiTable[HIC_MAX_PROFILES] = {
     { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // LAPTOP_2021
 };
 
+// Cross-driver configuration surface consumed by the DiskSpoof storage filter.
+#define HIC_DISK_REGISTRY_PATH L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2\\Parameters\\DiskSpoof"
+
+// Deterministic disk serial strings per era (ATA / SCSI inquiry compatible).
+static const CHAR* g_HicDiskSerialTable[HIC_MAX_PROFILES] = {
+    "WD-WCAV51692625",     // LEGACY_2010: Western Digital mechanical
+    "S1D6NS0F202988Z",     // MIDRANGE_2015: Samsung SSD 850 EVO
+    "S3ESNX0K403035N",     // HIGH_END_2018: Samsung SSD 970 EVO
+    "S61PNF0T504148R",     // MODERN_HIGH_END_2022: Samsung 980 Pro
+    "S5G2NJ0W700204M",     // WORKSTATION_2020: Samsung 980 Pro workstation lot
+    "S5J2NX0T110374B",     // LAPTOP_2021: WD SN850 OEM
+};
+
 HIC_GLOBAL_STATE g_HicState = { 0 };
 
 // -----------------------------------------------------------------------------
@@ -411,6 +424,11 @@ NTSTATUS HicLoadProfile(HIC_HARDWARE_ERA era)
         KdPrint(("HvCore/HIC: network intercept install failed 0x%08X\n", status));
     }
 
+    status = HicInstallDiskIntercepts();
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: disk intercept install failed 0x%08X\n", status));
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -422,6 +440,7 @@ NTSTATUS HicUnloadProfile(VOID)
     PciRemoveIntercept();
     HicRemoveEdidIntercept();
     HicRemoveNetworkIntercepts();
+    HicRemoveDiskIntercepts();
     HicSmbiosRemoveIntercept();
 
     g_HicState.ProfileActive = FALSE;
@@ -682,6 +701,143 @@ NTSTATUS HicInstallNetworkIntercepts(VOID)
 VOID HicRemoveNetworkIntercepts(VOID)
 {
     HicClearMacRegistry();
+}
+
+// -----------------------------------------------------------------------------
+// Cross-driver disk serial publication
+//
+// HvCore does not attach as a storage filter itself.  It publishes the disk
+// serial chosen by the active HIC profile into a well-known registry location
+// so that the DiskSpoof upper filter can read it on startup and apply the
+// spoof only to the target USBSTOR instance.
+// -----------------------------------------------------------------------------
+NTSTATUS HicGenerateDiskSerial(HIC_HARDWARE_ERA era, PCHAR outSerial, SIZE_T outLen)
+{
+    if (!outSerial || outLen == 0)
+        return STATUS_INVALID_PARAMETER;
+
+    if (era >= HIC_MAX_PROFILES) {
+        if (era == HIC_ERA_CUSTOM || era == HIC_ERA_UNKNOWN) {
+            RtlStringCchCopyA(outSerial, outLen, "S3ESNX0K403035N");
+            return STATUS_SUCCESS;
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlStringCchCopyA(outSerial, outLen, g_HicDiskSerialTable[era]);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS HicPublishDiskToRegistry(HIC_HARDWARE_ERA era)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE parametersKey = NULL;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    CHAR serial[32] = { 0 };
+    UINT32 era32;
+    WCHAR serialW[32] = { 0 };
+    SIZE_T serialLen;
+
+    status = HicGenerateDiskSerial(era, serial, sizeof(serial));
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // Ensure the Parameters subkey exists under the service key.
+    RtlInitUnicodeString(&keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2");
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    status = ZwOpenKey(&parametersKey, KEY_CREATE_SUB_KEY, &oa);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwOpenKey service root (disk) failed 0x%08X\n", status));
+        return status;
+    }
+
+    RtlInitUnicodeString(&keyPath, L"Parameters");
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               parametersKey, NULL);
+    status = ZwCreateKey(&parametersKey, KEY_CREATE_SUB_KEY, &oa,
+                         0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    ZwClose(parametersKey);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwCreateKey Parameters (disk) failed 0x%08X\n", status));
+        return status;
+    }
+
+    RtlInitUnicodeString(&keyPath, HIC_DISK_REGISTRY_PATH);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+
+    status = ZwCreateKey(&key, KEY_SET_VALUE | KEY_QUERY_VALUE, &oa,
+                         0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwCreateKey DiskSpoof failed 0x%08X\n", status));
+        return status;
+    }
+
+    serialLen = 0;
+    while (serial[serialLen] != '\0' && serialLen < RTL_NUMBER_OF(serialW) - 1)
+        serialLen++;
+
+    for (SIZE_T i = 0; i < serialLen; i++)
+        serialW[i] = (WCHAR)serial[i];
+
+    RtlInitUnicodeString(&valueName, L"DiskSerial");
+    status = ZwSetValueKey(key, &valueName, 0, REG_SZ,
+                           serialW, (ULONG)((serialLen + 1) * sizeof(WCHAR)));
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwSetValueKey DiskSerial failed 0x%08X\n", status));
+        ZwClose(key);
+        return status;
+    }
+
+    era32 = (UINT32)era;
+    RtlInitUnicodeString(&valueName, L"Era");
+    (VOID)ZwSetValueKey(key, &valueName, 0, REG_DWORD, &era32, sizeof(era32));
+
+    ZwClose(key);
+    KdPrint(("HvCore/HIC: published disk serial '%s' era=%u\n", serial, era32));
+    return STATUS_SUCCESS;
+}
+
+static VOID HicClearDiskRegistry(VOID)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&keyPath, HIC_DISK_REGISTRY_PATH);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+
+    status = ZwOpenKey(&key, KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(status))
+        return;
+
+    RtlInitUnicodeString(&valueName, L"DiskSerial");
+    ZwDeleteValueKey(key, &valueName);
+    RtlInitUnicodeString(&valueName, L"Era");
+    ZwDeleteValueKey(key, &valueName);
+    ZwClose(key);
+}
+
+NTSTATUS HicInstallDiskIntercepts(VOID)
+{
+    return HicPublishDiskToRegistry(HicGetActiveEra());
+}
+
+VOID HicRemoveDiskIntercepts(VOID)
+{
+    HicClearDiskRegistry();
 }
 
 // -----------------------------------------------------------------------------

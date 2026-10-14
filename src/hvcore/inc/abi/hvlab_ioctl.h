@@ -54,6 +54,9 @@
 // R3: read the MAC address chosen by the active HIC profile.
 #define HVLAB_IOCTL_MAC_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 18, METHOD_BUFFERED, FILE_READ_ACCESS)
+// R3: read the disk serial chosen by the active HIC profile.
+#define HVLAB_IOCTL_DISK_SPOOF_STATUS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 19, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -1059,6 +1062,19 @@ typedef struct _HVLAB_MAC_STATUS {
 } HVLAB_MAC_STATUS, *PHVLAB_MAC_STATUS;
 
 C_ASSERT(sizeof(HVLAB_MAC_STATUS) == 20);
+
+#define HVLAB_DISK_SPOOF_STATUS_VERSION 1U
+#define HVLAB_MAX_DISK_SERIAL_LEN       32U
+
+typedef struct _HVLAB_DISK_SPOOF_STATUS {
+    UINT32 Size;              // sizeof(HVLAB_DISK_SPOOF_STATUS)
+    UINT32 Version;           // HVLAB_DISK_SPOOF_STATUS_VERSION
+    UINT32 Status;            // 0=disabled/no-profile, 1=active
+    CHAR   DiskSerial[HVLAB_MAX_DISK_SERIAL_LEN]; // active HIC disk serial
+    UINT32 Era;               // HIC_HARDWARE_ERA (0-5)
+} HVLAB_DISK_SPOOF_STATUS, *PHVLAB_DISK_SPOOF_STATUS;
+
+C_ASSERT(sizeof(HVLAB_DISK_SPOOF_STATUS) == 48);
 
 #endif
 

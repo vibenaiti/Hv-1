@@ -3607,6 +3607,32 @@ HvPhaseCDispatch(
         Irp->IoStatus.Information = sizeof(*result);
         break;
     }
+    case HVLAB_IOCTL_DISK_SPOOF_STATUS: {
+        PHVLAB_DISK_SPOOF_STATUS result = (PHVLAB_DISK_SPOOF_STATUS)buffer;
+
+        if (!buffer || outLen < sizeof(HVLAB_DISK_SPOOF_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        RtlZeroMemory(result, sizeof(*result));
+        result->Size = sizeof(*result);
+        result->Version = HVLAB_DISK_SPOOF_STATUS_VERSION;
+        result->Era = (UINT32)HicGetActiveEra();
+
+        if (!HicGetActiveProfile()) {
+            result->Status = (UINT32)STATUS_NO_SUCH_DEVICE;
+            status = STATUS_NO_SUCH_DEVICE;
+        } else {
+            status = HicGenerateDiskSerial((HIC_HARDWARE_ERA)result->Era,
+                                           result->DiskSerial,
+                                           RTL_NUMBER_OF(result->DiskSerial));
+            result->Status = NT_SUCCESS(status) ? 1 : 0;
+        }
+
+        Irp->IoStatus.Information = sizeof(*result);
+        break;
+    }
     case IOCTL_HV_TACTICAL_INJECT_ANOMALY:
         status = HvTacticalRecord(buffer, inLen, outLen,
                                   &Irp->IoStatus.Information);
