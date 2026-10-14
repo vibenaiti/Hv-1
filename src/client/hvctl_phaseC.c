@@ -15,6 +15,7 @@
 #include <math.h>
 #include <tbs.h>
 #include "../hvcore/inc/abi/hvlab_ioctl.h"
+#include "../macspoof/ms_control.h"
 
 #pragma comment(lib, "Psapi.lib")
 
@@ -52,6 +53,7 @@ C_ASSERT(sizeof(HVLAB_CPUID_BATCH_RESULT) == 2056);
 C_ASSERT(sizeof(HVLAB_SMBIOS_RESULT) == 32);
 C_ASSERT(sizeof(HVLAB_PCI_RESULT) == 32);
 C_ASSERT(sizeof(HVLAB_EDID_RESULT) == 32);
+C_ASSERT(sizeof(HVLAB_MAC_STATUS) == 20);
 C_ASSERT(sizeof(HVLAB_MSR_TSC_REQUEST) == HVLAB_MSR_TSC_REQUEST_SIZE);
 C_ASSERT(sizeof(HVLAB_MSR_TSC_RESULT) == HVLAB_MSR_TSC_RESULT_SIZE);
 C_ASSERT(sizeof(HVLAB_NPT_REQUEST) == HVLAB_NPT_REQUEST_SIZE);
@@ -1837,6 +1839,8 @@ static BOOL ValidateIdentityValue(HANDLE device, DWORD code, const char* name,
     return passed;
 }
 
+static BOOL QueryHicMacStatus(HANDLE device, HVLAB_MAC_STATUS* status);
+
 static BOOL ValidateUnknownIdentityStatus(
     HANDLE device, const HVLAB_IDENTITY_VALUE_RULE* rule)
 {
@@ -1849,6 +1853,34 @@ static BOOL ValidateUnknownIdentityStatus(
     printf("Handler baseline mismatch status=%s: %s\n",
            IdentityStatusName(result.Status), passed ? "PASS" : "FAIL");
     return passed;
+}
+
+static BOOL ValidateHicMac(HANDLE device)
+{
+    HVLAB_MAC_STATUS status;
+    BOOL unicast;
+    BOOL nonzero;
+
+    if (!QueryHicMacStatus(device, &status)) {
+        printf("HIC MAC status query: FAIL\n");
+        return FALSE;
+    }
+
+    nonzero = status.MacAddress[0] != 0 || status.MacAddress[1] != 0 ||
+              status.MacAddress[2] != 0 || status.MacAddress[3] != 0 ||
+              status.MacAddress[4] != 0 || status.MacAddress[5] != 0;
+    // Bit 0 of the first octet must be 0 (unicast) and bit 1 must be 0
+    // (globally administered) for the vendor OUIs chosen by HIC.
+    unicast = (status.MacAddress[0] & 0x03) == 0;
+
+    printf("HIC MAC era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X "
+           "unicast=%s nonzero=%s: %s\n",
+           status.Era,
+           status.MacAddress[0], status.MacAddress[1], status.MacAddress[2],
+           status.MacAddress[3], status.MacAddress[4], status.MacAddress[5],
+           unicast ? "yes" : "no", nonzero ? "yes" : "no",
+           (unicast && nonzero) ? "PASS" : "FAIL");
+    return unicast && nonzero;
 }
 
 static BOOL MeasureTransformationLatency(HANDLE device, DWORD code,
@@ -1961,6 +1993,7 @@ static int CmdIdentityTest(HANDLE device)
                                    &activeProfile.EdidRule) && passed;
     passed = ValidateUnknownIdentityStatus(device, &activeProfile.SmbiosRule) &&
              passed;
+    passed = ValidateHicMac(device) && passed;
 
     cycleSamples = (UINT64*)HeapAlloc(GetProcessHeap(), 0,
                                       IDENTITY_SAMPLES * sizeof(cycleSamples[0]));
@@ -3960,6 +3993,132 @@ static int CmdPciSpoofStatus(HANDLE device)
     return 0;
 }
 
+static BOOL QueryHicMacStatus(HANDLE device, HVLAB_MAC_STATUS* status)
+{
+    DWORD bytes = 0;
+    ZeroMemory(status, sizeof(*status));
+    if (!DeviceIoControl(device, HVLAB_IOCTL_MAC_STATUS,
+                         NULL, 0, status, sizeof(*status), &bytes, NULL)) {
+        fprintf(stderr, "HVLAB_IOCTL_MAC_STATUS failed: %lu\n", GetLastError());
+        return FALSE;
+    }
+    return bytes == sizeof(*status) &&
+           status->Size == sizeof(*status) &&
+           status->Version == HVLAB_MAC_STATUS_VERSION;
+}
+
+static HANDLE OpenMacSpoofDevice(VOID)
+{
+    return CreateFileW(MS_WIN32_NAME,
+                       GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       NULL, OPEN_EXISTING, 0, NULL);
+}
+
+static int CmdHicMac(HANDLE device)
+{
+    HVLAB_MAC_STATUS status;
+    if (!QueryHicMacStatus(device, &status)) {
+        fprintf(stderr, "hic-mac: failed to query HIC MAC status\n");
+        return 1;
+    }
+    printf("hic-mac: era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X status=%08X\n",
+           status.Era,
+           status.MacAddress[0], status.MacAddress[1], status.MacAddress[2],
+           status.MacAddress[3], status.MacAddress[4], status.MacAddress[5],
+           status.Status);
+    return 0;
+}
+
+static int CmdMacSpoof(HANDLE device, int argc, char* argv[])
+{
+    const char* sub = (argc >= 3) ? argv[2] : "apply";
+    HANDLE ms = INVALID_HANDLE_VALUE;
+    DWORD bytes = 0;
+    int rc = 0;
+
+    ms = OpenMacSpoofDevice();
+    if (ms == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "mac-spoof: failed to open %S (error=%lu). "
+                "Is the MacSpoof service installed and running?\n",
+                MS_WIN32_NAME, GetLastError());
+        return 1;
+    }
+
+    if (_stricmp(sub, "status") == 0) {
+        MS_STATUS_OUTPUT status;
+        ZeroMemory(&status, sizeof(status));
+        if (!DeviceIoControl(ms, MS_IOCTL_GET_STATUS,
+                             NULL, 0, &status, sizeof(status), &bytes, NULL) ||
+            bytes != sizeof(status)) {
+            fprintf(stderr, "mac-spoof status: DeviceIoControl failed %lu\n",
+                    GetLastError());
+            rc = 1;
+        } else {
+            printf("mac-spoof status: enabled=%u callbackActive=%u "
+                   "ndisHook=%u spoofed=%02X-%02X-%02X-%02X-%02X-%02X "
+                   "interceptCount=%lu\n",
+                   status.Enabled, status.RegistryCallbackActive,
+                   status.NdisHookActive,
+                   status.SpoofedMac[0], status.SpoofedMac[1],
+                   status.SpoofedMac[2], status.SpoofedMac[3],
+                   status.SpoofedMac[4], status.SpoofedMac[5],
+                   status.InterceptCount);
+        }
+    } else if (_stricmp(sub, "disable") == 0) {
+        MS_ENABLE_INPUT input;
+        ZeroMemory(&input, sizeof(input));
+        input.Enable = FALSE;
+        if (!DeviceIoControl(ms, MS_IOCTL_ENABLE,
+                             &input, sizeof(input), NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "mac-spoof disable: DeviceIoControl failed %lu\n",
+                    GetLastError());
+            rc = 1;
+        } else {
+            printf("mac-spoof: disabled\n");
+        }
+    } else if (_stricmp(sub, "apply") == 0) {
+        HVLAB_MAC_STATUS hic;
+        MS_SET_MAC_INPUT setMac;
+        MS_ENABLE_INPUT enable;
+        if (!QueryHicMacStatus(device, &hic)) {
+            fprintf(stderr, "mac-spoof apply: failed to query HIC MAC status\n");
+            rc = 1;
+            goto Cleanup;
+        }
+        ZeroMemory(&setMac, sizeof(setMac));
+        RtlCopyMemory(setMac.MacAddress, hic.MacAddress, MS_MAC_ADDR_LEN);
+        if (!DeviceIoControl(ms, MS_IOCTL_SET_MAC,
+                             &setMac, sizeof(setMac), NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "mac-spoof apply: MS_IOCTL_SET_MAC failed %lu\n",
+                    GetLastError());
+            rc = 1;
+            goto Cleanup;
+        }
+        ZeroMemory(&enable, sizeof(enable));
+        enable.Enable = TRUE;
+        RtlZeroMemory(enable.TargetAdapter, MS_MAC_ADDR_LEN);
+        if (!DeviceIoControl(ms, MS_IOCTL_ENABLE,
+                             &enable, sizeof(enable), NULL, 0, &bytes, NULL)) {
+            fprintf(stderr, "mac-spoof apply: MS_IOCTL_ENABLE failed %lu\n",
+                    GetLastError());
+            rc = 1;
+            goto Cleanup;
+        }
+        printf("mac-spoof: applied HIC era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X\n",
+               hic.Era,
+               hic.MacAddress[0], hic.MacAddress[1], hic.MacAddress[2],
+               hic.MacAddress[3], hic.MacAddress[4], hic.MacAddress[5]);
+    } else {
+        fprintf(stderr, "mac-spoof: unknown subcommand '%s'\n", sub);
+        rc = 1;
+    }
+
+Cleanup:
+    CloseHandle(ms);
+    return rc;
+}
+
 static int CmdHicEra(HANDLE device, const char* eraArg)
 {
     HVLAB_LOAD_HIC_PROFILE_REQUEST request;
@@ -4003,6 +4162,8 @@ static VOID Usage(VOID)
         "  pci-cfg <bus> <dev> <func> <offset> <width> [write-value]\n"
         "  pci-status\n"
         "  hic-era <0..5|0xFF>\n"
+        "  hic-mac\n"
+        "  mac-spoof [apply|status|disable]\n"
         "  npt <query|reset|validate>\n"
         "  watch <off|arm <gpa> [freeze]|resolve <pid> <va> [pt|target] [freeze]\n"
         "        |win32kfull [off] [pid] [freeze]|selftest [freeze]>\n"
@@ -4192,6 +4353,12 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "hic-era") == 0) {
         if (argc != 3) { Usage(); goto Exit; }
         result = CmdHicEra(device, argv[2]);
+    } else if (_stricmp(argv[1], "hic-mac") == 0) {
+        if (argc != 2) { Usage(); goto Exit; }
+        result = CmdHicMac(device);
+    } else if (_stricmp(argv[1], "mac-spoof") == 0) {
+        if (argc > 3) { Usage(); goto Exit; }
+        result = CmdMacSpoof(device, argc, argv);
     } else if (_stricmp(argv[1], "edid") == 0) {
         result = ProbeEdid(TRUE) ? 0 : 1;
     } else {

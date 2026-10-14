@@ -5,7 +5,7 @@
 - [x] **PCI spoofing** — implementado e validado.
 - [x] **MSR/TSC spoofing (era-aware)** — implementado e validado.
 - [x] **R1 multi-CPU bisect harness** — implementado e validado.
-- [ ] **MAC spoofing**
+- [x] **MAC spoofing**
 - [ ] **Soak bisect com janelas maiores/carga agressiva (H1 freeze reproduction)**
 
 ## Notas

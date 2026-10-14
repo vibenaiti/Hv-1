@@ -109,7 +109,7 @@ if errorlevel 1 (echo [ERROR] link HvCore_v2.sys & exit /b 1)
 
 echo [7/7] compiling hvctl_phaseC.exe...
 "%BIN%\cl.exe" /nologo /EHsc /std:c++17 /W4 /WX /O2 /D_CRT_SECURE_NO_WARNINGS ^
-  /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include" ^
+  /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include" /I..\macspoof ^
   /Foout\hvctl.obj /c ..\client\hvctl_phaseC.c
 if errorlevel 1 (echo [ERROR] hvctl_phaseC.c & exit /b 1)
 "%BIN%\link.exe" /nologo /subsystem:console /machine:x64 /incremental:no ^

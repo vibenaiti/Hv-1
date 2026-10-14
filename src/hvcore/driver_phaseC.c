@@ -3580,6 +3580,33 @@ HvPhaseCDispatch(
         Irp->IoStatus.Information = sizeof(result);
         break;
     }
+    case HVLAB_IOCTL_MAC_STATUS: {
+        PHVLAB_MAC_STATUS result = (PHVLAB_MAC_STATUS)buffer;
+        PHIC_NETWORK_PROFILE network = HicGetNetworkProfile();
+
+        if (!buffer || outLen < sizeof(HVLAB_MAC_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+
+        RtlZeroMemory(result, sizeof(*result));
+        result->Size = sizeof(*result);
+        result->Version = HVLAB_MAC_STATUS_VERSION;
+        result->Era = (UINT16)HicGetActiveEra();
+
+        if (!network) {
+            result->Status = (UINT32)STATUS_NO_SUCH_DEVICE;
+            status = STATUS_NO_SUCH_DEVICE;
+        } else {
+            RtlCopyMemory(result->MacAddress, network->MacAddress,
+                          sizeof(result->MacAddress));
+            result->Status = 0;
+            status = STATUS_SUCCESS;
+        }
+
+        Irp->IoStatus.Information = sizeof(*result);
+        break;
+    }
     case IOCTL_HV_TACTICAL_INJECT_ANOMALY:
         status = HvTacticalRecord(buffer, inLen, outLen,
                                   &Irp->IoStatus.Information);

@@ -73,6 +73,7 @@ static NTSTATUS MsComplete(PIRP irp, NTSTATUS status, ULONG_PTR bytes);
 static NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes);
 static NTSTATUS MsEnumerateSetNetworkAddress(VOID);
 static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID);
+static NTSTATUS MsLoadHicMacFromRegistry(VOID);
 
 /* NDIS filter callbacks */
 static NDIS_STATUS MsNdisFilterAttach(NDIS_HANDLE NdisFilterHandle, NDIS_HANDLE FilterDriverContext, PNDIS_FILTER_ATTACH_PARAMETERS AttachParameters);
@@ -456,6 +457,63 @@ static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID)
 }
 
 /* ============================================================================
+ * HIC profile integration: load the MAC chosen by HvCore on startup
+ * ============================================================================ */
+
+static UNICODE_STRING g_HicMacKeyPath = RTL_CONSTANT_STRING(
+    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2\\Parameters\\NetworkSpoof");
+static UNICODE_STRING g_HicMacValueName = RTL_CONSTANT_STRING(L"MacAddress");
+
+static NTSTATUS MsLoadHicMacFromRegistry(VOID)
+{
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    PKEY_VALUE_PARTIAL_INFORMATION info = NULL;
+    ULONG len = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + MS_MAC_ADDR_LEN;
+    ULONG resultLen = 0;
+
+    InitializeObjectAttributes(&oa, &g_HicMacKeyPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwOpenKey(&key, KEY_QUERY_VALUE, &oa);
+    if (!NT_SUCCESS(status)) {
+        MS_TRACE(MS_TRACE_LEVEL_INFO,
+                 "HIC MAC key not present (status=0x%08X), skipping\n", status);
+        return status;
+    }
+
+    info = (PKEY_VALUE_PARTIAL_INFORMATION)
+        ExAllocatePool2(POOL_FLAG_PAGED, len, MS_TAG);
+    if (!info) {
+        ZwClose(key);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = ZwQueryValueKey(key, &g_HicMacValueName,
+                             KeyValuePartialInformation,
+                             info, len, &resultLen);
+    if (NT_SUCCESS(status) &&
+        info->Type == REG_BINARY &&
+        info->DataLength == MS_MAC_ADDR_LEN) {
+        RtlCopyMemory(g_Ms.SpoofedMac, info->Data, MS_MAC_ADDR_LEN);
+        g_Ms.Enabled = TRUE;
+        MS_TRACE(MS_TRACE_LEVEL_INFO,
+                 "Loaded HIC MAC %02X-%02X-%02X-%02X-%02X-%02X from registry\n",
+                 g_Ms.SpoofedMac[0], g_Ms.SpoofedMac[1], g_Ms.SpoofedMac[2],
+                 g_Ms.SpoofedMac[3], g_Ms.SpoofedMac[4], g_Ms.SpoofedMac[5]);
+    } else {
+        MS_TRACE(MS_TRACE_LEVEL_WARNING,
+                 "HIC MAC value read failed (status=0x%08X type=%u len=%u)\n",
+                 status, info->Type, info->DataLength);
+    }
+
+    ExFreePoolWithTag(info, MS_TAG);
+    ZwClose(key);
+    return status;
+}
+
+/* ============================================================================
  * Driver Entry / Unload
  * ============================================================================ */
 
@@ -504,7 +562,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT Driver, PUNICODE_STRING RegistryPath)
     }
     
     Driver->DriverUnload = MsUnload;
-    
+
+    /* If HvCore published a MAC for the active HIC profile, adopt it now so
+       the spoof is effective from the first adapter enumeration. */
+    (VOID)MsLoadHicMacFromRegistry();
+
     MS_TRACE(MS_TRACE_LEVEL_INFO, "Driver loaded successfully\n");
     MS_TRACE_EXIT("DriverEntry", STATUS_SUCCESS);
     return STATUS_SUCCESS;

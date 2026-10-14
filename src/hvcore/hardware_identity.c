@@ -18,6 +18,23 @@ static NTSTATUS PciInstallIntercept(VOID);
 static VOID     PciRemoveIntercept(VOID);
 static NTSTATUS PciOnProfileLoad(PHIC_HARDWARE_PROFILE profile);
 
+// Cross-driver configuration surface consumed by the MacSpoof NDIS LWF.
+#define HIC_MAC_REGISTRY_PATH L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2\\Parameters\\NetworkSpoof"
+
+typedef struct _HIC_OUI_ENTRY {
+    const UINT8 Oui[3];
+    const CHAR* VendorName;
+} HIC_OUI_ENTRY, *PHIC_OUI_ENTRY;
+
+static const HIC_OUI_ENTRY g_HicOuiTable[HIC_MAX_PROFILES] = {
+    { { 0x00, 0xE0, 0x4C }, "Realtek Semiconductor Corp." }, // LEGACY_2010
+    { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // MIDRANGE_2015
+    { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // HIGH_END_2018
+    { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // MODERN_HIGH_END_2022
+    { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // WORKSTATION_2020
+    { { 0x00, 0x1B, 0x21 }, "Intel Corporate" },             // LAPTOP_2021
+};
+
 HIC_GLOBAL_STATE g_HicState = { 0 };
 
 // -----------------------------------------------------------------------------
@@ -232,13 +249,26 @@ static VOID HicPopulateByEra(HIC_HARDWARE_ERA era, PHIC_HARDWARE_PROFILE p)
         p->SmbiosUuid[i] = (UINT8)(era + i * 7);
     }
 
-    // Default network MAC/OUI placeholder
-    p->Network.MacAddress[0] = 0x00; p->Network.MacAddress[1] = 0x1A;
-    p->Network.MacAddress[2] = 0x2B; p->Network.MacAddress[3] = 0x3C;
-    p->Network.MacAddress[4] = 0x4D; p->Network.MacAddress[5] = 0x5E;
-    RtlStringCchCopyA(p->Network.OuiString, 8, "00:1A:2B");
-    RtlStringCchCopyA(p->Network.VendorName, 64, "Intel Corporation");
+    // Deterministic network MAC/OUI tied to the era so that the HIC profile
+    // is the single source of truth for the MAC spoof.  The unicast bit is
+    // preserved because every OUI in the table starts with a zero least-
+    // significant bit in the first octet.
+    {
+        UINT32 idx = (era < HIC_MAX_PROFILES) ? era : 0;
+        const HIC_OUI_ENTRY* oui = &g_HicOuiTable[idx];
+        p->Network.MacAddress[0] = oui->Oui[0];
+        p->Network.MacAddress[1] = oui->Oui[1];
+        p->Network.MacAddress[2] = oui->Oui[2];
+        p->Network.MacAddress[3] = (UINT8)(0x3C + (era * 0x11));
+        p->Network.MacAddress[4] = (UINT8)(0x4D + (era * 0x07));
+        p->Network.MacAddress[5] = (UINT8)(0x5E + (era * 0x03));
+        RtlStringCchPrintfA(p->Network.OuiString, 8, "%02X:%02X:%02X",
+                            oui->Oui[0], oui->Oui[1], oui->Oui[2]);
+        RtlStringCchCopyA(p->Network.VendorName, 64, oui->VendorName);
+    }
     p->Network.Mtu = 1500;
+    p->Network.TcpMss = 1460;
+    p->Network.TcpWindowSize = 65535;
 }
 
 // -----------------------------------------------------------------------------
@@ -374,6 +404,11 @@ NTSTATUS HicLoadProfile(HIC_HARDWARE_ERA era)
     status = PciOnProfileLoad(target);
     if (!NT_SUCCESS(status)) {
         KdPrint(("HvCore/HIC: PCI profile sync failed 0x%08X\n", status));
+    }
+
+    status = HicInstallNetworkIntercepts();
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: network intercept install failed 0x%08X\n", status));
     }
 
     return STATUS_SUCCESS;
@@ -533,13 +568,120 @@ NTSTATUS HicInterceptDhcpPacket(PVOID packet, PUINT32 packetSize)
     return STATUS_NOT_IMPLEMENTED;
 }
 
+// -----------------------------------------------------------------------------
+// Cross-driver MAC publication
+//
+// HvCore does not intercept NDIS OIDs itself.  It publishes the MAC address
+// chosen by the active HIC profile into a well-known registry location so that
+// the MacSpoof NDIS LWF can read it on startup and apply the spoof without
+// requiring a user-mode orchestrator.
+// -----------------------------------------------------------------------------
+static NTSTATUS HicPublishMacToRegistry(PHIC_NETWORK_PROFILE network)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE parametersKey = NULL;
+    HANDLE key = NULL;
+    NTSTATUS status;
+    UINT32 era;
+
+    if (!network)
+        return STATUS_INVALID_PARAMETER;
+
+    // Ensure the Parameters subkey exists under the service key.
+    RtlInitUnicodeString(&keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2");
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+    status = ZwOpenKey(&parametersKey, KEY_CREATE_SUB_KEY, &oa);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwOpenKey service root failed 0x%08X\n", status));
+        return status;
+    }
+
+    RtlInitUnicodeString(&keyPath, L"Parameters");
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               parametersKey, NULL);
+    status = ZwCreateKey(&parametersKey, KEY_CREATE_SUB_KEY, &oa,
+                         0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    ZwClose(parametersKey);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwCreateKey Parameters failed 0x%08X\n", status));
+        return status;
+    }
+
+    RtlInitUnicodeString(&keyPath, HIC_MAC_REGISTRY_PATH);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+
+    status = ZwCreateKey(&key, KEY_SET_VALUE | KEY_QUERY_VALUE, &oa,
+                         0, NULL, REG_OPTION_NON_VOLATILE, NULL);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwCreateKey failed 0x%08X\n", status));
+        return status;
+    }
+
+    RtlInitUnicodeString(&valueName, L"MacAddress");
+    status = ZwSetValueKey(key, &valueName, 0, REG_BINARY,
+                           network->MacAddress, 6);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/HIC: ZwSetValueKey MacAddress failed 0x%08X\n", status));
+        ZwClose(key);
+        return status;
+    }
+
+    era = (UINT32)HicGetActiveEra();
+    RtlInitUnicodeString(&valueName, L"Era");
+    (VOID)ZwSetValueKey(key, &valueName, 0, REG_DWORD, &era, sizeof(era));
+
+    ZwClose(key);
+    KdPrint(("HvCore/HIC: published MAC %02X-%02X-%02X-%02X-%02X-%02X era=%u\n",
+             network->MacAddress[0], network->MacAddress[1],
+             network->MacAddress[2], network->MacAddress[3],
+             network->MacAddress[4], network->MacAddress[5], era));
+    return STATUS_SUCCESS;
+}
+
+static VOID HicClearMacRegistry(VOID)
+{
+    UNICODE_STRING keyPath;
+    UNICODE_STRING valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    NTSTATUS status;
+
+    RtlInitUnicodeString(&keyPath, HIC_MAC_REGISTRY_PATH);
+    InitializeObjectAttributes(&oa, &keyPath,
+                               OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE,
+                               NULL, NULL);
+
+    status = ZwOpenKey(&key, KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(status))
+        return;
+
+    RtlInitUnicodeString(&valueName, L"MacAddress");
+    ZwDeleteValueKey(key, &valueName);
+    RtlInitUnicodeString(&valueName, L"Era");
+    ZwDeleteValueKey(key, &valueName);
+    ZwClose(key);
+}
+
 NTSTATUS HicInstallNetworkIntercepts(VOID)
 {
-    return STATUS_SUCCESS;
+    PHIC_NETWORK_PROFILE network = HicGetNetworkProfile();
+    if (!network)
+        return STATUS_SUCCESS;
+
+    return HicPublishMacToRegistry(network);
 }
 
 VOID HicRemoveNetworkIntercepts(VOID)
 {
+    HicClearMacRegistry();
 }
 
 // -----------------------------------------------------------------------------
