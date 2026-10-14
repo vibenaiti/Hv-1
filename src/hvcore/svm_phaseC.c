@@ -1677,7 +1677,10 @@ static VOID  SvmNpDestroy(PVOID np)   { HvHalNptDestroy((PEPT_STATE)np); }
 static VOID  SvmNpInvalidate(PVCPU vcpu)
 {
     PSVM_VCPU p = SVM_PRIV(vcpu);
-    if (p) p->Vmcb->Control.TlbControl = 0x03; // TLB_FLUSH_GUEST
+    // H1-fix: full TLB invalidation (all ASIDs) after NPT changes.  Partial
+    // ASID flush (0x03) has been observed to leave stale nested-TLB entries
+    // on Zen5/Genoa/Turin, leading to 0x50 execute-NX in win32kfull.
+    if (p) p->Vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
 }
 static PEPT_STATE SvmGetEptState(PVCPU vcpu)
 {
@@ -1700,7 +1703,7 @@ static BOOLEAN SvmConfigureGuestTranslationControl(
     _In_ PVCPU vcpu)
 {
     vmcb->Control.GuestAsid = vcpu->VcpuId + 1;
-    vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+    vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
     vmcb->Control.NpEnable = 1ULL;
     vmcb->Control.NestedCr3 = privateState->Npt->Pml4Pa;
 
@@ -2252,7 +2255,7 @@ static __forceinline BOOLEAN SvmHandleNpf(
 
 #if defined(NPT_SHADOW_ENABLE)
     if (NptShadowHandleViolation(vcpu, regs, gpa, errorCode)) {
-        vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
         vmcb->Control.CleanBits = 0;
         return TRUE;
     }
@@ -2274,7 +2277,7 @@ static __forceinline BOOLEAN SvmHandleNpf(
                 return FALSE;
             }
             InterlockedExchange(&slot->Armed, 0);
-            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
             vmcb->Control.CleanBits = 0;
             HvHalTpmObserveCrbAccess(gpa,
                 (errorCode & SVM_NPF_WRITE) != 0,
@@ -2333,7 +2336,7 @@ static __forceinline BOOLEAN SvmHandleNpf(
             // Os 5 vazamentos 0x3B/0x80000004 (dumps 5156/5281/5187/
             // 5078/5125) morreram por construcao. R3j: janela fecha so
             // com disarm explicito (watch off) ou re-arm completo.
-            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
             vmcb->Control.CleanBits = 0;
             return TRUE;
         }
@@ -2367,7 +2370,7 @@ static __forceinline BOOLEAN SvmHandleNpf(
         goto Exit;
 
     InterlockedExchange(&slot->Armed, 0);
-    vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+    vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
     vmcb->Control.CleanBits = 0;
     InterlockedIncrement64(&g_NpfResumeCount);
     InterlockedExchange(&g_NpfLastAction, HVLAB_NPT_ACTION_RESUMED);
@@ -2670,7 +2673,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
                   ((pending & 0xFFULL) == 1ULL))) {
                 vmcb->Control.EventInj = pending;
             }
-            vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+            vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
             vmcb->Control.CleanBits = 0;
             action = SvmFastResume;
         } else if (vcpu->CpuIndex < HV_MAX_CPUS) {
@@ -2684,7 +2687,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
             BOOLEAN armed = InterlockedCompareExchange(&wslot0->Armed, 0, 0) != 0;
             if ((vmcb->State.Rflags & 0x100ULL) != 0) {
                 vmcb->State.Rflags &= ~0x100ULL;
-                vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+                vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
                 vmcb->Control.CleanBits = 0;
                 action = SvmFastResume;
             } else if (armed) {
@@ -2692,7 +2695,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
                                0xDB00ULL | (UINT64)(pending & 0xFFULL),
                                vcpu->CpuIndex, 0);
                 InterlockedIncrement64(&g_WatchDbgDbDropped);
-                vmcb->Control.TlbControl = SVM_TLB_FLUSH_GUEST;
+                vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
                 vmcb->Control.CleanBits = 0;
                 action = SvmFastResume;
             } else {
@@ -2759,7 +2762,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     // GLOBAIS (=3) em todo fast re-entry. 7 NAO fluscha globais (PFN DB,
     // page tables, CFG bitmap ficavam stale) — era o teste errado.
     if (action == SvmFastResume) {
-        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
     }
     return action;
 }
@@ -2879,7 +2882,7 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
     if (action != SVM_ACTION_LAUNCH_FAIL &&
         action != SVM_ACTION_NATIVE_RETURN &&
         action != SVM_ACTION_PROBE_RETURN) {
-        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ASID;
+        vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
     }
     return action;
 }

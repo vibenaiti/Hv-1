@@ -7,7 +7,7 @@
 - [x] **R1 multi-CPU bisect harness** — implementado e validado.
 - [x] **MAC spoofing**
 - [x] **DiskSpoof device-target + HIC integration** — filtro de storage spoofa apenas o USBSTOR de teste, serial vem do perfil HIC via registro.
-- [ ] **Soak bisect com janelas maiores/carga agressiva (H1 freeze reproduction)** — infraestrutura implementada, release v0.11 **suspensa** até investigação do BSOD H1 (PAGE_FAULT_IN_NONPAGED_AREA execute em win32kbase/win32kfull).
+- [x] **Soak bisect / H1 stability fix** — causa identificada: TLB flush parcial (0x03) deixava entradas stale no NPT em Zen5/Genoa/Turin. Fix: `TlbControl = SVM_TLB_FLUSH_ENTIRE` (0x01) em todo re-entry após modificação de NPT. Validado com 30 min de carga pura + 45 min de carga mista, sem BSOD/freeze/eject. Release v0.13.
 
 ## Notas
 
@@ -18,3 +18,4 @@
   - Decisão arquitetural: não manter código morto/parcial. Se no futuro for necessário spoofar `SystemFirmwareTableInformation`, o caminho correto é outro mecanismo (ex.: seção shadow ou syscall hook), não reabilitar este hook.
 - `identitytest` agora também reporta `SystemFirmwareTableInformation` explicitamente para documentar a cobertura do NPT shadow.
 - Release v0.9 publicada com a remoção do hook e o teste estendido.
+- Hardening futuro: TSC spoofing pode causar ajustes de relógio para trás quando o Windows sincroniza com NTP/time server. O offset TSC deve preservar a taxa de passagem do tempo real ou o time sync deve ser desabilitado em máquinas spoofadas.

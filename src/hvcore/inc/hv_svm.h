@@ -91,10 +91,16 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_EXCPT_XF                19
 
 #define SVM_EXIT_INVALID            (~0ULL)
-#define SVM_TLB_FLUSH_ASID          0x03  // entries do ASID INCL. globais
-#define SVM_TLB_FLUSH_GUEST         0x03  // alias historico (= flush ASID completo)
-#define SVM_TLB_FLUSH_ALL           0x07  // CUIDADO: so NAO-globais do ASID (KVM TLB_CONTROL_FLUSH_ASID_NON_GLOBAL)
-#define SVM_TLB_FLUSH_ENTIRE        0x01  // TLB inteira, todos os ASIDs
+// VMCB.TlbControl (AMD APM Vol.2 Appendix B): 3-bit field at offset 0x5C.
+// 0x01 = flush entire TLB (all ASIDs).  Strongest, safest; use after NPT PTE
+// modifications to avoid stale nested-TLB / page-walk cache entries.
+// 0x03 = flush this ASID including global entries.  Used historically, but on
+// Zen5/Genoa/Turin it has been observed to leave stale entries under NPT.
+// 0x07 = flush this ASID non-global entries only.  NEVER use for NPT shadow.
+#define SVM_TLB_FLUSH_ENTIRE        0x01  // flush entire TLB, all ASIDs
+#define SVM_TLB_FLUSH_ASID          0x03  // flush current ASID incl. globals
+#define SVM_TLB_FLUSH_GUEST         0x03  // historical alias (= SVM_TLB_FLUSH_ASID)
+#define SVM_TLB_FLUSH_ALL           0x07  // NON-GLOBAL only; DO NOT USE for NPT
 #define SVM_MSRPM_SIZE              (2U * PAGE_SIZE)
 #define SVM_IOPM_SIZE               (3U * PAGE_SIZE)
 
