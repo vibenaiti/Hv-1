@@ -11,8 +11,6 @@
 #include <ntddstor.h>
 #include <ntddscsi.h>
 #include <ntdddisk.h>
-#include <wdmsec.h>
-#include <sddl.h>
 
 // Nunca faça I/O de filesystem a partir de um filtro de storage: durante o
 // boot isso reentra no próprio stack antes do volume existir. Diagnóstico de
@@ -26,8 +24,8 @@
 // test device.  The target instance ID defaults to the project's test stick and
 // can be overridden via DiskSpoof\Parameters\TargetInstance.
 // ---------------------------------------------------------------------------
-#define DS_DISK_REGISTRY_PATH L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters"
-#define DS_HV_REGISTRY_PATH   L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCore_v2\\Parameters\\DiskSpoof"
+#define DS_DISK_REGISTRY_PATH L"DiskSpoof\\Parameters"
+#define DS_HV_REGISTRY_PATH   L"HvCore_v2\\Parameters\\DiskSpoof"
 
 // Default test USBSTOR instance.  Keep length < RTL_NUMBER_OF(g_TargetInstance).
 // Real device on SecHex-T0LZZT1: SanDisk Cruzer Blade rev 1.00.
@@ -174,10 +172,6 @@ static UINT32      g_LastProfileValidateFail;
 
 // Target instance ID (wide).  Loaded once at DriverEntry.
 static WCHAR       g_TargetInstance[256];
-
-// {7C9E2A10-3F4B-4E1D-9A2C-5D8B6F0E1A3D} — GUID próprio p/ o CDO
-static const GUID GUID_DEVCLASS_DISKSPOOF =
-{ 0x7c9e2a10, 0x3f4b, 0x4e1d, { 0x9a, 0x2c, 0x5d, 0x8b, 0x6f, 0x0e, 0x1a, 0x3d } };
 
 // ---------------------------------------------------------------------------
 // Utilidades (sem CRT)
@@ -516,6 +510,8 @@ static NTSTATUS DsPassThrough(PDEVICE_OBJECT dev, PIRP irp)
 }
 
 #if DS_LEVEL >= 1
+static VOID DsPersistSerialToRegistry(VOID);
+
 static NTSTATUS DsControlIoctl(PDEVICE_OBJECT dev, PIRP irp)
 {
     UNREFERENCED_PARAMETER(dev);
@@ -538,6 +534,7 @@ static NTSTATUS DsControlIoctl(PDEVICE_OBJECT dev, PIRP irp)
         }
         g_DiskSerialLen = len;
         KeReleaseSpinLock(&g_SerialLock, irql);
+        DsPersistSerialToRegistry();
         break;
     }
     case IOCTL_SPOOF_ENABLE:
@@ -558,6 +555,7 @@ static NTSTATUS DsControlIoctl(PDEVICE_OBJECT dev, PIRP irp)
         }
         g_DiskSerialLen = len;
         KeReleaseSpinLock(&g_SerialLock, irql);
+        DsPersistSerialToRegistry();
         break;
     }
     case IOCTL_SPOOF_STATUS: {
@@ -719,6 +717,42 @@ static NTSTATUS DsAddDevice(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo)
     return STATUS_SUCCESS;
 }
 
+static VOID DsRegLogStatusDword(LPCWSTR name, ULONG value)
+{
+    UNICODE_STRING keyPath, valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_WRITE, &oa, 0, NULL, 0, NULL)))
+        return;
+    RtlInitUnicodeString(&valueName, name);
+    ZwSetValueKey(key, &valueName, 0, REG_DWORD, &value, sizeof(value));
+    ZwClose(key);
+}
+
+static VOID DsPersistSerialToRegistry(VOID)
+{
+    UNICODE_STRING keyPath, valueName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key = NULL;
+    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&key, KEY_WRITE, &oa, 0, NULL, 0, NULL)))
+        return;
+
+    WCHAR wbuf[64] = {0};
+    ULONG chars = g_DiskSerialLen;
+    if (chars > RTL_NUMBER_OF(wbuf) - 1)
+        chars = RTL_NUMBER_OF(wbuf) - 1;
+    for (ULONG i = 0; i < chars; i++)
+        wbuf[i] = (WCHAR)g_DiskSerial[i];
+
+    RtlInitUnicodeString(&valueName, L"DiskSerial");
+    ZwSetValueKey(key, &valueName, 0, REG_SZ, wbuf, (chars + 1) * sizeof(WCHAR));
+    ZwClose(key);
+}
+
 static VOID DsUnload(PDRIVER_OBJECT drv)
 {
     UNREFERENCED_PARAMETER(drv);
@@ -729,6 +763,12 @@ static VOID DsUnload(PDRIVER_OBJECT drv)
         ExFreePoolWithTag(g_SymLink.Buffer, 'LMYS');
     }
     if (g_Cdo) IoDeleteDevice(g_Cdo);
+    g_Cdo = NULL;
+    g_SymLink.Buffer = NULL;
+    g_SymLink.Length = 0;
+    g_SymLink.MaximumLength = 0;
+    g_LinkCreated = 0;
+    g_CdoQueued = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -740,29 +780,17 @@ static VOID DsUnload(PDRIVER_OBJECT drv)
 // DriverEntry fica mínimo: spinlock + MJ table + AddDevice + Unload.
 // ---------------------------------------------------------------------------
 #if DS_LEVEL >= 2
-static NTSTATUS DsTryCreateLink(PSTR where)
-{
-    UNREFERENCED_PARAMETER(where);   // só usado em DsTrace ((void)0)
-    if (InterlockedCompareExchange(&g_LinkCreated, 0, 0))
-        return STATUS_SUCCESS;
-    NTSTATUS st = IoCreateSymbolicLink(&g_SymLink, &g_CdoName);
-    if (NT_SUCCESS(st)) {
-        InterlockedExchange(&g_LinkCreated, 1);
-        DsTrace("DS: symlink OK (%s)\n", where);
-    }
-    return st;
-}
-
 static NTSTATUS DsCreateCdoAndLink(VOID)
 {
     if (g_Cdo) return STATUS_SUCCESS;
     RtlInitUnicodeString(&g_CdoName, L"\\Device\\DiskSpoofCtl");
     UNICODE_STRING link;
-    RtlInitUnicodeString(&link, L"\\DosDevices\\DiskSpoofCtl");
+    RtlInitUnicodeString(&link, L"\\GLOBAL??\\DiskSpoofCtl");
 
-    NTSTATUS st = IoCreateDeviceSecure(
-        g_Drv, 0, &g_CdoName, FILE_DEVICE_UNKNOWN, 0, FALSE,
-        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, &GUID_DEVCLASS_DISKSPOOF, &g_Cdo);
+    // Use IoCreateDevice (not Secure): this is a private control device.
+    NTSTATUS st = IoCreateDevice(g_Drv, 0, &g_CdoName, FILE_DEVICE_UNKNOWN,
+                                 0, FALSE, &g_Cdo);
+    DsRegLogStatusDword(L"CdoCreateStatus", (ULONG)st);
     if (!NT_SUCCESS(st)) { DsTrace("DS: CDO FALHOU st=0x%08X\n", st); return st; }
     g_Cdo->Flags &= ~DO_DEVICE_INITIALIZING;
 
@@ -770,11 +798,27 @@ static NTSTATUS DsCreateCdoAndLink(VOID)
     g_SymLink.Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                        g_SymLink.MaximumLength, 'LMYS');
     if (!g_SymLink.Buffer) {
+        DsRegLogStatusDword(L"SymlinkAllocStatus", (ULONG)STATUS_NO_MEMORY);
         DsTrace("DS: sem pool p/ symlink — CDO sem canal user-mode\n");
-        return STATUS_SUCCESS;
+        return STATUS_NO_MEMORY;
     }
     RtlCopyUnicodeString(&g_SymLink, &link);
-    (void)DsTryCreateLink("worker");
+
+    // If a stale symlink exists from a previous load, remove it first.
+    IoDeleteSymbolicLink(&g_SymLink);
+
+    st = IoCreateSymbolicLink(&g_SymLink, &g_CdoName);
+    DsRegLogStatusDword(L"SymlinkCreateStatus", (ULONG)st);
+    if (!NT_SUCCESS(st)) {
+        DsTrace("DS: symlink FALHOU st=0x%08X\n", st);
+        ExFreePoolWithTag(g_SymLink.Buffer, 'LMYS');
+        g_SymLink.Buffer = NULL;
+        IoDeleteDevice(g_Cdo);
+        g_Cdo = NULL;
+        return st;
+    }
+    InterlockedExchange(&g_LinkCreated, 1);
+    DsTrace("DS: symlink OK (worker)\n");
     return STATUS_SUCCESS;
 }
 
@@ -1017,7 +1061,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
     drv->DriverUnload                        = DsUnload;
 
     // CDO: create immediately.  With device-target filtering we never attach
-    // to the boot disk, so DriverEntry is a safe place for IoCreateDeviceSecure.
+    // to the boot disk, so DriverEntry is a safe place for IoCreateDevice.
     // The previous lazy scheme is kept as a fallback in case an early-boot
     // attach happens before this point.
     (VOID)DsCreateCdoAndLink();
