@@ -77,13 +77,21 @@ static ULONG                 g_FirmwareTableOriginalCopyLength = 0;
 // Copied spoof fields from the active profile (safe to use at dispatch level;
 // we never hold the HIC profile pointer across returns).
 static UINT8                 g_SpoofUuid[16] = { 0 };
+// TRUE only when the active profile supplied a non-zero UUID; otherwise the
+// real UUID must be left untouched (spoofing it to zeros would be a giveaway).
+static volatile BOOLEAN      g_SpoofUuidValid = FALSE;
 static CHAR                  g_SpoofSysManufacturer[64] = { 0 };
 static CHAR                  g_SpoofSysProductName[64] = { 0 };
 static CHAR                  g_SpoofSysVersion[32] = { 0 };
 static CHAR                  g_SpoofBoardManufacturer[64] = { 0 };
 static CHAR                  g_SpoofBoardProduct[64] = { 0 };
 static CHAR                  g_SpoofChassisManufacturer[64] = { 0 };
-static BOOLEAN               g_FirmwareTableSpoofActive = FALSE;
+// Spoof state flag: written with InterlockedExchange, read with
+// InterlockedCompareExchange(&x, 1, 1) so concurrent install/remove and a
+// query in flight on another CPU never observe a torn or stale decision.
+static volatile LONG         g_FirmwareTableSpoofActive = 0;
+#define SMBIOS_SPOOF_SET_ACTIVE(v)   InterlockedExchange((PLONG)&g_FirmwareTableSpoofActive, (v))
+#define SMBIOS_SPOOF_IS_ACTIVE()     (InterlockedCompareExchange((PLONG)&g_FirmwareTableSpoofActive, 1, 1) != 0)
 
 
 // Diagnostics from last discovery scan.
@@ -1285,7 +1293,9 @@ static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
 
             if (type == 1 && length >= 0x1B) {
                 // System Information (Type 1): UUID is binary at offset 0x08.
-                RtlCopyMemory(p + 0x08, g_SpoofUuid, 16);
+                // Only overwrite it when the profile actually supplied one.
+                if (g_SpoofUuidValid)
+                    RtlCopyMemory(p + 0x08, g_SpoofUuid, 16);
                 patched++;
                 SmbiosPatchIndexedString(p, stringsArea, end, p[0x04],
                                          g_SpoofSysManufacturer);
@@ -1383,15 +1393,25 @@ static PVOID SmbiosFindFirmwareTableProviderListHead(VOID)
 
 // Provider-handler hook: the original fills TableInfo->TableBuffer with
 // RawSMBIOSData; we then patch the DMI table in place.
+// SystemFirmwareTableInformation actions: 0=Enumerate (buffer holds TableIDs),
+// 1=Get (buffer holds the table).  Only patch Get.
+#define SYSTEM_FIRMWARE_TABLE_ACTION_ENUMERATE 0
+#define SYSTEM_FIRMWARE_TABLE_ACTION_GET       1
 static NTSTATUS NTAPI SmbiosFirmwareTableHandlerHook(PVOID TableInfo)
 {
     NTSTATUS result = g_OrigSmbiosProviderHandler(TableInfo);
 
-    if (NT_SUCCESS(result) && g_FirmwareTableSpoofActive && TableInfo) {
+    // Never touch paging/locks above APC_LEVEL (the parse can log via mutex).
+    if (KeGetCurrentIrql() > APC_LEVEL)
+        return result;
+
+    if (NT_SUCCESS(result) && SMBIOS_SPOOF_IS_ACTIVE() && TableInfo) {
         __try {
             PSYSTEM_FIRMWARE_TABLE_INFORMATION sfti =
                 (PSYSTEM_FIRMWARE_TABLE_INFORMATION)TableInfo;
             if (sfti->ProviderSignature == 0x52534D42UL /* 'RSMB' */ &&
+                sfti->Action == SYSTEM_FIRMWARE_TABLE_ACTION_GET &&
+                sfti->TableBuffer != NULL &&
                 sfti->TableBufferLength >= 8) {
                 SmbiosPatchRawTableInPlace((PUCHAR)sfti->TableBuffer,
                                            sfti->TableBufferLength);
@@ -1447,8 +1467,12 @@ static VOID SmbiosProviderHookRemove(VOID)
                                    (PVOID)g_OrigSmbiosProviderHandler);
     }
     g_ProviderHookInstalled = FALSE;
-    g_OrigSmbiosProviderHandler = NULL;
-    g_SmbiosProviderHandlerSlot = NULL;
+    // Do NOT clear g_OrigSmbiosProviderHandler / g_SmbiosProviderHandlerSlot
+    // here: a query already dispatched to our hook (the kernel read the slot
+    // before this restore) may still be inside SmbiosFirmwareTableHandlerHook
+    // about to read/call g_OrigSmbiosProviderHandler.  Zeroing it would be a
+    // NULL-deref race.  The globals are static-initialised on every DriverEntry
+    // and the image is discarded on unload, so stale values are harmless.
 }
 
 // ============================================================================
@@ -1493,9 +1517,18 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         return status;
     }
 
-    // Copy the spoofable fields from the profile so the WMI dispatch hook can
-    // use them without holding the HIC profile pointer.
-    RtlCopyMemory(g_SpoofUuid, profile->SmbiosUuid, 16);
+    // Copy the spoofable fields from the profile so the hook can use them
+    // without holding the HIC profile pointer.  A field stays untouched when
+    // the profile leaves it empty (all-zero), so uninstalling a partial
+    // profile never zeroes real identifiers.
+    BOOLEAN uuidValid = FALSE;
+    for (ULONG u = 0; u < 16; u++) {
+        if (profile->SmbiosUuid[u]) { uuidValid = TRUE; break; }
+    }
+    RtlZeroMemory(g_SpoofUuid, sizeof(g_SpoofUuid));
+    if (uuidValid)
+        RtlCopyMemory(g_SpoofUuid, profile->SmbiosUuid, 16);
+    g_SpoofUuidValid = uuidValid;
     RtlCopyMemory(g_SpoofSysManufacturer, profile->SmbiosSystemManufacturer,
                   sizeof(g_SpoofSysManufacturer));
     RtlCopyMemory(g_SpoofSysProductName, profile->SmbiosSystemProductName,
@@ -1508,7 +1541,7 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
                   sizeof(g_SpoofBoardProduct));
     RtlCopyMemory(g_SpoofChassisManufacturer, profile->SmbiosChassisManufacturer,
                   sizeof(g_SpoofChassisManufacturer));
-    g_FirmwareTableSpoofActive = TRUE;
+    SMBIOS_SPOOF_SET_ACTIVE(1);
 
     // Patch the mssmbios data object in place (surgical, length-preserving).
     // This covers the WMI query path (tools reading MSSmBios_RawSMBiosTables).
@@ -1537,7 +1570,7 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         SmbiosLogAppend("HvCore/SMBIOS: provider hook install status=%08X\n", phStatus);
         if (!NT_SUCCESS(phStatus)) {
             SmbiosRestoreFirmwareTableObject();
-            g_FirmwareTableSpoofActive = FALSE;
+            SMBIOS_SPOOF_SET_ACTIVE(0);
             ExFreePoolWithTag(shadow, 'MBS ');
             return phStatus;
         }
@@ -1564,7 +1597,7 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         DbgPrint("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%08X\n", status);
         SmbiosProviderHookRemove();
         SmbiosRestoreFirmwareTableObject();
-        g_FirmwareTableSpoofActive = FALSE;
+        SMBIOS_SPOOF_SET_ACTIVE(0);
         ExFreePoolWithTag(shadow, 'MBS ');
         return status;
     }
@@ -1580,7 +1613,8 @@ VOID SmbiosRemoveIntercept(VOID)
 {
     // Unhook the provider handler first, then restore the mssmbios data object
     // to its original bytes.
-    g_FirmwareTableSpoofActive = FALSE;
+    SMBIOS_SPOOF_SET_ACTIVE(0);
+    g_SpoofUuidValid = FALSE;
     SmbiosProviderHookRemove();
     SmbiosRestoreFirmwareTableObject();
 
