@@ -22,6 +22,7 @@
 
 static VOID SmbiosRemoveIntercept(VOID);
 static VOID SmbiosLogAppend(const char* fmt, ...);
+static ULONG SmbiosPatchRawTableWorker(PUCHAR table, ULONG tableLen);
 static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen);
 
 // ============================================================================
@@ -1181,7 +1182,9 @@ static NTSTATUS SmbiosPatchFirmwareTableObject(
             return STATUS_ACCESS_VIOLATION;
         }
 
-        ULONG patched = SmbiosPatchRawTableInPlace(work, origLength);
+        // work is already a private copy -> patch it directly (avoid
+        // allocating a second copy inside SmbiosPatchRawTableInPlace).
+        ULONG patched = SmbiosPatchRawTableWorker(work, origLength);
         SmbiosLogAppend("HvCore/SMBIOS: surgical patch modified %u structures\n", patched);
 
         KIRQL oldIrql;
@@ -1294,9 +1297,11 @@ static VOID SmbiosPatchIndexedString(PUCHAR structBase, PUCHAR stringsArea,
     }
 }
 
-// Walk the raw DMI table and overwrite the spoofable fields in place, using
-// the copied active-profile fields (no profile pointer is held here).
-static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
+// Worker: walk the raw DMI table and overwrite the spoofable fields in place.
+// This is called either on a buffer the caller already copied, or by
+// SmbiosPatchRawTableInPlace on its own private copy, so any unexpected fault
+// during parsing never touches the original caller's buffer.
+static ULONG SmbiosPatchRawTableWorker(PUCHAR table, ULONG tableLen)
 {
     if (!table || !tableLen)
         return 0;
@@ -1333,8 +1338,7 @@ static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
                 break;
             PUCHAR next = s + 2;
             // Guarantee forward progress: a malformed structure must never
-            // spin the loop (this runs on a copy at PASSIVE_LEVEL, but a hang
-            // here would still hang the caller).
+            // spin the loop (a hang here would hang the caller).
             if (next <= p)
                 break;
 
@@ -1372,6 +1376,36 @@ static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
     }
 
     return patched;
+}
+
+// Public entry point for the provider-hook path: patch on a private copy and
+// write back only after the parse succeeds.  This hardens the path against
+// malformed tables and unexpected faults without leaving the caller's buffer
+// in a half-modified state.
+static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
+{
+    if (!table || !tableLen)
+        return 0;
+
+    PUCHAR work = (PUCHAR)ExAllocatePoolWithTag(NonPagedPoolNx, tableLen, 'MBS ');
+    if (!work) {
+        SmbiosLogAppend("HvCore/SMBIOS: failed to allocate patch copy (%u bytes)\n",
+                        tableLen);
+        return 0;
+    }
+
+    __try {
+        RtlCopyMemory(work, table, tableLen);
+        ULONG patched = SmbiosPatchRawTableWorker(work, tableLen);
+        // Only publish the modified table after a successful parse.
+        RtlCopyMemory(table, work, tableLen);
+        ExFreePoolWithTag(work, 'MBS ');
+        return patched;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SmbiosLogAppend("HvCore/SMBIOS: exception while patching table copy\n");
+        ExFreePoolWithTag(work, 'MBS ');
+        return 0;
+    }
 }
 
 // ============================================================================

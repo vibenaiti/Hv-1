@@ -1023,6 +1023,54 @@ static BOOL ProbeSmbios(BOOL verbose)
     return ok;
 }
 
+// Edge-case probe: ensure the kernel-mode provider hook is robust against
+// size-query calls (TableBufferLength == 0) and never crashes or corrupts
+// state.  This exercises the Action/Get + TableBufferLength guard.
+static int CmdSmbiosEdge(void)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    PFN_NT_QUERY_SYSTEM_INFORMATION NtQuerySystemInformation;
+    HVLAB_SFW_TABLE_INFORMATION info;
+    NTSTATUS status;
+    UINT size;
+
+    printf("SMBIOS edge cases:\n");
+
+    // 1. GetSystemFirmwareTable with zero buffer (size query).
+    size = GetSystemFirmwareTable(FIRMWARE_PROVIDER_RSMB, 0, NULL, 0);
+    if (size == 0 || size == (UINT)-1) {
+        printf("  GetSystemFirmwareTable size query: FAIL\n");
+        return 1;
+    }
+    printf("  GetSystemFirmwareTable size query: PASS (%u bytes)\n", size);
+
+    // 2. NtQuerySystemInformation(76) with zero buffer.
+    if (ntdll == NULL) {
+        printf("  ntdll not loaded\n");
+        return 1;
+    }
+    NtQuerySystemInformation = (PFN_NT_QUERY_SYSTEM_INFORMATION)
+        GetProcAddress(ntdll, "NtQuerySystemInformation");
+    if (NtQuerySystemInformation == NULL) {
+        printf("  NtQuerySystemInformation not found\n");
+        return 1;
+    }
+    RtlZeroMemory(&info, sizeof(info));
+    info.ProviderSignature = FIRMWARE_PROVIDER_RSMB;
+    info.Action = HVLAB_SFW_TABLE_GET;
+    info.TableID = 0;
+    info.TableBufferLength = 0;
+    status = NtQuerySystemInformation(HVLAB_SFW_TABLE_INFORMATION_CLASS,
+                                      &info, sizeof(info), NULL);
+    if (status != (NTSTATUS)0xC0000023L) { // STATUS_BUFFER_TOO_SMALL
+        printf("  NtQuerySystemInformation(76) zero-buffer: FAIL (status 0x%08X)\n",
+               (ULONG)status);
+        return 1;
+    }
+    printf("  NtQuerySystemInformation(76) zero-buffer: PASS (STATUS_BUFFER_TOO_SMALL)\n");
+    return 0;
+}
+
 static BOOL ProbePci(BOOL verbose)
 {
     HKEY key = NULL;
@@ -4558,7 +4606,11 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "shadowcheck") == 0) {
         result = ProbeGuestVisibleIdentity(TRUE) ? 0 : 1;
     } else if (_stricmp(argv[1], "smbios") == 0) {
-        result = ProbeSmbios(TRUE) ? 0 : 1;
+        if (argc >= 3 && _stricmp(argv[2], "edge") == 0) {
+            result = CmdSmbiosEdge();
+        } else {
+            result = ProbeSmbios(TRUE) ? 0 : 1;
+        }
     } else if (_stricmp(argv[1], "pci") == 0) {
         result = ProbePci(TRUE) ? 0 : 1;
     } else if (_stricmp(argv[1], "pci-cfg") == 0) {
