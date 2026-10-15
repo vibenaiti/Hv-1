@@ -121,6 +121,41 @@ extern NTKERNELAPI NTSTATUS ZwQuerySystemInformation(
     _Out_opt_ PULONG ReturnLength
 );
 
+// Fail-closed HVCI gate for the firmware-table provider hook.  With HVCI/KMCI
+// enforced the kernel dispatches the provider handler through
+// guard_dispatch_icall, which validates the target against the kernel
+// CFGBitmap -- a handler outside the bitmap is a fail-fast bugcheck.  Never
+// install the hook unless we can prove HVCI is off.
+#ifndef SystemCodeIntegrityInformation
+#define SystemCodeIntegrityInformation 103
+#endif
+#ifndef CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED
+#define CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED 0x400
+#endif
+
+typedef struct _HVLAB_CODEINTEGRITY_INFO {
+    ULONG Length;
+    ULONG CodeIntegrityOptions;
+} HVLAB_CODEINTEGRITY_INFO, *PHVLAB_CODEINTEGRITY_INFO;
+
+static BOOLEAN SmbiosIsHvciEnforced(VOID)
+{
+    HVLAB_CODEINTEGRITY_INFO ci;
+    RtlZeroMemory(&ci, sizeof(ci));
+    ci.Length = sizeof(ci);
+    NTSTATUS status = ZwQuerySystemInformation(SystemCodeIntegrityInformation,
+                                               &ci, sizeof(ci), NULL);
+    if (!NT_SUCCESS(status)) {
+        // Cannot prove the hook is safe -> assume enforced (fail closed).
+        SmbiosLogAppend("HvCore/SMBIOS: code integrity query failed 0x%08X, assuming HVCI enforced\n",
+                        status);
+        return TRUE;
+    }
+    SmbiosLogAppend("HvCore/SMBIOS: CodeIntegrityOptions=0x%08lX\n",
+                    ci.CodeIntegrityOptions);
+    return (ci.CodeIntegrityOptions & CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED) != 0;
+}
+
 #define SYSTEM_MODULE_INFORMATION 11
 
 typedef struct _SYSTEM_MODULE_ENTRY {
@@ -557,6 +592,8 @@ NTSTATUS SmbiosDiscoverFirmwareTableObject(_Out_ PMSSMBIOS_DATA_OBJECT* outObj)
 
 // Temporary persistent log on disk because kernel debug output capture is not
 // reliable on this test machine.
+static BOOLEAN g_LogTruncatedThisBoot = FALSE;
+
 static VOID SmbiosLogAppendRaw(const char* msg, SIZE_T len)
 {
     if (!msg || !len)
@@ -568,18 +605,28 @@ static VOID SmbiosLogAppendRaw(const char* msg, SIZE_T len)
         InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         IO_STATUS_BLOCK iosb;
         HANDLE h = NULL;
+        // Truncate on the first write of each boot so the log always reflects
+        // the current session (the previous boot may still hold the handle
+        // when userspace tries to delete the file, making 'del' unreliable).
+        ACCESS_MASK access = FILE_APPEND_DATA | SYNCHRONIZE;
+        ULONG disposition = FILE_OPEN_IF;
+        if (!g_LogTruncatedThisBoot) {
+            access |= FILE_WRITE_DATA;
+            disposition = FILE_OVERWRITE;
+        }
         NTSTATUS status = ZwCreateFile(&h,
-                                       FILE_APPEND_DATA | SYNCHRONIZE,
+                                       access,
                                        &oa,
                                        &iosb,
                                        NULL,
                                        FILE_ATTRIBUTE_NORMAL,
                                        FILE_SHARE_READ,
-                                       FILE_OPEN_IF,
+                                       disposition,
                                        FILE_SYNCHRONIZE_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
                                        NULL,
                                        0);
         if (NT_SUCCESS(status) && h) {
+            g_LogTruncatedThisBoot = TRUE;
             ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, (ULONG)len, NULL, NULL);
             ZwClose(h);
         }
@@ -1428,6 +1475,14 @@ static NTSTATUS SmbiosProviderHookInstall(VOID)
     if (g_ProviderHookInstalled)
         return STATUS_SUCCESS;
 
+    // Fail-closed HVCI gate (see SmbiosIsHvciEnforced): refuse to install when
+    // HVCI/KMCI is enforced -- guard_dispatch_icall would reject our handler.
+    // The data-object and NPT-shadow layers remain active in that case.
+    if (SmbiosIsHvciEnforced()) {
+        SmbiosLogAppend("HvCore/SMBIOS: HVCI/KMCI enforced, provider hook refused (fail-closed)\n");
+        return STATUS_NOT_SUPPORTED;
+    }
+
     if (!g_FirmwareTableProviderListHead)
         g_FirmwareTableProviderListHead = SmbiosFindFirmwareTableProviderListHead();
     if (!g_FirmwareTableProviderListHead) {
@@ -1569,10 +1624,12 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         NTSTATUS phStatus = SmbiosProviderHookInstall();
         SmbiosLogAppend("HvCore/SMBIOS: provider hook install status=%08X\n", phStatus);
         if (!NT_SUCCESS(phStatus)) {
-            SmbiosRestoreFirmwareTableObject();
-            SMBIOS_SPOOF_SET_ACTIVE(0);
-            ExFreePoolWithTag(shadow, 'MBS ');
-            return phStatus;
+            // Degraded, not fatal: without the provider hook,
+            // NtQuerySystemInformation(76)/GetSystemFirmwareTable stay native,
+            // but the WMI (data object) and physical-reader (NPT shadow)
+            // layers are still spoofed.  Failing the whole install here would
+            // leave the machine LESS spoofed than it can safely be.
+            SmbiosLogAppend("HvCore/SMBIOS: provider hook unavailable, NtQuery(76) path stays native\n");
         }
     }
 
