@@ -1606,6 +1606,35 @@ typedef struct _HVLAB_STATUS {
 
     // R3 NPT write-watch (append-only): ring de escritores da pagina armada.
     HVLAB_WATCH_SNAPSHOT Watch;
+
+    // v0.14 SystemFirmwareTableInformation patch diagnostics
+    UINT32 SmbiosFirmwareTablePatched;
+    UINT64 SmbiosFirmwareTableObject;
+    INT32  SmbiosFirmwareTablePatchStatus;
+    INT32  SmbiosFirmwareTableScanStatus;
+    UINT64 SmbiosFirmwareTableScanModuleBase;
+    UINT32 SmbiosFirmwareTableScanModuleSize;
+    UINT32 SmbiosFirmwareTableScanGuidMatches;
+    UINT32 SmbiosFirmwareTableScanSignatureHits;
+    UINT64 SmbiosFirmwareTableScanFirstCandidate;
+    INT32  SmbiosFirmwareTableScanQueryStatus;
+    UINT32 SmbiosFirmwareTableScanModuleCount;
+    UINT8  SmbiosFirmwareTableScanFirstName[32];
+    UINT8  SmbiosFirmwareTableScanFoundName[32];
+    UINT64 SmbiosFirmwareTableScanRdataBase;
+    UINT32 SmbiosFirmwareTableScanRdataSize;
+    UINT32 SmbiosFirmwareTableScanGuidRdataOffset;
+    UINT64 SmbiosFirmwareTableScanDataBase;
+    UINT32 SmbiosFirmwareTableScanDataSize;
+    UINT8  SmbiosFirmwareTableScanObjectSnapshot[64];
+    UINT32 SmbiosFirmwareTableOriginalLength;
+    UINT32 SmbiosFirmwareTableShadowLength;
+    UINT32 SmbiosFirmwareTableBufferSize;
+    // NtQuerySystemInformation hook diagnostics
+    UINT32 SmbiosHookInstalled;
+    UINT32 SmbiosHookCallCount;
+    UINT64 SmbiosHookTarget;
+    UINT8  SmbiosHookPrologue[16];
 } HVLAB_STATUS, *PHVLAB_STATUS;
 
 #ifndef HVLAB_CPUID_RESULT_DEFINED

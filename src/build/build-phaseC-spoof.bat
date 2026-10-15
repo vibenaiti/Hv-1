@@ -93,7 +93,6 @@ echo [5/6] compiling hardware identity + SMBIOS modules...
 if errorlevel 1 (echo [ERROR] hardware_identity.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\smbios.obj /c ..\hvcore\smbios.c
 if errorlevel 1 (echo [ERROR] smbios.c & exit /b 1)
-
 echo [6/6] linking HvCore_v2.sys...
 "%BIN%\link.exe" /nologo /driver /entry:DriverEntry /subsystem:native ^
   /machine:x64 /incremental:no /nodefaultlib ^
@@ -104,7 +103,7 @@ echo [6/6] linking HvCore_v2.sys...
   out\svm_arch.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^
-  /LIBPATH:%LIBKM% ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib
+  /LIBPATH:%LIBKM% ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib aux_klib.lib
 if errorlevel 1 (echo [ERROR] link HvCore_v2.sys & exit /b 1)
 
 echo [7/7] compiling hvctl_phaseC.exe...

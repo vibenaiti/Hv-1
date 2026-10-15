@@ -9,16 +9,588 @@
 // the EPT module is present, but the current build only links NPT shadow).
 // ============================================================================
 #include <ntddk.h>
+#include <ntstrsafe.h>
+#include <stdarg.h>
+#include <aux_klib.h>
+
+#ifndef FILE_SYNCHRONIZE_IO_NONALERT
+#define FILE_SYNCHRONIZE_IO_NONALERT 0x00000020
+#endif
 #include "hardware_identity.h"
 #include "smbios.h"
 #include "npt_shadow.h"
 
 static VOID SmbiosRemoveIntercept(VOID);
+static VOID SmbiosLogAppend(const char* fmt, ...);
+static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen);
+
+// ============================================================================
+// SystemFirmwareTableInformation spoofing via mssmbios.sys data object
+// ============================================================================
+
+#define MSSMBIOS_GUID_SMBIOS 0xBC5C008F, 0x1E3A, 0x44D7, 0x98, 0x8D, 0x86, 0xF6, 0x88, 0x4C, 0x67, 0x58
+
+#ifndef SystemFirmwareTableInformation
+#define SystemFirmwareTableInformation 76
+#endif
+
+typedef struct _MSSMBIOS_DATA_OBJECT {
+    ULONG Signature;            // +0x00  'RSMB' / 'ACPI' / etc.
+    ULONG Flags;                // +0x04
+    UNICODE_STRING Name;        // +0x08
+    GUID Guid;                  // +0x18
+    ULONG DataLength;           // +0x28
+    ULONG BufferSize;           // +0x2C
+    KSPIN_LOCK Lock;            // +0x30
+    PVOID DataBuffer;           // +0x38
+} MSSMBIOS_DATA_OBJECT, *PMSSMBIOS_DATA_OBJECT;
+
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, Signature)   == 0x00);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, Name)        == 0x08);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, Guid)        == 0x18);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, DataLength)  == 0x28);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, BufferSize)  == 0x2C);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, Lock)        == 0x30);
+C_ASSERT(FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, DataBuffer)  == 0x38);
+
+static const GUID g_MssmbiosGuidSmbios = { MSSMBIOS_GUID_SMBIOS };
+
+// State for SystemFirmwareTableInformation object patching.
+static PMSSMBIOS_DATA_OBJECT g_FirmwareTableObject = NULL;
+static PVOID                 g_FirmwareTableOriginalBuffer = NULL;
+static ULONG                 g_FirmwareTableOriginalLength = 0;
+static ULONG                 g_FirmwareTableOriginalBufferSize = 0;
+static NTSTATUS              g_FirmwareTablePatchStatus = STATUS_UNSUCCESSFUL;
+static ULONG                 g_FirmwareTableShadowLength = 0;
+static ULONG                 g_FirmwareTableBufferSize = 0;
+static PVOID                 g_FirmwareTableOriginalBufferCopy = NULL;
+static ULONG                 g_FirmwareTableOriginalCopyLength = 0;
+
+// NOTE: the earlier inline NtQuerySystemInformation hook and the
+// CR0/MmMapIoSpace code-patching were removed -- under HvCore they caused
+// 0x3B (CR0 write intercepted by the hypervisor) and 0x50 (physical write and
+// remove/install races).  SystemFirmwareTableInformation is now spoofed via
+// the firmware-table provider handler (ExpFirmwareTableProviderListHead) and
+// the mssmbios data object, both plain data writes.
+
+
+// Copied spoof fields from the active profile (safe to use at dispatch level;
+// we never hold the HIC profile pointer across returns).
+static UINT8                 g_SpoofUuid[16] = { 0 };
+static CHAR                  g_SpoofSysManufacturer[64] = { 0 };
+static CHAR                  g_SpoofSysProductName[64] = { 0 };
+static CHAR                  g_SpoofSysVersion[32] = { 0 };
+static CHAR                  g_SpoofBoardManufacturer[64] = { 0 };
+static CHAR                  g_SpoofBoardProduct[64] = { 0 };
+static CHAR                  g_SpoofChassisManufacturer[64] = { 0 };
+static BOOLEAN               g_FirmwareTableSpoofActive = FALSE;
+
+
+// Diagnostics from last discovery scan.
+static ULONG                 g_FirmwareTableScanGuidMatches = 0;
+static ULONG                 g_FirmwareTableScanSignatureHits = 0;
+static UINT64                g_FirmwareTableScanFirstCandidate = 0;
+static NTSTATUS              g_FirmwareTableScanStatus = STATUS_UNSUCCESSFUL;
+static PVOID                 g_FirmwareTableScanModuleBase = NULL;
+static ULONG                 g_FirmwareTableScanModuleSize = 0;
+static NTSTATUS              g_FirmwareTableScanQueryStatus = STATUS_UNSUCCESSFUL;
+static ULONG                 g_FirmwareTableScanModuleCount = 0;
+static CHAR                  g_FirmwareTableScanFirstName[32] = { 0 };
+static CHAR                  g_FirmwareTableScanFoundName[32] = { 0 };
+static PVOID                 g_FirmwareTableScanRdataBase = NULL;
+static ULONG                 g_FirmwareTableScanRdataSize = 0;
+static ULONG                 g_FirmwareTableScanGuidRdataOffset = 0;
+static PVOID                 g_FirmwareTableScanDataBase = NULL;
+static ULONG                 g_FirmwareTableScanDataSize = 0;
+static UINT8                 g_FirmwareTableScanObjectSnapshot[64] = { 0 };
+
+// Use ZwQuerySystemInformation from kernel mode; Nt* does not perform the
+// kernel-mode parameter probing that Zw* provides and can AV on some builds.
+extern NTKERNELAPI NTSTATUS ZwQuerySystemInformation(
+    _In_  ULONG SystemInformationClass,
+    _Inout_ PVOID SystemInformation,
+    _In_  ULONG SystemInformationLength,
+    _Out_opt_ PULONG ReturnLength
+);
+
+#define SYSTEM_MODULE_INFORMATION 11
+
+typedef struct _SYSTEM_MODULE_ENTRY {
+    HANDLE Section;
+    PVOID MappedBase;
+    PVOID ImageBase;
+    ULONG ImageSize;
+    ULONG Flags;
+    USHORT LoadOrderIndex;
+    USHORT InitOrderIndex;
+    USHORT LoadCount;
+    USHORT OffsetToFileName;
+    UCHAR FullPathName[256];
+} SYSTEM_MODULE_ENTRY, *PSYSTEM_MODULE_ENTRY;
+
+typedef struct _SYSTEM_MODULE_INFORMATION_BUFFER {
+    ULONG Count;
+    SYSTEM_MODULE_ENTRY Module[1];
+} SYSTEM_MODULE_INFORMATION_BUFFER, *PSYSTEM_MODULE_INFORMATION_BUFFER;
+
+static PVOID SmbiosFindModuleBaseNt(const char* name, PULONG outSize)
+{
+    if (outSize)
+        *outSize = 0;
+
+    ULONG need = 0;
+    ULONG returned = 0;
+    NTSTATUS status = ZwQuerySystemInformation(SYSTEM_MODULE_INFORMATION, &need, sizeof(need), &returned);
+    g_FirmwareTableScanQueryStatus = status;
+    if (status != STATUS_INFO_LENGTH_MISMATCH && status != STATUS_BUFFER_TOO_SMALL)
+        return NULL;
+    if (need == 0)
+        need = returned;
+    if (need == 0)
+        return NULL;
+
+    PSYSTEM_MODULE_INFORMATION_BUFFER info = NULL;
+    for (int retry = 0; retry < 4; retry++) {
+        if (info)
+            ExFreePoolWithTag(info, 'MBS ');
+        info = (PSYSTEM_MODULE_INFORMATION_BUFFER)ExAllocatePool2(POOL_FLAG_NON_PAGED, need, 'MBS ');
+        if (!info) {
+            g_FirmwareTableScanQueryStatus = STATUS_NO_MEMORY;
+            return NULL;
+        }
+        RtlZeroMemory(info, need);
+        status = ZwQuerySystemInformation(SYSTEM_MODULE_INFORMATION, info, need, &returned);
+        g_FirmwareTableScanQueryStatus = status;
+        if (NT_SUCCESS(status))
+            break;
+        if ((status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_TOO_SMALL) && returned > need) {
+            need = returned;
+            continue;
+        }
+        ExFreePoolWithTag(info, 'MBS ');
+        return NULL;
+    }
+
+    PVOID base = NULL;
+    ULONG size = 0;
+    ULONG count = info->Count;
+    g_FirmwareTableScanModuleCount = count;
+
+    if (count > 0) {
+        const char* firstName = (const char*)info->Module[0].FullPathName + info->Module[0].OffsetToFileName;
+        SIZE_T firstLen = strlen(firstName);
+        if (firstLen >= sizeof(g_FirmwareTableScanFirstName))
+            firstLen = sizeof(g_FirmwareTableScanFirstName) - 1;
+        RtlCopyMemory(g_FirmwareTableScanFirstName, firstName, firstLen);
+        g_FirmwareTableScanFirstName[firstLen] = '\0';
+
+        for (ULONG i = 0; i < count; i++) {
+            const char* fileName = (const char*)info->Module[i].FullPathName + info->Module[i].OffsetToFileName;
+            if (_stricmp(fileName, name) == 0) {
+                base = info->Module[i].ImageBase;
+                size = info->Module[i].ImageSize;
+                SIZE_T foundLen = strlen(fileName);
+                if (foundLen >= sizeof(g_FirmwareTableScanFoundName))
+                    foundLen = sizeof(g_FirmwareTableScanFoundName) - 1;
+                RtlCopyMemory(g_FirmwareTableScanFoundName, fileName, foundLen);
+                g_FirmwareTableScanFoundName[foundLen] = '\0';
+                break;
+            }
+        }
+    }
+    ExFreePoolWithTag(info, 'MBS ');
+    if (outSize)
+        *outSize = size;
+    return base;
+}
+
+static PVOID SmbiosFindModuleBase(const char* name, PULONG outSize)
+{
+    if (outSize)
+        *outSize = 0;
+
+    // Try AuxKlib first (documented), but fall back to NtQuerySystemInformation
+    // if AuxKlib returns an unexpected failure.
+    ULONG need = 0;
+    NTSTATUS status = AuxKlibQueryModuleInformation(&need, sizeof(AUX_MODULE_EXTENDED_INFO), NULL);
+    g_FirmwareTableScanQueryStatus = status;
+    if (status == STATUS_INFO_LENGTH_MISMATCH && need != 0) {
+        PAUX_MODULE_EXTENDED_INFO modules =
+            (PAUX_MODULE_EXTENDED_INFO)ExAllocatePool2(POOL_FLAG_NON_PAGED, need, 'MBS ');
+        if (!modules) {
+            g_FirmwareTableScanQueryStatus = STATUS_NO_MEMORY;
+            return NULL;
+        }
+        RtlZeroMemory(modules, need);
+        status = AuxKlibQueryModuleInformation(&need, sizeof(AUX_MODULE_EXTENDED_INFO), modules);
+        g_FirmwareTableScanQueryStatus = status;
+
+        PVOID base = NULL;
+        ULONG size = 0;
+        ULONG count = need / sizeof(AUX_MODULE_EXTENDED_INFO);
+        g_FirmwareTableScanModuleCount = count;
+        if (NT_SUCCESS(status) && count > 0) {
+            const char* firstName = (const char*)modules[0].FullPathName + modules[0].FileNameOffset;
+            SIZE_T firstLen = strlen(firstName);
+            if (firstLen >= sizeof(g_FirmwareTableScanFirstName))
+                firstLen = sizeof(g_FirmwareTableScanFirstName) - 1;
+            RtlCopyMemory(g_FirmwareTableScanFirstName, firstName, firstLen);
+            g_FirmwareTableScanFirstName[firstLen] = '\0';
+
+            for (ULONG i = 0; i < count; i++) {
+                const char* fileName = (const char*)modules[i].FullPathName + modules[i].FileNameOffset;
+                if (_stricmp(fileName, name) == 0) {
+                    base = modules[i].BasicInfo.ImageBase;
+                    size = modules[i].ImageSize;
+                    SIZE_T foundLen = strlen(fileName);
+                    if (foundLen >= sizeof(g_FirmwareTableScanFoundName))
+                        foundLen = sizeof(g_FirmwareTableScanFoundName) - 1;
+                    RtlCopyMemory(g_FirmwareTableScanFoundName, fileName, foundLen);
+                    g_FirmwareTableScanFoundName[foundLen] = '\0';
+                    break;
+                }
+            }
+        }
+        ExFreePoolWithTag(modules, 'MBS ');
+        if (outSize)
+            *outSize = size;
+        if (base)
+            return base;
+    }
+
+    return SmbiosFindModuleBaseNt(name, outSize);
+}
+
+static BOOLEAN __declspec(noinline) SmbiosGetSectionBounds(
+    _In_ PVOID moduleBase,
+    _In_ ULONG moduleSize,
+    _In_ const CHAR* sectionName,
+    _Out_ UINT8** sectionStart,
+    _Out_ ULONG* sectionSize)
+{
+    *sectionStart = NULL;
+    *sectionSize = 0;
+
+    if (!moduleBase || moduleSize < 0x1000)
+        return FALSE;
+
+    __try {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)moduleBase;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+            return FALSE;
+        if ((ULONG)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > moduleSize)
+            return FALSE;
+        PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)((UINT8*)moduleBase + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE)
+            return FALSE;
+        if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
+            return FALSE;
+
+        PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+        USHORT numSections = nt->FileHeader.NumberOfSections;
+        for (USHORT i = 0; i < numSections; i++) {
+            if (strncmp((const CHAR*)sec[i].Name, sectionName, IMAGE_SIZEOF_SHORT_NAME) == 0) {
+                ULONG va = sec[i].VirtualAddress;
+                ULONG vs = sec[i].Misc.VirtualSize;
+                if (va == 0 || vs == 0)
+                    return FALSE;
+                if ((ULONG64)va + vs > moduleSize)
+                    return FALSE;
+                *sectionStart = (UINT8*)moduleBase + va;
+                *sectionSize = vs;
+                return TRUE;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN SmbiosSignatureMatches(ULONG sig)
+{
+    // Compare the little-endian ULONG signature against known tag strings.
+    return sig == 0x424D5352UL ||  // 'RSMB'
+           sig == 0x49504341UL ||  // 'ACPI'
+           sig == 0x49474552UL ||  // 'REGI'
+           sig == 0x44535248UL ||  // 'HRSD'
+           sig == 0x69424D53UL ||  // 'SMBi'
+           sig == 0x49424D53UL;    // 'SMBI'
+}
+
+static BOOLEAN SmbiosObjectLooksValid(_In_ PMSSMBIOS_DATA_OBJECT obj)
+{
+    if (!obj)
+        return FALSE;
+    if (!SmbiosSignatureMatches(obj->Signature))
+        return FALSE;
+    if (obj->DataLength == 0 || obj->DataLength > SMBIOS_MAX_TABLE)
+        return FALSE;
+    if (obj->BufferSize == 0 || obj->BufferSize < obj->DataLength)
+        return FALSE;
+    return TRUE;
+}
+
+static PMSSMBIOS_DATA_OBJECT __declspec(noinline) SmbiosFindDataObject(PVOID moduleBase, ULONG moduleSize, const GUID* guid)
+{
+    g_FirmwareTableScanGuidMatches = 0;
+    g_FirmwareTableScanSignatureHits = 0;
+    g_FirmwareTableScanFirstCandidate = 0;
+
+    if (!moduleBase || !moduleSize || !guid)
+        return NULL;
+
+    // The live MSSMBIOS_DATA_OBJECT resides in .data and contains the GUID at
+    // offset 0x18.  Scan only .data (resident, not paged) and validate the
+    // candidate object entirely within that section.
+    UINT8* dataBase = NULL;
+    ULONG dataSize = 0;
+    if (!SmbiosGetSectionBounds(moduleBase, moduleSize, ".data", &dataBase, &dataSize)) {
+        g_FirmwareTableScanStatus = STATUS_DATA_ERROR;
+        return NULL;
+    }
+    g_FirmwareTableScanDataBase = dataBase;
+    g_FirmwareTableScanDataSize = dataSize;
+
+    DbgPrint(
+               "HvCore/SMBIOS: scan moduleBase=%p size=0x%X data=[%p..0x%X]\n",
+               moduleBase, moduleSize, dataBase, dataSize);
+
+    PMSSMBIOS_DATA_OBJECT found = NULL;
+    ULONG i = 0;
+    while (i + sizeof(GUID) <= dataSize) {
+        const GUID* g = (const GUID*)(dataBase + i);
+
+        // Ensure every page touched by the 16-byte GUID comparison is resident.
+        BOOLEAN guidPagesValid = TRUE;
+        for (ULONG p = 0; p < sizeof(GUID); p += PAGE_SIZE) {
+            if (!MmIsAddressValid((PVOID)((UINT8*)g + p))) {
+                guidPagesValid = FALSE;
+                break;
+            }
+        }
+        if (!guidPagesValid) {
+            i = ((i + PAGE_SIZE) & ~(PAGE_SIZE - 1));
+            continue;
+        }
+
+        if (RtlCompareMemory(g, guid, sizeof(GUID)) != sizeof(GUID)) {
+            i++;
+            continue;
+        }
+
+        g_FirmwareTableScanGuidMatches++;
+
+        PMSSMBIOS_DATA_OBJECT obj = (PMSSMBIOS_DATA_OBJECT)((UINT8*)g - FIELD_OFFSET(MSSMBIOS_DATA_OBJECT, Guid));
+        DbgPrint(
+                   "HvCore/SMBIOS: GUID match at %p -> candidate obj=%p\n",
+                   g, obj);
+        if ((UINT8*)obj < dataBase ||
+            (UINT8*)obj + sizeof(MSSMBIOS_DATA_OBJECT) > dataBase + dataSize) {
+            i++;
+            continue;
+        }
+        if (((UINT_PTR)obj & (__alignof(MSSMBIOS_DATA_OBJECT) - 1)) != 0) {
+            i++;
+            continue;
+        }
+
+        // Ensure the whole candidate object is resident before touching fields.
+        BOOLEAN objPagesValid = TRUE;
+        for (ULONG p = 0; p < sizeof(MSSMBIOS_DATA_OBJECT); p += PAGE_SIZE) {
+            if (!MmIsAddressValid((PVOID)((UINT8*)obj + p))) {
+                objPagesValid = FALSE;
+                break;
+            }
+        }
+        if (!objPagesValid) {
+            i++;
+            continue;
+        }
+
+        if (g_FirmwareTableScanFirstCandidate == 0) {
+            g_FirmwareTableScanFirstCandidate = (UINT64)(UINT_PTR)obj;
+            __try {
+                RtlCopyMemory(g_FirmwareTableScanObjectSnapshot,
+                              (UINT8*)obj,
+                              sizeof(g_FirmwareTableScanObjectSnapshot));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                RtlZeroMemory(g_FirmwareTableScanObjectSnapshot,
+                              sizeof(g_FirmwareTableScanObjectSnapshot));
+            }
+        }
+
+        __try {
+            if (SmbiosObjectLooksValid(obj)) {
+                g_FirmwareTableScanSignatureHits++;
+                DbgPrint(
+                           "HvCore/SMBIOS: valid object sig=%08X len=%u bufsize=%u\n",
+                           obj->Signature, obj->DataLength, obj->BufferSize);
+                if (!found)
+                    found = obj;
+            } else {
+                DbgPrint(
+                           "HvCore/SMBIOS: candidate %p rejected sig=%08X len=%u bufsize=%u\n",
+                           obj, obj->Signature, obj->DataLength, obj->BufferSize);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            DbgPrint("HvCore/SMBIOS: candidate %p raised on validation\n", obj);
+        }
+        i++;
+    }
+    return found;
+}
+
+static VOID SmbiosFirmwareTableLogObject(PMSSMBIOS_DATA_OBJECT obj)
+{
+    if (!obj)
+        return;
+    CHAR sig[5];
+    RtlCopyMemory(sig, &obj->Signature, 4);
+    sig[4] = '\0';
+    DbgPrint(
+               "HvCore/SMBIOS: obj=%p sig=%s len=%u bufsize=%u buf=%p\n",
+               obj, sig, obj->DataLength, obj->BufferSize, obj->DataBuffer);
+    if (obj->DataBuffer && obj->DataLength) {
+        UINT8* b = (UINT8*)obj->DataBuffer;
+        DbgPrint("HvCore/SMBIOS: buf[0..31] = %02X %02X %02X %02X %02X %02X %02X %02X ...\n",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+    }
+}
+
+NTSTATUS SmbiosDiscoverFirmwareTableObject(_Out_ PMSSMBIOS_DATA_OBJECT* outObj)
+{
+    if (!outObj)
+        return STATUS_INVALID_PARAMETER;
+    *outObj = NULL;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        DbgPrint(
+                   "HvCore/SMBIOS: SmbiosDiscoverFirmwareTableObject called at IRQL %d\n",
+                   (ULONG)KeGetCurrentIrql());
+        g_FirmwareTableScanStatus = STATUS_INVALID_DEVICE_STATE;
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    ULONG imageSize = 0;
+    PVOID base = SmbiosFindModuleBase("mssmbios.sys", &imageSize);
+    g_FirmwareTableScanModuleBase = base;
+    g_FirmwareTableScanModuleSize = imageSize;
+    if (!base || !imageSize) {
+        DbgPrint(
+                   "HvCore/SMBIOS: mssmbios.sys base not found\n");
+        g_FirmwareTableScanStatus = STATUS_NOT_FOUND;
+        return STATUS_NOT_FOUND;
+    }
+    DbgPrint(
+               "HvCore/SMBIOS: mssmbios.sys base = %p size = 0x%X\n", base, imageSize);
+
+    // Snapshot the first 32 bytes of .rdata and the 32 bytes around the known
+    // GUID file offset (0x4038 -> RVA 0x238 inside .rdata) so we can diagnose
+    // section parsing without relying on debug output capture.
+    {
+        UINT8* rdataBase = NULL;
+        ULONG  rdataSize = 0;
+        if (SmbiosGetSectionBounds(base, imageSize, ".rdata", &rdataBase, &rdataSize)) {
+            g_FirmwareTableScanRdataBase = rdataBase;
+            g_FirmwareTableScanRdataSize = rdataSize;
+            const ULONG snapLen = sizeof(g_FirmwareTableScanFirstName);
+
+            // Find the actual offset of the GUID inside .rdata by brute-force
+            // comparison (resident section, so this is safe).
+            g_FirmwareTableScanGuidRdataOffset = 0;
+            ULONG guidOff = 0;
+            while (guidOff + sizeof(GUID) <= rdataSize) {
+                if (RtlCompareMemory(rdataBase + guidOff, &g_MssmbiosGuidSmbios, sizeof(GUID)) == sizeof(GUID)) {
+                    g_FirmwareTableScanGuidRdataOffset = guidOff;
+                    break;
+                }
+                guidOff++;
+            }
+
+            // Snapshot 32 bytes before the GUID (likely object header) and 32
+            // bytes at the GUID for layout diagnosis.
+            RtlZeroMemory(g_FirmwareTableScanFirstName, snapLen);
+            if (g_FirmwareTableScanGuidRdataOffset >= snapLen)
+                RtlCopyMemory(g_FirmwareTableScanFirstName,
+                              rdataBase + g_FirmwareTableScanGuidRdataOffset - snapLen,
+                              snapLen);
+
+            RtlZeroMemory(g_FirmwareTableScanFoundName, snapLen);
+            if (g_FirmwareTableScanGuidRdataOffset != 0 &&
+                rdataSize >= g_FirmwareTableScanGuidRdataOffset + snapLen) {
+                RtlCopyMemory(g_FirmwareTableScanFoundName,
+                              rdataBase + g_FirmwareTableScanGuidRdataOffset,
+                              snapLen);
+            }
+        }
+    }
+
+    PMSSMBIOS_DATA_OBJECT obj = SmbiosFindDataObject(base, imageSize, &g_MssmbiosGuidSmbios);
+    if (!obj) {
+        DbgPrint(
+                   "HvCore/SMBIOS: SMBiosDriverSMBiosObject not found by GUID (matches=%u sigHits=%u firstCandidate=%p)\n",
+                   g_FirmwareTableScanGuidMatches, g_FirmwareTableScanSignatureHits,
+                   (PVOID)(UINT_PTR)g_FirmwareTableScanFirstCandidate);
+        g_FirmwareTableScanStatus = STATUS_NOT_FOUND;
+        return STATUS_NOT_FOUND;
+    }
+
+    SmbiosFirmwareTableLogObject(obj);
+    g_FirmwareTableScanStatus = STATUS_SUCCESS;
+    *outObj = obj;
+    return STATUS_SUCCESS;
+}
 
 #define SMBIOS_SCAN_BASE    0xE0000
 #define SMBIOS_SCAN_SIZE    0x20000     // 0xE0000..0xFFFFF (128KB)
 #define SMBIOS_MAX_STRUCTS  512         // defensive walk cap
 #define SMBIOS_MAX_TABLE    0x10000     // DMI table > 64KB = suspicious EPS
+
+// Temporary persistent log on disk because kernel debug output capture is not
+// reliable on this test machine.
+static VOID SmbiosLogAppendRaw(const char* msg, SIZE_T len)
+{
+    if (!msg || !len)
+        return;
+    __try {
+        UNICODE_STRING path;
+        RtlInitUnicodeString(&path, L"\\??\\C:\\Windows\\Temp\\hvsmbios.log");
+        OBJECT_ATTRIBUTES oa;
+        InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+        IO_STATUS_BLOCK iosb;
+        HANDLE h = NULL;
+        NTSTATUS status = ZwCreateFile(&h,
+                                       FILE_APPEND_DATA | SYNCHRONIZE,
+                                       &oa,
+                                       &iosb,
+                                       NULL,
+                                       FILE_ATTRIBUTE_NORMAL,
+                                       FILE_SHARE_READ,
+                                       FILE_OPEN_IF,
+                                       FILE_SYNCHRONIZE_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                                       NULL,
+                                       0);
+        if (NT_SUCCESS(status) && h) {
+            ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, (ULONG)len, NULL, NULL);
+            ZwClose(h);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+static VOID SmbiosLogAppend(const char* fmt, ...)
+{
+    __try {
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        RtlStringCbVPrintfA(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        SmbiosLogAppendRaw(buf, strlen(buf));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 static BOOLEAN SmbiosChecksumOk(const UINT8* p, UINT32 len)
 {
@@ -160,7 +732,20 @@ NTSTATUS HicSmbiosDiscover(PHV_SMBIOS_INFO out)
     if (!rom)
         return STATUS_INSUFFICIENT_RESOURCES;
 
-    NTSTATUS st = STATUS_NOT_FOUND;
+    // Some firmware images contain multiple SMBIOS anchors (e.g. a stale v2
+    // EPS and the live v3 EPS).  Pick the valid anchor with the largest
+    // reported table length so we shadow the same table the OS exposes via
+    // GetSystemFirmwareTable / SystemFirmwareTableInformation.
+    typedef struct _CANDIDATE {
+        UINT32 Version;
+        UINT32 AnchorGpa;
+        UINT32 TableLength;
+        UINT64 TableGpa;
+        UINT32 StructCount;
+    } CANDIDATE;
+    CANDIDATE best = { 0 };
+    BOOLEAN found = FALSE;
+
     for (UINT32 off = 0; off + 0x20 <= SMBIOS_SCAN_SIZE; off += 16) {
         const UINT8* eps = rom + off;
 
@@ -169,12 +754,16 @@ NTSTATUS HicSmbiosDiscover(PHV_SMBIOS_INFO out)
             UINT32 elen = eps[6];
             if (elen >= 0x18 && off + elen <= SMBIOS_SCAN_SIZE &&
                 SmbiosChecksumOk(eps, elen)) {
-                out->Version     = 3;
-                out->AnchorGpa   = SMBIOS_SCAN_BASE + off;
-                out->TableLength = *(const UINT32*)(eps + 0x0C);
-                out->TableGpa    = *(const UINT64*)(eps + 0x10);
-                st = STATUS_SUCCESS;
-                break;
+                UINT32 len = *(const UINT32*)(eps + 0x0C);
+                UINT64 gpa = *(const UINT64*)(eps + 0x10);
+                if (!found || len > best.TableLength) {
+                    best.Version     = 3;
+                    best.AnchorGpa   = SMBIOS_SCAN_BASE + off;
+                    best.TableLength = len;
+                    best.TableGpa    = gpa;
+                    best.StructCount = 0;
+                    found = TRUE;
+                }
             }
         }
 
@@ -184,19 +773,29 @@ NTSTATUS HicSmbiosDiscover(PHV_SMBIOS_INFO out)
                 SmbiosChecksumOk(eps, elen) &&
                 eps[0x10] == '_' && eps[0x11] == 'D' && eps[0x12] == 'M' &&
                 eps[0x13] == 'I' && eps[0x14] == '_') {
-                out->Version     = 2;
-                out->AnchorGpa   = SMBIOS_SCAN_BASE + off;
-                out->TableLength = *(const UINT16*)(eps + 0x16);
-                out->TableGpa    = *(const UINT32*)(eps + 0x18);
-                out->StructCount = *(const UINT16*)(eps + 0x1C);
-                st = STATUS_SUCCESS;
-                break;
+                UINT32 len = *(const UINT16*)(eps + 0x16);
+                UINT64 gpa = *(const UINT32*)(eps + 0x18);
+                UINT32 structs = *(const UINT16*)(eps + 0x1C);
+                if (!found || len > best.TableLength) {
+                    best.Version     = 2;
+                    best.AnchorGpa   = SMBIOS_SCAN_BASE + off;
+                    best.TableLength = len;
+                    best.TableGpa    = gpa;
+                    best.StructCount = structs;
+                    found = TRUE;
+                }
             }
         }
     }
     MmUnmapIoSpace(rom, SMBIOS_SCAN_SIZE);
-    if (!NT_SUCCESS(st))
-        return st;
+    if (!found)
+        return STATUS_NOT_FOUND;
+
+    out->Version     = best.Version;
+    out->AnchorGpa   = best.AnchorGpa;
+    out->TableLength = best.TableLength;
+    out->TableGpa    = best.TableGpa;
+    out->StructCount = best.StructCount;
 
     if (!out->TableLength || out->TableLength > SMBIOS_MAX_TABLE ||
         out->TableGpa < 0x1000 || out->TableGpa > (64ULL << 30))
@@ -449,29 +1048,499 @@ static NTSTATUS SmbiosBuildShadowTable(PHV_SMBIOS_INFO info,
 }
 
 // ============================================================================
+// SystemFirmwareTableInformation object patch / restore
+// ============================================================================
+
+static NTSTATUS SmbiosPatchFirmwareTableObject(
+    _In_ PMSSMBIOS_DATA_OBJECT obj)
+{
+    g_FirmwareTablePatchStatus = STATUS_UNSUCCESSFUL;
+
+    if (!obj)
+        return STATUS_INVALID_PARAMETER;
+
+    // Validate the object fields are readable and look sane before touching
+    // anything.  A wrong offset or stale object must not propagate.
+    PVOID origBuffer = NULL;
+    ULONG origLength = 0;
+    ULONG origBufSize = 0;
+    __try {
+        origBuffer  = obj->DataBuffer;
+        origLength  = obj->DataLength;
+        origBufSize = obj->BufferSize;
+        g_FirmwareTableOriginalLength    = origLength;
+        g_FirmwareTableBufferSize        = origBufSize;
+        if (origLength == 0 || origLength > SMBIOS_MAX_TABLE ||
+            origBufSize == 0 || origBufSize < origLength ||
+            origBufSize > SMBIOS_MAX_TABLE * 16) {
+            SmbiosLogAppend("HvCore/SMBIOS: patch rejected obj=%p origLen=%u origBufSize=%u\n",
+                            obj, origLength, origBufSize);
+            g_FirmwareTablePatchStatus = STATUS_DATA_ERROR;
+            return STATUS_DATA_ERROR;
+        }
+        // Touch the first and last byte of the original buffer to make sure it
+        // is mapped; if this raises we picked the wrong object.
+        volatile UINT8 probeFirst = ((UINT8*)origBuffer)[0];
+        volatile UINT8 probeLast  = ((UINT8*)origBuffer)[origLength - 1];
+        UNREFERENCED_PARAMETER(probeFirst);
+        UNREFERENCED_PARAMETER(probeLast);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_FirmwareTablePatchStatus = STATUS_ACCESS_VIOLATION;
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    // Save a copy of the original table once so we can restore byte-for-byte.
+    if (!g_FirmwareTableOriginalBufferCopy) {
+        g_FirmwareTableOriginalBufferCopy =
+            ExAllocatePool2(POOL_FLAG_NON_PAGED, origLength, 'MBS ');
+        if (!g_FirmwareTableOriginalBufferCopy) {
+            g_FirmwareTablePatchStatus = STATUS_NO_MEMORY;
+            return STATUS_NO_MEMORY;
+        }
+        __try {
+            RtlCopyMemory(g_FirmwareTableOriginalBufferCopy, origBuffer, origLength);
+            g_FirmwareTableOriginalCopyLength = origLength;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ExFreePoolWithTag(g_FirmwareTableOriginalBufferCopy, 'MBS ');
+            g_FirmwareTableOriginalBufferCopy = NULL;
+            g_FirmwareTablePatchStatus = STATUS_ACCESS_VIOLATION;
+            return STATUS_ACCESS_VIOLATION;
+        }
+    }
+
+    // Build the patched table on a private working copy at PASSIVE_LEVEL (the
+    // parse must never run under the object's spin lock).  Then swap the bytes
+    // under the lock in one short copy so the WMI QueryWmiDataBlock callback
+    // always sees a consistent table.
+    {
+        PUCHAR work = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, origLength, 'MBS ');
+        if (!work) {
+            g_FirmwareTablePatchStatus = STATUS_NO_MEMORY;
+            return STATUS_NO_MEMORY;
+        }
+        __try {
+            RtlCopyMemory(work, origBuffer, origLength);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            ExFreePoolWithTag(work, 'MBS ');
+            g_FirmwareTablePatchStatus = STATUS_ACCESS_VIOLATION;
+            return STATUS_ACCESS_VIOLATION;
+        }
+
+        ULONG patched = SmbiosPatchRawTableInPlace(work, origLength);
+        SmbiosLogAppend("HvCore/SMBIOS: surgical patch modified %u structures\n", patched);
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&obj->Lock, &oldIrql);
+        __try {
+            RtlCopyMemory(origBuffer, work, origLength);
+        } __finally {
+            KeReleaseSpinLock(&obj->Lock, oldIrql);
+        }
+        ExFreePoolWithTag(work, 'MBS ');
+    }
+
+    g_FirmwareTableObject             = obj;
+    g_FirmwareTableOriginalBuffer     = origBuffer;
+    g_FirmwareTableOriginalLength     = origLength;
+    g_FirmwareTableOriginalBufferSize = origBufSize;
+    g_FirmwareTablePatchStatus        = STATUS_SUCCESS;
+
+    SmbiosLogAppend("HvCore/SMBIOS: patched firmware-table object in-place (surgical) obj=%p DataBuffer=%p len=%u\n",
+                    obj, origBuffer, origLength);
+    return STATUS_SUCCESS;
+}
+
+static VOID SmbiosRestoreFirmwareTableObject(VOID)
+{
+    if (!g_FirmwareTableObject)
+        return;
+
+    // Restore the original bytes under the same lock.
+    if (g_FirmwareTableOriginalBuffer && g_FirmwareTableOriginalBufferCopy &&
+        g_FirmwareTableOriginalCopyLength) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_FirmwareTableObject->Lock, &oldIrql);
+        __try {
+            RtlCopyMemory(g_FirmwareTableOriginalBuffer,
+                          g_FirmwareTableOriginalBufferCopy,
+                          g_FirmwareTableOriginalCopyLength);
+        } __finally {
+            KeReleaseSpinLock(&g_FirmwareTableObject->Lock, oldIrql);
+        }
+    }
+
+    if (g_FirmwareTableOriginalBufferCopy) {
+        ExFreePoolWithTag(g_FirmwareTableOriginalBufferCopy, 'MBS ');
+        g_FirmwareTableOriginalBufferCopy = NULL;
+        g_FirmwareTableOriginalCopyLength = 0;
+    }
+
+    DbgPrint("HvCore/SMBIOS: restored firmware-table object, DataBuffer=%p, DataLength=%u\n",
+             g_FirmwareTableOriginalBuffer, g_FirmwareTableOriginalLength);
+
+    g_FirmwareTableObject             = NULL;
+    g_FirmwareTableOriginalBuffer     = NULL;
+    g_FirmwareTableOriginalLength     = 0;
+    g_FirmwareTableOriginalBufferSize = 0;
+    g_FirmwareTableShadowLength       = 0;
+}
+
+// ============================================================================
+// In-place SMBIOS raw-table patch (same size: UUID + length-preserving strings)
+// ============================================================================
+
+// Bounded strlen: never reads past 'end'.
+static ULONG SmbiosBoundedStringLength(PUCHAR s, PUCHAR end)
+{
+    ULONG len = 0;
+    while (s + len < end && s[len] != 0)
+        len++;
+    return len;
+}
+
+// Replace a NUL-terminated SMBIOS string with the profile value, preserving
+// the exact byte length of the original slot (pad with spaces / truncate) so
+// structure offsets and the total table length never change.
+static VOID SmbiosOverwriteStringSlot(PUCHAR slot, ULONG slotLen, const CHAR* value)
+{
+    if (!slot || !slotLen || !value)
+        return;
+
+    ULONG i = 0;
+    ULONG valueLen = (ULONG)strlen(value);
+    ULONG copyLen = (valueLen < (slotLen - 1)) ? valueLen : (slotLen - 1);
+    for (; i < copyLen; i++)
+        slot[i] = (UCHAR)value[i];
+    // Pad the remainder with spaces so the following strings keep their
+    // offsets, then terminate.
+    for (; i < slotLen - 1; i++)
+        slot[i] = ' ';
+    slot[slotLen - 1] = 0;
+}
+
+// Patch a string by its 1-based index inside the structure's string set.
+static VOID SmbiosPatchIndexedString(PUCHAR structBase, PUCHAR stringsArea,
+                                     PUCHAR tableEnd, UCHAR index, const CHAR* value)
+{
+    UNREFERENCED_PARAMETER(structBase);
+    if (!index || !value || !value[0])
+        return;
+
+    PUCHAR s = stringsArea;
+    UCHAR current = 1;
+    while (s < tableEnd && *s) {
+        ULONG slotLen = SmbiosBoundedStringLength(s, tableEnd) + 1;
+        if (current == index) {
+            SmbiosOverwriteStringSlot(s, slotLen, value);
+            return;
+        }
+        s += slotLen;
+        current++;
+    }
+}
+
+// Walk the raw DMI table and overwrite the spoofable fields in place, using
+// the copied active-profile fields (no profile pointer is held here).
+static ULONG SmbiosPatchRawTableInPlace(PUCHAR table, ULONG tableLen)
+{
+    if (!table || !tableLen)
+        return 0;
+
+    ULONG patched = 0;
+    PUCHAR p = table;
+    PUCHAR end = table + tableLen;
+
+    // The mssmbios data-object buffer carries an 8-byte header before the DMI
+    // table: [+0]=version/revision packed, [+4]=DMI table size.  If the bytes
+    // at offset 0 do not parse as a valid structure (length < 4) but offset 8
+    // does, skip the header.
+    __try {
+        if (tableLen >= 8 && (table[1] < 4) &&
+            (table[8 + 1] >= 4) && (*(ULONG*)(table + 4) == tableLen - 8)) {
+            p = table + 8;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    __try {
+        while (p + 4 <= end) {
+            UCHAR type   = p[0];
+            UCHAR length = p[1];
+            if (length < 4 || p + length > end)
+                break;
+
+            PUCHAR stringsArea = p + length;
+            // Locate the terminating double-NUL to find the next structure.
+            PUCHAR s = stringsArea;
+            while (s + 1 < end && !(s[0] == 0 && s[1] == 0))
+                s++;
+            if (s + 1 >= end)
+                break;
+            PUCHAR next = s + 2;
+            // Guarantee forward progress: a malformed structure must never
+            // spin the loop (this runs on a copy at PASSIVE_LEVEL, but a hang
+            // here would still hang the caller).
+            if (next <= p)
+                break;
+
+            if (type == 1 && length >= 0x1B) {
+                // System Information (Type 1): UUID is binary at offset 0x08.
+                RtlCopyMemory(p + 0x08, g_SpoofUuid, 16);
+                patched++;
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x04],
+                                         g_SpoofSysManufacturer);
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x05],
+                                         g_SpoofSysProductName);
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x06],
+                                         g_SpoofSysVersion);
+            } else if (type == 2 && length >= 0x08) {
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x04],
+                                         g_SpoofBoardManufacturer);
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x05],
+                                         g_SpoofBoardProduct);
+                patched++;
+            } else if (type == 3 && length >= 0x09) {
+                SmbiosPatchIndexedString(p, stringsArea, end, p[0x04],
+                                         g_SpoofChassisManufacturer);
+                patched++;
+            }
+
+            if (type == 127) // End-of-table
+                break;
+            p = next;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Leave the table untouched on any parse error.
+        SmbiosLogAppend("HvCore/SMBIOS: rawtable parse exception\n");
+    }
+
+    return patched;
+}
+
+// ============================================================================
+// Firmware-table provider hook (ExpFirmwareTableProviderListHead).
+//
+// NtQuerySystemInformation(SystemFirmwareTableInformation) and
+// GetSystemFirmwareTable do NOT go through WMI on Win10; the kernel walks
+// ExpFirmwareTableProviderListHead and calls the provider's handler
+// (WmipRawSMBiosTableHandler for 'RSMB') via guard_dispatch_icall.  We swap
+// the handler pointer in the provider entry (a data write via
+// InterlockedExchangePointer -- no code patching, no CR0), call the original,
+// then patch the returned RawSMBIOSData in place.
+// ============================================================================
+typedef NTSTATUS (NTAPI *PFIRMWARE_TABLE_HANDLER)(PVOID TableInfo);
+
+static PVOID                 g_FirmwareTableProviderListHead = NULL;
+static PFIRMWARE_TABLE_HANDLER g_OrigSmbiosProviderHandler = NULL;
+static PVOID*                g_SmbiosProviderHandlerSlot = NULL;
+static BOOLEAN               g_ProviderHookInstalled = FALSE;
+
+// Locate ExpFirmwareTableProviderListHead inside ntoskrnl by matching the
+// instruction that loads it in ExpGetSystemFirmwareTableInformation:
+//   48 8B 0D <disp32> 48 8D 41 18   mov rcx,[list]; lea rax,[rcx+0x18] (19041)
+//   48 8B 05 <disp32> 48 83 C0 E8   mov rax,[list]; sub rax,0xE8        (older)
+static PVOID SmbiosFindFirmwareTableProviderListHead(VOID)
+{
+    ULONG ntSize = 0;
+    PUCHAR ntBase = (PUCHAR)SmbiosFindModuleBaseNt("ntoskrnl.exe", &ntSize);
+    if (!ntBase || !ntSize)
+        return NULL;
+
+    __try {
+        PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)ntBase;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+            return NULL;
+        PIMAGE_NT_HEADERS64 nth = (PIMAGE_NT_HEADERS64)(ntBase + dos->e_lfanew);
+        PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nth);
+        for (USHORT i = 0; i < nth->FileHeader.NumberOfSections; i++, sec++) {
+            if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE))
+                continue;
+            PUCHAR base = ntBase + sec->VirtualAddress;
+            ULONG  size = sec->Misc.VirtualSize;
+
+            // Pattern A (19041): mov reg,[list] ; lea rax,[rcx+0x18]
+            for (PUCHAR p = base; p + 11 <= base + size; p++) {
+                if (p[0]==0x48 && p[1]==0x8B && (p[2]==0x0D || p[2]==0x05) &&
+                    p[7]==0x48 && p[8]==0x8D && p[9]==0x41 && p[10]==0x18) {
+                    LONG disp = *(LONG*)(p + 3);
+                    return (PVOID)(p + 7 + disp);
+                }
+            }
+            // Pattern B: mov reg,[list] ; sub reg,0xE8
+            for (PUCHAR p = base; p + 10 <= base + size; p++) {
+                if (p[0]==0x48 && p[1]==0x8B && (p[2]==0x0D || p[2]==0x05) &&
+                    p[7]==0x48 && p[8]==0x83 && (p[9]&0xF8)==0xC0 && p[10]==0xE8) {
+                    LONG disp = *(LONG*)(p + 3);
+                    return (PVOID)(p + 7 + disp);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return NULL;
+    }
+    return NULL;
+}
+
+// Provider-handler hook: the original fills TableInfo->TableBuffer with
+// RawSMBIOSData; we then patch the DMI table in place.
+static NTSTATUS NTAPI SmbiosFirmwareTableHandlerHook(PVOID TableInfo)
+{
+    NTSTATUS result = g_OrigSmbiosProviderHandler(TableInfo);
+
+    if (NT_SUCCESS(result) && g_FirmwareTableSpoofActive && TableInfo) {
+        __try {
+            PSYSTEM_FIRMWARE_TABLE_INFORMATION sfti =
+                (PSYSTEM_FIRMWARE_TABLE_INFORMATION)TableInfo;
+            if (sfti->ProviderSignature == 0x52534D42UL /* 'RSMB' */ &&
+                sfti->TableBufferLength >= 8) {
+                SmbiosPatchRawTableInPlace((PUCHAR)sfti->TableBuffer,
+                                           sfti->TableBufferLength);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            // Never propagate from a provider handler.
+        }
+    }
+    return result;
+}
+
+static NTSTATUS SmbiosProviderHookInstall(VOID)
+{
+    if (g_ProviderHookInstalled)
+        return STATUS_SUCCESS;
+
+    if (!g_FirmwareTableProviderListHead)
+        g_FirmwareTableProviderListHead = SmbiosFindFirmwareTableProviderListHead();
+    if (!g_FirmwareTableProviderListHead) {
+        SmbiosLogAppend("HvCore/SMBIOS: provider list head not found\n");
+        return STATUS_NOT_FOUND;
+    }
+
+    NTSTATUS status = STATUS_NOT_FOUND;
+    __try {
+        PLIST_ENTRY head = (PLIST_ENTRY)g_FirmwareTableProviderListHead;
+        if (!IsListEmpty(head)) {
+            for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
+                ULONG sig = *(ULONG*)((PUCHAR)e - 0x18);
+                PVOID* funcPtr = (PVOID*)((PUCHAR)e - 0x18 + 0x8);
+                if (sig == 0x52534D42UL /* 'RSMB' */) {
+                    PVOID original = InterlockedExchangePointer(funcPtr,
+                        (PVOID)SmbiosFirmwareTableHandlerHook);
+                    g_OrigSmbiosProviderHandler = (PFIRMWARE_TABLE_HANDLER)original;
+                    g_SmbiosProviderHandlerSlot = funcPtr;
+                    g_ProviderHookInstalled = TRUE;
+                    SmbiosLogAppend("HvCore/SMBIOS: provider hook installed, original=%p\n", original);
+                    status = STATUS_SUCCESS;
+                    break;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = STATUS_ACCESS_VIOLATION;
+    }
+    return status;
+}
+
+static VOID SmbiosProviderHookRemove(VOID)
+{
+    if (g_ProviderHookInstalled && g_SmbiosProviderHandlerSlot) {
+        InterlockedExchangePointer(g_SmbiosProviderHandlerSlot,
+                                   (PVOID)g_OrigSmbiosProviderHandler);
+    }
+    g_ProviderHookInstalled = FALSE;
+    g_OrigSmbiosProviderHandler = NULL;
+    g_SmbiosProviderHandlerSlot = NULL;
+}
+
+// ============================================================================
 // Public spoofing API
 // ============================================================================
 NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
 {
+    DbgPrint("HvCore/SMBIOS: SmbiosInstallInterceptFromProfile entered\n");
+
     if (!profile)
         return STATUS_INVALID_PARAMETER;
 
-    // Remove any previous intercept first
+    // This path allocates pool, touches the mssmbios.sys image, and may read
+    // discardable sections.  It must run at PASSIVE_LEVEL; a page fault at
+    // DISPATCH_LEVEL or higher is fatal.
+    KIRQL currentIrql = KeGetCurrentIrql();
+    if (currentIrql != PASSIVE_LEVEL) {
+        DbgPrint("HvCore/SMBIOS: SmbiosInstallInterceptFromProfile called at IRQL %u, aborting\n",
+                 (ULONG)currentIrql);
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    // Remove any previous intercept first (also restores any patched object).
     SmbiosRemoveIntercept();
 
     HV_SMBIOS_INFO info;
     NTSTATUS status = HicSmbiosDiscover(&info);
+    SmbiosLogAppend("HvCore/SMBIOS: discovery tableLen=%u status=%08X\n",
+                    info.TableLength, status);
     if (!NT_SUCCESS(status)) {
-        KdPrint(("HvCore/SMBIOS: discovery failed 0x%08X\n", status));
+        DbgPrint("HvCore/SMBIOS: discovery failed 0x%08X\n", status);
         return status;
     }
 
     UINT8* shadow = NULL;
     UINT32 pages = 0;
     status = SmbiosBuildShadowTable(&info, profile, &shadow, &pages);
+    SmbiosLogAppend("HvCore/SMBIOS: shadow status=%08X tableLen=%u pages=%u\n",
+                    status, info.TableLength, pages);
     if (!NT_SUCCESS(status)) {
-        KdPrint(("HvCore/SMBIOS: shadow build failed 0x%08X\n", status));
+        DbgPrint("HvCore/SMBIOS: shadow build failed 0x%08X\n", status);
         return status;
+    }
+
+    // Copy the spoofable fields from the profile so the WMI dispatch hook can
+    // use them without holding the HIC profile pointer.
+    RtlCopyMemory(g_SpoofUuid, profile->SmbiosUuid, 16);
+    RtlCopyMemory(g_SpoofSysManufacturer, profile->SmbiosSystemManufacturer,
+                  sizeof(g_SpoofSysManufacturer));
+    RtlCopyMemory(g_SpoofSysProductName, profile->SmbiosSystemProductName,
+                  sizeof(g_SpoofSysProductName));
+    RtlCopyMemory(g_SpoofSysVersion, profile->SmbiosSystemVersion,
+                  sizeof(g_SpoofSysVersion));
+    RtlCopyMemory(g_SpoofBoardManufacturer, profile->SmbiosBoardManufacturer,
+                  sizeof(g_SpoofBoardManufacturer));
+    RtlCopyMemory(g_SpoofBoardProduct, profile->SmbiosBoardProduct,
+                  sizeof(g_SpoofBoardProduct));
+    RtlCopyMemory(g_SpoofChassisManufacturer, profile->SmbiosChassisManufacturer,
+                  sizeof(g_SpoofChassisManufacturer));
+    g_FirmwareTableSpoofActive = TRUE;
+
+    // Patch the mssmbios data object in place (surgical, length-preserving).
+    // This covers the WMI query path (tools reading MSSmBios_RawSMBiosTables).
+    {
+        PMSSMBIOS_DATA_OBJECT ftObj = NULL;
+        NTSTATUS ftStatus = SmbiosDiscoverFirmwareTableObject(&ftObj);
+        if (NT_SUCCESS(ftStatus) && ftObj) {
+            NTSTATUS ptStatus = SmbiosPatchFirmwareTableObject(ftObj);
+            SmbiosLogAppend("HvCore/SMBIOS: object surgical patch status=%08X\n", ptStatus);
+            if (!NT_SUCCESS(ptStatus)) {
+                SmbiosLogAppend("HvCore/SMBIOS: object patch failed, continuing with provider hook only\n");
+            }
+        } else {
+            SmbiosLogAppend("HvCore/SMBIOS: object discovery failed 0x%08X, continuing with provider hook only\n", ftStatus);
+        }
+    }
+
+    // Hook the firmware-table provider handler for 'RSMB'.  This is the path
+    // used by GetSystemFirmwareTable and
+    // NtQuerySystemInformation(SystemFirmwareTableInformation): the kernel
+    // walks ExpFirmwareTableProviderListHead and calls the provider handler,
+    // which fills the caller's TableBuffer with RawSMBIOSData.  Our hook calls
+    // the original then patches the DMI table in place.
+    {
+        NTSTATUS phStatus = SmbiosProviderHookInstall();
+        SmbiosLogAppend("HvCore/SMBIOS: provider hook install status=%08X\n", phStatus);
+        if (!NT_SUCCESS(phStatus)) {
+            SmbiosRestoreFirmwareTableObject();
+            g_FirmwareTableSpoofActive = FALSE;
+            ExFreePoolWithTag(shadow, 'MBS ');
+            return phStatus;
+        }
     }
 
     // Register with NPT shadow (AMD).  Use the full allocation size as the data
@@ -492,13 +1561,16 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
     );
 
     if (!NT_SUCCESS(status)) {
-        KdPrint(("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%08X\n", status));
+        DbgPrint("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%08X\n", status);
+        SmbiosProviderHookRemove();
+        SmbiosRestoreFirmwareTableObject();
+        g_FirmwareTableSpoofActive = FALSE;
         ExFreePoolWithTag(shadow, 'MBS ');
         return status;
     }
 
-    KdPrint(("HvCore/SMBIOS: intercept installed for GPA 0x%llx (%u pages)\n",
-             info.TableGpa, pages));
+    DbgPrint("HvCore/SMBIOS: intercept installed for GPA 0x%llx (%u pages)\n",
+             info.TableGpa, pages);
 
     ExFreePoolWithTag(shadow, 'MBS ');
     return STATUS_SUCCESS;
@@ -506,6 +1578,12 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
 
 VOID SmbiosRemoveIntercept(VOID)
 {
+    // Unhook the provider handler first, then restore the mssmbios data object
+    // to its original bytes.
+    g_FirmwareTableSpoofActive = FALSE;
+    SmbiosProviderHookRemove();
+    SmbiosRestoreFirmwareTableObject();
+
     // NptShadowUnregisterAll removes every region; finer-grained removal can be
     // added later once we track the registered GPA.
     NptShadowUnregisterAll();
@@ -524,10 +1602,10 @@ NTSTATUS SmbiosSpoofInterceptRead(_In_ UINT32 tableType, _Outptr_ void** buffer,
     return STATUS_NOT_IMPLEMENTED;
 }
 
-// Legacy wrapper kept for header compatibility
+// Initialize aux_klib for module enumeration used by the firmware-table patch.
 NTSTATUS HicSmbiosGlobalInit(VOID)
 {
-    return STATUS_SUCCESS;
+    return AuxKlibInitialize();
 }
 
 VOID HicSmbiosGlobalCleanup(VOID)
@@ -567,4 +1645,146 @@ VOID HicSmbiosGetStatistics(PUINT64 intercepts, PUINT64 failures)
 {
     if (intercepts) *intercepts = 0;
     if (failures)   *failures   = 0;
+}
+
+BOOLEAN HicSmbiosIsFirmwareTablePatched(VOID)
+{
+    // In-place patches leave SpoofBuffer NULL; any non-null object means active.
+    return (g_FirmwareTableObject != NULL);
+}
+
+NTSTATUS HicSmbiosGetFirmwareTablePatchStatus(VOID)
+{
+    return g_FirmwareTablePatchStatus;
+}
+
+UINT32 HicSmbiosGetFirmwareTableOriginalLength(VOID)
+{
+    return g_FirmwareTableOriginalLength;
+}
+
+UINT32 HicSmbiosGetFirmwareTableShadowLength(VOID)
+{
+    return g_FirmwareTableShadowLength;
+}
+
+UINT32 HicSmbiosGetFirmwareTableBufferSize(VOID)
+{
+    return g_FirmwareTableBufferSize;
+}
+
+UINT32 HicSmbiosHookIsInstalled(VOID)
+{
+    // Reports whether the firmware-table object is currently patched.
+    return (g_FirmwareTableObject != NULL) ? 1 : 0;
+}
+
+UINT32 HicSmbiosHookGetCallCount(VOID)
+{
+    return 0;
+}
+
+UINT64 HicSmbiosHookGetTarget(VOID)
+{
+    return (UINT64)(UINT_PTR)g_FirmwareTableObject;
+}
+
+const UINT8* HicSmbiosHookGetPrologue(VOID)
+{
+    // Diagnostic slot: first 16 bytes of the patched data object.
+    static UINT8 diag[16];
+    RtlZeroMemory(diag, sizeof(diag));
+    if (g_FirmwareTableObject) {
+        __try {
+            RtlCopyMemory(diag, g_FirmwareTableObject, sizeof(diag));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            RtlZeroMemory(diag, sizeof(diag));
+        }
+    }
+    return diag;
+}
+
+UINT64 HicSmbiosGetFirmwareTableObjectAddress(VOID)
+{
+    return (UINT64)(UINT_PTR)g_FirmwareTableObject;
+}
+
+NTSTATUS HicSmbiosGetFirmwareTableScanStatus(VOID)
+{
+    return g_FirmwareTableScanStatus;
+}
+
+UINT64 HicSmbiosGetFirmwareTableScanModuleBase(VOID)
+{
+    return (UINT64)(UINT_PTR)g_FirmwareTableScanModuleBase;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanModuleSize(VOID)
+{
+    return g_FirmwareTableScanModuleSize;
+}
+
+UINT64 HicSmbiosGetFirmwareTableScanRdataBase(VOID)
+{
+    return (UINT64)(UINT_PTR)g_FirmwareTableScanRdataBase;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanRdataSize(VOID)
+{
+    return g_FirmwareTableScanRdataSize;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanGuidRdataOffset(VOID)
+{
+    return g_FirmwareTableScanGuidRdataOffset;
+}
+
+UINT64 HicSmbiosGetFirmwareTableScanDataBase(VOID)
+{
+    return (UINT64)(UINT_PTR)g_FirmwareTableScanDataBase;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanDataSize(VOID)
+{
+    return g_FirmwareTableScanDataSize;
+}
+
+const UINT8* HicSmbiosGetFirmwareTableScanObjectSnapshot(VOID)
+{
+    return g_FirmwareTableScanObjectSnapshot;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanGuidMatches(VOID)
+{
+    return g_FirmwareTableScanGuidMatches;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanSignatureHits(VOID)
+{
+    return g_FirmwareTableScanSignatureHits;
+}
+
+UINT64 HicSmbiosGetFirmwareTableScanFirstCandidate(VOID)
+{
+    return g_FirmwareTableScanFirstCandidate;
+}
+
+NTSTATUS HicSmbiosGetFirmwareTableScanQueryStatus(VOID)
+{
+    return g_FirmwareTableScanQueryStatus;
+}
+
+UINT32 HicSmbiosGetFirmwareTableScanModuleCount(VOID)
+{
+    return g_FirmwareTableScanModuleCount;
+}
+
+const CHAR* HicSmbiosGetFirmwareTableScanFirstName(VOID)
+{
+    return g_FirmwareTableScanFirstName;
+}
+
+const CHAR* HicSmbiosGetFirmwareTableScanFoundName(VOID)
+{
+    return g_FirmwareTableScanFoundName;
 }

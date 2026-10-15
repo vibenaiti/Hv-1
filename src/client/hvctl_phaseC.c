@@ -491,6 +491,44 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
            (unsigned long long)status->TacticalMsrAccessCount,
            (unsigned long long)status->TacticalCpuidEnumCount,
            (unsigned long long)status->TacticalTotalAnomalyCount);
+    printf("SMBIOS firmware-table object=%016llX patched=%u patchStatus=%08X\n",
+           (unsigned long long)status->SmbiosFirmwareTableObject,
+           status->SmbiosFirmwareTablePatched,
+           status->SmbiosFirmwareTablePatchStatus);
+    printf("SMBIOS lengths: original=%u shadow=%u bufsize=%u\n",
+           status->SmbiosFirmwareTableOriginalLength,
+           status->SmbiosFirmwareTableShadowLength,
+           status->SmbiosFirmwareTableBufferSize);
+    printf("SMBIOS hook: installed=%u calls=%u target=%016llX prologue=",
+           status->SmbiosHookInstalled,
+           status->SmbiosHookCallCount,
+           (unsigned long long)status->SmbiosHookTarget);
+    for (int _i = 0; _i < 16; _i++) printf("%02X", (unsigned char)status->SmbiosHookPrologue[_i]);
+    printf("\n");
+    printf("SMBIOS scan: status=%08X base=%016llX size=%08X matches=%u sigHits=%u firstCandidate=%016llX\n",
+           status->SmbiosFirmwareTableScanStatus,
+           (unsigned long long)status->SmbiosFirmwareTableScanModuleBase,
+           status->SmbiosFirmwareTableScanModuleSize,
+           status->SmbiosFirmwareTableScanGuidMatches,
+           status->SmbiosFirmwareTableScanSignatureHits,
+           (unsigned long long)status->SmbiosFirmwareTableScanFirstCandidate);
+    printf("SMBIOS scan: queryStatus=%08X moduleCount=%u\n",
+           status->SmbiosFirmwareTableScanQueryStatus,
+           status->SmbiosFirmwareTableScanModuleCount);
+    printf("SMBIOS rdata base=%p size=0x%X guidOffset=0x%X\n",
+           (void*)(UINT_PTR)status->SmbiosFirmwareTableScanRdataBase,
+           status->SmbiosFirmwareTableScanRdataSize,
+           status->SmbiosFirmwareTableScanGuidRdataOffset);
+    printf("SMBIOS data base=%p size=0x%X\n",
+           (void*)(UINT_PTR)status->SmbiosFirmwareTableScanDataBase,
+           status->SmbiosFirmwareTableScanDataSize);
+    printf("SMBIOS object snapshot=");
+    for (int _i = 0; _i < 64; _i++) printf("%02X", (unsigned char)status->SmbiosFirmwareTableScanObjectSnapshot[_i]);
+    printf("\nSMBIOS rdata first32=");
+    for (int _i = 0; _i < 32; _i++) printf("%02X", (unsigned char)status->SmbiosFirmwareTableScanFirstName[_i]);
+    printf("\nSMBIOS rdata guid32 =");
+    for (int _i = 0; _i < 32; _i++) printf("%02X", (unsigned char)status->SmbiosFirmwareTableScanFoundName[_i]);
+    printf("\n");
 
     for (UINT32 cpu = 0; cpu < HVLAB_PHASEC_MAX_CPUS; ++cpu) {
         if (status->PerCpuVmEntryCount[cpu] != 0 ||
@@ -2023,16 +2061,27 @@ static int CmdIdentityTest(HANDLE device)
     passed = ValidateIdentityValue(device, HVLAB_IOCTL_SMBIOS, "SMBIOS",
                                    &activeProfile.SmbiosRule) && passed;
     {
-        BOOL systemInfoMatch = (smbiosSystemInfo == activeProfile.SmbiosRule.EmulatedValue) &&
-                               (smbiosSystemInfo != smbiosNative);
-        printf("SMBIOS SystemFirmwareTableInformation status=%s native=%016llX expected=%016llX actual=%016llX %s\n",
-               systemInfoMatch ? "EMULATED" : "UNKNOWN",
-               (unsigned long long)smbiosNative,
-               (unsigned long long)activeProfile.SmbiosRule.EmulatedValue,
-               (unsigned long long)smbiosSystemInfo,
-               systemInfoMatch ? "PASS" : "FAIL");
-                /* Known coverage gap: SystemFirmwareTableInformation uses the kernel shared section and is not covered by NPT shadow. */
-        (void)systemInfoMatch;
+        UINT64 smbiosAfterGetSystemFirmwareTable = 0;
+        UINT64 smbiosAfterSystemInfo = 0;
+        BOOL systemInfoChanged = FALSE;
+        BOOL systemInfoConsistent = FALSE;
+
+        if (!ReadSmbiosNativeValue(&smbiosAfterGetSystemFirmwareTable) ||
+            !ReadSmbiosNativeValueViaSystemFirmwareTableInformation(&smbiosAfterSystemInfo)) {
+            printf("SMBIOS SystemFirmwareTableInformation status=UNKNOWN: post-profile read failed FAIL\n");
+            passed = FALSE;
+        } else {
+            systemInfoChanged = (smbiosAfterSystemInfo != smbiosNative);
+            systemInfoConsistent = (smbiosAfterSystemInfo == smbiosAfterGetSystemFirmwareTable);
+            printf("SMBIOS SystemFirmwareTableInformation status=%s native=%016llX actual=%016llX getSystemFirmwareTable=%016llX %s\n",
+                   systemInfoChanged ? "EMULATED" : "NATIVE",
+                   (unsigned long long)smbiosNative,
+                   (unsigned long long)smbiosAfterSystemInfo,
+                   (unsigned long long)smbiosAfterGetSystemFirmwareTable,
+                   (systemInfoChanged && systemInfoConsistent) ? "PASS" : "FAIL");
+            if (!systemInfoChanged || !systemInfoConsistent)
+                passed = FALSE;
+        }
     }
     passed = ValidateIdentityValue(device, HVLAB_IOCTL_PCI, "PCI",
                                    &activeProfile.PciRule) && passed;

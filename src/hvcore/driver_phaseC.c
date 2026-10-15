@@ -680,6 +680,22 @@ static NTSTATUS HvIdentitySelectProfile(
     RtlCopyMemory(&candidate, request, sizeof(candidate));
     status = HvIdentityValidateProfile(&candidate);
 
+    // Ensure a HIC hardware profile is loaded before entering the identity
+    // locks.  HicLoadProfile allocates pool and touches the registry, so it
+    // must run at PASSIVE_LEVEL and cannot run while we hold the identity
+    // spin-locks at DISPATCH_LEVEL.
+#if defined(SMBIOS_SPOOF_ENABLE) && defined(HARDWARE_IDENTITY_ENABLE)
+    if (NT_SUCCESS(status) && candidate.SmbiosRule.Flags == HVLAB_IDENTITY_RULE_ENABLED &&
+        HicGetActiveProfile() == NULL) {
+        NTSTATUS loadStatus = HicLoadProfile(HIC_ERA_HIGH_END_2018);
+        if (!NT_SUCCESS(loadStatus)) {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "HvCore/Identity: HicLoadProfile(default) failed status=%08X\n",
+                       loadStatus);
+        }
+    }
+#endif
+
     HvIdentityAcquireAll(&oldIrql);
     active = HvIdentityActiveProfileNoLock();
     if (NT_SUCCESS(status) && candidate.Generation <= active->Generation)
@@ -696,6 +712,27 @@ static NTSTATUS HvIdentitySelectProfile(
     }
     HvIdentityFillResult(result, status, active);
     HvIdentityReleaseAll(oldIrql);
+
+    // Install the SMBIOS shadow intercept after releasing the identity locks.
+    // This path touches mssmbios.sys pages and allocates non-paged pool, so it
+    // must remain at PASSIVE_LEVEL.
+#if defined(SMBIOS_SPOOF_ENABLE) && defined(HARDWARE_IDENTITY_ENABLE)
+    if (NT_SUCCESS(status) && candidate.SmbiosRule.Flags == HVLAB_IDENTITY_RULE_ENABLED) {
+        PHIC_HARDWARE_PROFILE hicProfile = HicGetActiveProfile();
+        if (hicProfile) {
+            NTSTATUS ftStatus = SmbiosInstallInterceptFromProfile(hicProfile);
+            if (!NT_SUCCESS(ftStatus)) {
+                DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                           "HvCore/Identity: SMBIOS intercept install failed status=%08X\n",
+                           ftStatus);
+            }
+        } else {
+            DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL,
+                       "HvCore/Identity: no HIC profile, skipping SMBIOS firmware-table patch\n");
+        }
+    }
+#endif
+
     return status;
 }
 
@@ -3156,6 +3193,63 @@ HvPhaseCDispatch(
         // Phase C telemetry
         HvTelemetrySnapshot(st);
         SvmWatchQuery(&st->Watch);   // R3: ring write-watch
+
+        // v0.14 SystemFirmwareTableInformation patch diagnostics
+        st->SmbiosFirmwareTablePatched = HicSmbiosIsFirmwareTablePatched() ? 1 : 0;
+        st->SmbiosFirmwareTableObject = HicSmbiosGetFirmwareTableObjectAddress();
+        st->SmbiosFirmwareTablePatchStatus = HicSmbiosGetFirmwareTablePatchStatus();
+        st->SmbiosFirmwareTableOriginalLength = HicSmbiosGetFirmwareTableOriginalLength();
+        st->SmbiosFirmwareTableShadowLength = HicSmbiosGetFirmwareTableShadowLength();
+        st->SmbiosFirmwareTableBufferSize = HicSmbiosGetFirmwareTableBufferSize();
+        st->SmbiosHookInstalled = HicSmbiosHookIsInstalled();
+        st->SmbiosHookCallCount = HicSmbiosHookGetCallCount();
+        st->SmbiosHookTarget = HicSmbiosHookGetTarget();
+        {
+            const UINT8* pro = HicSmbiosHookGetPrologue();
+            if (pro)
+                RtlCopyMemory(st->SmbiosHookPrologue, pro,
+                              sizeof(st->SmbiosHookPrologue));
+            else
+                RtlZeroMemory(st->SmbiosHookPrologue,
+                              sizeof(st->SmbiosHookPrologue));
+        }
+        st->SmbiosFirmwareTableScanStatus = HicSmbiosGetFirmwareTableScanStatus();
+        st->SmbiosFirmwareTableScanModuleBase = HicSmbiosGetFirmwareTableScanModuleBase();
+        st->SmbiosFirmwareTableScanModuleSize = HicSmbiosGetFirmwareTableScanModuleSize();
+        st->SmbiosFirmwareTableScanGuidMatches = HicSmbiosGetFirmwareTableScanGuidMatches();
+        st->SmbiosFirmwareTableScanSignatureHits = HicSmbiosGetFirmwareTableScanSignatureHits();
+        st->SmbiosFirmwareTableScanFirstCandidate = HicSmbiosGetFirmwareTableScanFirstCandidate();
+        st->SmbiosFirmwareTableScanQueryStatus = (INT32)HicSmbiosGetFirmwareTableScanQueryStatus();
+        st->SmbiosFirmwareTableScanModuleCount = HicSmbiosGetFirmwareTableScanModuleCount();
+        st->SmbiosFirmwareTableScanRdataBase = HicSmbiosGetFirmwareTableScanRdataBase();
+        st->SmbiosFirmwareTableScanRdataSize = HicSmbiosGetFirmwareTableScanRdataSize();
+        st->SmbiosFirmwareTableScanGuidRdataOffset = HicSmbiosGetFirmwareTableScanGuidRdataOffset();
+        st->SmbiosFirmwareTableScanDataBase = HicSmbiosGetFirmwareTableScanDataBase();
+        st->SmbiosFirmwareTableScanDataSize = HicSmbiosGetFirmwareTableScanDataSize();
+        {
+            const UINT8* snap = HicSmbiosGetFirmwareTableScanObjectSnapshot();
+            if (snap)
+                RtlCopyMemory(st->SmbiosFirmwareTableScanObjectSnapshot,
+                              snap, sizeof(st->SmbiosFirmwareTableScanObjectSnapshot));
+            else
+                RtlZeroMemory(st->SmbiosFirmwareTableScanObjectSnapshot,
+                              sizeof(st->SmbiosFirmwareTableScanObjectSnapshot));
+        }
+        {
+            const CHAR* fn = HicSmbiosGetFirmwareTableScanFirstName();
+            if (fn)
+                RtlCopyMemory(st->SmbiosFirmwareTableScanFirstName,
+                              fn, sizeof(st->SmbiosFirmwareTableScanFirstName));
+            else
+                st->SmbiosFirmwareTableScanFirstName[0] = '\0';
+
+            fn = HicSmbiosGetFirmwareTableScanFoundName();
+            if (fn)
+                RtlCopyMemory(st->SmbiosFirmwareTableScanFoundName,
+                              fn, sizeof(st->SmbiosFirmwareTableScanFoundName));
+            else
+                st->SmbiosFirmwareTableScanFoundName[0] = '\0';
+        }
 
         status = STATUS_SUCCESS;
         Irp->IoStatus.Information = sizeof(HVLAB_STATUS);

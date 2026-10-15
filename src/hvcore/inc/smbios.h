@@ -146,6 +146,36 @@ NTSTATUS HicSmbiosValidateStructure(PHV_SMBIOS_INFO info);
 // Statistics
 VOID HicSmbiosGetStatistics(PUINT64 intercepts, PUINT64 failures);
 
+// SystemFirmwareTableInformation diagnostics
+BOOLEAN HicSmbiosIsFirmwareTablePatched(VOID);
+NTSTATUS HicSmbiosGetFirmwareTablePatchStatus(VOID);
+UINT64  HicSmbiosGetFirmwareTableObjectAddress(VOID);
+NTSTATUS HicSmbiosGetFirmwareTableScanStatus(VOID);
+UINT64  HicSmbiosGetFirmwareTableScanModuleBase(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanModuleSize(VOID);
+UINT64  HicSmbiosGetFirmwareTableScanRdataBase(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanRdataSize(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanGuidRdataOffset(VOID);
+UINT64  HicSmbiosGetFirmwareTableScanDataBase(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanDataSize(VOID);
+const UINT8* HicSmbiosGetFirmwareTableScanObjectSnapshot(VOID);
+UINT32  HicSmbiosGetFirmwareTableOriginalLength(VOID);
+UINT32  HicSmbiosGetFirmwareTableShadowLength(VOID);
+UINT32  HicSmbiosGetFirmwareTableBufferSize(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanGuidMatches(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanSignatureHits(VOID);
+UINT64  HicSmbiosGetFirmwareTableScanFirstCandidate(VOID);
+NTSTATUS HicSmbiosGetFirmwareTableScanQueryStatus(VOID);
+UINT32  HicSmbiosGetFirmwareTableScanModuleCount(VOID);
+const CHAR* HicSmbiosGetFirmwareTableScanFirstName(VOID);
+const CHAR* HicSmbiosGetFirmwareTableScanFoundName(VOID);
+
+// NtQuerySystemInformation hook diagnostics
+UINT32  HicSmbiosHookIsInstalled(VOID);
+UINT32  HicSmbiosHookGetCallCount(VOID);
+UINT64  HicSmbiosHookGetTarget(VOID);
+const UINT8* HicSmbiosHookGetPrologue(VOID);
+
 #if defined(__cplusplus)
 }
 #endif
