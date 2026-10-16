@@ -12,7 +12,7 @@
 ## Backlog aberto (próximos itens)
 
 - [x] **MAC spoofing hardening** — resolvido em v0.21. LWF intercepta apenas `OID_802_3_CURRENT_ADDRESS`; `NetworkAddress` é persistido/restaurado no user-mode apenas no adapter físico (via `NetCfgInstanceId`); reboot não quebra DHCP/conectividade.
-- [ ] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — anti-cheats usam este caminho (seção `\System\SmBiosInformation` populada no boot). NPT shadow cobre leituras físicas; este syscall lê de cache/seção compartilhada e pode retornar nativo (`identitytest` reporta FAIL neste ponto). Implementar cobertura (shadow section / provider hook estendido).
+- [x] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — resolvido em v0.22. O provider handler hook é bloqueado por CFG; redirecionar `WmipSMBiosTablePhysicalAddress` não alterou o resultado do `identitytest`. A solução foi patch in-place da página física original (`PA=0x79862000`): mapear com `MmNonCachedUnordered`, salvar bytes originais, copiar shadow table e restaurar no remove. `identitytest` agora PASS em `SystemFirmwareTableInformation`.
 - [ ] **TSC spoofing hardening** — offset TSC deve preservar taxa de passagem do tempo real ou desabilitar/time-sync deve ser gerenciado; evitar ajustes de relógio para trás.
 - [ ] **PCI spoofing hardening** — expandir cobertura para ECAM/MMIO reads e validar emissores além de `pci-cfg`.
 

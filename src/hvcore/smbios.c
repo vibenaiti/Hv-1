@@ -67,6 +67,21 @@ static ULONG                 g_FirmwareTableBufferSize = 0;
 static PVOID                 g_FirmwareTableOriginalBufferCopy = NULL;
 static ULONG                 g_FirmwareTableOriginalCopyLength = 0;
 
+// Windows 10 19041+ keeps the raw SMBIOS table at a dynamically allocated
+// physical address referenced by nt!WmipSMBiosTablePhysicalAddress.  The
+// provider-handler hook is blocked by kernel CFG (guard_dispatch_icall), so we
+// spoof this path by patching the physical table contents in place.  We map
+// the OS physical page, save the original bytes, copy the shadow table over it,
+// and restore on remove.  This is fully reversible and does not patch code.
+static PVOID                 g_WmipGetSMBiosTableData = NULL;
+static PHYSICAL_ADDRESS*     g_WmipSMBiosTablePhysicalAddressVar = NULL;
+static ULONG*                g_WmipSMBiosTableLengthVar = NULL;
+static PHYSICAL_ADDRESS      g_WmipSMBiosTablePhysicalAddress = { 0 };
+static ULONG                 g_WmipSMBiosTableLength = 0;
+static SIZE_T                g_SmbiosPhysicalTableMapSize = 0;
+static PVOID                 g_SmbiosPhysicalTableMapping = NULL;
+static PUINT8                g_SmbiosPhysicalTableOriginal = NULL;
+
 // NOTE: the earlier inline NtQuerySystemInformation hook and the
 // CR0/MmMapIoSpace code-patching were removed -- under HvCore they caused
 // 0x3B (CR0 write intercepted by the hypervisor) and 0x50 (physical write and
@@ -590,6 +605,19 @@ NTSTATUS SmbiosDiscoverFirmwareTableObject(_Out_ PMSSMBIOS_DATA_OBJECT* outObj)
 #define SMBIOS_SCAN_SIZE    0x20000     // 0xE0000..0xFFFFF (128KB)
 #define SMBIOS_MAX_STRUCTS  512         // defensive walk cap
 #define SMBIOS_MAX_TABLE    0x10000     // DMI table > 64KB = suspicious EPS
+#ifndef ALIGN_UP
+#define ALIGN_UP(x, a)      (((x) + (a) - 1) & ~((a) - 1))
+#endif
+
+static UINT64 SmbiosFnv1a(_In_ const UINT8* data, _In_ ULONG len)
+{
+    UINT64 h = 14695981039346656037ULL;
+    for (ULONG i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
 // Temporary persistent log on disk because kernel debug output capture is not
 // reliable on this test machine.
@@ -613,7 +641,7 @@ static VOID SmbiosLogAppendRaw(const char* msg, SIZE_T len)
         ULONG disposition = FILE_OPEN_IF;
         if (!g_LogTruncatedThisBoot) {
             access |= FILE_WRITE_DATA;
-            disposition = FILE_OVERWRITE;
+            disposition = FILE_OVERWRITE_IF;
         }
         NTSTATUS status = ZwCreateFile(&h,
                                        access,
@@ -1018,6 +1046,7 @@ NTSTATUS SmbiosBuildRawTable(PHIC_HARDWARE_PROFILE profile,
 
     // Walk table and patch Type 1/2/3 string fields
     UINT32 pos = 0;
+    UINT32 patchedTypes = 0;
     while (pos + 4 <= info.TableLength) {
         UINT32 type = table[pos];
         UINT32 hlen = table[pos + 1];
@@ -1045,14 +1074,24 @@ NTSTATUS SmbiosBuildRawTable(PHIC_HARDWARE_PROFILE profile,
 
         UINT8* st = table + pos;
         switch (type) {
-        case 1: SmbiosPatchType1(table, info.TableLength, st, hlen, profile); break;
-        case 2: SmbiosPatchType2(table, info.TableLength, st, hlen, profile); break;
-        case 3: SmbiosPatchType3(table, info.TableLength, st, hlen, profile); break;
+        case 1: SmbiosPatchType1(table, info.TableLength, st, hlen, profile); patchedTypes |= 1; break;
+        case 2: SmbiosPatchType2(table, info.TableLength, st, hlen, profile); patchedTypes |= 2; break;
+        case 3: SmbiosPatchType3(table, info.TableLength, st, hlen, profile); patchedTypes |= 4; break;
         }
 
         if (type == 127)
             break;
         pos = end;
+    }
+
+    {
+        UINT64 h = 14695981039346656037ULL;
+        for (UINT32 i = 0; i < info.TableLength; i++) {
+            h ^= table[i];
+            h *= 1099511628211ULL;
+        }
+        SmbiosLogAppend("HvCore/SMBIOS: raw table patchedTypes=%u hash=%016llX\n",
+                        patchedTypes, h);
     }
 
     *outTable = table;
@@ -1425,6 +1464,7 @@ static PVOID                 g_FirmwareTableProviderListHead = NULL;
 static PFIRMWARE_TABLE_HANDLER g_OrigSmbiosProviderHandler = NULL;
 static PVOID*                g_SmbiosProviderHandlerSlot = NULL;
 static BOOLEAN               g_ProviderHookInstalled = FALSE;
+static volatile LONG         g_ProviderHookCallCount = 0;
 
 // Locate ExpFirmwareTableProviderListHead inside ntoskrnl by matching the
 // instruction that loads it in ExpGetSystemFirmwareTableInformation:
@@ -1480,6 +1520,10 @@ static PVOID SmbiosFindFirmwareTableProviderListHead(VOID)
 #define SYSTEM_FIRMWARE_TABLE_ACTION_GET       1
 static NTSTATUS NTAPI SmbiosFirmwareTableHandlerHook(PVOID TableInfo)
 {
+    InterlockedIncrement(&g_ProviderHookCallCount);
+    SmbiosLogAppend("HvCore/SMBIOS: provider hook called count=%lu irql=%u\n",
+                    (ULONG)g_ProviderHookCallCount, (ULONG)KeGetCurrentIrql());
+
     NTSTATUS result = g_OrigSmbiosProviderHandler(TableInfo);
 
     // Never touch paging/locks above APC_LEVEL (the parse can log via mutex).
@@ -1504,49 +1548,221 @@ static NTSTATUS NTAPI SmbiosFirmwareTableHandlerHook(PVOID TableInfo)
     return result;
 }
 
-static NTSTATUS SmbiosProviderHookInstall(VOID)
-{
-    if (g_ProviderHookInstalled)
-        return STATUS_SUCCESS;
+// -----------------------------------------------------------------------------
+// Kernel CFG-safe spoof of NtQuerySystemInformation(SystemFirmwareTableInformation)
+// -----------------------------------------------------------------------------
+// On Windows 10 19041+ the RSMB provider handler is nt!WmipRawSMBiosTableHandler,
+// which calls nt!WmipGetSMBiosTableData.  That function copies the raw table from
+// the physical address stored in nt!WmipSMBiosTablePhysicalAddress.  The provider
+// list slot is dispatched through guard_dispatch_icall, so replacing it with a
+// handler in our driver is a CFG fail-fast.  Instead we leave the handler alone
+// and patch the original physical page in-place: map it once, save the original
+// bytes, copy the shadow table over them, and restore on remove.
+// -----------------------------------------------------------------------------
 
-    // Fail-closed HVCI gate (see SmbiosIsHvciEnforced): refuse to install when
-    // HVCI/KMCI is enforced -- guard_dispatch_icall would reject our handler.
-    // The data-object and NPT-shadow layers remain active in that case.
-    if (SmbiosIsHvciEnforced()) {
-        SmbiosLogAppend("HvCore/SMBIOS: HVCI/KMCI enforced, provider hook refused (fail-closed)\n");
-        return STATUS_NOT_SUPPORTED;
+
+static PVOID SmbiosFindWmipGetSMBiosTableData(PVOID handler)
+{
+    // Walk the first 256 bytes of WmipRawSMBiosTableHandler looking for the
+    // first near call (E8 rel32).  The target is WmipGetSMBiosTableData.
+    PUCHAR base = (PUCHAR)handler;
+    for (ULONG i = 0; i + 5 <= 256; i++) {
+        if (base[i] == 0xE8) {
+            INT32 rel = *(INT32*)(base + i + 1);
+            PVOID target = (PVOID)((UINT_PTR)(base + i + 5) + (INT32)rel);
+            if ((UINT_PTR)target >= 0xFFFF800000000000ULL)
+                return target;
+        }
+    }
+    return NULL;
+}
+
+static BOOLEAN SmbiosFindWmipSMBiosVariables(
+    _In_ PVOID wmipGetData,
+    _Out_ PHYSICAL_ADDRESS** physAddrVar,
+    _Out_ ULONG** lengthVar)
+{
+    if (!wmipGetData || !physAddrVar || !lengthVar)
+        return FALSE;
+
+    *physAddrVar = NULL;
+    *lengthVar = NULL;
+
+    PUCHAR base = (PUCHAR)wmipGetData;
+    BOOLEAN gotPhys = FALSE, gotLen = FALSE;
+
+    // Scan the first ~300 bytes for the two RIP-relative loads:
+    //   mov eax, dword ptr [nt!WmipSMBiosTableLength]   -> 8b05 XXXXXXXX
+    //   mov rcx, qword ptr [nt!WmipSMBiosTablePhysicalAddress] -> 48 8b 0d XXXXXXXX
+    for (ULONG i = 0; i + 7 <= 400; i++) {
+        if (!gotLen && base[i] == 0x8B && base[i + 1] == 0x05) {
+            INT32 disp = *(INT32*)(base + i + 2);
+            ULONG* addr = (ULONG*)((UINT_PTR)(base + i + 6) + (INT32)disp);
+            *lengthVar = addr;
+            gotLen = TRUE;
+        }
+        if (!gotPhys && base[i] == 0x48 && base[i + 1] == 0x8B && base[i + 2] == 0x0D) {
+            INT32 disp = *(INT32*)(base + i + 3);
+            PHYSICAL_ADDRESS* addr = (PHYSICAL_ADDRESS*)((UINT_PTR)(base + i + 7) + (INT32)disp);
+            *physAddrVar = addr;
+            gotPhys = TRUE;
+        }
+        if (gotLen && gotPhys)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static NTSTATUS SmbiosPatchPhysicalTable(
+    _In_ PVOID shadow,
+    _In_ ULONG tableLength,
+    _In_ PVOID handler)
+{
+    if (!shadow || !tableLength || !handler)
+        return STATUS_INVALID_PARAMETER;
+
+    // Already patched?  Fail closed to avoid leaks.
+    if (g_SmbiosPhysicalTableMapping)
+        return STATUS_ALREADY_REGISTERED;
+
+    PVOID wmipGetData = SmbiosFindWmipGetSMBiosTableData(handler);
+    if (!wmipGetData) {
+        SmbiosLogAppend("HvCore/SMBIOS: WmipGetSMBiosTableData not found\n");
+        return STATUS_NOT_FOUND;
+    }
+    g_WmipGetSMBiosTableData = wmipGetData;
+
+    PHYSICAL_ADDRESS* physAddrVar = NULL;
+    ULONG* lengthVar = NULL;
+    if (!SmbiosFindWmipSMBiosVariables(wmipGetData, &physAddrVar, &lengthVar)) {
+        SmbiosLogAppend("HvCore/SMBIOS: WmipSMBios variables not found\n");
+        return STATUS_NOT_FOUND;
     }
 
+    g_WmipSMBiosTablePhysicalAddressVar = physAddrVar;
+    g_WmipSMBiosTableLengthVar = lengthVar;
+
+    PHYSICAL_ADDRESS pa = *physAddrVar;
+    ULONG len = *lengthVar;
+    if (pa.QuadPart == 0 || len == 0 || len > SMBIOS_MAX_TABLE)
+        return STATUS_NOT_FOUND;
+
+    g_WmipSMBiosTablePhysicalAddress = pa;
+    g_WmipSMBiosTableLength = len;
+
+    // Map the OS physical page in the kernel so we can patch it in place.
+    // WmipGetSMBiosTableData uses MmMapIoSpaceEx(cacheType=4,
+    // MmNonCachedUnordered) and a page-aligned size; mirror that exactly so the
+    // mapping succeeds for the firmware table region.
+    SIZE_T mapSize = (SIZE_T)ALIGN_UP(len, PAGE_SIZE);
+    g_SmbiosPhysicalTableMapSize = mapSize;
+    PVOID mapping = MmMapIoSpaceEx(pa, mapSize, MmNonCachedUnordered);
+    if (!mapping) {
+        SmbiosLogAppend("HvCore/SMBIOS: physical table mapping failed PA=%llx len=%u\n",
+                        pa.QuadPart, len);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    PUINT8 original = (PUINT8)ExAllocatePool2(POOL_FLAG_NON_PAGED, len, 'MBS ');
+    if (!original) {
+        MmUnmapIoSpace(mapping, mapSize);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    __try {
+        RtlCopyMemory(original, mapping, len);
+
+        // Diagnostic hashes: original page, shadow, and page after copy.
+        UINT64 hashOrig = SmbiosFnv1a(original, len);
+        UINT64 hashShadow = SmbiosFnv1a(shadow, tableLength);
+
+        RtlCopyMemory(mapping, shadow, tableLength);
+        if (tableLength < len)
+            RtlZeroMemory((PUINT8)mapping + tableLength, len - tableLength);
+
+        UINT64 hashAfter = SmbiosFnv1a(mapping, len);
+
+        g_SmbiosPhysicalTableMapping = mapping;
+        g_SmbiosPhysicalTableOriginal = original;
+
+        SmbiosLogAppend("HvCore/SMBIOS: physical table patched in place PA=%llx len=%u origHash=%016llX shadowHash=%016llX afterHash=%016llX\n",
+                        pa.QuadPart, len, hashOrig, hashShadow, hashAfter);
+        return STATUS_SUCCESS;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ExFreePoolWithTag(original, 'MBS ');
+        MmUnmapIoSpace(mapping, len);
+        return STATUS_ACCESS_VIOLATION;
+    }
+}
+
+static VOID SmbiosRestorePhysicalTable(VOID)
+{
+    if (!g_SmbiosPhysicalTableMapping)
+        return;
+
+    __try {
+        if (g_SmbiosPhysicalTableOriginal && g_WmipSMBiosTableLength) {
+            RtlCopyMemory(g_SmbiosPhysicalTableMapping,
+                          g_SmbiosPhysicalTableOriginal,
+                          g_WmipSMBiosTableLength);
+            SmbiosLogAppend("HvCore/SMBIOS: physical table restored PA=%llx len=%u\n",
+                            g_WmipSMBiosTablePhysicalAddress.QuadPart,
+                            g_WmipSMBiosTableLength);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+
+    if (g_SmbiosPhysicalTableOriginal) {
+        ExFreePoolWithTag(g_SmbiosPhysicalTableOriginal, 'MBS ');
+        g_SmbiosPhysicalTableOriginal = NULL;
+    }
+    if (g_SmbiosPhysicalTableMapping) {
+        MmUnmapIoSpace(g_SmbiosPhysicalTableMapping, g_SmbiosPhysicalTableMapSize);
+        g_SmbiosPhysicalTableMapping = NULL;
+    }
+    g_SmbiosPhysicalTableMapSize = 0;
+    g_WmipSMBiosTablePhysicalAddress.QuadPart = 0;
+    g_WmipSMBiosTableLength = 0;
+    g_WmipGetSMBiosTableData = NULL;
+    g_WmipSMBiosTablePhysicalAddressVar = NULL;
+    g_WmipSMBiosTableLengthVar = NULL;
+}
+
+
+static PVOID SmbiosFindRsmbProviderHandler(VOID)
+{
     if (!g_FirmwareTableProviderListHead)
         g_FirmwareTableProviderListHead = SmbiosFindFirmwareTableProviderListHead();
     if (!g_FirmwareTableProviderListHead) {
         SmbiosLogAppend("HvCore/SMBIOS: provider list head not found\n");
-        return STATUS_NOT_FOUND;
+        return NULL;
     }
 
-    NTSTATUS status = STATUS_NOT_FOUND;
+    SmbiosLogAppend("HvCore/SMBIOS: provider list head=%p\n", g_FirmwareTableProviderListHead);
+
+    PVOID rsmbHandler = NULL;
     __try {
         PLIST_ENTRY head = (PLIST_ENTRY)g_FirmwareTableProviderListHead;
+        SmbiosLogAppend("HvCore/SMBIOS: head->Flink=%p head->Blink=%p empty=%u\n",
+                        head->Flink, head->Blink, IsListEmpty(head) ? 1 : 0);
         if (!IsListEmpty(head)) {
             for (PLIST_ENTRY e = head->Flink; e != head; e = e->Flink) {
-                ULONG sig = *(ULONG*)((PUCHAR)e - 0x18);
-                PVOID* funcPtr = (PVOID*)((PUCHAR)e - 0x18 + 0x8);
+                PUCHAR entryBase = (PUCHAR)e - 0x18;
+                ULONG sig = *(ULONG*)entryBase;
+                PVOID* funcPtr = (PVOID*)(entryBase + 0x8);
+                SmbiosLogAppend("HvCore/SMBIOS: entry=%p sig=%08X handler=%p next=%p\n",
+                                entryBase, sig, *funcPtr, e->Flink);
                 if (sig == 0x52534D42UL /* 'RSMB' */) {
-                    PVOID original = InterlockedExchangePointer(funcPtr,
-                        (PVOID)SmbiosFirmwareTableHandlerHook);
-                    g_OrigSmbiosProviderHandler = (PFIRMWARE_TABLE_HANDLER)original;
-                    g_SmbiosProviderHandlerSlot = funcPtr;
-                    g_ProviderHookInstalled = TRUE;
-                    SmbiosLogAppend("HvCore/SMBIOS: provider hook installed, original=%p\n", original);
-                    status = STATUS_SUCCESS;
+                    rsmbHandler = *funcPtr;
+                    SmbiosLogAppend("HvCore/SMBIOS: RSMB provider handler=%p\n", rsmbHandler);
                     break;
                 }
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = STATUS_ACCESS_VIOLATION;
+        SmbiosLogAppend("HvCore/SMBIOS: RSMB provider handler lookup AV\n");
     }
-    return status;
+    return rsmbHandler;
 }
 
 static VOID SmbiosProviderHookRemove(VOID)
@@ -1583,9 +1799,6 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
                  (ULONG)currentIrql);
         return STATUS_INVALID_DEVICE_STATE;
     }
-
-    // Remove any previous intercept first (also restores any patched object).
-    SmbiosRemoveIntercept();
 
     HV_SMBIOS_INFO info;
     NTSTATUS status = HicSmbiosDiscover(&info);
@@ -1632,6 +1845,11 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
                   sizeof(g_SpoofChassisManufacturer));
     SMBIOS_SPOOF_SET_ACTIVE(1);
 
+    // Full reinstall on every profile switch: restore native bytes, then
+    // install fresh patches.  This also invalidates any kernel-side cache of
+    // the SMBIOS firmware table.
+    SmbiosRemoveIntercept();
+
     // Patch the mssmbios data object in place (surgical, length-preserving).
     // This covers the WMI query path (tools reading MSSmBios_RawSMBiosTables).
     {
@@ -1648,28 +1866,33 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         }
     }
 
-    // Hook the firmware-table provider handler for 'RSMB'.  This is the path
-    // used by GetSystemFirmwareTable and
-    // NtQuerySystemInformation(SystemFirmwareTableInformation): the kernel
-    // walks ExpFirmwareTableProviderListHead and calls the provider handler,
-    // which fills the caller's TableBuffer with RawSMBIOSData.  Our hook calls
-    // the original then patches the DMI table in place.
+    // Spoof the NtQuerySystemInformation(SystemFirmwareTableInformation) path.
+    // The provider-handler slot itself is dispatched via guard_dispatch_icall,
+    // so replacing it with our driver function is a CFG fail-fast.  We also
+    // tried redirecting nt!WmipSMBiosTablePhysicalAddress to our own physical
+    // page, but on 19041 GetSystemFirmwareTable still reads the original page.
+    // The working approach is to patch the original physical table in place:
+    // map nt!WmipSMBiosTablePhysicalAddress, save the original bytes, copy the
+    // shadow table over it, and restore on remove.  The original handler (and
+    // therefore the original syscall) keeps running, but reads our data.
     {
-        NTSTATUS phStatus = SmbiosProviderHookInstall();
-        SmbiosLogAppend("HvCore/SMBIOS: provider hook install status=%08X\n", phStatus);
-        if (!NT_SUCCESS(phStatus)) {
-            // Degraded, not fatal: without the provider hook,
-            // NtQuerySystemInformation(76)/GetSystemFirmwareTable stay native,
-            // but the WMI (data object) and physical-reader (NPT shadow)
-            // layers are still spoofed.  Failing the whole install here would
-            // leave the machine LESS spoofed than it can safely be.
-            SmbiosLogAppend("HvCore/SMBIOS: provider hook unavailable, NtQuery(76) path stays native\n");
+        PVOID rsmbHandler = SmbiosFindRsmbProviderHandler();
+        SmbiosLogAppend("HvCore/SMBIOS: provider handler=%p\n", rsmbHandler);
+        if (rsmbHandler) {
+            NTSTATUS redirStatus = SmbiosPatchPhysicalTable(shadow, info.TableLength, rsmbHandler);
+            SmbiosLogAppend("HvCore/SMBIOS: physical redirect status=%08X\n", redirStatus);
+            if (!NT_SUCCESS(redirStatus)) {
+                SmbiosLogAppend("HvCore/SMBIOS: physical redirect unavailable, NtQuery(76) path stays native\n");
+            }
+        } else {
+            SmbiosLogAppend("HvCore/SMBIOS: provider handler not found, NtQuery(76) path stays native\n");
         }
     }
 
     // Register with NPT shadow (AMD).  Use the full allocation size as the data
     // length so the engine copies the entire spoofed table into the shadow page
     // instead of trying to inject a small decoy payload.
+    NptShadowUnregisterAll();
     UINT32 shadowDataLength = pages * PAGE_SIZE;
     status = NptShadowRegisterRegion(
         info.TableGpa,
@@ -1687,6 +1910,7 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
     if (!NT_SUCCESS(status)) {
         DbgPrint("HvCore/SMBIOS: NptShadowRegisterRegion failed 0x%08X\n", status);
         SmbiosProviderHookRemove();
+        SmbiosRestorePhysicalTable();
         SmbiosRestoreFirmwareTableObject();
         SMBIOS_SPOOF_SET_ACTIVE(0);
         ExFreePoolWithTag(shadow, 'MBS ');
@@ -1707,6 +1931,7 @@ VOID SmbiosRemoveIntercept(VOID)
     SMBIOS_SPOOF_SET_ACTIVE(0);
     g_SpoofUuidValid = FALSE;
     SmbiosProviderHookRemove();
+    SmbiosRestorePhysicalTable();
     SmbiosRestoreFirmwareTableObject();
 
     // NptShadowUnregisterAll removes every region; finer-grained removal can be
@@ -1806,7 +2031,7 @@ UINT32 HicSmbiosHookIsInstalled(VOID)
 
 UINT32 HicSmbiosHookGetCallCount(VOID)
 {
-    return 0;
+    return (UINT32)g_ProviderHookCallCount;
 }
 
 UINT64 HicSmbiosHookGetTarget(VOID)
