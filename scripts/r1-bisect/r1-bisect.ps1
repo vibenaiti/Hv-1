@@ -3,7 +3,7 @@ param(
     [int]$ResideSeconds = 120,
     [int]$WdSeconds = 0,
     [int]$PollerCadenceMs = 200,
-    [int]$StallThresholdSeconds = 10,
+    [int]$StallThresholdSeconds = 60,
     [switch]$NoMark,
     [switch]$Churn
 )
@@ -115,6 +115,7 @@ $start = Get-Date
 $frozen = $false
 $stallDetected = $false
 $lastVmTotal = $null
+$lastGuestRip = $null
 $lastVmTime = Get-Date
 while (((Get-Date) - $start).TotalSeconds -lt $ResideSeconds) {
     Start-Sleep -Milliseconds 500
@@ -128,14 +129,28 @@ while (((Get-Date) - $start).TotalSeconds -lt $ResideSeconds) {
 
     $st = & $hv status 2>&1 | Out-String
     $vmNow = 0
+    $ripNow = $null
     if ($st -match 'VmExitCount=(\d+)') { $vmNow = [UInt64]$Matches[1] }
+    if ($st -match 'rip=([0-9A-Fa-f]+)') { $ripNow = $Matches[1] }
+
+    # Liveness: only declare stall if BOTH VmExitCount AND LastGuestRip are
+    # unchanged for the threshold window. A running OS guest can go seconds
+    # without CPUID/MSR/VMMCALL exits; RIP movement proves the vCPU is alive.
+    $changed = $false
     if ($lastVmTotal -ne $vmNow) {
         $lastVmTotal = $vmNow
+        $changed = $true
+    }
+    if ($ripNow -and $lastGuestRip -ne $ripNow) {
+        $lastGuestRip = $ripNow
+        $changed = $true
+    }
+    if ($changed) {
         $lastVmTime = Get-Date
     } elseif (((Get-Date) - $lastVmTime).TotalSeconds -ge $StallThresholdSeconds) {
         $stallDetected = $true
         $frozen = $true
-        L "STALL DETECTED: VmExitCount=$vmNow unchanged for ${StallThresholdSeconds}s"
+        L "STALL DETECTED: VmExitCount=$vmNow rip=$ripNow unchanged for ${StallThresholdSeconds}s"
         break
     }
 }
