@@ -4,10 +4,17 @@
 - [x] **SMBIOS kernel hook decision** — `ExGetSystemFirmwareTable` inline hook aposentado. Ver nota abaixo.
 - [x] **PCI spoofing** — implementado e validado.
 - [x] **MSR/TSC spoofing (era-aware)** — implementado e validado.
-- [x] **R1 multi-CPU bisect harness** — implementado e validado.
-- [x] **MAC spoofing**
-- [x] **DiskSpoof device-target + HIC integration** — filtro de storage spoofa apenas o USBSTOR de teste, serial vem do perfil HIC via registro.
+- [x] **R1 multi-CPU bisect harness** — implementado e validado. Falso positivo do critério de stall corrigido em v0.20.
+- [x] **MAC spoofing** — implementado, mas isolado em v0.19 porque persistia `NetworkAddress` no registry de classe Ethernet e quebrava DHCP. Ver backlog.
+- [x] **DiskSpoof device-target + HIC integration** — filtro de storage spoofa apenas o USBSTOR de teste, serial vem do perfil HIC via registro. Funcional em v0.19.
 - [x] **Soak bisect / H1 stability fix** — causa identificada: TLB flush parcial (0x03) deixava entradas stale no NPT em Zen5/Genoa/Turin. Fix: `TlbControl = SVM_TLB_FLUSH_ENTIRE` (0x01) em todo re-entry após modificação de NPT. Validado com 30 min de carga pura + 45 min de carga mista, sem BSOD/freeze/eject. Release v0.13.
+
+## Backlog aberto (próximos itens)
+
+- [ ] **MAC spoofing hardening** — reabilitar binding do `MS_MacSpoof` sem persistir `NetworkAddress` no registry da classe Ethernet; garantir que reboot não quebre DHCP/conectividade.
+- [ ] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — anti-cheats usam este caminho (seção `\System\SmBiosInformation` populada no boot). NPT shadow cobre leituras físicas; este syscall lê de cache/seção compartilhada e pode retornar nativo. Implementar cobertura (shadow section / provider hook estendido).
+- [ ] **TSC spoofing hardening** — offset TSC deve preservar taxa de passagem do tempo real ou desabilitar/time-sync deve ser gerenciado; evitar ajustes de relógio para trás.
+- [ ] **PCI spoofing hardening** — expandir cobertura para ECAM/MMIO reads e validar emissores além de `pci-cfg`.
 
 ## Notas
 
