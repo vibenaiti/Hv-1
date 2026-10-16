@@ -1,5 +1,7 @@
 ; macspoof.inf — NDIS 6 Lightweight Filter for MAC Address Spoofing
-; Transient in-memory interception (Registry Callback + NDIS OID)
+; Runtime-only interception: Registry Callback + NDIS OID. No persistent
+; NetworkAddress registry writes; MAC spoofing is active only while the
+; MacSpoof LWF is attached and Enabled.
 
 [Version]
 Signature    = "$Windows NT$"

@@ -3,7 +3,7 @@
 
 /* Include ndis.h (kernel) or windows.h/winioctl.h (user mode) first. */
 #define MS_DEVICE_NAME L"\\Device\\MacSpoof"
-#define MS_SYMBOLIC_NAME L"\\DosDevices\\MacSpoof"
+#define MS_SYMBOLIC_NAME L"\\DosDevices\\Global\\MacSpoof"
 #define MS_WIN32_NAME L"\\\\.\\MacSpoof"
 
 #define MS_IOCTL_PING          CTL_CODE(FILE_DEVICE_UNKNOWN, 0xA00, METHOD_BUFFERED, FILE_ANY_ACCESS)

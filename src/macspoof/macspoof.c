@@ -50,8 +50,6 @@ typedef struct _MS_GLOBALS {
     ULONG InterceptCount;
     UCHAR SpoofedMac[MS_MAC_ADDR_LEN];
     UCHAR OriginalMac[MS_MAC_ADDR_LEN];
-    WCHAR OriginalNetworkAddress[13]; /* 12 hex chars + null */
-    BOOLEAN OriginalNetworkAddressSaved;
     FAST_MUTEX StateLock;
     LARGE_INTEGER Cookie;
     NTSTATUS RegistryCallbackStatus;
@@ -71,8 +69,6 @@ static NDIS_STATUS MsNdisFilterRegister(PDRIVER_OBJECT Driver);
 VOID MsNdisFilterUnregister(VOID);
 static NTSTATUS MsComplete(PIRP irp, NTSTATUS status, ULONG_PTR bytes);
 static NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes);
-static NTSTATUS MsEnumerateSetNetworkAddress(VOID);
-static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID);
 static NTSTATUS MsLoadHicMacFromRegistry(VOID);
 
 /* NDIS filter callbacks */
@@ -190,14 +186,14 @@ NTSTATUS MsIoctl(PIRP irp, PIO_STACK_LOCATION sp, ULONG_PTR *bytes)
         MS_ENABLE_INPUT *in = (MS_ENABLE_INPUT *)buffer;
         if (in->Enable) {
             g_Ms.Enabled = TRUE;
-            MsEnumerateSetNetworkAddress();
+            MS_TRACE(MS_TRACE_LEVEL_INFO, "MAC spoof enabled (runtime only)\n");
         } else {
             g_Ms.Enabled = FALSE;
-            MsEnumerateRestoreNetworkAddress();
+            MS_TRACE(MS_TRACE_LEVEL_INFO, "MAC spoof disabled (runtime only)\n");
         }
     } else if (code == MS_IOCTL_DISABLE) {
         g_Ms.Enabled = FALSE;
-        MsEnumerateRestoreNetworkAddress();
+        MS_TRACE(MS_TRACE_LEVEL_INFO, "MAC spoof disabled (runtime only)\n");
     }
     *bytes = required;
     return STATUS_SUCCESS;
@@ -254,206 +250,6 @@ VOID MsUnregisterControlDevice(VOID)
         MS_TRACE(MS_TRACE_LEVEL_INFO, "Control device deregistered\n");
     }
     MS_TRACE_EXIT("MsUnregisterControlDevice", STATUS_SUCCESS);
-}
-
-/* ============================================================================
- * Registry persistence: actually write/restore NetworkAddress
- * ============================================================================ */
-
-static UNICODE_STRING g_NetClassKey = RTL_CONSTANT_STRING(
-    L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\"
-    L"{4d36e972-e325-11ce-bfc1-08002be10318}");
-static UNICODE_STRING g_NetworkAddressValue = RTL_CONSTANT_STRING(L"NetworkAddress");
-
-static NTSTATUS MsEnumerateSetNetworkAddress(VOID)
-{
-    OBJECT_ATTRIBUTES oa;
-    HANDLE key = NULL;
-    NTSTATUS status;
-    ULONG index;
-    PKEY_BASIC_INFORMATION basicInfo = NULL;
-    ULONG basicLen = 256;
-    BOOLEAN any = FALSE;
-
-    InitializeObjectAttributes(&oa, &g_NetClassKey,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL, NULL);
-    status = ZwOpenKey(&key, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
-    if (!NT_SUCCESS(status)) {
-        MS_TRACE(MS_TRACE_LEVEL_WARNING, "MsEnumerateSet: open class key failed 0x%08X\n", status);
-        return status;
-    }
-
-    basicInfo = (PKEY_BASIC_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, basicLen, MS_TAG);
-    if (!basicInfo) {
-        ZwClose(key);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0; ; ++index) {
-        ULONG resultLen = 0;
-        UNICODE_STRING subName;
-        OBJECT_ATTRIBUTES subOa;
-        HANDLE subKey = NULL;
-        WCHAR spoofAddr[13];
-        static const WCHAR hexDigits[] = L"0123456789ABCDEF";
-        PKEY_VALUE_PARTIAL_INFORMATION valueInfo = NULL;
-        ULONG valueLen = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 32 * sizeof(WCHAR);
-
-        status = ZwEnumerateKey(key, index, KeyBasicInformation,
-                                basicInfo, basicLen, &resultLen);
-        if (status == STATUS_NO_MORE_ENTRIES) {
-            status = STATUS_SUCCESS;
-            break;
-        }
-        if (!NT_SUCCESS(status)) {
-            break;
-        }
-
-        subName.Buffer = basicInfo->Name;
-        subName.Length = (USHORT)basicInfo->NameLength;
-        subName.MaximumLength = (USHORT)basicInfo->NameLength;
-
-        InitializeObjectAttributes(&subOa, &subName,
-                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                                   key, NULL);
-        status = ZwOpenKey(&subKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &subOa);
-        if (!NT_SUCCESS(status)) {
-            continue;
-        }
-
-        valueInfo = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, valueLen, MS_TAG);
-        if (valueInfo) {
-            status = ZwQueryValueKey(subKey, &g_NetworkAddressValue,
-                                     KeyValuePartialInformation,
-                                     valueInfo, valueLen, &resultLen);
-            if (NT_SUCCESS(status) && valueInfo->Type == REG_SZ) {
-                if (!g_Ms.OriginalNetworkAddressSaved) {
-                    RtlZeroMemory(g_Ms.OriginalNetworkAddress, sizeof(g_Ms.OriginalNetworkAddress));
-                    RtlCopyMemory(g_Ms.OriginalNetworkAddress,
-                                  valueInfo->Data,
-                                  min(valueInfo->DataLength, sizeof(g_Ms.OriginalNetworkAddress) - sizeof(WCHAR)));
-                    g_Ms.OriginalNetworkAddressSaved = TRUE;
-                    MS_TRACE(MS_TRACE_LEVEL_INFO, "Saved original NetworkAddress\n");
-                }
-
-                spoofAddr[0]  = hexDigits[(g_Ms.SpoofedMac[0] >> 4) & 0xF];
-                spoofAddr[1]  = hexDigits[g_Ms.SpoofedMac[0] & 0xF];
-                spoofAddr[2]  = hexDigits[(g_Ms.SpoofedMac[1] >> 4) & 0xF];
-                spoofAddr[3]  = hexDigits[g_Ms.SpoofedMac[1] & 0xF];
-                spoofAddr[4]  = hexDigits[(g_Ms.SpoofedMac[2] >> 4) & 0xF];
-                spoofAddr[5]  = hexDigits[g_Ms.SpoofedMac[2] & 0xF];
-                spoofAddr[6]  = hexDigits[(g_Ms.SpoofedMac[3] >> 4) & 0xF];
-                spoofAddr[7]  = hexDigits[g_Ms.SpoofedMac[3] & 0xF];
-                spoofAddr[8]  = hexDigits[(g_Ms.SpoofedMac[4] >> 4) & 0xF];
-                spoofAddr[9]  = hexDigits[g_Ms.SpoofedMac[4] & 0xF];
-                spoofAddr[10] = hexDigits[(g_Ms.SpoofedMac[5] >> 4) & 0xF];
-                spoofAddr[11] = hexDigits[g_Ms.SpoofedMac[5] & 0xF];
-                spoofAddr[12] = L'\0';
-
-                status = ZwSetValueKey(subKey, &g_NetworkAddressValue, 0, REG_SZ,
-                                       spoofAddr, 13 * sizeof(WCHAR));
-                if (NT_SUCCESS(status)) {
-                    any = TRUE;
-                    MS_TRACE(MS_TRACE_LEVEL_INFO, "Wrote spoof NetworkAddress\n");
-                } else {
-                    MS_TRACE(MS_TRACE_LEVEL_WARNING, "ZwSetValueKey failed 0x%08X\n", status);
-                }
-            }
-            ExFreePoolWithTag(valueInfo, MS_TAG);
-        }
-
-        ZwClose(subKey);
-    }
-
-    ExFreePoolWithTag(basicInfo, MS_TAG);
-    ZwClose(key);
-
-    return any ? STATUS_SUCCESS : STATUS_NOT_FOUND;
-}
-
-static NTSTATUS MsEnumerateRestoreNetworkAddress(VOID)
-{
-    OBJECT_ATTRIBUTES oa;
-    HANDLE key = NULL;
-    NTSTATUS status;
-    ULONG index;
-    PKEY_BASIC_INFORMATION basicInfo = NULL;
-    ULONG basicLen = 256;
-    BOOLEAN any = FALSE;
-
-    if (!g_Ms.OriginalNetworkAddressSaved) {
-        return STATUS_SUCCESS;
-    }
-
-    InitializeObjectAttributes(&oa, &g_NetClassKey,
-                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                               NULL, NULL);
-    status = ZwOpenKey(&key, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    basicInfo = (PKEY_BASIC_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, basicLen, MS_TAG);
-    if (!basicInfo) {
-        ZwClose(key);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    for (index = 0; ; ++index) {
-        ULONG resultLen = 0;
-        UNICODE_STRING subName;
-        OBJECT_ATTRIBUTES subOa;
-        HANDLE subKey = NULL;
-        PKEY_VALUE_PARTIAL_INFORMATION valueInfo = NULL;
-        ULONG valueLen = sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 32 * sizeof(WCHAR);
-
-        status = ZwEnumerateKey(key, index, KeyBasicInformation,
-                                basicInfo, basicLen, &resultLen);
-        if (status == STATUS_NO_MORE_ENTRIES) {
-            status = STATUS_SUCCESS;
-            break;
-        }
-        if (!NT_SUCCESS(status)) {
-            break;
-        }
-
-        subName.Buffer = basicInfo->Name;
-        subName.Length = (USHORT)basicInfo->NameLength;
-        subName.MaximumLength = (USHORT)basicInfo->NameLength;
-
-        InitializeObjectAttributes(&subOa, &subName,
-                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
-                                   key, NULL);
-        status = ZwOpenKey(&subKey, KEY_QUERY_VALUE | KEY_SET_VALUE, &subOa);
-        if (!NT_SUCCESS(status)) {
-            continue;
-        }
-
-        valueInfo = (PKEY_VALUE_PARTIAL_INFORMATION)ExAllocatePool2(POOL_FLAG_PAGED, valueLen, MS_TAG);
-        if (valueInfo) {
-            status = ZwQueryValueKey(subKey, &g_NetworkAddressValue,
-                                     KeyValuePartialInformation,
-                                     valueInfo, valueLen, &resultLen);
-            if (NT_SUCCESS(status) && valueInfo->Type == REG_SZ) {
-                status = ZwSetValueKey(subKey, &g_NetworkAddressValue, 0, REG_SZ,
-                                       g_Ms.OriginalNetworkAddress,
-                                       (ULONG)(wcslen(g_Ms.OriginalNetworkAddress) + 1) * sizeof(WCHAR));
-                if (NT_SUCCESS(status)) {
-                    any = TRUE;
-                }
-            }
-            ExFreePoolWithTag(valueInfo, MS_TAG);
-        }
-
-        ZwClose(subKey);
-    }
-
-    ExFreePoolWithTag(basicInfo, MS_TAG);
-    ZwClose(key);
-    g_Ms.OriginalNetworkAddressSaved = FALSE;
-
-    return any ? STATUS_SUCCESS : STATUS_SUCCESS;
 }
 
 /* ============================================================================
@@ -844,10 +640,15 @@ static VOID MsCopyOidResult(
         break;
     }
 
+    /*
+     * Hardening (v0.21): only spoof OID_802_3_CURRENT_ADDRESS.  Spoofing
+     * OID_802_3_PERMANENT_ADDRESS makes the miniport/Windows believe the
+     * hardware MAC changed, which breaks link/DHCP and can require multiple
+     * reboots to recover.  The permanent address must remain the real MAC.
+     */
     if (status == NDIS_STATUS_SUCCESS && g_Ms.Enabled &&
         originalRequest->RequestType == NdisRequestQueryInformation &&
-        (originalRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_PERMANENT_ADDRESS ||
-         originalRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_CURRENT_ADDRESS) &&
+        originalRequest->DATA.QUERY_INFORMATION.Oid == OID_802_3_CURRENT_ADDRESS &&
         originalRequest->DATA.QUERY_INFORMATION.InformationBufferLength >= MS_MAC_ADDR_LEN &&
         originalRequest->DATA.QUERY_INFORMATION.InformationBuffer != NULL) {
         if (RtlCompareMemory(g_Ms.OriginalMac, "\0\0\0\0\0\0",

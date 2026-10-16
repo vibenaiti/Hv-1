@@ -14,6 +14,8 @@
 #include <intrin.h>
 #include <math.h>
 #include <tbs.h>
+#include <winsock2.h>
+#include <iphlpapi.h>
 #include "../hvcore/inc/abi/hvlab_ioctl.h"
 #include "../macspoof/ms_control.h"
 
@@ -4152,6 +4154,142 @@ static BOOL QueryHicMacStatus(HANDLE device, HVLAB_MAC_STATUS* status)
            status->Version == HVLAB_MAC_STATUS_VERSION;
 }
 
+/*
+ * MAC spoof hardening helpers: find the physical Ethernet adapter and
+ * persist/restore its NetworkAddress registry value. This is done in
+ * user-mode (not the kernel driver) to keep the LWF fail-closed: if the
+ * driver crashes or is unloaded, the registry is left in a clean state.
+ */
+static const WCHAR g_NetClassKey[] =
+    L"SYSTEM\\CurrentControlSet\\Control\\Class\\"
+    L"{4D36E972-E325-11CE-BFC1-08002BE10318}";
+
+static BOOL MsFindPhysicalAdapterGuid(CHAR guid[64], WCHAR friendly[256])
+{
+    ULONG size = 0;
+    PIP_ADAPTER_ADDRESSES buf = NULL;
+    BOOL found = FALSE;
+
+    if (GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &size) != ERROR_BUFFER_OVERFLOW)
+        return FALSE;
+    buf = (PIP_ADAPTER_ADDRESSES)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!buf)
+        return FALSE;
+    if (GetAdaptersAddresses(AF_UNSPEC, 0, NULL, buf, &size) == NO_ERROR) {
+        for (PIP_ADAPTER_ADDRESSES a = buf; a != NULL; a = a->Next) {
+            if (a->IfType != IF_TYPE_ETHERNET_CSMACD)
+                continue;
+            if (wcsstr(a->FriendlyName, L"vEthernet") != NULL)
+                continue;
+            strncpy_s(guid, 64, a->AdapterName, _TRUNCATE);
+            wcsncpy_s(friendly, 256, a->FriendlyName, _TRUNCATE);
+            found = TRUE;
+            break;
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, buf);
+    return found;
+}
+
+static BOOL MsSetNativeMac(const CHAR* guid, const UINT8 mac[6])
+{
+    HKEY cls = NULL;
+    BOOL done = FALSE;
+    DWORD i;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_NetClassKey, 0,
+                      KEY_READ | KEY_SET_VALUE, &cls) != ERROR_SUCCESS)
+        return FALSE;
+
+    for (i = 0; ; i++) {
+        WCHAR sub[64];
+        DWORD subLen = _countof(sub);
+        HKEY inst = NULL;
+        WCHAR instGuid[64] = {0};
+        DWORD cb = sizeof(instGuid);
+        DWORD type = 0;
+        LONG qr;
+
+        if (RegEnumKeyExW(cls, i, sub, &subLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+            break;
+        if (RegOpenKeyExW(cls, sub, 0, KEY_READ | KEY_SET_VALUE, &inst) != ERROR_SUCCESS)
+            continue;
+        qr = RegQueryValueExW(inst, L"NetCfgInstanceId", NULL, &type,
+                              (LPBYTE)instGuid, &cb);
+        if (qr == ERROR_SUCCESS && type == REG_SZ) {
+            CHAR g[64] = {0};
+            WideCharToMultiByte(CP_ACP, 0, instGuid, -1, g, sizeof(g), NULL, NULL);
+            if (!_stricmp(g, guid)) {
+                WCHAR macStr[13];
+                _snwprintf_s(macStr, _countof(macStr), _TRUNCATE,
+                             L"%02X%02X%02X%02X%02X%02X",
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+                LONG wr = RegSetValueExW(inst, L"NetworkAddress", 0, REG_SZ,
+                                         (const BYTE*)macStr,
+                                         (DWORD)((wcslen(macStr) + 1) * sizeof(WCHAR)));
+                done = (wr == ERROR_SUCCESS);
+            }
+        }
+        RegCloseKey(inst);
+        if (done)
+            break;
+    }
+    RegCloseKey(cls);
+    return done;
+}
+
+static BOOL MsClearNativeMac(const CHAR* guid)
+{
+    HKEY cls = NULL;
+    BOOL done = FALSE;
+    DWORD i;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, g_NetClassKey, 0,
+                      KEY_READ | KEY_SET_VALUE, &cls) != ERROR_SUCCESS)
+        return FALSE;
+
+    for (i = 0; ; i++) {
+        WCHAR sub[64];
+        DWORD subLen = _countof(sub);
+        HKEY inst = NULL;
+        WCHAR instGuid[64] = {0};
+        DWORD cb = sizeof(instGuid);
+        DWORD type = 0;
+        LONG qr;
+
+        if (RegEnumKeyExW(cls, i, sub, &subLen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+            break;
+        if (RegOpenKeyExW(cls, sub, 0, KEY_READ | KEY_SET_VALUE, &inst) != ERROR_SUCCESS)
+            continue;
+        qr = RegQueryValueExW(inst, L"NetCfgInstanceId", NULL, &type,
+                              (LPBYTE)instGuid, &cb);
+        if (qr == ERROR_SUCCESS && type == REG_SZ) {
+            CHAR g[64] = {0};
+            WideCharToMultiByte(CP_ACP, 0, instGuid, -1, g, sizeof(g), NULL, NULL);
+            if (!_stricmp(g, guid)) {
+                LONG wr = RegDeleteValueW(inst, L"NetworkAddress");
+                if (wr == ERROR_FILE_NOT_FOUND)
+                    wr = ERROR_SUCCESS;
+                done = (wr == ERROR_SUCCESS);
+            }
+        }
+        RegCloseKey(inst);
+        if (done)
+            break;
+    }
+    RegCloseKey(cls);
+    return done;
+}
+
+static void MsRebindAdapter(const WCHAR* friendly)
+{
+    WCHAR cmd[512];
+    _snwprintf_s(cmd, _countof(cmd), _TRUNCATE,
+                 L"powershell -NoProfile -Command \"Restart-NetAdapter -Name '%ls' -Confirm:$false\"",
+                 friendly);
+    _wsystem(cmd);
+}
+
 static HANDLE OpenMacSpoofDevice(VOID)
 {
     return CreateFileW(MS_WIN32_NAME,
@@ -4212,6 +4350,8 @@ static int CmdMacSpoof(HANDLE device, int argc, char* argv[])
         }
     } else if (_stricmp(sub, "disable") == 0) {
         MS_ENABLE_INPUT input;
+        CHAR guid[64] = {0};
+        WCHAR friendly[256] = {0};
         ZeroMemory(&input, sizeof(input));
         input.Enable = FALSE;
         if (!DeviceIoControl(ms, MS_IOCTL_ENABLE,
@@ -4219,13 +4359,21 @@ static int CmdMacSpoof(HANDLE device, int argc, char* argv[])
             fprintf(stderr, "mac-spoof disable: DeviceIoControl failed %lu\n",
                     GetLastError());
             rc = 1;
+        } else if (MsFindPhysicalAdapterGuid(guid, friendly) &&
+                   MsClearNativeMac(guid)) {
+            printf("mac-spoof: disabled; native NetworkAddress cleared for %S\n",
+                   friendly);
+            MsRebindAdapter(friendly);
         } else {
-            printf("mac-spoof: disabled\n");
+            printf("mac-spoof: disabled (no native NetworkAddress to clear)\n");
         }
     } else if (_stricmp(sub, "apply") == 0) {
         HVLAB_MAC_STATUS hic;
         MS_SET_MAC_INPUT setMac;
         MS_ENABLE_INPUT enable;
+        CHAR guid[64] = {0};
+        WCHAR friendly[256] = {0};
+        BOOL foundAdapter = MsFindPhysicalAdapterGuid(guid, friendly);
         if (!QueryHicMacStatus(device, &hic)) {
             fprintf(stderr, "mac-spoof apply: failed to query HIC MAC status\n");
             rc = 1;
@@ -4250,10 +4398,21 @@ static int CmdMacSpoof(HANDLE device, int argc, char* argv[])
             rc = 1;
             goto Cleanup;
         }
-        printf("mac-spoof: applied HIC era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X\n",
-               hic.Era,
-               hic.MacAddress[0], hic.MacAddress[1], hic.MacAddress[2],
-               hic.MacAddress[3], hic.MacAddress[4], hic.MacAddress[5]);
+        if (foundAdapter && MsSetNativeMac(guid, hic.MacAddress)) {
+            printf("mac-spoof: applied HIC era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X; "
+                   "native NetworkAddress set for %S; restarting adapter...\n",
+                   hic.Era,
+                   hic.MacAddress[0], hic.MacAddress[1], hic.MacAddress[2],
+                   hic.MacAddress[3], hic.MacAddress[4], hic.MacAddress[5],
+                   friendly);
+            MsRebindAdapter(friendly);
+        } else {
+            printf("mac-spoof: applied HIC era=%u mac=%02X-%02X-%02X-%02X-%02X-%02X "
+                   "(runtime-only; no native NetworkAddress set)\n",
+                   hic.Era,
+                   hic.MacAddress[0], hic.MacAddress[1], hic.MacAddress[2],
+                   hic.MacAddress[3], hic.MacAddress[4], hic.MacAddress[5]);
+        }
     } else {
         fprintf(stderr, "mac-spoof: unknown subcommand '%s'\n", sub);
         rc = 1;
