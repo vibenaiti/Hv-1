@@ -9,6 +9,12 @@
 #include <ntstrsafe.h>
 #include <wdm.h>
 #include <ntddstor.h>
+// DEVPKEY_Device_InstanceId — GUID {78C34FC8-104A-4ACA-9EA4-524D52996E57}, pid 256.
+// Definimos localmente para não depender de INITGUID/devpkey.h (conflita com ntddstor.h).
+static const DEVPROPKEY DsDevpkeyInstanceId = {
+    { 0x78c34fc8, 0x104a, 0x4aca, { 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57 } },
+    256
+};
 #include <ntddscsi.h>
 #include <ntdddisk.h>
 
@@ -875,13 +881,43 @@ static VOID DsLoadTargetInstance(VOID)
     }
 }
 
-static VOID DsLogSeenInstanceId(PWCHAR id, BOOLEAN match)
+static NTSTATUS DsGetDeviceInstanceId(PDEVICE_OBJECT pdo, PWCHAR out, SIZE_T outChars)
+{
+    NTSTATUS st;
+    ULONG len = 0;
+    DEVPROPTYPE type = 0;
+
+    // DevicePropertyDriverKeyName legado não retorna o caminho Enum/InstanceId
+    // (retorna ClassGuid\Index).  Usamos a property unificada InstanceId,
+    // disponível desde Vista, com timeout implícito do PnP manager — segura
+    // no boot path, diferente de enviar IRP_MN_QUERY_ID para baixo.
+    st = IoGetDevicePropertyData(pdo,
+                                 &DsDevpkeyInstanceId,
+                                 0,
+                                 0,
+                                 (ULONG)(outChars * sizeof(WCHAR)),
+                                 (PVOID)out,
+                                 &len,
+                                 &type);
+    if (NT_SUCCESS(st) && type != DEVPROP_TYPE_STRING)
+        return STATUS_UNSUCCESSFUL;
+    return st;
+}
+
+static VOID DsLogMatchDebug(PWCHAR drvKey, PWCHAR targetId, BOOLEAN match)
 {
     UNICODE_STRING keyPath, valueName;
     OBJECT_ATTRIBUTES oa;
     HANDLE key = NULL;
     NTSTATUS st;
     WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\DiskSpoof\\Parameters";
+    WCHAR buf[1024] = { 0 };
+
+    RtlStringCchPrintfW(buf, RTL_NUMBER_OF(buf),
+                        L"match=%d drvKey='%ls' targetId='%ls'",
+                        match ? 1 : 0,
+                        drvKey ? drvKey : L"(null)",
+                        targetId ? targetId : L"(null)");
 
     RtlInitUnicodeString(&keyPath, path);
     InitializeObjectAttributes(&oa, &keyPath,
@@ -892,66 +928,10 @@ static VOID DsLogSeenInstanceId(PWCHAR id, BOOLEAN match)
     if (!NT_SUCCESS(st))
         return;
 
-    RtlInitUnicodeString(&valueName, L"LastSeenInstanceId");
-    ZwSetValueKey(key, &valueName, 0, REG_SZ, id,
-                  (ULONG)((wcslen(id) + 1) * sizeof(WCHAR)));
-
-    ULONG umatch = match ? 1 : 0;
-    RtlInitUnicodeString(&valueName, L"LastMatch");
-    ZwSetValueKey(key, &valueName, 0, REG_DWORD, &umatch, sizeof(umatch));
-
+    RtlInitUnicodeString(&valueName, L"LastMatchDebug");
+    ZwSetValueKey(key, &valueName, 0, REG_SZ, buf,
+                  (ULONG)((wcslen(buf) + 1) * sizeof(WCHAR)));
     ZwClose(key);
-}
-
-static NTSTATUS DsQueryIdCompletion(PDEVICE_OBJECT dev, PIRP irp, PVOID ctx)
-{
-    PKEVENT event = (PKEVENT)ctx;
-    UNREFERENCED_PARAMETER(dev);
-    if (irp->PendingReturned)
-        IoMarkIrpPending(irp);
-    KeSetEvent(event, IO_NO_INCREMENT, FALSE);
-    return STATUS_MORE_PROCESSING_REQUIRED;
-}
-
-static NTSTATUS DsGetInstanceId(PDEVICE_OBJECT pdo, PWCHAR out, SIZE_T outChars)
-{
-    KEVENT event;
-    PIRP irp;
-    IO_STATUS_BLOCK iosb;
-    NTSTATUS st;
-
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    RtlZeroMemory(&iosb, sizeof(iosb));
-
-    irp = IoAllocateIrp(pdo->StackSize, FALSE);
-    if (!irp)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
-    sp->MajorFunction = IRP_MJ_PNP;
-    sp->MinorFunction = IRP_MN_QUERY_ID;
-    sp->Parameters.QueryId.IdType = BusQueryInstanceID;
-
-    IoSetCompletionRoutine(irp, DsQueryIdCompletion, &event, TRUE, TRUE, TRUE);
-
-    st = IoCallDriver(pdo, irp);
-    if (st == STATUS_PENDING) {
-        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        st = irp->IoStatus.Status;
-    }
-
-    if (NT_SUCCESS(st)) {
-        PWCHAR id = (PWCHAR)(ULONG_PTR)irp->IoStatus.Information;
-        if (id) {
-            RtlStringCchCopyW(out, outChars, id);
-            ExFreePool(id);
-        } else {
-            st = STATUS_UNSUCCESSFUL;
-        }
-    }
-
-    IoFreeIrp(irp);
-    return st;
 }
 
 static BOOLEAN DsIsTargetDevice(PDEVICE_OBJECT pdo)
@@ -962,27 +942,23 @@ static BOOLEAN DsIsTargetDevice(PDEVICE_OBJECT pdo)
     NTSTATUS st;
     BOOLEAN match = FALSE;
 
-    st = DsGetInstanceId(pdo, id, RTL_NUMBER_OF(id));
+    st = DsGetDeviceInstanceId(pdo, id, RTL_NUMBER_OF(id));
     if (!NT_SUCCESS(st))
         return FALSE;
 
-    // IRP_MN_QUERY_ID / BusQueryInstanceID returns only the instance suffix
-    // (e.g. "03021902062725005927&0").  The registry target is a full device
-    // instance path, so we compare the suffix after the last backslash.
+    // DEVPKEY_Device_InstanceId retorna o caminho completo da instância
+    // (e.g. "USBSTOR\Disk&Ven_SanDisk&Prod_Cruzer_Blade&Rev_1.00\03021902062725005927&0").
+    // O target do registry é o mesmo formato, então comparamos strings.
     RtlStringCchCopyW(targetInstance, RTL_NUMBER_OF(targetInstance), g_TargetInstance);
-    targetId = wcsrchr(targetInstance, L'\\');
-    if (targetId)
-        targetId++;
-    else
-        targetId = targetInstance;
 
     UNICODE_STRING usId, usTarget;
     RtlInitUnicodeString(&usId, id);
-    RtlInitUnicodeString(&usTarget, targetId);
+    RtlInitUnicodeString(&usTarget, targetInstance);
     match = RtlEqualUnicodeString(&usId, &usTarget, TRUE);
-    DsLogSeenInstanceId(id, match);
+
+    DsLogMatchDebug(id, targetInstance, match);
     if (!match) {
-        KdPrint(("DiskSpoof: skip non-target device '%wZ' (targetId '%wZ')\n",
+        KdPrint(("DiskSpoof: skip non-target device '%wZ' (target '%wZ')\n",
                  &usId, &usTarget));
     }
     return match;
@@ -1062,8 +1038,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg)
 
     // CDO: create immediately.  With device-target filtering we never attach
     // to the boot disk, so DriverEntry is a safe place for IoCreateDevice.
-    // The previous lazy scheme is kept as a fallback in case an early-boot
-    // attach happens before this point.
+    // The lazy work item in AddDevice is kept as a fallback if an early PnP
+    // attach happens before DriverEntry creates the CDO.
     (VOID)DsCreateCdoAndLink();
 
     DsTrace("DS: DriverEntry OK (MJs passthrough; CDO=%p link=%ld)\n",
