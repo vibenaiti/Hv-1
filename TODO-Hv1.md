@@ -11,8 +11,8 @@
 
 ## Backlog aberto (próximos itens)
 
-- [ ] **MAC spoofing hardening** — reabilitar binding do `MS_MacSpoof` sem persistir `NetworkAddress` no registry da classe Ethernet; garantir que reboot não quebre DHCP/conectividade.
-- [ ] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — anti-cheats usam este caminho (seção `\System\SmBiosInformation` populada no boot). NPT shadow cobre leituras físicas; este syscall lê de cache/seção compartilhada e pode retornar nativo. Implementar cobertura (shadow section / provider hook estendido).
+- [x] **MAC spoofing hardening** — resolvido em v0.21. LWF intercepta apenas `OID_802_3_CURRENT_ADDRESS`; `NetworkAddress` é persistido/restaurado no user-mode apenas no adapter físico (via `NetCfgInstanceId`); reboot não quebra DHCP/conectividade.
+- [ ] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — anti-cheats usam este caminho (seção `\System\SmBiosInformation` populada no boot). NPT shadow cobre leituras físicas; este syscall lê de cache/seção compartilhada e pode retornar nativo (`identitytest` reporta FAIL neste ponto). Implementar cobertura (shadow section / provider hook estendido).
 - [ ] **TSC spoofing hardening** — offset TSC deve preservar taxa de passagem do tempo real ou desabilitar/time-sync deve ser gerenciado; evitar ajustes de relógio para trás.
 - [ ] **PCI spoofing hardening** — expandir cobertura para ECAM/MMIO reads e validar emissores além de `pci-cfg`.
 
