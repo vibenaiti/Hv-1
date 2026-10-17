@@ -21,6 +21,8 @@
 
 #pragma comment(lib, "Psapi.lib")
 
+static VOID Usage(VOID);
+
 // DiskSpoof CDO interface (kept self-contained; matches diskspoof.c).
 #define DS_WIN32_NAME          L"\\\\.\\DiskSpoofCtl"
 #define DS_IOCTL_SET_SERIAL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x904, METHOD_BUFFERED, FILE_WRITE_DATA)
@@ -1615,7 +1617,6 @@ static int CmdMsrTscTest(HANDLE device, UINT32 count)
                             testOffset, &control)) {
         return 1;
     }
-
     for (UINT32 i = 0; i < count; ++i) {
         if (!LaunchProbe(device, 1U, FALSE)) {
             passed = FALSE;
@@ -1681,6 +1682,55 @@ static int CmdMsrTscTest(HANDLE device, UINT32 count)
     }
     printf("msrtsctest: %s\n", passed ? "PASS" : "FAIL");
     return passed ? 0 : 1;
+}
+
+static int CmdTscSpoof(HANDLE device, int argc, char* argv[])
+{
+    HVLAB_MSR_TSC_RESULT control;
+    INT64 offset = 0;
+    BOOL apply = FALSE;
+
+    if (argc < 3) { Usage(); return 1; }
+    if (_stricmp(argv[2], "apply") == 0) {
+        apply = TRUE;
+        if (argc != 4) { Usage(); return 1; }
+        offset = (INT64)_strtoi64(argv[3], NULL, 0);
+    } else if (_stricmp(argv[2], "disable") == 0) {
+        apply = FALSE;
+        if (argc != 3) { Usage(); return 1; }
+    } else {
+        Usage();
+        return 1;
+    }
+
+    if (!QueryMsrTscControl(device, HVLAB_MSR_TSC_OPERATION_QUERY, 0, &control))
+        return 1;
+
+    if (apply) {
+        if (!QueryMsrTscControl(device, HVLAB_MSR_TSC_OPERATION_SET_OFFSET,
+                                offset, &control)) {
+            fprintf(stderr, "tsc-spoof: failed to set offset %lld\n",
+                    (long long)offset);
+            return 1;
+        }
+        printf("TSC spoof applied: offset=%lld\n", (long long)offset);
+        // Desabilitar time sync para evitar que o Windows puxe o relogio
+        // para tras ao ver um TSC discontiguo.
+        system("net stop w32time >nul 2>&1");
+        system("sc config w32time start= disabled >nul 2>&1");
+        printf("w32time disabled\n");
+    } else {
+        if (!QueryMsrTscControl(device, HVLAB_MSR_TSC_OPERATION_SET_OFFSET,
+                                0, &control)) {
+            fprintf(stderr, "tsc-spoof: failed to clear offset\n");
+            return 1;
+        }
+        printf("TSC spoof disabled\n");
+        system("sc config w32time start= demand >nul 2>&1");
+        system("net start w32time >nul 2>&1");
+        printf("w32time restored\n");
+    }
+    return 0;
 }
 
 static BOOL MeasureTscReadLatency(double* samples, UINT32 count, UINT64 tscHz)
@@ -4576,7 +4626,7 @@ static VOID Usage(VOID)
         "Usage: hvctl_phaseC <command> [args]\n"
         "  status | boot-status | boot-query | profile | test-support | cpuid <leaf> [subleaf]\n"
         "  cpuidbench <100..100000 samples> | msrbench <100..100000 samples>\n"
-        "  msrtsctest <8..256 samples>\n"
+        "  msrtsctest <8..256 samples> | tsc-spoof apply <offset> | tsc-spoof disable\n"
         "  config <native|strict|active> | identitymutation <1..10000>\n"
         "  launch [cpu-bitmap] | launch resident [cpu-bitmap]\n"
         "  probe <nonzero-cpu> | identitytest\n"
@@ -4657,6 +4707,8 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "msrtsctest") == 0) {
         if (argc != 3) { Usage(); goto Exit; }
         result = CmdMsrTscTest(device, (UINT32)strtoul(argv[2], NULL, 0));
+    } else if (_stricmp(argv[1], "tsc-spoof") == 0) {
+        result = CmdTscSpoof(device, argc, argv);
     } else if (_stricmp(argv[1], "config") == 0) {
         if (argc != 3) { Usage(); goto Exit; }
         result = CmdConfig(device, argv[2]);

@@ -2215,9 +2215,15 @@ static __forceinline BOOLEAN SvmHandleMsrShadow(
         value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
         if (msr == MSR_IA32_TSC) {
             UINT64 hostTsc = __rdtsc();
-            p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, value);
+            UINT64 newGuestTsc = value;
+            // TSC-HARDEN: um write de IA32_TSC nao pode fazer o guest TSC
+            // regredir em relacao ao ultimo valor observado. Clampar para o
+            // maximo preserva a ilusao de um TSC monotonico.
+            if (newGuestTsc < p->LastGuestTsc)
+                newGuestTsc = p->LastGuestTsc;
+            p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, newGuestTsc);
             p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
-            p->LastGuestTsc = value;
+            p->LastGuestTsc = newGuestTsc;
             InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
                                   (LONG64)p->DynamicTscOffset);
             InterlockedIncrement64(&p->TscWriteCount);

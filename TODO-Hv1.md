@@ -13,7 +13,7 @@
 
 - [x] **MAC spoofing hardening** — resolvido em v0.21. LWF intercepta apenas `OID_802_3_CURRENT_ADDRESS`; `NetworkAddress` é persistido/restaurado no user-mode apenas no adapter físico (via `NetCfgInstanceId`); reboot não quebra DHCP/conectividade.
 - [x] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — resolvido em v0.22. O provider handler hook é bloqueado por CFG; redirecionar `WmipSMBiosTablePhysicalAddress` não alterou o resultado do `identitytest`. A solução foi patch in-place da página física original (`PA=0x79862000`): mapear com `MmNonCachedUnordered`, salvar bytes originais, copiar shadow table e restaurar no remove. `identitytest` agora PASS em `SystemFirmwareTableInformation`.
-- [ ] **TSC spoofing hardening** — offset TSC deve preservar taxa de passagem do tempo real ou desabilitar/time-sync deve ser gerenciado; evitar ajustes de relógio para trás.
+- [x] **TSC spoofing hardening** — resolvido em v0.23. Reuse path relê política global `g_MsrTscPolicies`; write de `IA32_TSC` é clampado a `max(value, LastGuestTsc)` para monotonicidade; offset clampa a `[-2^47, +2^47]`; comando `hvctl_phaseC.exe tsc-spoof apply/disable` desabilita/restaura `w32time`.
 - [ ] **PCI spoofing hardening** — expandir cobertura para ECAM/MMIO reads e validar emissores além de `pci-cfg`.
 
 ## Notas

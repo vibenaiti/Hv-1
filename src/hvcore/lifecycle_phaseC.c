@@ -88,6 +88,7 @@ static PVCPU HvAllocVcpu(ULONG cpu, NTSTATUS* allocStatus)
         v->RestoreCount = 0;
         rp = SVM_PRIV(v);
         if (rp) {
+            HV_MSR_TSC_POLICY tscPolicy;
             rp->ResidentActive = 0;
             rp->ResidentLaunch = 0;
             rp->RootActive = FALSE;
@@ -96,8 +97,20 @@ static PVCPU HvAllocVcpu(ULONG cpu, NTSTATUS* allocStatus)
             rp->VmexitCount = 0;
             rp->CpuidExitCount = 0;
             rp->VmcallExitCount = 0;
-            rp->DynamicTscOffset = 0;
+            // TSC-HARDEN: o offset nao pode ser zerado no reuse path, senao
+            // launches subsequentes perdem a politica configurada via IOCTL.
+            // Rele a politica global e reinicializa LastGuestTsc para manter
+            // monotonicidade a partir deste launch.
+            RtlZeroMemory(&tscPolicy, sizeof(tscPolicy));
+            HvPhaseDReadMsrTscPolicy(&tscPolicy);
+            rp->DynamicTscOffset = tscPolicy.TscOffset;
+            rp->MsrTscGeneration = tscPolicy.Generation;
             rp->LastGuestTsc = 0;
+            // O MSRPM e as mascaras de validacao sao zeradas por
+            // RESET_COUNTERS; reconstruir agora para que o proximo launch
+            // tenha intercepts validos e as flags de validacao corretas.
+            SvmBuildMsrpm(rp->Msrpm, rp->IdentityMsrRules,
+                          rp->IdentityMsrRuleCount);
             rp->MsrReadCount = 0;
             rp->MsrWriteCount = 0;
             rp->TscWriteCount = 0;

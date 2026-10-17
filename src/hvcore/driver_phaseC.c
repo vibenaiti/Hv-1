@@ -499,6 +499,14 @@ static VOID HvPhaseDSetTscOffsetLocked(_In_ INT64 offset)
     LONG activeSlot = ReadNoFence(&g_MsrTscActiveSlot) & 1;
     LONG nextSlot = activeSlot ^ 1;
     HV_MSR_TSC_POLICY next = g_MsrTscPolicies[activeSlot].Policy;
+    const INT64 maxOffset = (INT64)(1ULL << 47);
+
+    // TSC-HARDEN: limitar offset para evitar underflow/overflow de 64 bits
+    // quando somado ao host TSC. 2^47 ciclos ~ 140 anos a 3,9 GHz.
+    if (offset > maxOffset)
+        offset = maxOffset;
+    else if (offset < -maxOffset)
+        offset = -maxOffset;
 
     next.Generation++;
     next.TscOffset = offset;

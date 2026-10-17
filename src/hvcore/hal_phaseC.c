@@ -1324,6 +1324,9 @@ static __forceinline UINT64 HvHalReadTscSerialized(VOID)
 
 UINT64 HvHalReadTscOffset(_In_ INT64 offset)
 {
+    // A adicao em 64 bits sem sinal implementa wrap-around, o que e exatamente
+    // o comportamento desejado para offsets negativos (guest TSC atrasado em
+    // relacao ao host).
     return HvHalReadTscSerialized() + (UINT64)offset;
 }
 
