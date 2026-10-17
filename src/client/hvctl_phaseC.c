@@ -4187,6 +4187,41 @@ static int CmdPciSpoofStatus(HANDLE device)
            (unsigned long long)status.InitCount,
            status.ConfigSpaceValid ? 1 : 0,
            status.ProfileEra);
+    printf("  ecam base=0x%llX gpa=0x%llX active=%u\n",
+           (unsigned long long)status.EcamBase,
+           (unsigned long long)status.EcamGpa,
+           status.EcamShadowActive);
+    return 0;
+}
+
+static int CmdPciEcamRead(HANDLE device, int argc, char** argv)
+{
+    HVLAB_PCI_ECAM_READ_RESULT result;
+    HVLAB_PCI_ECAM_READ_REQUEST req = {0};
+    DWORD bytes = 0;
+    if (argc != 3) {
+        fprintf(stderr, "usage: pci-ecam-read <offset>\n");
+        return 1;
+    }
+    req.Version = 1;
+    req.Size = sizeof(req);
+    req.Offset = (UINT32)strtoul(argv[2], NULL, 0);
+    ZeroMemory(&result, sizeof(result));
+    if (!DeviceIoControl(device, HVLAB_IOCTL_PCI_ECAM_READ,
+                         &req, sizeof(req), &result, sizeof(result), &bytes, NULL) ||
+        bytes != sizeof(result) || result.Version != 1 || result.Size != sizeof(result)) {
+        fprintf(stderr, "pci-ecam-read: DeviceIoControl failed %lu\n", GetLastError());
+        return 1;
+    }
+    if (result.Status != 0 || !result.Valid) {
+        printf("pci-ecam-read offset=0x%X status=%ld valid=%u\n",
+               req.Offset, (long)result.Status, result.Valid);
+        return 1;
+    }
+    printf("pci-ecam-read offset=0x%X value=0x%08X base=0x%llX gpa=0x%llX\n",
+           req.Offset, result.Value,
+           (unsigned long long)result.EcamBase,
+           (unsigned long long)result.EcamGpa);
     return 0;
 }
 
@@ -4632,6 +4667,7 @@ static VOID Usage(VOID)
         "  probe <nonzero-cpu> | identitytest\n"
         "  pci-cfg <bus> <dev> <func> <offset> <width> [write-value]\n"
         "  pci-status\n"
+        "  pci-ecam-read <offset>\n"
         "  hic-era <0..5|0xFF>\n"
         "  hic-mac\n"
         "  hic-disk\n"
@@ -4829,6 +4865,8 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "pci-status") == 0) {
         if (argc != 2) { Usage(); goto Exit; }
         result = CmdPciSpoofStatus(device);
+    } else if (_stricmp(argv[1], "pci-ecam-read") == 0) {
+        result = CmdPciEcamRead(device, argc, argv);
     } else if (_stricmp(argv[1], "hic-era") == 0) {
         if (argc != 3) { Usage(); goto Exit; }
         result = CmdHicEra(device, argv[2]);

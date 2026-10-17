@@ -58,6 +58,11 @@ static const GUID g_MssmbiosGuidSmbios = { MSSMBIOS_GUID_SMBIOS };
 
 // State for SystemFirmwareTableInformation object patching.
 static PMSSMBIOS_DATA_OBJECT g_FirmwareTableObject = NULL;
+
+// GPA of the currently registered NPT shadow region; used for granular
+// unregister instead of NptShadowUnregisterAll(), which would also remove
+// regions owned by other modules (e.g., PCI ECAM shadow).
+static UINT64 g_SmbiosShadowGpa = 0;
 static PVOID                 g_FirmwareTableOriginalBuffer = NULL;
 static ULONG                 g_FirmwareTableOriginalLength = 0;
 static ULONG                 g_FirmwareTableOriginalBufferSize = 0;
@@ -1892,7 +1897,11 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
     // Register with NPT shadow (AMD).  Use the full allocation size as the data
     // length so the engine copies the entire spoofed table into the shadow page
     // instead of trying to inject a small decoy payload.
-    NptShadowUnregisterAll();
+    // PCI-HARDEN: unregister only our own GPA so the PCI ECAM shadow survives.
+    if (g_SmbiosShadowGpa != 0) {
+        NptShadowUnregisterRegion(g_SmbiosShadowGpa);
+        g_SmbiosShadowGpa = 0;
+    }
     UINT32 shadowDataLength = pages * PAGE_SIZE;
     status = NptShadowRegisterRegion(
         info.TableGpa,
@@ -1917,6 +1926,7 @@ NTSTATUS SmbiosInstallInterceptFromProfile(PHIC_HARDWARE_PROFILE profile)
         return status;
     }
 
+    g_SmbiosShadowGpa = info.TableGpa;
     DbgPrint("HvCore/SMBIOS: intercept installed for GPA 0x%llx (%u pages)\n",
              info.TableGpa, pages);
 
@@ -1934,9 +1944,11 @@ VOID SmbiosRemoveIntercept(VOID)
     SmbiosRestorePhysicalTable();
     SmbiosRestoreFirmwareTableObject();
 
-    // NptShadowUnregisterAll removes every region; finer-grained removal can be
-    // added later once we track the registered GPA.
-    NptShadowUnregisterAll();
+    // PCI-HARDEN: remove only the SMBIOS region so PCI ECAM shadow stays alive.
+    if (g_SmbiosShadowGpa != 0) {
+        NptShadowUnregisterRegion(g_SmbiosShadowGpa);
+        g_SmbiosShadowGpa = 0;
+    }
 }
 
 NTSTATUS SmbiosSpoofUpdateFromProfile(_In_ const void* profile)

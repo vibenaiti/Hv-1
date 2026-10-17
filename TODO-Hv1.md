@@ -14,7 +14,7 @@
 - [x] **MAC spoofing hardening** — resolvido em v0.21. LWF intercepta apenas `OID_802_3_CURRENT_ADDRESS`; `NetworkAddress` é persistido/restaurado no user-mode apenas no adapter físico (via `NetCfgInstanceId`); reboot não quebra DHCP/conectividade.
 - [x] **SMBIOS SystemFirmwareTableInformation (NtQuerySystemInformation 76)** — resolvido em v0.22. O provider handler hook é bloqueado por CFG; redirecionar `WmipSMBiosTablePhysicalAddress` não alterou o resultado do `identitytest`. A solução foi patch in-place da página física original (`PA=0x79862000`): mapear com `MmNonCachedUnordered`, salvar bytes originais, copiar shadow table e restaurar no remove. `identitytest` agora PASS em `SystemFirmwareTableInformation`.
 - [x] **TSC spoofing hardening** — resolvido em v0.23. Reuse path relê política global `g_MsrTscPolicies`; write de `IA32_TSC` é clampado a `max(value, LastGuestTsc)` para monotonicidade; offset clampa a `[-2^47, +2^47]`; comando `hvctl_phaseC.exe tsc-spoof apply/disable` desabilita/restaura `w32time`.
-- [ ] **PCI spoofing hardening** — expandir cobertura para ECAM/MMIO reads e validar emissores além de `pci-cfg`.
+- [x] **PCI spoofing hardening** — resolvido em v0.24. ECAM base descoberta via ACPI MCFG; GPA da página ECAM do target GPU registrada com NPT shadow `NPT_SHADOW_TYPE_PCI`; leituras ECAM retornam VID/DID spoofed. SMBIOS passou a usar `NptShadowUnregisterRegion(g_SmbiosShadowGpa)` para coexistir com a sombra PCI. Comando `hvctl_phaseC.exe pci-ecam-read <offset>` adicionado.
 
 ## Notas
 

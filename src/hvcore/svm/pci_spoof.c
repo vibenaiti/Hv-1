@@ -20,10 +20,12 @@
 //   - Real hardware I/O is performed only during init/sync at PASSIVE_LEVEL.
 // ============================================================================
 #include <ntddk.h>
+#include <aux_klib.h>
 #include <intrin.h>
 #include "hardware_identity.h"
 #include "pci_spoof.h"
 #include "hv_svm.h"
+#include "npt_shadow.h"
 
 #define HIC_PCI_CONFIG_ADDR_PORT   0xCF8u
 #define HIC_PCI_CONFIG_DATA_PORT   0xCFCu
@@ -63,6 +65,39 @@
 
 #define HIC_PCI_SPOOF_TAG          'PCSH'
 
+// ============================================================================
+// ACPI MCFG parsing for PCIe ECAM base
+// ============================================================================
+#pragma pack(push, 1)
+typedef struct _ACPI_SDT_HEADER {
+    UINT32 Signature;
+    UINT32 Length;
+    UINT8  Revision;
+    UINT8  Checksum;
+    CHAR   OemId[6];
+    CHAR   OemTableId[8];
+    UINT32 OemRevision;
+    UINT32 CreatorId;
+    UINT32 CreatorRevision;
+} ACPI_SDT_HEADER, *PACPI_SDT_HEADER;
+
+typedef struct _ACPI_MCFG_ENTRY {
+    UINT64 BaseAddress;
+    UINT16 SegmentGroup;
+    UINT8  StartBus;
+    UINT8  EndBus;
+} ACPI_MCFG_ENTRY, *PACPI_MCFG_ENTRY;
+
+typedef struct _ACPI_MCFG {
+    ACPI_SDT_HEADER Header;
+    UINT64          Reserved;
+    ACPI_MCFG_ENTRY Entries[1];
+} ACPI_MCFG, *PACPI_MCFG;
+#pragma pack(pop)
+
+#define ACPI_SIGNATURE_ACPI 0x41435049u // 'ACPI'
+#define ACPI_SIGNATURE_MCFG 0x4746434Du // 'MCFG'
+
 // Double-buffered emulated config space.  Updated only at PASSIVE_LEVEL;
 // the active buffer is switched atomically so the VMEXIT path never reads
 // a partially updated cache.
@@ -92,6 +127,12 @@ typedef struct _HIC_PCI_SPOOF_STATE {
 
     LONG        ActiveConfigSpace;  // 0 or 1; index into ConfigSpace[]
     UINT8       ConfigSpace[2][HIC_PCI_CONFIG_SPACE_SIZE];
+
+    // ECAM/MMIO config-space shadow state
+    UINT64      EcamBase;           // physical base from ACPI MCFG
+    UINT64      EcamGpa;            // GPA of target BDF config page
+    PVOID       EcamShadowPage;     // non-paged shadow page (4KB)
+    BOOLEAN     EcamShadowActive;
 } HIC_PCI_SPOOF_STATE, *PHIC_PCI_SPOOF_STATE;
 
 static HIC_PCI_SPOOF_STATE g_HicPciSpoofState = {0};
@@ -109,6 +150,51 @@ static UINT32 HicPciRawReadDword(UINT32 bus, UINT32 device, UINT32 function, UIN
     __outdword(HIC_PCI_CONFIG_ADDR_PORT, address);
     _mm_mfence();
     return __indword(HIC_PCI_CONFIG_DATA_PORT);
+}
+
+// ---------------------------------------------------------------------------
+// ACPI MCFG discovery (PASSIVE_LEVEL only)
+// ---------------------------------------------------------------------------
+static UINT64 HicPciDiscoverEcamBase(VOID)
+{
+    NTSTATUS status;
+    ULONG returnLength = 0;
+    PACPI_MCFG mcfg = NULL;
+    UINT64 base = 0;
+
+    status = AuxKlibGetSystemFirmwareTable(
+        ACPI_SIGNATURE_ACPI, ACPI_SIGNATURE_MCFG, NULL, 0, &returnLength);
+    if (status != STATUS_BUFFER_TOO_SMALL || returnLength == 0) {
+        return 0;
+    }
+
+    mcfg = (PACPI_MCFG)ExAllocatePool2(POOL_FLAG_NON_PAGED, returnLength, HIC_PCI_SPOOF_TAG);
+    if (!mcfg) {
+        return 0;
+    }
+
+    status = AuxKlibGetSystemFirmwareTable(
+        ACPI_SIGNATURE_ACPI, ACPI_SIGNATURE_MCFG, mcfg, returnLength, &returnLength);
+    if (!NT_SUCCESS(status) ||
+        mcfg->Header.Signature != ACPI_SIGNATURE_MCFG ||
+        mcfg->Header.Length < sizeof(ACPI_MCFG)) {
+        ExFreePoolWithTag(mcfg, HIC_PCI_SPOOF_TAG);
+        return 0;
+    }
+
+    ULONG entryCount = (mcfg->Header.Length - sizeof(ACPI_MCFG)) /
+                       sizeof(ACPI_MCFG_ENTRY) + 1;
+    for (ULONG i = 0; i < entryCount; i++) {
+        PACPI_MCFG_ENTRY entry = &mcfg->Entries[i];
+        // We only care about segment 0 and a bus range that covers 0..255.
+        if (entry->SegmentGroup == 0 && entry->StartBus == 0 && entry->EndBus == 0xFF) {
+            base = entry->BaseAddress;
+            break;
+        }
+    }
+
+    ExFreePoolWithTag(mcfg, HIC_PCI_SPOOF_TAG);
+    return base;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,6 +256,71 @@ static VOID HicPciSpoofBuildConfigSpace(PHIC_PCI_SPOOF_STATE s, LONG bufferIndex
     cache[HIC_PCI_OFFSET_VID_DID + 1] = (UINT8)(s->SpoofVendorId >> 8);
     cache[HIC_PCI_OFFSET_VID_DID + 2] = (UINT8)(s->SpoofDeviceId & 0xFFu);
     cache[HIC_PCI_OFFSET_VID_DID + 3] = (UINT8)(s->SpoofDeviceId >> 8);
+}
+
+// ---------------------------------------------------------------------------
+// Build or refresh the ECAM shadow page.  Called only at PASSIVE_LEVEL.
+// ---------------------------------------------------------------------------
+static VOID HicPciSpoofBuildEcamShadow(PHIC_PCI_SPOOF_STATE s)
+{
+    if (!s->EcamShadowPage) {
+        s->EcamShadowPage = ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, HIC_PCI_SPOOF_TAG);
+        if (!s->EcamShadowPage) {
+            return;
+        }
+    }
+
+    LONG active = InterlockedCompareExchange(&s->ActiveConfigSpace, 0, 0);
+    PUINT8 cache = s->ConfigSpace[active != 0 ? 1 : 0];
+
+    // The ECAM page is 4KB; only the first 256 bytes are valid config space.
+    // Mirror the active emulated config space and zero the rest.
+    RtlZeroMemory(s->EcamShadowPage, PAGE_SIZE);
+    RtlCopyMemory(s->EcamShadowPage, cache, HIC_PCI_CONFIG_SPACE_SIZE);
+}
+
+static VOID HicPciSpoofRegisterEcamShadow(PHIC_PCI_SPOOF_STATE s)
+{
+    if (!s->EcamBase || !s->EcamShadowPage) {
+        return;
+    }
+
+    // GPA = ECAM base + (bus << 20) + (dev << 15) + (func << 12).
+    // ECAM maps one 4KB page per BDF.
+    s->EcamGpa = s->EcamBase
+               + ((UINT64)s->TargetBus << 20)
+               + ((UINT64)s->TargetDevice << 15)
+               + ((UINT64)s->TargetFunction << 12);
+
+    // Remove any previous registration for this GPA before re-registering.
+    NptShadowUnregisterRegion(s->EcamGpa);
+
+    NTSTATUS status = NptShadowRegisterRegion(
+        s->EcamGpa,
+        1,                              // one 4KB page
+        NPT_SHADOW_TYPE_PCI,
+        (const UINT8*)s->EcamShadowPage,
+        0,                              // data offset within the shadow page
+        PAGE_SIZE,                      // data length (full page)
+        (UINT64)-1,                     // maxHits
+        1, 0, 0);                       // read-only, no exec
+
+    s->EcamShadowActive = NT_SUCCESS(status);
+    if (!s->EcamShadowActive) {
+        KdPrint(("HvCore/PCI: ECAM shadow registration failed 0x%08X for GPA 0x%llx\n",
+                 status, s->EcamGpa));
+    } else {
+        KdPrint(("HvCore/PCI: ECAM shadow installed for GPA 0x%llx\n", s->EcamGpa));
+    }
+}
+
+static VOID HicPciSpoofUnregisterEcamShadow(PHIC_PCI_SPOOF_STATE s)
+{
+    if (s->EcamGpa != 0) {
+        NptShadowUnregisterRegion(s->EcamGpa);
+    }
+    s->EcamShadowActive = FALSE;
+    s->EcamGpa = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +404,7 @@ NTSTATUS HicPciSpoofGlobalInit(VOID)
     s->Initialized = TRUE;
     s->Enabled = FALSE;
     s->ActiveConfigSpace = 0;
+    s->EcamBase = 0;
     s->InitCount++;
     return STATUS_SUCCESS;
 }
@@ -268,6 +420,12 @@ VOID HicPciSpoofGlobalCleanup(VOID)
     s->TargetFunction = 0;
     s->ActiveConfigSpace = 0;
     KeReleaseSpinLock(&s->Lock, oldIrql);
+
+    HicPciSpoofUnregisterEcamShadow(s);
+    if (s->EcamShadowPage) {
+        ExFreePoolWithTag(s->EcamShadowPage, HIC_PCI_SPOOF_TAG);
+        s->EcamShadowPage = NULL;
+    }
 }
 
 NTSTATUS HicPciSpoofSyncProfile(VOID)
@@ -277,6 +435,12 @@ NTSTATUS HicPciSpoofSyncProfile(VOID)
 
     if (!s->Initialized) {
         return STATUS_UNSUCCESSFUL;
+    }
+
+    // Discover ECAM base lazily on first sync so AuxKlibInitialize() has
+    // already been called by HicSmbiosGlobalInit() earlier in DriverEntry.
+    if (s->EcamBase == 0) {
+        s->EcamBase = HicPciDiscoverEcamBase();
     }
 
     KIRQL oldIrql;
@@ -320,15 +484,22 @@ NTSTATUS HicPciSpoofSyncProfile(VOID)
         _mm_mfence();
         InterlockedExchange(&s->ActiveConfigSpace, inactive);
 
+        // Build and register the ECAM shadow page while still holding the lock
+        // so the guest cannot see a partially built page.
+        HicPciSpoofBuildEcamShadow(s);
+        HicPciSpoofRegisterEcamShadow(s);
+
         KeReleaseSpinLock(&s->Lock, oldIrql);
 
-        KdPrint(("HvCore/PCI: target %02X:%02X.%u  real %04X:%04X -> spoof %04X:%04X\n",
-                 bus, dev, func, realVid, realDid, wantedVendor, spoofDevice));
+        KdPrint(("HvCore/PCI: target %02X:%02X.%u  real %04X:%04X -> spoof %04X:%04X  ecam=0x%llx\n",
+                 bus, dev, func, realVid, realDid, wantedVendor, spoofDevice,
+                 s->EcamShadowActive ? s->EcamGpa : 0ULL));
         return STATUS_SUCCESS;
     }
 
     s->ScanResult = 3; // no compatible display controller
     s->ActiveConfigSpace = 0;
+    HicPciSpoofUnregisterEcamShadow(s);
     KeReleaseSpinLock(&s->Lock, oldIrql);
 
     KdPrint(("HvCore/PCI: no compatible display controller (wanted vendor %04X), disabled\n",
@@ -368,6 +539,46 @@ VOID HicPciSpoofQueryStatus(_Out_ PHIC_PCI_SPOOF_STATUS status)
     status->ProfileEra = s->ProfileEra;
     status->ConfigSpaceValid = s->Enabled &&
         (InterlockedCompareExchange(&s->ActiveConfigSpace, 0, 0) >= 0);
+    status->EcamBase = s->EcamBase;
+    status->EcamGpa = s->EcamGpa;
+    status->EcamShadowActive = s->EcamShadowActive;
+}
+
+NTSTATUS HicPciSpoofEcamRead(
+    _In_ PHIC_PCI_ECAM_READ_REQUEST request,
+    _Out_ PHIC_PCI_ECAM_READ_RESULT result)
+{
+    PHIC_PCI_SPOOF_STATE s = &g_HicPciSpoofState;
+
+    if (!request || !result ||
+        request->Version != HIC_PCI_ECAM_READ_VERSION ||
+        request->Size != sizeof(*request) ||
+        request->Offset >= HIC_PCI_CONFIG_SPACE_SIZE) {
+        if (result) {
+            RtlZeroMemory(result, sizeof(*result));
+            result->Status = STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(result, sizeof(*result));
+    result->Version = HIC_PCI_ECAM_READ_VERSION;
+    result->Size = sizeof(*result);
+    result->EcamBase = s->EcamBase;
+    result->EcamGpa = s->EcamGpa;
+
+    if (!s->Enabled || !s->EcamShadowActive || !s->EcamShadowPage) {
+        result->Status = STATUS_SUCCESS;
+        result->Valid = 0;
+        return STATUS_SUCCESS;
+    }
+
+    UINT32 offset = request->Offset & ~3u; // dword aligned
+    PUINT8 page = (PUINT8)s->EcamShadowPage;
+    result->Value = *(PUINT32)(page + offset);
+    result->Valid = 1;
+    result->Status = STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
 VOID HicPciSpoofConfigureIopm(PVOID iopm, UINT32 size)

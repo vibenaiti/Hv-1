@@ -49,6 +49,31 @@ typedef struct _HIC_PCI_SPOOF_STATUS {
     BOOLEAN     ConfigSpaceValid;
     UINT8       Reserved0;
     UINT16      Reserved1;
+    UINT64      EcamBase;       // physical base from ACPI MCFG
+    UINT64      EcamGpa;        // GPA of the shadowed target BDF page
+    BOOLEAN     EcamShadowActive;
 } HIC_PCI_SPOOF_STATUS, *PHIC_PCI_SPOOF_STATUS;
 
+#define HIC_PCI_ECAM_READ_VERSION 1U
+typedef struct _HIC_PCI_ECAM_READ_REQUEST {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 Offset;   // 0..255 config-space offset
+    UINT32 Reserved;
+} HIC_PCI_ECAM_READ_REQUEST, *PHIC_PCI_ECAM_READ_REQUEST;
+
+typedef struct _HIC_PCI_ECAM_READ_RESULT {
+    UINT32 Version;
+    UINT32 Size;
+    INT32  Status;       // NTSTATUS from the kernel path
+    UINT32 Value;
+    UINT64 EcamBase;     // physical ECAM base from ACPI MCFG
+    UINT64 EcamGpa;      // GPA of the shadowed target BDF page
+    UINT32 Valid;
+    UINT32 Reserved;
+} HIC_PCI_ECAM_READ_RESULT, *PHIC_PCI_ECAM_READ_RESULT;
+
 VOID HicPciSpoofQueryStatus(_Out_ PHIC_PCI_SPOOF_STATUS status);
+NTSTATUS HicPciSpoofEcamRead(
+    _In_ PHIC_PCI_ECAM_READ_REQUEST request,
+    _Out_ PHIC_PCI_ECAM_READ_RESULT result);

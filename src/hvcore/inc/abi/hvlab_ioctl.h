@@ -48,6 +48,9 @@
 // R3: diagnostic status do PCI spoof (target, enabled, counters).
 #define HVLAB_IOCTL_PCI_SPOOF_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 16, METHOD_BUFFERED, FILE_READ_ACCESS)
+// R3: read a DWORD from the shadowed ECAM config space of the target GPU.
+#define HVLAB_IOCTL_PCI_ECAM_READ \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 20, METHOD_BUFFERED, FILE_READ_ACCESS)
 // R3: load a different HIC hardware era profile (DORMANT state only).
 #define HVLAB_IOCTL_LOAD_HIC_PROFILE \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 17, METHOD_BUFFERED, FILE_WRITE_ACCESS)
@@ -1034,7 +1037,30 @@ typedef struct _HVLAB_PCI_SPOOF_STATUS {
     UINT64 InitCount;
     UINT32 ConfigSpaceValid;
     UINT32 ProfileEra;
+    UINT64 EcamBase;
+    UINT64 EcamGpa;
+    UINT32 EcamShadowActive;
+    UINT32 Reserved1;
 } HVLAB_PCI_SPOOF_STATUS, *PHVLAB_PCI_SPOOF_STATUS;
+
+// R3: ECAM shadow read request/result.
+typedef struct _HVLAB_PCI_ECAM_READ_REQUEST {
+    UINT32 Version;
+    UINT32 Size;
+    UINT32 Offset;
+    UINT32 Reserved;
+} HVLAB_PCI_ECAM_READ_REQUEST, *PHVLAB_PCI_ECAM_READ_REQUEST;
+
+typedef struct _HVLAB_PCI_ECAM_READ_RESULT {
+    UINT32 Version;
+    UINT32 Size;
+    INT32  Status;
+    UINT32 Value;
+    UINT64 EcamBase;
+    UINT64 EcamGpa;
+    UINT32 Valid;
+    UINT32 Reserved;
+} HVLAB_PCI_ECAM_READ_RESULT, *PHVLAB_PCI_ECAM_READ_RESULT;
 
 // R3: load a different HIC hardware era profile (DORMANT state only).
 typedef struct _HVLAB_LOAD_HIC_PROFILE_REQUEST {

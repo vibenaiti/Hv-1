@@ -4271,9 +4271,40 @@ HvPhaseCDispatch(
             out.InitCount = st.InitCount;
             out.ConfigSpaceValid = st.ConfigSpaceValid;
             out.ProfileEra = st.ProfileEra;
+            out.EcamBase = st.EcamBase;
+            out.EcamGpa = st.EcamGpa;
+            out.EcamShadowActive = st.EcamShadowActive;
         }
 #else
         out.Enabled = 0;
+#endif
+        RtlCopyMemory(buffer, &out, sizeof(out));
+        Irp->IoStatus.Information = sizeof(out);
+        status = STATUS_SUCCESS;
+        break;
+    }
+    case HVLAB_IOCTL_PCI_ECAM_READ: {
+        HVLAB_PCI_ECAM_READ_RESULT out = {0};
+        if (!buffer || outLen < sizeof(out)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        out.Version = 1;
+        out.Size = sizeof(out);
+#if defined(PCI_SPOOF_ENABLE)
+        {
+            HIC_PCI_ECAM_READ_REQUEST req = {0};
+            HIC_PCI_ECAM_READ_RESULT kr = {0};
+            RtlCopyMemory(&req, buffer, sizeof(req));
+            kr.Status = HicPciSpoofEcamRead(&req, &kr);
+            out.Status = kr.Status;
+            out.Value = kr.Value;
+            out.Valid = kr.Valid;
+            out.EcamBase = kr.EcamBase;
+            out.EcamGpa = kr.EcamGpa;
+        }
+#else
+        out.Status = STATUS_NOT_SUPPORTED;
 #endif
         RtlCopyMemory(buffer, &out, sizeof(out));
         Irp->IoStatus.Information = sizeof(out);
