@@ -58,13 +58,13 @@ static int CmdStatus(HANDLE h, int argc, char** argv)
            "  entryPoint=0x%llX\n"
            "  .text=0x%llX (0x%X)\n"
            "  .data=0x%llX (0x%X)\n"
-           "  callbacks=%u hooks=%u\n",
+           "  notifyCallbacks=%u obCallbacks=%u hooks=%u\n",
            res.Detected, res.DriverLoaded, res.ServiceRunning,
            res.DriverBase, res.DriverSize,
            res.DriverEntryPoint,
            res.TextSectionVa, res.TextSectionSize,
            res.DataSectionVa, res.DataSectionSize,
-           res.CallbackCount, res.HookCount);
+           res.CallbackCount, res.ObCallbackCount, res.HookCount);
     return 0;
 }
 

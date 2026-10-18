@@ -37,6 +37,11 @@ static ULONG MoCountCallbacksInArray(
     _In_ UINT64 TargetBase,
     _In_ UINT64 TargetSize);
 
+static ULONG MoCountObCallbacksForModule(
+    _In_ PVOID ObjectType,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize);
+
 // Offsets validados para ntoskrnl.exe Windows 10 19041 (target atual).
 // Outras builds exigem atualizacao da base de offsets ou AOB scan.
 typedef struct _MO_CALLBACK_OFFSETS {
@@ -318,6 +323,23 @@ NTSTATUS MoKillerDetectVanguard(
             }
         }
     }
+
+    // Contagem de OB callbacks (handle callbacks) do vgk em PsProcessType/PsThreadType.
+    if (Res->DriverBase != 0) {
+        UNICODE_STRING procTypeName, threadTypeName;
+        PVOID procTypeVar, threadTypeVar;
+        RtlInitUnicodeString(&procTypeName, L"PsProcessType");
+        RtlInitUnicodeString(&threadTypeName, L"PsThreadType");
+        procTypeVar = MmGetSystemRoutineAddress(&procTypeName);
+        threadTypeVar = MmGetSystemRoutineAddress(&threadTypeName);
+        if (procTypeVar)
+            Res->ObCallbackCount += MoCountObCallbacksForModule(*(PVOID*)procTypeVar,
+                                                                Res->DriverBase, Res->DriverSize);
+        if (threadTypeVar)
+            Res->ObCallbackCount += MoCountObCallbacksForModule(*(PVOID*)threadTypeVar,
+                                                                Res->DriverBase, Res->DriverSize);
+    }
+
     Res->HookCount = 0;
 
     return STATUS_SUCCESS;
@@ -340,11 +362,14 @@ NTSTATUS MoHandleKillerStatus(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    ULONG target;
+
     req = (PMO_KILLER_STATUS_REQUEST)Buffer;
     res = (PMO_KILLER_STATUS_RESPONSE)Buffer;
+    target = req->Target;
     RtlZeroMemory(res, sizeof(*res));
 
-    if (req->Target != MoAcVanguard) {
+    if (target != MoAcVanguard) {
         // Por enquanto so Vanguard esta implementado
         res->Status = MoErrorNotImplemented;
         *Info = sizeof(MO_KILLER_STATUS_RESPONSE);
@@ -435,6 +460,11 @@ static BOOLEAN MoDecodeCallbackEntry(
 
 static ULONG MoCountCallbacksInArray(
     _In_ PULONG_PTR Array,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize);
+
+static ULONG MoCountObCallbacksForModule(
+    _In_ PVOID ObjectType,
     _In_ UINT64 TargetBase,
     _In_ UINT64 TargetSize);
 
@@ -598,6 +628,37 @@ typedef struct _MO_OB_CALLBACK_ENTRY {
     PVOID      PostOperation;
 } MO_OB_CALLBACK_ENTRY, *PMO_OB_CALLBACK_ENTRY;
 
+static ULONG MoCountObCallbacksForModule(
+    _In_ PVOID ObjectType,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize)
+{
+    PLIST_ENTRY listHead;
+    PLIST_ENTRY entry;
+    ULONG count = 0;
+
+    if (!ObjectType)
+        return 0;
+
+    listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
+    if (!MmIsAddressValid(listHead))
+        return 0;
+
+    for (entry = listHead->Flink; entry != listHead; entry = entry->Flink) {
+        PMO_OB_CALLBACK_ENTRY cb;
+        if (!MmIsAddressValid(entry) || !MmIsAddressValid(entry->Flink))
+            break;
+        cb = CONTAINING_RECORD(entry, MO_OB_CALLBACK_ENTRY, CallbackList);
+        if (!MmIsAddressValid(cb))
+            break;
+        if ((cb->PreOperation && MoPointerInModule((UINT64)cb->PreOperation, TargetBase, TargetSize)) ||
+            (cb->PostOperation && MoPointerInModule((UINT64)cb->PostOperation, TargetBase, TargetSize))) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static ULONG MoDisableObCallbacksForModule(
     _In_ PVOID ObjectType,
     _In_ UINT64 TargetBase,
@@ -612,6 +673,8 @@ static ULONG MoDisableObCallbacksForModule(
         return 0;
 
     listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
+    if (!MmIsAddressValid(listHead))
+        return 0;
 
     KeRaiseIrql(APC_LEVEL, &oldIrql);
     for (entry = listHead->Flink; entry != listHead; entry = entry->Flink) {
@@ -651,10 +714,12 @@ static NTSTATUS MoKillerShieldHandles(_In_ UINT64 DriverBase, _In_ UINT64 Driver
     procType = MmGetSystemRoutineAddress(&procTypeName);
     threadType = MmGetSystemRoutineAddress(&threadTypeName);
 
+    // PsProcessType/PsThreadType sao variaveis exportadas do tipo POBJECT_TYPE.
+    // MmGetSystemRoutineAddress retorna o endereco da variavel; precisamos do valor.
     if (procType)
-        removed += MoDisableObCallbacksForModule(procType, DriverBase, DriverSize);
+        removed += MoDisableObCallbacksForModule(*(PVOID*)procType, DriverBase, DriverSize);
     if (threadType)
-        removed += MoDisableObCallbacksForModule(threadType, DriverBase, DriverSize);
+        removed += MoDisableObCallbacksForModule(*(PVOID*)threadType, DriverBase, DriverSize);
 
     KdPrint(("MO: disabled %lu Vanguard OB callbacks\n", removed));
     return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
@@ -684,12 +749,17 @@ NTSTATUS MoHandleKillerNeutralize(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
+    ULONG target;
+    ULONG flags;
+
     req = (PMO_KILLER_NEUTRALIZE_REQUEST)Buffer;
     res = (PMO_KILLER_NEUTRALIZE_RESPONSE)Buffer;
+    target = req->Target;
+    flags = req->Flags;
     RtlZeroMemory(res, sizeof(*res));
 
     // Reconhecer o alvo e os flags, mas nao aplicar acoes reais ainda.
-    if (req->Target != MoAcVanguard) {
+    if (target != MoAcVanguard) {
         res->Status = MoErrorNotImplemented;
         *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
         return STATUS_SUCCESS;
@@ -698,21 +768,21 @@ NTSTATUS MoHandleKillerNeutralize(
     RtlZeroMemory(&status, sizeof(status));
     MoKillerDetectVanguard(&status);
 
-    if ((req->Flags & 0x1) != 0) {
+    if ((flags & 0x1) != 0) {
         if (NT_SUCCESS(MoKillerDisableCallbacks(status.DriverBase, status.DriverSize))) {
             res->ActionsTaken |= 0x1;
         } else {
             res->ActionsFailed |= 0x1;
         }
     }
-    if ((req->Flags & 0x2) != 0) {
+    if ((flags & 0x2) != 0) {
         if (NT_SUCCESS(MoKillerShieldHandles(status.DriverBase, status.DriverSize))) {
             res->ActionsTaken |= 0x2;
         } else {
             res->ActionsFailed |= 0x2;
         }
     }
-    if ((req->Flags & 0x4) != 0) {
+    if ((flags & 0x4) != 0) {
         if (NT_SUCCESS(MoKillerInterceptDriverComm(status.DriverBase))) {
             res->ActionsTaken |= 0x4;
         } else {

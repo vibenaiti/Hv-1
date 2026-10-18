@@ -70,7 +70,8 @@ typedef struct _MO_KILLER_STATUS_RESPONSE {
     ULONG ServiceRunning;
     UINT64 DriverBase;
     UINT64 DriverSize;
-    ULONG CallbackCount;
+    ULONG CallbackCount;       // total notify-routine callbacks do alvo
+    ULONG ObCallbackCount;     // total OB callbacks do alvo (process + thread)
     ULONG HookCount;
     ULONG DetectionFlagsSnapshot;  // se legível
     UINT64 DriverEntryPoint;
