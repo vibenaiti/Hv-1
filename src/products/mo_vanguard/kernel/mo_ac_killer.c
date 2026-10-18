@@ -7,6 +7,7 @@
 
 #include <ntddk.h>
 #include "mo_vanguard_internal.h"
+#include "mo_pe_tools.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, MoKillerInitialize)
@@ -217,6 +218,11 @@ NTSTATUS MoKillerDetectVanguard(
     Res->CallbackCount = 0;
     Res->HookCount = 0;
     Res->DetectionFlagsSnapshot = 0;
+    Res->DriverEntryPoint = 0;
+    Res->TextSectionVa = 0;
+    Res->TextSectionSize = 0;
+    Res->DataSectionVa = 0;
+    Res->DataSectionSize = 0;
 
     status = MoEnumKernelModules(&mods, &modsLen);
     if (NT_SUCCESS(status) && mods) {
@@ -228,6 +234,20 @@ NTSTATUS MoKillerDetectVanguard(
                 Res->Detected = 1;
                 Res->DriverBase = (UINT64)e->ImageBase;
                 Res->DriverSize = (UINT64)e->ImageSize;
+
+                // Inspecionar headers PE do vgk para expor entry point e bounds
+                // das secoes .text/.data. Leitura apenas; nao modifica o driver.
+                {
+                    PIMAGE_NT_HEADERS64 nt = MoPeImageNtHeader(Res->DriverBase);
+                    if (nt) {
+                        Res->DriverEntryPoint = Res->DriverBase +
+                            nt->OptionalHeader.AddressOfEntryPoint;
+                    }
+                    MoPeGetSectionBounds(Res->DriverBase, ".text",
+                        &Res->TextSectionVa, &Res->TextSectionSize);
+                    MoPeGetSectionBounds(Res->DriverBase, ".data",
+                        &Res->DataSectionVa, &Res->DataSectionSize);
+                }
                 break;
             }
         }

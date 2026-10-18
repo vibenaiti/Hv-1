@@ -73,6 +73,11 @@ typedef struct _MO_KILLER_STATUS_RESPONSE {
     ULONG CallbackCount;
     ULONG HookCount;
     ULONG DetectionFlagsSnapshot;  // se legível
+    UINT64 DriverEntryPoint;
+    UINT64 TextSectionVa;
+    ULONG TextSectionSize;
+    UINT64 DataSectionVa;
+    ULONG DataSectionSize;
 } MO_KILLER_STATUS_RESPONSE, *PMO_KILLER_STATUS_RESPONSE;
 
 typedef struct _MO_KILLER_NEUTRALIZE_REQUEST {

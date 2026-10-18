@@ -1,6 +1,12 @@
 #pragma once
 
-#include <ntifs.h>
+// Incluir exatamente uma das cabecalhas WDK kernel. Se o cliente ja incluiu
+// <ntddk.h> ou <ntifs.h>, nao forcamos outra para evitar redefinicoes de
+// PEPROCESS/PETHREAD.
+#if !defined(_NTDDK_) && !defined(_NTIFS_)
+#include <ntddk.h>
+#endif
+
 #include <ntimage.h>
 
 // Ferramentas minimas de parsing PE para inspectionar drivers alvo em memoria.

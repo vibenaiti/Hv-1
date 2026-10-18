@@ -53,10 +53,18 @@ static int CmdStatus(HANDLE h, int argc, char** argv)
         return 1;
     }
 
-    printf("status: detected=%u driverLoaded=%u serviceRunning=%u "
-           "driverBase=0x%llX driverSize=0x%llX callbacks=%u hooks=%u\n",
+    printf("status: detected=%u driverLoaded=%u serviceRunning=%u\n"
+           "  driverBase=0x%llX driverSize=0x%llX\n"
+           "  entryPoint=0x%llX\n"
+           "  .text=0x%llX (0x%X)\n"
+           "  .data=0x%llX (0x%X)\n"
+           "  callbacks=%u hooks=%u\n",
            res.Detected, res.DriverLoaded, res.ServiceRunning,
-           res.DriverBase, res.DriverSize, res.CallbackCount, res.HookCount);
+           res.DriverBase, res.DriverSize,
+           res.DriverEntryPoint,
+           res.TextSectionVa, res.TextSectionSize,
+           res.DataSectionVa, res.DataSectionSize,
+           res.CallbackCount, res.HookCount);
     return 0;
 }
 
