@@ -51,8 +51,8 @@ echo [1/3] assembling svm_arch.asm...
 if errorlevel 1 (echo [ERROR] ml64 svm_arch & exit /b 1)
 
 REM Compile kernel sources
-set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm
-set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1
+set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm /I..\products\mo_vanguard\inc /I..\products\mo_vanguard\kernel
+set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1 /DMO_VANGUARD_ENABLE=1
 
 echo [2/6] compiling driver + HAL + lifecycle_phaseC...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\driver.obj /c ..\hvcore\driver_phaseC.c
@@ -73,6 +73,16 @@ if errorlevel 1 (echo [ERROR] svm/contract.c & exit /b 1)
 if errorlevel 1 (echo [ERROR] svm/npt_shadow.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\pci_spoof.obj /c ..\hvcore\svm\pci_spoof.c
 if errorlevel 1 (echo [ERROR] svm/pci_spoof.c & exit /b 1)
+
+echo [3b/6] compiling M+O Vanguard modules...
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_vanguard.obj /c ..\products\mo_vanguard\kernel\mo_vanguard.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_vanguard.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_ac_killer.obj /c ..\products\mo_vanguard\kernel\mo_ac_killer.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_ac_killer.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_cheat_engine.obj /c ..\products\mo_vanguard\kernel\mo_cheat_engine.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_cheat_engine.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_secure_channel.obj /c ..\products\mo_vanguard\kernel\mo_secure_channel.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_secure_channel.c & exit /b 1)
 
 echo [4/6] compiling SafeLab descriptors...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\hal_descriptor.obj /c ..\hvcore\core\hal_descriptor.c
@@ -100,13 +110,14 @@ echo [6/6] linking HvCore_v2.sys...
   /out:out\HvCore_v2.sys ^
   out\driver.obj out\hal.obj out\lifecycle_phaseC.obj out\svm.obj out\npt.obj out\svm_contract.obj ^
   out\npt_shadow.obj out\pci_spoof.obj out\hardware_identity.obj out\smbios.obj ^
+  out\mo_vanguard.obj out\mo_ac_killer.obj out\mo_cheat_engine.obj out\mo_secure_channel.obj ^
   out\svm_arch.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^
   /LIBPATH:%LIBKM% ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib aux_klib.lib
 if errorlevel 1 (echo [ERROR] link HvCore_v2.sys & exit /b 1)
 
-echo [7/7] compiling hvctl_phaseC.exe...
+echo [7/8] compiling hvctl_phaseC.exe...
 "%BIN%\cl.exe" /nologo /EHsc /std:c++17 /W4 /WX /O2 /D_CRT_SECURE_NO_WARNINGS ^
   /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include" /I..\macspoof ^
   /Foout\hvctl.obj /c ..\client\hvctl_phaseC.c
@@ -116,10 +127,21 @@ if errorlevel 1 (echo [ERROR] hvctl_phaseC.c & exit /b 1)
   /LIBPATH:%LIBUM% /LIBPATH:%LIBUCRT% /LIBPATH:"%MSVC%\lib\x64" kernel32.lib advapi32.lib iphlpapi.lib
 if errorlevel 1 (echo [ERROR] link hvctl_phaseC.exe & exit /b 1)
 
+echo [8/8] compiling mo_cli.exe...
+"%BIN%\cl.exe" /nologo /EHsc /std:c++17 /W4 /WX /O2 /D_CRT_SECURE_NO_WARNINGS ^
+  /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include" /I..\products\mo_vanguard\inc ^
+  /Foout\mo_cli.obj /c ..\products\mo_vanguard\client\mo_cli.c
+if errorlevel 1 (echo [ERROR] mo_cli.c & exit /b 1)
+"%BIN%\link.exe" /nologo /subsystem:console /machine:x64 /incremental:no ^
+  /out:out\mo_cli.exe out\mo_cli.obj ^
+  /LIBPATH:%LIBUM% /LIBPATH:%LIBUCRT% /LIBPATH:"%MSVC%\lib\x64" kernel32.lib advapi32.lib
+if errorlevel 1 (echo [ERROR] link mo_cli.exe & exit /b 1)
+
 if not exist out\HvCore_v2.sys (echo [ERROR] missing HvCore_v2.sys & exit /b 1)
 if not exist out\HvCore.pdb (echo [ERROR] missing HvCore.pdb & exit /b 1)
 if not exist out\HvCore.map (echo [ERROR] missing HvCore.map & exit /b 1)
 if not exist out\hvctl_phaseC.exe (echo [ERROR] missing hvctl_phaseC.exe & exit /b 1)
+if not exist out\mo_cli.exe (echo [ERROR] missing mo_cli.exe & exit /b 1)
 
-for %%F in (out\HvCore_v2.sys out\HvCore.pdb out\HvCore.map out\hvctl_phaseC.exe) do echo [OK] %%~nxF %%~zF bytes
+for %%F in (out\HvCore_v2.sys out\HvCore.pdb out\HvCore.map out\hvctl_phaseC.exe out\mo_cli.exe) do echo [OK] %%~nxF %%~zF bytes
 exit /b 0

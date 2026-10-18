@@ -387,6 +387,13 @@ typedef struct _SVM_VCPU {
     // the global identity profile.
     ULONG IdentityMsrRuleCount;
     HVLAB_IDENTITY_MSR_RULE IdentityMsrRules[HVLAB_IDENTITY_MAX_MSR_RULES];
+
+    // CPUID stealth: cache of the last valid leaf result. Hypervisor/invalid
+    // leaves (0x40000000+) return the last valid values instead of exposing
+    // synthetic vendor strings or zero-fill artifacts.
+    UINT32 LastValidCpuid[4];
+    BOOLEAN LastValidCpuidInitialized;
+    UCHAR Reserved2[3];
 } SVM_VCPU, *PSVM_VCPU;
 
 #define SVM_PRIV(v) ((PSVM_VCPU)(v)->BackendPrivate)

@@ -26,6 +26,10 @@
 #include "smbios.h"
 #endif
 
+#if defined(MO_VANGUARD_ENABLE)
+#include "mo_vanguard_internal.h"
+#endif
+
 // Debug: print IOCTL codes at compile time
 #define DBG_IOCTL_STATUS       HVLAB_IOCTL_STATUS
 #define DBG_IOCTL_CPUID        HVLAB_IOCTL_CPUID
@@ -2165,6 +2169,20 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         return status;
     }
 
+#if defined(MO_VANGUARD_ENABLE)
+    status = MoVanguardInitialize(DriverObject, g_DeviceObject);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore: M+O Vanguard initialization failed 0x%08X\n", status));
+        IoDeleteSymbolicLink(&g_DosName);
+        IoDeleteDevice(g_DeviceObject);
+        g_DeviceObject = NULL;
+        HvHalStop();
+        InterlockedExchange(&g_FirstBootDetected, 0);
+        InterlockedExchange64(&g_FirstBootTimestamp, 0);
+        return status;
+    }
+#endif
+
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
     HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump
@@ -2279,6 +2297,10 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
 
 #if defined(HARDWARE_IDENTITY_ENABLE)
     HicCleanup();
+#endif
+
+#if defined(MO_VANGUARD_ENABLE)
+    MoVanguardCleanup(DriverObject);
 #endif
 
     HvHalStop();
@@ -3032,6 +3054,14 @@ HvPhaseCDispatch(
     ULONG inLen = stack->Parameters.DeviceIoControl.InputBufferLength;
     ULONG outLen = stack->Parameters.DeviceIoControl.OutputBufferLength;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+
+#if defined(MO_VANGUARD_ENABLE)
+    // Encaminha IOCTIs do produto M+O (function 0xC00-0xCFF) para o dispatch
+    // dedicado. Máscara cobre os 4 bits altos do campo Function (bits 10-13).
+    if ((code & 0x00003C00) == (MO_IOCTL_BASE << 2)) {
+        return MoVanguardDispatchIoctl(DeviceObject, Irp);
+    }
+#endif
 
     switch (code) {
     case IOCTL_HV_HIC_BRIDGE_STATUS: {
