@@ -52,6 +52,15 @@
 - [ ] TSC offset/KUSER_SHARED_DATA split-view (futuro).
 - [ ] Polimorfismo/binário diverso (futuro).
 
+## v0.26 — Módulo O runtime funcional
+- [x] Diagnosticar `STATUS_INVALID_CID` no attach: raiz era `RtlZeroMemory` da response apagando input em buffer compartilhado `METHOD_BUFFERED`.
+- [x] Salvar campos do request antes de zerar response em `attach`, `read`, `write`, `scan`.
+- [x] Popular `Cr3`/`Peb`/`BaseAddress`/`BaseSize` no attach via EPROCESS/PEB/PE headers.
+- [x] Corrigir validação de tamanho para requests de tamanho variável (`Data[1]`, `Pattern[1]`).
+- [x] Teste real: attach/read/write/scan em processos user-mode (PowerShell, alloc_test.exe).
+- [x] Commit + push na branch `feature/mo-vanguard`.
+- [x] Tag `v0.26` + release GitHub com binários.
+
 ## Próximas etapas (requerem restart/bootkit)
 1. **Bootkit UEFI** para carregar `HvCore_v2.sys` sem certificado MS e sem `testsigning`.
 2. **Teste de runtime** do driver com Vanguard instalado.
