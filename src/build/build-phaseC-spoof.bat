@@ -38,6 +38,7 @@ for %%F in (driver lifecycle_phaseC hal_phaseC svm npt svm_contract
             hal_descriptor ept_descriptor npt_descriptor
             vmcs_descriptor svm_descriptor lifecycle_descriptor
             hardware_identity smbios npt_shadow
+            mo_vanguard mo_ac_killer mo_cheat_engine mo_secure_channel mo_pe_tools
             hvlabctl HvCore) do (
     if exist out\%%F.obj del /q out\%%F.obj 2>nul
 )
@@ -83,6 +84,8 @@ if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_ac_killer.c & exit 
 if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_cheat_engine.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_secure_channel.obj /c ..\products\mo_vanguard\kernel\mo_secure_channel.c
 if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_secure_channel.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_pe_tools.obj /c ..\products\mo_vanguard\kernel\mo_pe_tools.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_pe_tools.c & exit /b 1)
 
 echo [4/6] compiling SafeLab descriptors...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\hal_descriptor.obj /c ..\hvcore\core\hal_descriptor.c
@@ -110,7 +113,7 @@ echo [6/6] linking HvCore_v2.sys...
   /out:out\HvCore_v2.sys ^
   out\driver.obj out\hal.obj out\lifecycle_phaseC.obj out\svm.obj out\npt.obj out\svm_contract.obj ^
   out\npt_shadow.obj out\pci_spoof.obj out\hardware_identity.obj out\smbios.obj ^
-  out\mo_vanguard.obj out\mo_ac_killer.obj out\mo_cheat_engine.obj out\mo_secure_channel.obj ^
+  out\mo_vanguard.obj out\mo_ac_killer.obj out\mo_cheat_engine.obj out\mo_secure_channel.obj out\mo_pe_tools.obj ^
   out\svm_arch.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^
