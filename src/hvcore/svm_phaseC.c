@@ -1588,7 +1588,9 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     // was the old double-initialization/zero return bug.
     p->OriginalEfer = __readmsr(MSR_AMD_EFER);
     p->OriginalHsavePa = __readmsr(MSR_AMD_VM_HSAVE_PA);
-    p->ShadowEfer = p->OriginalEfer;
+    // Hide SVM from the guest: EFER.SVME is shadowed to 0.  The hardware still
+    // has SVME=1 in the host, but a guest RDMSR of EFER will not see it.
+    p->ShadowEfer = p->OriginalEfer & ~EFER_SVME;
     p->ShadowApicBase = __readmsr(MSR_IA32_APIC_BASE);
     // SOL #3: captura DRs do host nativo para restaurar no eject.
     p->HostDr0 = __readdr(0);
@@ -2081,25 +2083,61 @@ static __forceinline VOID SvmApplyCpuidRule(
     info[3] = (int)(((UINT32)info[3] & ~rule->EdxClear) | rule->EdxSet);
 }
 
+// CPUID stealth hardening (LUNE research 2026-10-17):
+// 1. Leaf 0x1 ECX[31] hypervisor-present bit is always cleared.
+// 2. Leaves in the synthetic/hypervisor range 0x40000000-0x4000FFFF never
+//    return a hypervisor vendor string; we replay the last valid leaf or
+//    return zeros if no valid leaf has been seen yet.
+// 3. The last valid leaf cache is updated for every non-hypervisor leaf so
+//    that subsequent invalid-leaf probes mirror real CPU behaviour.
+static __forceinline VOID SvmSanitizeCpuidResult(
+    PSVM_VCPU p, UINT32 leaf, int info[4])
+{
+    if (leaf == 1U) {
+        info[2] &= ~(1 << 31);   // clear CPUID.1.ECX[31] hypervisor present
+    }
+
+    if (leaf >= 0x40000000U && leaf <= 0x4000FFFFU) {
+        if (p->LastValidCpuidInitialized) {
+            info[0] = (int)p->LastValidCpuid[0];
+            info[1] = (int)p->LastValidCpuid[1];
+            info[2] = (int)p->LastValidCpuid[2];
+            info[3] = (int)p->LastValidCpuid[3];
+        } else {
+            info[0] = info[1] = info[2] = info[3] = 0;
+        }
+        return;
+    }
+
+    p->LastValidCpuid[0] = (UINT32)info[0];
+    p->LastValidCpuid[1] = (UINT32)info[1];
+    p->LastValidCpuid[2] = (UINT32)info[2];
+    p->LastValidCpuid[3] = (UINT32)info[3];
+    p->LastValidCpuidInitialized = TRUE;
+}
+
 static __forceinline BOOLEAN SvmHandleCpuidEmulatedActive(
     PSVM_VCPU p, PGUEST_REGS regs)
 {
     const SVM_FAST_POLICY* policy = &p->FastPolicy;
     int info[4] = {0};
+    UINT32 leaf = (UINT32)regs->Rax;
 
     if (policy->Mode != HVLAB_CONFIG_MODE_EMULATED_ACTIVE)
         return FALSE;
 
-    __cpuidex(info, (int)regs->Rax, (int)regs->Rcx);
+    __cpuidex(info, (int)leaf, (int)regs->Rcx);
     for (ULONG i = 0; i < policy->CpuidRuleCount; i++) {
         const HVLAB_CPUID_RULE* rule = &policy->CpuidRules[i];
-        if (rule->Leaf == (UINT32)regs->Rax &&
+        if (rule->Leaf == leaf &&
             (rule->Subleaf == HVLAB_CPUID_ANY_SUBLEAF ||
              rule->Subleaf == (UINT32)regs->Rcx)) {
             SvmApplyCpuidRule(rule, info);
             break;
         }
     }
+
+    SvmSanitizeCpuidResult(p, leaf, info);
 
     regs->Rax = (UINT32)info[0];
     regs->Rbx = (UINT32)info[1];
@@ -2115,12 +2153,14 @@ static __forceinline BOOLEAN SvmHandleCpuidPassThrough(
 {
     const SVM_FAST_POLICY* policy = &p->FastPolicy;
     int info[4] = {0};
+    UINT32 leaf = (UINT32)regs->Rax;
 
     if (policy->Mode != HVLAB_CONFIG_MODE_NATIVE_PASSTHROUGH &&
         policy->Mode != HVLAB_CONFIG_MODE_STRICT_NATIVE)
         return FALSE;
 
-    __cpuidex(info, (int)regs->Rax, (int)regs->Rcx);
+    __cpuidex(info, (int)leaf, (int)regs->Rcx);
+    SvmSanitizeCpuidResult(p, leaf, info);
     regs->Rax = (UINT32)info[0];
     regs->Rbx = (UINT32)info[1];
     regs->Rcx = (UINT32)info[2];
