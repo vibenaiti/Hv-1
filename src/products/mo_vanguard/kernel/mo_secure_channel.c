@@ -2,6 +2,7 @@
 
 #include <ntddk.h>
 #include "mo_vanguard_internal.h"
+#include "hvcore.h"
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, MoSecureChannelInitialize)
@@ -52,8 +53,8 @@ NTSTATUS MoHandlePing(
 
     res->Status = MoSuccess;
     res->Flags = 0;
-    res->DriverBase = 0;       // TODO: preencher com base do HvCore_v2
-    res->HypervisorActive = 1; // TODO: ler g_HypervisorLaunched
+    res->DriverBase = 0;                // exportar base do driver quando util
+    res->HypervisorActive = (g_Hv.State == HvStateOn) ? 1 : 0;
 
     *Info = sizeof(MO_PING_RESPONSE);
     return STATUS_SUCCESS;
