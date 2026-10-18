@@ -69,8 +69,20 @@
 - [x] Documentar que teste real contra Vanguard ativo está bloqueado até o bootkit UEFI.
 - [x] Commit + push; tag `v0.27` + release GitHub.
 
-## Próximas etapas (requerem restart/bootkit)
-1. **Bootkit UEFI** para carregar `HvCore_v2.sys` sem certificado MS e sem `testsigning`.
-2. **Teste de runtime** do driver com Vanguard instalado.
-3. **Neutralização de callbacks** do `vgk.sys` via intercepts do hypervisor.
-4. **Módulo O avançado** com NPT shadow e proteção de páginas.
+## v0.28 — Bootkit UEFI (EfiGuard)
+- [x] Baixar/validar EfiGuard v1.4 release (`Loader.efi`, `EfiGuardDxe.efi`, `EfiDSEFix.exe`).
+- [x] Criar estrutura `src/bootkit/efiguard/{bin,scripts,README.md}`.
+- [x] Script `install-efiguard.ps1`: monta ESP, copia binários, cria BCD entry e coloca em primeiro.
+- [x] Script `setup-autostart.ps1`: agenda `EfiDSEFix.exe -d` no logon (SYSTEM/Highest).
+- [x] Scripts `install-hvcore.ps1` / `uninstall-hvcore.ps1` usando caminhos relativos ao repo.
+- [x] Teste real no target:
+  - Windows boota via EfiGuard com `testsigning No`.
+  - `EfiDSEFix.exe -d` desabilita DSE.
+  - `sc start HvCorePhaseC` carrega driver unsigned com sucesso.
+  - `hvctl_phaseC.exe launch resident` + `mo_cli.exe ping` reportam `hvActive=1`.
+- [x] `release-notes-v0.28.md` + tag `v0.28` + release GitHub.
+
+## Próximas etapas
+1. **Módulo M contra Vanguard ativo** — corrigir contagem/neutralização de callbacks (offsets 19045, HVR1).
+2. **Módulo O avançado** com NPT shadow e proteção de páginas.
+3. **Stealth de boot** — evitar detecção do EfiGuard/DSE-off por anti-cheats.
