@@ -5,7 +5,7 @@
 - [x] Implementar `SvmSanitizeCpuidResult()` para limpar CPUID.1.ECX[31] (hypervisor present bit).
 - [x] Refatorar `SvmHandleCpuidEmulatedActive()` e `SvmHandleCpuidPassThrough()` para sanitizar e replay de leaves 0x40000000+.
 - [x] Shadow de `EFER.SVME` (`p->ShadowEfer = p->OriginalEfer & ~EFER_SVME`) para ocultar SVM do guest.
-- [x] Build OK no Windows (`HvCore_v2.sys` 212.480 bytes).
+- [x] Build OK no Windows (`HvCore_v2.sys` 216.576 bytes).
 - [ ] Teste real com `hvctl_phaseC.exe identitytest` e `cpuid` (bloqueado: `testsigning` off para manter Vanguard instalado).
 
 ## M+O Vanguard scaffolding
@@ -17,7 +17,7 @@
   - `kernel/mo_ac_killer.c` — módulo M (anti-cheat killer).
   - `kernel/mo_cheat_engine.c` — módulo O (kernel-level cheat engine).
   - `kernel/mo_secure_channel.c` — canal autenticado/ping.
-- [x] Criar CLI user-mode `client/mo_cli.c` (comandos `ping`, `status`).
+- [x] Criar CLI user-mode `client/mo_cli.c` (comandos `ping`, `status`, `attach`, `read`, `write`, `scan`).
 - [x] Integrar lifecycle no `driver_phaseC.c`:
   - Include condicional `MO_VANGUARD_ENABLE`.
   - Chamada `MoVanguardInitialize()` após device/symlink HVLAB criados.
@@ -31,22 +31,29 @@
 - [x] Build OK no Windows: `HvCore_v2.sys` + `hvctl_phaseC.exe` + `mo_cli.exe`.
 - [ ] Teste real de carregamento do driver + `mo_cli ping` (bloqueado: `testsigning` off).
 
-## Próximas etapas (v0.26+)
-1. **Módulo M — Anti-cheat killer (Vanguard)**
-   - [ ] Enumeração: detectar `vgk.sys` carregado, `vgc.exe`/`VGTray.exe`, serviço `vgc`.
-   - [ ] Leitura segura de callbacks do Vanguard via intercepts do hypervisor (não patch kernel).
-   - [ ] Neutralização data-only: desabilitar callbacks, blindar handles, interceptar comunicação driver↔user.
-   - [ ] Teste de efetividade contra `VALORANT.exe` (após religar testsigning + bootkit).
-2. **Módulo O — Cheat engine framework**
-   - [ ] Resolver `EPROCESS`/`CR3`/`PEB`/base image a partir de PID.
-   - [ ] Walk de page tables guest e tradução VA→GPA.
-   - [ ] Leitura/escrita física de memória de processo via NPT shadow ou `MmCopyMemory`.
-   - [ ] Scan por pattern e proteção de páginas (NPT shadow write-watch).
-3. **Hardening de stealth**
-   - [ ] CF8/CFC shadow para VID/DID real da GPU.
-   - [ ] Política de MSR contra leituras de `0x34`, `0xE8`, `0x1A0`, `0x1FC`.
-   - [ ] TSC offset no VMCB e KUSER_SHARED_DATA split-view.
-   - [ ] Polimorfismo/binário diverso para evitar assinatura 1:1 com HyperDbg.
-4. **Entrega e boot**
-   - [ ] Definir caminho de bootkit UEFI (EfiGuard/Elysium/redlotus-rs) para carregar driver sem certificado MS.
-   - [ ] Reabilitar `testsigning` apenas em ambiente de teste controlado ou via bootkit.
+## Módulo M — Anti-cheat killer (sem restart)
+- [x] Enumerar módulos kernel via `ZwQuerySystemInformation(SystemModuleInformation)` e detectar `vgk.sys`.
+- [x] Enumerar processos via `ZwQuerySystemInformation(SystemProcessInformation)` e detectar `vgc.exe`/`VGTray.exe`/`VALORANT-Win64-Shipping.exe`.
+- [x] Preencher `MO_KILLER_STATUS_RESPONSE` com base/size do driver e flags de detecção.
+- [x] Adicionar `MoErrorNotImplemented` no enum de status.
+- [ ] Neutralização real (bloqueado: requer hypervisor ativo + intercepts de callbacks).
+
+## Módulo O — Cheat engine framework (sem restart)
+- [x] Tabela de processos attachados (`MO_MAX_ATTACHED_PROCESSES = 16`).
+- [x] `MoHandleCheatAttach` usando `PsLookupProcessByProcessId` + referência `EPROCESS`.
+- [x] `MoHandleCheatRead`/`Write` via `KeStackAttachProcess` + `ProbeForRead`/`Write` + `RtlCopyMemory`.
+- [x] `MoHandleCheatScan` por pattern em buffers de 4KB com até 16 matches.
+- [x] CLI expõe `attach`, `read`, `write`, `scan`.
+- [ ] Walk de page tables guest e NPT shadow (futuro; requer hypervisor ativo).
+
+## Hardening de stealth (sem restart)
+- [x] CF8/CFC shadow já implementado em `src/hvcore/svm/pci_spoof.c` (IOPM + handler `SVM_EXIT_IOIO`).
+- [x] Regras de MSR `0x34`, `0xE8`, `0x1A0`, `0x1FC` adicionadas em `HicGetMsrRulesForEra` sob `MO_MSR_STEALTH_ENABLE` (desativadas por padrão até teste).
+- [ ] TSC offset/KUSER_SHARED_DATA split-view (futuro).
+- [ ] Polimorfismo/binário diverso (futuro).
+
+## Próximas etapas (requerem restart/bootkit)
+1. **Bootkit UEFI** para carregar `HvCore_v2.sys` sem certificado MS e sem `testsigning`.
+2. **Teste de runtime** do driver com Vanguard instalado.
+3. **Neutralização de callbacks** do `vgk.sys` via intercepts do hypervisor.
+4. **Módulo O avançado** com NPT shadow e proteção de páginas.
