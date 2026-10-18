@@ -246,6 +246,30 @@ Cleanup:
     return ret;
 }
 
+static int CmdNeutralize(HANDLE h, int argc, char** argv)
+{
+    MO_KILLER_NEUTRALIZE_REQUEST req = { 0 };
+    MO_KILLER_NEUTRALIZE_RESPONSE res = { 0 };
+    DWORD returned;
+
+    if (argc < 4) {
+        fprintf(stderr, "usage: neutralize <target> <flags>\n");
+        return 1;
+    }
+    req.Target = (uint32_t)strtoul(argv[2], NULL, 0);
+    req.Flags = (uint32_t)strtoul(argv[3], NULL, 0);
+
+    if (!DeviceIoControl(h, MO_IOCTL_KILLER_NEUTRALIZE, &req, sizeof(req),
+                         &res, sizeof(res), &returned, NULL)) {
+        fprintf(stderr, "neutralize: DeviceIoControl failed %lu\n", GetLastError());
+        return 1;
+    }
+
+    printf("neutralize: status=%u taken=0x%X failed=0x%X\n",
+           res.Status, res.ActionsTaken, res.ActionsFailed);
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     HANDLE h;
@@ -253,8 +277,8 @@ int main(int argc, char** argv)
 
     if (argc < 2) {
         fprintf(stderr,
-            "Usage: mo_cli <ping | status <target> | attach <pid> | "
-            "read <pid> <addr> <size> | write <pid> <addr> <hex...> | "
+            "Usage: mo_cli <ping | status <target> | neutralize <target> <flags> | "
+            "attach <pid> | read <pid> <addr> <size> | write <pid> <addr> <hex...> | "
             "scan <pid> <start> <end> <hex...>>\n");
         return 1;
     }
@@ -277,6 +301,8 @@ int main(int argc, char** argv)
         ret = CmdWrite(h, argc, argv);
     } else if (_stricmp(argv[1], "scan") == 0) {
         ret = CmdScan(h, argc, argv);
+    } else if (_stricmp(argv[1], "neutralize") == 0) {
+        ret = CmdNeutralize(h, argc, argv);
     } else {
         fprintf(stderr, "Unknown command: %s\n", argv[1]);
     }

@@ -295,6 +295,28 @@ NTSTATUS MoHandleKillerStatus(
     return STATUS_SUCCESS;
 }
 
+// Stubs de neutralizacao. A implementacao real depende de intercepts do
+// hypervisor (MSR/CPUID/IO/NPT) e so sera exercida quando o driver puder ser
+// carregado na bancada.
+static NTSTATUS MoKillerDisableCallbacks(_In_ UINT64 DriverBase, _In_ UINT64 DriverSize)
+{
+    UNREFERENCED_PARAMETER(DriverBase);
+    UNREFERENCED_PARAMETER(DriverSize);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+static NTSTATUS MoKillerShieldHandles(_In_ ULONG TargetPid)
+{
+    UNREFERENCED_PARAMETER(TargetPid);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
+{
+    UNREFERENCED_PARAMETER(DriverBase);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
 NTSTATUS MoHandleKillerNeutralize(
     _Inout_ PVOID Buffer,
     _In_ ULONG InLen,
@@ -303,6 +325,7 @@ NTSTATUS MoHandleKillerNeutralize(
 {
     PMO_KILLER_NEUTRALIZE_REQUEST req;
     PMO_KILLER_NEUTRALIZE_RESPONSE res;
+    MO_KILLER_STATUS_RESPONSE status;
 
     PAGED_CODE();
 
@@ -316,14 +339,39 @@ NTSTATUS MoHandleKillerNeutralize(
     res = (PMO_KILLER_NEUTRALIZE_RESPONSE)Buffer;
     RtlZeroMemory(res, sizeof(*res));
 
-    // Stub: a neutralizacao real requer intercepts do hypervisor e so pode ser
-    // exercida quando o driver estiver carregado. Retornamos os flags solicitados
-    // como nao aplicados para nao mentir para o caller.
-    UNREFERENCED_PARAMETER(req);
+    // Reconhecer o alvo e os flags, mas nao aplicar acoes reais ainda.
+    if (req->Target != MoAcVanguard) {
+        res->Status = MoErrorNotImplemented;
+        *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
+        return STATUS_SUCCESS;
+    }
+
+    RtlZeroMemory(&status, sizeof(status));
+    MoKillerDetectVanguard(&status);
+
+    if ((req->Flags & 0x1) != 0) {
+        if (NT_SUCCESS(MoKillerDisableCallbacks(status.DriverBase, status.DriverSize))) {
+            res->ActionsTaken |= 0x1;
+        } else {
+            res->ActionsFailed |= 0x1;
+        }
+    }
+    if ((req->Flags & 0x2) != 0) {
+        if (NT_SUCCESS(MoKillerShieldHandles(0))) {
+            res->ActionsTaken |= 0x2;
+        } else {
+            res->ActionsFailed |= 0x2;
+        }
+    }
+    if ((req->Flags & 0x4) != 0) {
+        if (NT_SUCCESS(MoKillerInterceptDriverComm(status.DriverBase))) {
+            res->ActionsTaken |= 0x4;
+        } else {
+            res->ActionsFailed |= 0x4;
+        }
+    }
 
     res->Status = MoSuccess;
-    res->ActionsTaken = 0;
-    res->ActionsFailed = 0;
 
     *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
     return STATUS_SUCCESS;
