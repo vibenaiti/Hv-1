@@ -61,6 +61,14 @@
 - [x] Commit + push na branch `feature/mo-vanguard`.
 - [x] Tag `v0.26` + release GitHub com binários.
 
+## v0.27 — Módulo M neutralização data-only
+- [x] Contar callbacks do `vgk.sys` nos arrays `PspLoadImageNotifyRoutine`, `PspCreateThreadNotifyRoutine`, `PspCreateProcessNotifyRoutine` (decodificação `EX_FAST_REF`).
+- [x] Remover data-only entradas do Vanguard dos arrays de notify routines (offsets hardcoded Win10 19041).
+- [x] Remover data-only entradas do Vanguard das `CallbackList` de `PsProcessType`/`PsThreadType` (offset `0xC8` em `OBJECT_TYPE`).
+- [x] `mo_cli.exe neutralize 0 0x7` não crasha com Vanguard inativo.
+- [x] Documentar que teste real contra Vanguard ativo está bloqueado até o bootkit UEFI.
+- [x] Commit + push; tag `v0.27` + release GitHub.
+
 ## Próximas etapas (requerem restart/bootkit)
 1. **Bootkit UEFI** para carregar `HvCore_v2.sys` sem certificado MS e sem `testsigning`.
 2. **Teste de runtime** do driver com Vanguard instalado.
