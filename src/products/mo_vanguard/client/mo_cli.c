@@ -86,8 +86,8 @@ static int CmdAttach(HANDLE h, int argc, char** argv)
         return 1;
     }
 
-    printf("attach: status=%u cr3=0x%llX peb=0x%llX base=0x%llX size=0x%llX\n",
-           res.Status, res.Cr3, res.Peb, res.BaseAddress, res.BaseSize);
+    printf("attach: status=%u errorInfo=0x%08X cr3=0x%llX peb=0x%llX base=0x%llX size=0x%llX\n",
+           res.Status, res.ErrorInfo, res.Cr3, res.Peb, res.BaseAddress, res.BaseSize);
     return 0;
 }
 

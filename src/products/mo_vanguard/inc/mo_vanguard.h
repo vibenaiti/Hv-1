@@ -102,6 +102,7 @@ typedef struct _MO_CHEAT_ATTACH_RESPONSE {
     UINT64 Peb;
     UINT64 BaseAddress;
     UINT64 BaseSize;
+    ULONG ErrorInfo;   // NTSTATUS bruto da operação interna (debug)
 } MO_CHEAT_ATTACH_RESPONSE, *PMO_CHEAT_ATTACH_RESPONSE;
 
 typedef struct _MO_CHEAT_RW_REQUEST {
