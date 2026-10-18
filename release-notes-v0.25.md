@@ -1,8 +1,9 @@
 # Hv-1 v0.25 Release Notes
 
 **Branch:** `feature/mo-vanguard`  
-**Commit:** `75bcbb4`  
-**Build:** `HvCore_v2.sys` 216.576 bytes, `mo_cli.exe` 149.504 bytes  
+**Commit:** `6730e4b`  
+**Build:** `HvCore_v2.sys` 218.624 bytes, `mo_cli.exe` 150.016 bytes  
+**Release:** https://github.com/vibenaiti/Hv-1/releases/tag/v0.25  
 **Status:** build OK; testes de runtime pendentes (`testsigning` off para manter Vanguard instalado).
 
 ## Novidades
