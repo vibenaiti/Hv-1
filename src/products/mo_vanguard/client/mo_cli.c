@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include "../inc/mo_vanguard.h"
 
 static HANDLE OpenMoDevice(VOID)
@@ -53,10 +54,196 @@ static int CmdStatus(HANDLE h, int argc, char** argv)
     }
 
     printf("status: detected=%u driverLoaded=%u serviceRunning=%u "
-           "driverBase=0x%llX callbacks=%u hooks=%u\n",
+           "driverBase=0x%llX driverSize=0x%llX callbacks=%u hooks=%u\n",
            res.Detected, res.DriverLoaded, res.ServiceRunning,
-           res.DriverBase, res.CallbackCount, res.HookCount);
+           res.DriverBase, res.DriverSize, res.CallbackCount, res.HookCount);
     return 0;
+}
+
+static int CmdAttach(HANDLE h, int argc, char** argv)
+{
+    MO_CHEAT_ATTACH_REQUEST req = { 0 };
+    MO_CHEAT_ATTACH_RESPONSE res = { 0 };
+    DWORD returned;
+
+    if (argc < 3) {
+        fprintf(stderr, "usage: attach <pid>\n");
+        return 1;
+    }
+    req.ProcessId = (uint32_t)strtoul(argv[2], NULL, 0);
+
+    if (!DeviceIoControl(h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req),
+                         &res, sizeof(res), &returned, NULL)) {
+        fprintf(stderr, "attach: DeviceIoControl failed %lu\n", GetLastError());
+        return 1;
+    }
+
+    printf("attach: status=%u cr3=0x%llX peb=0x%llX base=0x%llX size=0x%llX\n",
+           res.Status, res.Cr3, res.Peb, res.BaseAddress, res.BaseSize);
+    return 0;
+}
+
+static int CmdRead(HANDLE h, int argc, char** argv)
+{
+    MO_CHEAT_RW_REQUEST* req = NULL;
+    MO_CHEAT_RW_RESPONSE* res = NULL;
+    DWORD returned;
+    uint32_t pid;
+    uint64_t addr;
+    uint32_t size;
+    int ret = 1;
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: read <pid> <address> <size>\n");
+        return 1;
+    }
+    pid = (uint32_t)strtoul(argv[2], NULL, 0);
+    addr = (uint64_t)strtoull(argv[3], NULL, 0);
+    size = (uint32_t)strtoul(argv[4], NULL, 0);
+    if (size == 0 || size > 4096) {
+        fprintf(stderr, "read: size must be 1..4096\n");
+        return 1;
+    }
+
+    req = (MO_CHEAT_RW_REQUEST*)calloc(1, FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data) + size);
+    res = (MO_CHEAT_RW_RESPONSE*)calloc(1, FIELD_OFFSET(MO_CHEAT_RW_RESPONSE, Data) + size);
+    if (!req || !res) {
+        fprintf(stderr, "read: out of memory\n");
+        goto Cleanup;
+    }
+
+    req->ProcessId = pid;
+    req->Address = addr;
+    req->Size = size;
+
+    if (!DeviceIoControl(h, MO_IOCTL_CHEAT_READ, req,
+                         FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data) + size,
+                         res, FIELD_OFFSET(MO_CHEAT_RW_RESPONSE, Data) + size,
+                         &returned, NULL)) {
+        fprintf(stderr, "read: DeviceIoControl failed %lu\n", GetLastError());
+        goto Cleanup;
+    }
+
+    printf("read: status=%u transferred=%u\n", res->Status, res->Transferred);
+    if (res->Transferred > 0) {
+        uint32_t i;
+        for (i = 0; i < res->Transferred; i++) {
+            printf("%02X ", res->Data[i]);
+            if ((i + 1) % 16 == 0)
+                printf("\n");
+        }
+        if (res->Transferred % 16)
+            printf("\n");
+    }
+    ret = 0;
+
+Cleanup:
+    free(req);
+    free(res);
+    return ret;
+}
+
+static int CmdWrite(HANDLE h, int argc, char** argv)
+{
+    MO_CHEAT_RW_REQUEST* req = NULL;
+    MO_CHEAT_RW_RESPONSE res = { 0 };
+    DWORD returned;
+    uint32_t pid;
+    uint64_t addr;
+    uint32_t size;
+    int ret = 1;
+    int i;
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: write <pid> <address> <hex bytes...>\n");
+        return 1;
+    }
+    pid = (uint32_t)strtoul(argv[2], NULL, 0);
+    addr = (uint64_t)strtoull(argv[3], NULL, 0);
+    size = (uint32_t)(argc - 4);
+
+    req = (MO_CHEAT_RW_REQUEST*)calloc(1, FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data) + size);
+    if (!req) {
+        fprintf(stderr, "write: out of memory\n");
+        return 1;
+    }
+
+    for (i = 0; i < (int)size; i++) {
+        req->Data[i] = (uint8_t)strtoul(argv[4 + i], NULL, 16);
+    }
+    req->ProcessId = pid;
+    req->Address = addr;
+    req->Size = size;
+
+    if (!DeviceIoControl(h, MO_IOCTL_CHEAT_WRITE, req,
+                         FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data) + size,
+                         &res, sizeof(res), &returned, NULL)) {
+        fprintf(stderr, "write: DeviceIoControl failed %lu\n", GetLastError());
+        goto Cleanup;
+    }
+
+    printf("write: status=%u transferred=%u\n", res.Status, res.Transferred);
+    ret = 0;
+
+Cleanup:
+    free(req);
+    return ret;
+}
+
+static int CmdScan(HANDLE h, int argc, char** argv)
+{
+    MO_CHEAT_SCAN_REQUEST* req = NULL;
+    MO_CHEAT_SCAN_RESULT res = { 0 };
+    DWORD returned;
+    uint32_t pid;
+    uint64_t start, end;
+    uint32_t patLen;
+    int ret = 1;
+    int i;
+
+    if (argc < 5) {
+        fprintf(stderr, "usage: scan <pid> <start> <end> <hex bytes...>\n");
+        return 1;
+    }
+    pid = (uint32_t)strtoul(argv[2], NULL, 0);
+    start = (uint64_t)strtoull(argv[3], NULL, 0);
+    end = (uint64_t)strtoull(argv[4], NULL, 0);
+    patLen = (uint32_t)(argc - 5);
+    if (patLen == 0 || patLen > 64) {
+        fprintf(stderr, "scan: pattern length must be 1..64\n");
+        return 1;
+    }
+
+    req = (MO_CHEAT_SCAN_REQUEST*)calloc(1, FIELD_OFFSET(MO_CHEAT_SCAN_REQUEST, Pattern) + patLen);
+    if (!req) {
+        fprintf(stderr, "scan: out of memory\n");
+        return 1;
+    }
+
+    for (i = 0; i < (int)patLen; i++) {
+        req->Pattern[i] = (uint8_t)strtoul(argv[5 + i], NULL, 16);
+    }
+    req->ProcessId = pid;
+    req->StartVa = start;
+    req->EndVa = end;
+    req->PatternLength = patLen;
+
+    if (!DeviceIoControl(h, MO_IOCTL_CHEAT_SCAN, req,
+                         FIELD_OFFSET(MO_CHEAT_SCAN_REQUEST, Pattern) + patLen,
+                         &res, sizeof(res), &returned, NULL)) {
+        fprintf(stderr, "scan: DeviceIoControl failed %lu\n", GetLastError());
+        goto Cleanup;
+    }
+
+    printf("scan: status=%u matches=%u\n", res.Status, res.MatchCount);
+    for (i = 0; i < (int)min(16, res.MatchCount); i++) {
+        printf("  [%-2d] 0x%llX\n", i, res.Matches[i]);
+    }
+    ret = 0;
+
+Cleanup:
+    free(req);
+    return ret;
 }
 
 int main(int argc, char** argv)
@@ -65,7 +252,10 @@ int main(int argc, char** argv)
     int ret = 1;
 
     if (argc < 2) {
-        fprintf(stderr, "Usage: mo_cli <ping | status <target>>\n");
+        fprintf(stderr,
+            "Usage: mo_cli <ping | status <target> | attach <pid> | "
+            "read <pid> <addr> <size> | write <pid> <addr> <hex...> | "
+            "scan <pid> <start> <end> <hex...>>\n");
         return 1;
     }
 
@@ -79,6 +269,14 @@ int main(int argc, char** argv)
         ret = CmdPing(h);
     } else if (_stricmp(argv[1], "status") == 0) {
         ret = CmdStatus(h, argc, argv);
+    } else if (_stricmp(argv[1], "attach") == 0) {
+        ret = CmdAttach(h, argc, argv);
+    } else if (_stricmp(argv[1], "read") == 0) {
+        ret = CmdRead(h, argc, argv);
+    } else if (_stricmp(argv[1], "write") == 0) {
+        ret = CmdWrite(h, argc, argv);
+    } else if (_stricmp(argv[1], "scan") == 0) {
+        ret = CmdScan(h, argc, argv);
     } else {
         fprintf(stderr, "Unknown command: %s\n", argv[1]);
     }

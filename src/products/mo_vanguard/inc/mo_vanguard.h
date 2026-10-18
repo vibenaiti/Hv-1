@@ -34,6 +34,7 @@ typedef enum _MO_STATUS {
     MoErrorAccessDenied = 4,
     MoErrorTargetNotFound = 5,
     MoErrorAlreadyActive = 6,
+    MoErrorNotImplemented = 7,
 } MO_STATUS;
 
 typedef enum _MO_AC_TARGET {
