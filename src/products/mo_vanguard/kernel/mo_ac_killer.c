@@ -6,6 +6,7 @@
 // do hypervisor e sera implementada quando o driver estiver carregavel.
 
 #include <ntddk.h>
+#include <ntstrsafe.h>
 #include "mo_vanguard_internal.h"
 #include "mo_pe_tools.h"
 
@@ -57,14 +58,14 @@ static const MO_CALLBACK_OFFSETS g_CallbackOffsets[] = {
 };
 
 typedef struct _SYSTEM_MODULE_ENTRY {
-    ULONG  Reserved1;
-    ULONG  Reserved2;
+    HANDLE Section;
+    PVOID  MappedBase;
     PVOID  ImageBase;
     ULONG  ImageSize;
     ULONG  Flags;
-    USHORT Id;
-    USHORT Rank;
-    USHORT w018;
+    USHORT LoadOrderIndex;
+    USHORT InitOrderIndex;
+    USHORT LoadCount;
     USHORT NameOffset;
     UCHAR  Name[256];
 } SYSTEM_MODULE_ENTRY, *PSYSTEM_MODULE_ENTRY;
@@ -565,19 +566,25 @@ static PMO_CALLBACK_OFFSETS MoGetCallbackOffsets(VOID)
 
 // Neutralizacao data-only: remove entradas do Vanguard dos arrays de notify
 // routines do kernel. Os offsets dos arrays dependem da build do ntoskrnl.
-static NTSTATUS MoKillerDisableCallbacks(_In_ UINT64 DriverBase, _In_ UINT64 DriverSize)
+static NTSTATUS MoKillerDisableCallbacks(
+    _In_ UINT64 DriverBase,
+    _In_ UINT64 DriverSize,
+    _Out_opt_ PULONG RemovedCount)
 {
+    PMO_CALLBACK_OFFSETS offsets;
     PSYSTEM_MODULE_INFORMATION_BUFFER mods = NULL;
     ULONG modsLen = 0;
-    NTSTATUS status;
     UINT64 ntosBase = 0;
-    PULONG_PTR procArray = NULL;
-    PULONG_PTR threadArray = NULL;
     PULONG_PTR imageArray = NULL;
-    PMO_CALLBACK_OFFSETS offsets;
+    PULONG_PTR threadArray = NULL;
+    PULONG_PTR procArray = NULL;
+    NTSTATUS status;
     ULONG removed = 0;
 
     PAGED_CODE();
+
+    if (RemovedCount)
+        *RemovedCount = 0;
 
     if (DriverBase == 0 || DriverSize == 0)
         return STATUS_INVALID_PARAMETER;
@@ -602,9 +609,6 @@ static NTSTATUS MoKillerDisableCallbacks(_In_ UINT64 DriverBase, _In_ UINT64 Dri
     threadArray = (PULONG_PTR)(ntosBase + offsets->CreateThreadRoutineRva);
     procArray = (PULONG_PTR)(ntosBase + offsets->CreateProcessRoutineRva);
 
-    KdPrint(("MO: callback arrays proc=%p thread=%p image=%p\n",
-             procArray, threadArray, imageArray));
-
     if (MmIsAddressValid(imageArray))
         removed += MoDisableCallbacksInArray(imageArray, DriverBase, DriverSize);
     if (MmIsAddressValid(threadArray))
@@ -612,7 +616,8 @@ static NTSTATUS MoKillerDisableCallbacks(_In_ UINT64 DriverBase, _In_ UINT64 Dri
     if (MmIsAddressValid(procArray))
         removed += MoDisableCallbacksInArray(procArray, DriverBase, DriverSize);
 
-    KdPrint(("MO: disabled %lu Vanguard notify callbacks\n", removed));
+    if (RemovedCount)
+        *RemovedCount = removed;
 
     return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
@@ -731,6 +736,89 @@ static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
     return STATUS_NOT_IMPLEMENTED;
 }
 
+static VOID MoLogString(_In_ PCSTR line)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\hvstack_v2\\logs\\mo-auto-neutralize.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    SIZE_T len;
+    LARGE_INTEGER offset;
+    offset.QuadPart = -1;
+    if (!NT_SUCCESS(RtlStringCbLengthA(line, 512, &len)))
+        return;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)line, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
+static VOID MoLogAuto(_In_ PCSTR msg, _In_ NTSTATUS status)
+{
+    char line[256];
+    if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line), "%s: 0x%08X\n", msg, status)))
+        return;
+    MoLogString(line);
+}
+
+// ---------------------------------------------------------------------------
+// Auto-neutralize Vanguard as soon as vgk.sys is mapped.
+// Called from the PsSetLoadImageNotifyRoutine callback installed by the
+// stealth (kdmapper) load path.
+// ---------------------------------------------------------------------------
+VOID MoKillerAutoNeutralize(
+    _In_opt_ PUNICODE_STRING FullImageName,
+    _In_ HANDLE ProcessId,
+    _In_ PIMAGE_INFO ImageInfo)
+{
+    MO_KILLER_STATUS_RESPONSE status;
+    NTSTATUS st;
+    ULONG removedCount = 0;
+
+    UNREFERENCED_PARAMETER(FullImageName);
+    UNREFERENCED_PARAMETER(ProcessId);
+    UNREFERENCED_PARAMETER(ImageInfo);
+
+    char line[256];
+
+    PAGED_CODE();
+
+    MoLogString("MoKillerAutoNeutralize enter\n");
+
+    if (!g_KillerInitialized) {
+        MoLogString("MoKillerAutoNeutralize: killer not initialized\n");
+        return;
+    }
+
+    RtlZeroMemory(&status, sizeof(status));
+    MoKillerDetectVanguard(&status);
+    if (!status.DriverLoaded || status.DriverBase == 0 || status.DriverSize == 0) {
+        MoLogString("MoKillerAutoNeutralize: vgk not found\n");
+        return;
+    }
+
+    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                                      "MoKillerAutoNeutralize: vgk base=0x%llX size=0x%llX\n",
+                                      status.DriverBase, status.DriverSize))) {
+        MoLogString(line);
+    }
+
+    st = MoKillerDisableCallbacks(status.DriverBase, status.DriverSize, &removedCount);
+    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                                      "MoKillerAutoNeutralize: disabled %u notify callbacks (status=0x%08X)\n",
+                                      removedCount, st))) {
+        MoLogString(line);
+    }
+
+    st = MoKillerShieldHandles(status.DriverBase, status.DriverSize);
+    MoLogAuto("MoKillerShieldHandles", st);
+
+    MoLogString("MoKillerAutoNeutralize done\n");
+}
+
 NTSTATUS MoHandleKillerNeutralize(
     _Inout_ PVOID Buffer,
     _In_ ULONG InLen,
@@ -769,7 +857,7 @@ NTSTATUS MoHandleKillerNeutralize(
     MoKillerDetectVanguard(&status);
 
     if ((flags & 0x1) != 0) {
-        if (NT_SUCCESS(MoKillerDisableCallbacks(status.DriverBase, status.DriverSize))) {
+        if (NT_SUCCESS(MoKillerDisableCallbacks(status.DriverBase, status.DriverSize, NULL))) {
             res->ActionsTaken |= 0x1;
         } else {
             res->ActionsFailed |= 0x1;

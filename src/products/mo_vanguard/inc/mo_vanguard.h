@@ -10,8 +10,8 @@
 #include <winioctl.h>
 #endif
 
-#define MO_VANGUARD_DEVICE_NAME     L"\\Device\\HvCorePhaseC"
-#define MO_VANGUARD_SYMLINK_NAME    L"\\DosDevices\\MoVanguard"
+#define MO_VANGUARD_DEVICE_NAME   L"\\Device\\HvCoreR15"
+#define MO_VANGUARD_SYMLINK_NAME  L"\\??\\MoVanguard"
 
 // IOCTls base — mantido dentro do campo Function de 12 bits (0-0xFFF).
 // HVLAB ocupa 0x800-0x8?? e 0xB98-0xBB2; usamos 0xC00-0xCFF.

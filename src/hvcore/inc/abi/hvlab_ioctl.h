@@ -5,9 +5,9 @@
 // ============================================================================
 #pragma once
 
-#define HVLAB_DEVICE_NAME L"\\Device\\HvCorePhaseC"
-#define HVLAB_DOS_NAME    L"\\DosDevices\\HvCorePhaseC"
-#define HVLAB_DOS_PATH    L"\\\\.\\HvCorePhaseC"
+#define HVLAB_DEVICE_NAME     L"\\Device\\HvCoreR15"
+#define HVLAB_DOS_NAME        L"\\DosDevices\\Global\\HvCoreR15"
+#define HVLAB_DOS_PATH        L"\\\\.\\HvCoreR15"
 
 #define HVLAB_IOCTL_BASE 0x800
 #define HVLAB_IOCTL_STATUS \
