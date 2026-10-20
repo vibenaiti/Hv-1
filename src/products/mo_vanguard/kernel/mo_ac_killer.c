@@ -1,9 +1,18 @@
 // mo_ac_killer.c — Modulo M: anti-cheat killer
 // Foco: Riot Vanguard (vgk.sys / vgc.exe / VGTray.exe)
 //
-// Todas as operacoes aqui sao data-only: enumeracao de modulos/processos/servicos
-// via APIs kernel documentadas. Neutralizacao real de callbacks requer intercepts
-// do hypervisor e sera implementada quando o driver estiver carregavel.
+// v0.32: resolucao dinamica (build-agnostica) dos arrays Psp*NotifyRoutine.
+// - Sem offsets hardcoded: localiza os setters exportados
+//   (PsSetLoadImageNotifyRoutine / PsSetCreateThreadNotifyRoutine /
+//    PsSetCreateProcessNotifyRoutine) via MmGetSystemRoutineAddress e varre os
+//   primeiros ~256 bytes decodificando referencias RIP-relative (REX.W + MOV/LEA
+//   com ModRM mod=00 rm=101). Cada candidato recebe SCORE: todos os 64 slots
+//   devem ser zero ou decodificar como EX_FAST_REF valido apontando para modulo
+//   kernel conhecido; exige score minimo e ao menos 1 slot ativo.
+// - Fail-closed: qualquer falha de resolucao/validacao = modulo inerte
+//   (STATUS_NOT_SUPPORTED), zero escrita.
+// - Dry-run padrao: sem MO_KILLER_NEUTRALIZE_FLAG_ARM so resolve e conta;
+//   remocao real somente com ARM explicito.
 
 #include <ntddk.h>
 #include <ntstrsafe.h>
@@ -25,37 +34,18 @@ extern NTKERNELAPI NTSTATUS ZwQuerySystemInformation(
     _Out_opt_ PULONG ReturnLength);
 
 extern NTKERNELAPI BOOLEAN MmIsAddressValid(_In_ PVOID VirtualAddress);
-extern NTKERNELAPI NTSTATUS NTAPI RtlGetVersion(_Out_ PRTL_OSVERSIONINFOW lpVersionInformation);
 
 #define SYSTEM_MODULE_INFORMATION      11UL
 #define SYSTEM_PROCESS_INFORMATION     5UL
 #define MO_CALLBACK_ARRAY_SLOTS        64UL
-
-typedef struct _MO_CALLBACK_OFFSETS MO_CALLBACK_OFFSETS, *PMO_CALLBACK_OFFSETS;
-static PMO_CALLBACK_OFFSETS MoGetCallbackOffsets(VOID);
-static ULONG MoCountCallbacksInArray(
-    _In_ PULONG_PTR Array,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize);
-
-static ULONG MoCountObCallbacksForModule(
-    _In_ PVOID ObjectType,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize);
-
-// Offsets validados para ntoskrnl.exe Windows 10 19041 (target atual).
-// Outras builds exigem atualizacao da base de offsets ou AOB scan.
-typedef struct _MO_CALLBACK_OFFSETS {
-    ULONG BuildNumber;
-    ULONG_PTR LoadImageRoutineRva;
-    ULONG_PTR CreateThreadRoutineRva;
-    ULONG_PTR CreateProcessRoutineRva;
-} MO_CALLBACK_OFFSETS, *PMO_CALLBACK_OFFSETS;
-
-static const MO_CALLBACK_OFFSETS g_CallbackOffsets[] = {
-    { 19041, 0x0000000000CEC360ULL, 0x0000000000CEC560ULL, 0x0000000000CEC760ULL },
-    { 19045, 0x0000000000CEC360ULL, 0x0000000000CEC560ULL, 0x0000000000CEC760ULL },
-};
+#define MO_SETTER_SCAN_BYTES           256UL
+// Score minimo: slots bons (zero ou EX_FAST_REF valido) dentro de 64.
+#define MO_ARRAY_MIN_SCORE             60UL
+// Ao menos 1 slot ativo valido (evita aceitar regiao de .data toda zerada).
+#define MO_ARRAY_MIN_USED              1UL
+// Limite anti-loop no walk da OBJECT_TYPE.CallbackList.
+#define MO_OB_WALK_MAX                 256UL
+#define MO_OBJECT_TYPE_CALLBACKLIST_OFFSET 0xC8
 
 typedef struct _SYSTEM_MODULE_ENTRY {
     HANDLE Section;
@@ -112,7 +102,49 @@ typedef struct _SYSTEM_PROCESS_INFO {
     LARGE_INTEGER OtherTransferCount;
 } SYSTEM_PROCESS_INFO, *PSYSTEM_PROCESS_INFO;
 
+// Bloco de callback apontado pelas entradas EX_FAST_REF dos arrays Psp*.
+typedef struct _EX_CALLBACK_ROUTINE_BLOCK {
+    EX_RUNDOWN_REF RundownProtect;
+    PEX_CALLBACK_FUNCTION Function;
+    PVOID Context;
+} EX_CALLBACK_ROUTINE_BLOCK, *PEX_CALLBACK_ROUTINE_BLOCK;
+
+// Resultado da resolucao dinamica dos 3 arrays de notify routines.
+typedef struct _MO_CALLBACK_ARRAYS {
+    UINT64     NtosBase;
+    UINT64     NtosSize;
+    PULONG_PTR LoadImageArray;
+    PULONG_PTR ThreadArray;
+    PULONG_PTR ProcessArray;
+    ULONG      LoadImageScore;
+    ULONG      ThreadScore;
+    ULONG      ProcessScore;
+} MO_CALLBACK_ARRAYS, *PMO_CALLBACK_ARRAYS;
+
+static VOID MoLogArrays(_In_ PCSTR Tag, _In_ PMO_CALLBACK_ARRAYS Arrays,
+                        _In_ ULONG Detected, _In_ BOOLEAN Arm);
+static VOID MoLogString(_In_ PCSTR line);
+
+// Layout verificado por LUNE 2026-10-20 (angut nt_internals.hpp + EDRBlind,
+// concordantes): ListEntry +0x00, Operations +0x10, Enabled +0x14,
+// CallbackInfo +0x18, ObjectType +0x20, Pre +0x28, Post +0x30.
+// NUNCA unlinkar entradas (EDRBlind: o kernel libera entries por conta
+// propria; unlink perde referencia = corrupcao). Desabilitar via Enabled=0.
+typedef struct _MO_OB_CALLBACK_ENTRY {
+    LIST_ENTRY CallbackList;   // +0x00
+    ULONG      Operations;     // +0x10
+    ULONG      Enabled;        // +0x14
+    PVOID      CallbackInfo;   // +0x18
+    PVOID      ObjectType;     // +0x20
+    PVOID      PreOperation;   // +0x28
+    PVOID      PostOperation;  // +0x30
+} MO_OB_CALLBACK_ENTRY, *PMO_OB_CALLBACK_ENTRY;
+
 static BOOLEAN g_KillerInitialized = FALSE;
+
+// ---------------------------------------------------------------------------
+// Utilitarios de string / enumeracao
+// ---------------------------------------------------------------------------
 
 static BOOLEAN MoStringEndsWithA(_In_ const UCHAR* str, _In_ const UCHAR* suffix)
 {
@@ -215,20 +247,751 @@ static VOID MoFreeProcesses(_In_ PSYSTEM_PROCESS_INFO Buffer)
         ExFreePoolWithTag(Buffer, 'MOPR');
 }
 
-NTSTATUS MoKillerInitialize(VOID)
+// ---------------------------------------------------------------------------
+// Validacao de ponteiros / EX_FAST_REF
+// ---------------------------------------------------------------------------
+
+static BOOLEAN MoPointerInModule(
+    _In_ UINT64 Address,
+    _In_ UINT64 ModBase,
+    _In_ UINT64 ModSize)
 {
+    return (Address >= ModBase && Address < ModBase + ModSize);
+}
+
+// Ponteiro dentro de QUALQUER modulo kernel enumerado (nao so ntoskrnl):
+// callbacks registrados por outros drivers sao legitimos nos arrays.
+static BOOLEAN MoPointerInModuleList(
+    _In_ UINT64 Address,
+    _In_ PSYSTEM_MODULE_INFORMATION_BUFFER Mods)
+{
+    ULONG i;
+    if (!Mods)
+        return FALSE;
+    for (i = 0; i < Mods->Count; i++) {
+        UINT64 base = (UINT64)Mods->Module[i].ImageBase;
+        UINT64 size = (UINT64)Mods->Module[i].ImageSize;
+        if (size != 0 && MoPointerInModule(Address, base, size))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// Alvo explicito (FLAG_EXPLICIT_TARGET): so aceita se (Base,Size) corresponder
+// EXATAMENTE a um modulo kernel carregado — impede alvo arbitrario forjado.
+static BOOLEAN MoIsLoadedModule(_In_ UINT64 Base, _In_ UINT64 Size)
+{
+    PSYSTEM_MODULE_INFORMATION_BUFFER mods = NULL;
+    ULONG modsLen = 0;
+    ULONG i;
+    BOOLEAN found = FALSE;
+    char line[256];
+
     PAGED_CODE();
-    g_KillerInitialized = TRUE;
-    KdPrint(("MO: killer initialized\n"));
+
+    if (Base == 0 || Size == 0) {
+        MoLogString("MoIsLoadedModule: base/size zero\n");
+        return FALSE;
+    }
+    if (!NT_SUCCESS(MoEnumKernelModules(&mods, &modsLen)) || !mods) {
+        MoLogString("MoIsLoadedModule: enum falhou\n");
+        return FALSE;
+    }
+    for (i = 0; i < mods->Count; i++) {
+        UINT64 mBase = (UINT64)mods->Module[i].ImageBase;
+        UINT64 mSize = (UINT64)mods->Module[i].ImageSize;
+        const UCHAR* nm = (const UCHAR*)mods->Module[i].Name;
+        // diag: loga qualquer modulo dummy* e matches exatos
+        if (strstr((const char*)nm, "dummy") || mBase == Base) {
+            RtlStringCbPrintfA(line, sizeof(line),
+                "MoIsLoadedModule: mod base=0x%llX size=0x%llX name=%s (req base=0x%llX size=0x%llX)\n",
+                mBase, mSize, nm, Base, Size);
+            MoLogString(line);
+        }
+        if (mBase == Base && mSize >= Size) {
+            found = TRUE;
+            break;
+        }
+    }
+    if (!found) {
+        RtlStringCbPrintfA(line, sizeof(line),
+            "MoIsLoadedModule: REJEITOU base=0x%llX size=0x%llX (mods=%lu)\n",
+            Base, Size, mods->Count);
+        MoLogString(line);
+    }
+    MoFreeKernelModules(mods);
+    return found;
+}
+
+// Decodifica uma entrada EX_FAST_REF do array: low nibble = refcount.
+// Valida o bloco e a funcao com MmIsAddressValid.
+static BOOLEAN MoDecodeCallbackEntry(
+    _In_ ULONG_PTR Entry,
+    _Out_ PULONG_PTR Function)
+{
+    PEX_CALLBACK_ROUTINE_BLOCK block;
+    PVOID function;
+
+    *Function = 0;
+    if (Entry == 0)
+        return FALSE;
+
+    block = (PEX_CALLBACK_ROUTINE_BLOCK)(Entry & ~(ULONG_PTR)0xF);
+    if (!MmIsAddressValid(block))
+        return FALSE;
+
+    function = (PVOID)(ULONG_PTR)block->Function;
+    if (!function || !MmIsAddressValid(function))
+        return FALSE;
+
+    *Function = (ULONG_PTR)function;
+    return TRUE;
+}
+
+// Array de 64 slots integralmente dentro de [NtosBase, NtosBase+NtosSize).
+static BOOLEAN MoArrayWithinNtos(
+    _In_ PULONG_PTR Array,
+    _In_ UINT64 NtosBase,
+    _In_ UINT64 NtosSize)
+{
+    UINT64 va = (UINT64)(ULONG_PTR)Array;
+    UINT64 bytes = MO_CALLBACK_ARRAY_SLOTS * sizeof(ULONG_PTR);
+    if (va < NtosBase)
+        return FALSE;
+    if ((va - NtosBase) + bytes > NtosSize)
+        return FALSE;
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------
+// Resolucao dinamica dos arrays Psp*NotifyRoutine (v0.32)
+// ---------------------------------------------------------------------------
+
+// Score de um candidato a array: conta slots que sao zero ou decodificam como
+// EX_FAST_REF valido apontando para modulo kernel conhecido. Retorna 0 se o
+// candidato esta fora do ntoskrnl, desalinhado ou com memoria invalida.
+static ULONG MoScoreArrayCandidate(
+    _In_ UINT64 CandidateVa,
+    _In_ PSYSTEM_MODULE_INFORMATION_BUFFER Mods,
+    _In_ UINT64 NtosBase,
+    _In_ UINT64 NtosSize,
+    _Out_ PULONG UsedValid)
+{
+    PULONG_PTR arr;
+    ULONG good = 0;
+    ULONG used = 0;
+    ULONG i;
+
+    *UsedValid = 0;
+
+    if ((CandidateVa & 0x7) != 0)
+        return 0;
+    if (CandidateVa < NtosBase)
+        return 0;
+    if ((CandidateVa - NtosBase) + (MO_CALLBACK_ARRAY_SLOTS * sizeof(ULONG_PTR)) > NtosSize)
+        return 0;
+
+    arr = (PULONG_PTR)(ULONG_PTR)CandidateVa;
+
+    for (i = 0; i < MO_CALLBACK_ARRAY_SLOTS; i++) {
+        ULONG_PTR entry;
+        ULONG_PTR function;
+
+        if (!MmIsAddressValid(&arr[i]))
+            return 0;
+
+        entry = arr[i];
+        if (entry == 0) {
+            good++;
+            continue;
+        }
+        if (!MoDecodeCallbackEntry(entry, &function))
+            continue;
+        if (!MoPointerInModuleList((UINT64)function, Mods))
+            continue;
+        good++;
+        used++;
+    }
+
+    *UsedValid = used;
+    return good;
+}
+
+// ---------------------------------------------------------------------------
+// Resolucao dinamica dos arrays Psp*NotifyRoutine (v0.32c, ground-truth 19045)
+//
+// Os exports PsSet*NotifyRoutine sao stubs finos (sub rsp,28 / xor / call
+// <internal>). A referencia ao array (LEA RIP-relative p/ .data) vive na
+// funcao INTERNA. Verificado por disasm do ntoskrnl 10.0.19041.7181:
+//   LoadImage  : internal(PsSetLoadImageNotifyRoutine)+0x41   -> RVA 0xCEC360
+//   Thread     : internal(PsSetCreateThreadNotifyRoutine)+0x26 -> RVA 0xCEC560
+//   Process(Ex): internal(PsSetCreateProcessNotifyRoutineEx)+0x62 -> RVA 0xCEC760
+// Algoritmo build-agnostico: seguir o call rel32 do stub; na funcao interna,
+// o PRIMEIRO LEA (REX.W + 8D, ModRM RIP-rel) cujo alvo cai na secao .data do
+// ntos E valida como array EX_FAST_REF (score>=min; used pode ser 0 — array
+// vazio e' legitimo) e' o array. Sem RVA fixo. Falha = inerte (fail-closed).
+// ---------------------------------------------------------------------------
+
+#define MO_STUB_SCAN_BYTES          48
+#define MO_INTERNAL_SCAN_BYTES      384
+#define MO_OBJECT_TYPE_NAME_OFFSET  0x10
+
+// Parse do cabecalho PE do ntoskrnl em memoria: retorna a faixa da secao
+// ".data" (onde os arrays Psp* moram). FALSE = fail-closed.
+static BOOLEAN MoGetNtosDataRange(
+    _In_ UINT64 NtosBase,
+    _Out_ PUINT64 DataStart,
+    _Out_ PUINT64 DataEnd)
+{
+    PIMAGE_DOS_HEADER dos;
+    PIMAGE_NT_HEADERS64 nt;
+    PIMAGE_SECTION_HEADER sec;
+    ULONG i;
+
+    *DataStart = 0;
+    *DataEnd = 0;
+
+    dos = (PIMAGE_DOS_HEADER)(ULONG_PTR)NtosBase;
+    if (!MmIsAddressValid(dos) || dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+    if (!MmIsAddressValid((PUCHAR)dos + dos->e_lfanew) ||
+        !MmIsAddressValid((PUCHAR)dos + dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64)))
+        return FALSE;
+    nt = (PIMAGE_NT_HEADERS64)((PUCHAR)dos + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        if (!MmIsAddressValid(&sec[i]))
+            return FALSE;
+        if (sec[i].Name[0] == '.' && sec[i].Name[1] == 'd' &&
+            sec[i].Name[2] == 'a' && sec[i].Name[3] == 't' &&
+            sec[i].Name[4] == 'a') {
+            *DataStart = NtosBase + sec[i].VirtualAddress;
+            *DataEnd = *DataStart + sec[i].Misc.VirtualSize;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+// Segue o call rel32 do stub exportado (se houver) e retorna o primeiro LEA
+// RIP-relative da funcao interna cuja target cai na .data e valida como
+// array de 64 slots EX_FAST_REF. NULL = nao resolvido (fail-closed).
+static PULONG_PTR MoFindArrayViaSetter(
+    _In_ PCWSTR SetterName,
+    _In_ PSYSTEM_MODULE_INFORMATION_BUFFER Mods,
+    _In_ UINT64 NtosBase,
+    _In_ UINT64 NtosSize,
+    _In_ UINT64 DataStart,
+    _In_ UINT64 DataEnd,
+    _Out_ PULONG ScoreOut,
+    _Out_ PULONG UsedOut)
+{
+    UNICODE_STRING name;
+    PUCHAR exportAddr;
+    PUCHAR internal;
+    PUCHAR p;
+
+    *ScoreOut = 0;
+    *UsedOut = 0;
+
+    RtlInitUnicodeString(&name, SetterName);
+    exportAddr = (PUCHAR)MmGetSystemRoutineAddress(&name);
+    if (!exportAddr || !MmIsAddressValid(exportAddr))
+        return NULL;
+
+    // Stub: procura "E8 <rel32>" (call near) antes do primeiro ret.
+    internal = exportAddr;
+    for (p = exportAddr; p + 5 <= exportAddr + MO_STUB_SCAN_BYTES; p++) {
+        if (!MmIsAddressValid(p) || !MmIsAddressValid(p + 4))
+            break;
+        if (p[0] == 0xC3)
+            break; // ret do stub: sem call -> a exportada ja e' o corpo
+        if (p[0] == 0xE8) {
+            LONG rel = *(PLONG)(p + 1);
+            PUCHAR target = p + 5 + rel;
+            if ((UINT64)(ULONG_PTR)target >= NtosBase &&
+                (UINT64)(ULONG_PTR)target < NtosBase + NtosSize) {
+                internal = target;
+            }
+            break; // primeiro call do stub = corpo real
+        }
+    }
+
+    for (p = internal; p + 7 <= internal + MO_INTERNAL_SCAN_BYTES; p++) {
+        LONG disp;
+        UINT64 target;
+        ULONG score;
+        ULONG used;
+
+        if (!MmIsAddressValid(p) || !MmIsAddressValid(p + 6))
+            break;
+        // REX.W (48/4C) + LEA (8D) + ModRM RIP-relative (mod=00 rm=101)
+        if (p[0] != 0x48 && p[0] != 0x4C)
+            continue;
+        if (p[1] != 0x8D)
+            continue;
+        if ((p[2] & 0xC7) != 0x05)
+            continue;
+
+        disp = *(PLONG)(p + 3);
+        target = (UINT64)(ULONG_PTR)(p + 7) + (LONG64)disp;
+        if (target < DataStart || target >= DataEnd)
+            continue;
+
+        score = MoScoreArrayCandidate(target, Mods, NtosBase, NtosSize, &used);
+        if (score < MO_ARRAY_MIN_SCORE)
+            continue;
+
+        *ScoreOut = score;
+        *UsedOut = used;
+        return (PULONG_PTR)(ULONG_PTR)target;
+    }
+    return NULL;
+}
+
+// Resolve os 3 arrays Psp*NotifyRoutine de forma build-agnostica.
+// All-or-nothing: se qualquer um falhar, retorna STATUS_NOT_SUPPORTED e
+// zero a estrutura (fail-closed, modulo inerte).
+static NTSTATUS MoResolveCallbackArrays(_Out_ PMO_CALLBACK_ARRAYS Resolved)
+{
+    static const PCWSTR kSetterNames[3] = {
+        L"PsSetLoadImageNotifyRoutine",
+        L"PsSetCreateThreadNotifyRoutine",
+        L"PsSetCreateProcessNotifyRoutineEx"
+    };
+    NTSTATUS status;
+    PSYSTEM_MODULE_INFORMATION_BUFFER mods = NULL;
+    ULONG modsLen = 0;
+    UINT64 ntosBase = 0;
+    UINT64 ntosSize = 0;
+    UINT64 dataStart = 0;
+    UINT64 dataEnd = 0;
+    PULONG_PTR arrays[3];
+    ULONG scores[3];
+    ULONG i;
+
+    PAGED_CODE();
+
+    RtlZeroMemory(Resolved, sizeof(*Resolved));
+    arrays[0] = NULL;
+    arrays[1] = NULL;
+    arrays[2] = NULL;
+    scores[0] = 0;
+    scores[1] = 0;
+    scores[2] = 0;
+
+    status = MoEnumKernelModules(&mods, &modsLen);
+    if (!NT_SUCCESS(status) || !mods || mods->Count == 0) {
+        if (mods)
+            MoFreeKernelModules(mods);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    ntosBase = (UINT64)mods->Module[0].ImageBase;
+    ntosSize = (UINT64)mods->Module[0].ImageSize;
+    if (ntosBase == 0 || ntosSize < MO_CALLBACK_ARRAY_SLOTS * sizeof(ULONG_PTR)) {
+        MoFreeKernelModules(mods);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (!MoGetNtosDataRange(ntosBase, &dataStart, &dataEnd)) {
+        KdPrint(("MO: resolve: secao .data do ntoskrnl nao localizada\n"));
+        MoFreeKernelModules(mods);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    for (i = 0; i < 3; i++) {
+        ULONG used = 0;
+        ULONG j;
+
+        arrays[i] = MoFindArrayViaSetter(kSetterNames[i], mods, ntosBase, ntosSize,
+                                         dataStart, dataEnd, &scores[i], &used);
+        if (arrays[i]) {
+            // arrays sao distintos por construcao logica; colisao = erro.
+            for (j = 0; j < i; j++) {
+                if (arrays[j] == arrays[i]) {
+                    KdPrint(("MO: resolve: %ws colidiu com array anterior\n",
+                             kSetterNames[i]));
+                    arrays[i] = NULL;
+                    break;
+                }
+            }
+        }
+        if (!arrays[i]) {
+            KdPrint(("MO: resolve: %ws falhou (fail-closed)\n", kSetterNames[i]));
+            break;
+        }
+        if (!MoArrayWithinNtos(arrays[i], ntosBase, ntosSize)) {
+            KdPrint(("MO: resolve: %ws candidato fora do ntoskrnl\n", kSetterNames[i]));
+            arrays[i] = NULL;
+            break;
+        }
+
+        KdPrint(("MO: resolve: %ws -> array=%p score=%lu used=%lu\n",
+                 kSetterNames[i], arrays[i], scores[i], used));
+    }
+
+    MoFreeKernelModules(mods);
+
+    if (!arrays[0] || !arrays[1] || !arrays[2]) {
+        RtlZeroMemory(Resolved, sizeof(*Resolved));
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    Resolved->NtosBase = ntosBase;
+    Resolved->NtosSize = ntosSize;
+    Resolved->LoadImageArray = arrays[0];
+    Resolved->ThreadArray = arrays[1];
+    Resolved->ProcessArray = arrays[2];
+    Resolved->LoadImageScore = scores[0];
+    Resolved->ThreadScore = scores[1];
+    Resolved->ProcessScore = scores[2];
     return STATUS_SUCCESS;
 }
 
-VOID MoKillerCleanup(VOID)
+// ---------------------------------------------------------------------------
+// Contagem / remocao de notify routines do alvo
+// ---------------------------------------------------------------------------
+
+static ULONG MoCountCallbacksInArray(
+    _In_ PULONG_PTR Array,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize)
 {
-    PAGED_CODE();
-    g_KillerInitialized = FALSE;
-    KdPrint(("MO: killer cleanup\n"));
+    ULONG count = 0;
+    ULONG i;
+
+    if (!Array || !MmIsAddressValid(Array))
+        return 0;
+
+    for (i = 0; i < MO_CALLBACK_ARRAY_SLOTS; i++) {
+        ULONG_PTR entry;
+        ULONG_PTR function;
+
+        if (!MmIsAddressValid(&Array[i]))
+            break;
+
+        entry = Array[i];
+        if (entry == 0)
+            continue;
+        if (!MoDecodeCallbackEntry(entry, &function))
+            continue;
+        if (MoPointerInModule((UINT64)function, TargetBase, TargetSize))
+            count++;
+    }
+    return count;
 }
+
+static ULONG MoDisableCallbacksInArray(
+    _In_ PULONG_PTR Array,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize)
+{
+    ULONG removed = 0;
+    ULONG i;
+
+    if (!Array || !MmIsAddressValid(Array))
+        return 0;
+
+    for (i = 0; i < MO_CALLBACK_ARRAY_SLOTS; i++) {
+        ULONG_PTR entry;
+        ULONG_PTR function;
+
+        if (!MmIsAddressValid(&Array[i]))
+            break;
+
+        entry = Array[i];
+        if (entry == 0)
+            continue;
+        if (!MoDecodeCallbackEntry(entry, &function))
+            continue;
+        if (MoPointerInModule((UINT64)function, TargetBase, TargetSize)) {
+            InterlockedExchangePointer((PVOID*)&Array[i], NULL);
+            removed++;
+        }
+    }
+    return removed;
+}
+
+// Neutralizacao data-only dos arrays de notify routines do kernel.
+// Arm=FALSE: dry-run — resolve + conta, zero escrita (default seguro).
+// Arm=TRUE : remove as entradas do alvo (MO_KILLER_NEUTRALIZE_FLAG_ARM).
+static NTSTATUS MoKillerDisableCallbacks(
+    _In_ UINT64 DriverBase,
+    _In_ UINT64 DriverSize,
+    _In_ BOOLEAN Arm,
+    _Out_opt_ PULONG DetectedCount,
+    _Out_opt_ PULONG RemovedCount)
+{
+    MO_CALLBACK_ARRAYS arrays;
+    NTSTATUS status;
+    ULONG detected = 0;
+    ULONG removed = 0;
+
+    PAGED_CODE();
+
+    if (DetectedCount)
+        *DetectedCount = 0;
+    if (RemovedCount)
+        *RemovedCount = 0;
+
+    // Resolucao roda ANTES do gate de alvo: dry-run sem alvo (vgk ausente)
+    // continua sendo self-test valido do resolver. ARM sem alvo = invalido.
+    status = MoResolveCallbackArrays(&arrays);
+    if (!NT_SUCCESS(status))
+        return status; // fail-closed: inerte, zero escrita
+
+    // Bounds check explicito contra o ntoskrnl antes de qualquer acesso.
+    if (!MoArrayWithinNtos(arrays.LoadImageArray, arrays.NtosBase, arrays.NtosSize) ||
+        !MoArrayWithinNtos(arrays.ThreadArray, arrays.NtosBase, arrays.NtosSize) ||
+        !MoArrayWithinNtos(arrays.ProcessArray, arrays.NtosBase, arrays.NtosSize)) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (DriverBase != 0 && DriverSize != 0) {
+        detected += MoCountCallbacksInArray(arrays.LoadImageArray, DriverBase, DriverSize);
+        detected += MoCountCallbacksInArray(arrays.ThreadArray, DriverBase, DriverSize);
+        detected += MoCountCallbacksInArray(arrays.ProcessArray, DriverBase, DriverSize);
+    } else if (Arm) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (DetectedCount)
+        *DetectedCount = detected;
+
+    KdPrint(("MO: killer %s: img=%p(s%lu) thr=%p(s%lu) prc=%p(s%lu) detected=%lu\n",
+             Arm ? "ARM" : "dry-run",
+             arrays.LoadImageArray, arrays.LoadImageScore,
+             arrays.ThreadArray, arrays.ThreadScore,
+             arrays.ProcessArray, arrays.ProcessScore,
+             detected));
+    MoLogArrays("MO killer", &arrays, detected, Arm);
+
+    if (!Arm)
+        return STATUS_SUCCESS; // dry-run: resolvido e contado, zero escrita
+
+    removed += MoDisableCallbacksInArray(arrays.LoadImageArray, DriverBase, DriverSize);
+    removed += MoDisableCallbacksInArray(arrays.ThreadArray, DriverBase, DriverSize);
+    removed += MoDisableCallbacksInArray(arrays.ProcessArray, DriverBase, DriverSize);
+
+    if (RemovedCount)
+        *RemovedCount = removed;
+
+    return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+// ---------------------------------------------------------------------------
+// OB callbacks (OBJECT_TYPE.CallbackList)
+// ---------------------------------------------------------------------------
+
+// Valida variavel exportada POBJECT_TYPE (PsProcessType/PsThreadType).
+// Em Win10 19045 os OBJECT_TYPEs sao alocados de pool (NAO vivem no ntoskrnl
+// — verificado em bancada: PsProcessType=0xFFFF9905..., ntos=0xFFFFF806...).
+// A validacao correta e' por identidade: OBJECT_TYPE.Name (+0x10) deve ser
+// UNICODE_STRING == ExpectedName ("Process"/"Thread").
+static PVOID MoGetValidatedObjectType(
+    _In_ PCWSTR ExportName,
+    _In_ PCWSTR ExpectedName)
+{
+    UNICODE_STRING name;
+    PVOID varAddr;
+    PVOID objectType;
+    PUNICODE_STRING typeName;
+    SIZE_T expectedBytes;
+    char line[160];
+
+    RtlInitUnicodeString(&name, ExportName);
+    varAddr = MmGetSystemRoutineAddress(&name);
+    if (!varAddr || !MmIsAddressValid(varAddr)) {
+        RtlStringCbPrintfA(line, sizeof(line), "MO objtype %ws: export ausente\n", ExportName);
+        MoLogString(line);
+        return NULL;
+    }
+
+    objectType = *(PVOID*)varAddr;
+    if (!objectType || !MmIsAddressValid(objectType)) {
+        RtlStringCbPrintfA(line, sizeof(line), "MO objtype %ws: deref nulo/invalido (var=%p)\n",
+                           ExportName, varAddr);
+        MoLogString(line);
+        return NULL;
+    }
+
+    typeName = (PUNICODE_STRING)((PUCHAR)objectType + MO_OBJECT_TYPE_NAME_OFFSET);
+    if (!MmIsAddressValid(typeName) || !MmIsAddressValid(typeName->Buffer)) {
+        RtlStringCbPrintfA(line, sizeof(line), "MO objtype %ws: Name ilegivel (%p)\n",
+                           ExportName, objectType);
+        MoLogString(line);
+        return NULL;
+    }
+
+    expectedBytes = wcslen(ExpectedName) * sizeof(WCHAR);
+    if (typeName->Length != (USHORT)expectedBytes ||
+        RtlCompareMemory(typeName->Buffer, ExpectedName, expectedBytes) != expectedBytes) {
+        RtlStringCbPrintfA(line, sizeof(line),
+                           "MO objtype %ws: Name mismatch (len=%u esperado %ws)\n",
+                           ExportName, typeName->Length, ExpectedName);
+        MoLogString(line);
+        return NULL;
+    }
+
+    RtlStringCbPrintfA(line, sizeof(line), "MO objtype %ws: OK %p\n", ExportName, objectType);
+    MoLogString(line);
+    return objectType;
+}
+
+static ULONG MoCountObCallbacksForModule(
+    _In_ PVOID ObjectType,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize)
+{
+    PLIST_ENTRY listHead;
+    PLIST_ENTRY entry;
+    ULONG count = 0;
+    ULONG iter = 0;
+
+    if (!ObjectType)
+        return 0;
+
+    listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
+    if (!MmIsAddressValid(listHead))
+        return 0;
+
+    for (entry = listHead->Flink;
+         entry != listHead && iter < MO_OB_WALK_MAX;
+         entry = entry->Flink, iter++) {
+        PMO_OB_CALLBACK_ENTRY cb;
+        if (!MmIsAddressValid(entry))
+            break;
+        if (!MmIsAddressValid(entry->Flink))
+            break;
+        cb = CONTAINING_RECORD(entry, MO_OB_CALLBACK_ENTRY, CallbackList);
+        if ((cb->PreOperation && MoPointerInModule((UINT64)cb->PreOperation, TargetBase, TargetSize)) ||
+            (cb->PostOperation && MoPointerInModule((UINT64)cb->PostOperation, TargetBase, TargetSize))) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static ULONG MoDisableObCallbacksForModule(
+    _In_ PVOID ObjectType,
+    _In_ UINT64 TargetBase,
+    _In_ UINT64 TargetSize)
+{
+    PLIST_ENTRY listHead;
+    PLIST_ENTRY entry;
+    ULONG removed = 0;
+    ULONG iter = 0;
+    KIRQL oldIrql;
+
+    if (!ObjectType)
+        return 0;
+
+    listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
+    if (!MmIsAddressValid(listHead))
+        return 0;
+
+    KeRaiseIrql(APC_LEVEL, &oldIrql);
+    entry = listHead->Flink;
+    while (entry != listHead && iter < MO_OB_WALK_MAX) {
+        PLIST_ENTRY next;
+        PMO_OB_CALLBACK_ENTRY cb;
+
+        if (!MmIsAddressValid(entry))
+            break;
+        next = entry->Flink;
+        if (!MmIsAddressValid(next))
+            break;
+
+        cb = CONTAINING_RECORD(entry, MO_OB_CALLBACK_ENTRY, CallbackList);
+        if ((cb->PreOperation && MoPointerInModule((UINT64)cb->PreOperation, TargetBase, TargetSize)) ||
+            (cb->PostOperation && MoPointerInModule((UINT64)cb->PostOperation, TargetBase, TargetSize))) {
+            // Sem unlink (RemoveEntryList corrompe quando o kernel libera a
+            // entry por conta propria — advertencia EDRBlind verificada por
+            // LUNE). Enabled=0 desliga a entrega mantendo a lista coerente;
+            // Pre/Post intactos => count/detect continuam enxergando a entry.
+            cb->Enabled = 0;
+            removed++;
+        }
+        entry = next;
+        iter++;
+    }
+    KeLowerIrql(oldIrql);
+    return removed;
+}
+
+// Shield de handles (OB callbacks) do alvo.
+// Arm=FALSE: dry-run — valida object types + conta, zero escrita.
+// Arm=TRUE : desliga as entradas do alvo da CallbackList.
+static NTSTATUS MoKillerShieldHandles(
+    _In_ UINT64 DriverBase,
+    _In_ UINT64 DriverSize,
+    _In_ BOOLEAN Arm,
+    _Out_opt_ PULONG DetectedCount,
+    _Out_opt_ PULONG RemovedCount)
+{
+    PVOID procType = NULL;
+    PVOID threadType = NULL;
+    ULONG detected = 0;
+    ULONG removed = 0;
+
+    PAGED_CODE();
+
+    if (DetectedCount)
+        *DetectedCount = 0;
+    if (RemovedCount)
+        *RemovedCount = 0;
+
+    // Dry-run sem alvo e' valido (valida objtypes); ARM exige alvo (gate abaixo).
+    procType = MoGetValidatedObjectType(L"PsProcessType", L"Process");
+    threadType = MoGetValidatedObjectType(L"PsThreadType", L"Thread");
+    if (!procType && !threadType) {
+        KdPrint(("MO: shield: PsProcessType/PsThreadType invalidos (fail-closed)\n"));
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    if (DriverBase != 0 && DriverSize != 0) {
+        if (procType)
+            detected += MoCountObCallbacksForModule(procType, DriverBase, DriverSize);
+        if (threadType)
+            detected += MoCountObCallbacksForModule(threadType, DriverBase, DriverSize);
+    } else if (Arm) {
+        return STATUS_INVALID_PARAMETER; // ARM exige alvo concreto
+    }
+
+    if (DetectedCount)
+        *DetectedCount = detected;
+
+    KdPrint(("MO: shield %s: procType=%p threadType=%p detected=%lu\n",
+             Arm ? "ARM" : "dry-run", procType, threadType, detected));
+
+    if (!Arm)
+        return STATUS_SUCCESS; // dry-run: zero escrita
+
+    if (procType)
+        removed += MoDisableObCallbacksForModule(procType, DriverBase, DriverSize);
+    if (threadType)
+        removed += MoDisableObCallbacksForModule(threadType, DriverBase, DriverSize);
+
+    if (RemovedCount)
+        *RemovedCount = removed;
+
+    KdPrint(("MO: disabled %lu Vanguard OB callbacks\n", removed));
+    return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
+}
+
+static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
+{
+    UNREFERENCED_PARAMETER(DriverBase);
+    return STATUS_NOT_IMPLEMENTED;
+}
+
+// ---------------------------------------------------------------------------
+// Deteccao do Vanguard
+// ---------------------------------------------------------------------------
 
 NTSTATUS MoKillerDetectVanguard(
     _Out_ PMO_KILLER_STATUS_RESPONSE Res)
@@ -283,6 +1046,7 @@ NTSTATUS MoKillerDetectVanguard(
             }
         }
         MoFreeKernelModules(mods);
+        mods = NULL;
     }
 
     status = MoEnumProcesses(&procs, &procsLen);
@@ -303,42 +1067,30 @@ NTSTATUS MoKillerDetectVanguard(
         MoFreeProcesses(procs);
     }
 
-    // Contagem real de callbacks do vgk nos arrays de notify routines do kernel.
-    {
-        PMO_CALLBACK_OFFSETS offsets = MoGetCallbackOffsets();
-        if (offsets && Res->DriverBase != 0) {
-            UINT64 ntosBase = 0;
-            status = MoEnumKernelModules(&mods, &modsLen);
-            if (NT_SUCCESS(status) && mods && mods->Count > 0)
-                ntosBase = (UINT64)mods->Module[0].ImageBase;
-            if (mods) MoFreeKernelModules(mods);
-
-            if (ntosBase != 0) {
-                PULONG_PTR img = (PULONG_PTR)(ntosBase + offsets->LoadImageRoutineRva);
-                PULONG_PTR thr = (PULONG_PTR)(ntosBase + offsets->CreateThreadRoutineRva);
-                PULONG_PTR prc = (PULONG_PTR)(ntosBase + offsets->CreateProcessRoutineRva);
-                Res->CallbackCount = (ULONG)(
-                    MoCountCallbacksInArray(img, Res->DriverBase, Res->DriverSize) +
-                    MoCountCallbacksInArray(thr, Res->DriverBase, Res->DriverSize) +
-                    MoCountCallbacksInArray(prc, Res->DriverBase, Res->DriverSize));
-            }
-        }
-    }
-
-    // Contagem de OB callbacks (handle callbacks) do vgk em PsProcessType/PsThreadType.
+    // Contagem real de callbacks: resolucao dinamica v0.32 (sem offsets fixos).
+    // Falha de resolucao = contagens permanecem 0 (fail-closed, so leitura).
     if (Res->DriverBase != 0) {
-        UNICODE_STRING procTypeName, threadTypeName;
-        PVOID procTypeVar, threadTypeVar;
-        RtlInitUnicodeString(&procTypeName, L"PsProcessType");
-        RtlInitUnicodeString(&threadTypeName, L"PsThreadType");
-        procTypeVar = MmGetSystemRoutineAddress(&procTypeName);
-        threadTypeVar = MmGetSystemRoutineAddress(&threadTypeName);
-        if (procTypeVar)
-            Res->ObCallbackCount += MoCountObCallbacksForModule(*(PVOID*)procTypeVar,
-                                                                Res->DriverBase, Res->DriverSize);
-        if (threadTypeVar)
-            Res->ObCallbackCount += MoCountObCallbacksForModule(*(PVOID*)threadTypeVar,
-                                                                Res->DriverBase, Res->DriverSize);
+        MO_CALLBACK_ARRAYS arrays;
+        if (NT_SUCCESS(MoResolveCallbackArrays(&arrays))) {
+            PVOID procType;
+            PVOID threadType;
+
+            Res->CallbackCount =
+                MoCountCallbacksInArray(arrays.LoadImageArray, Res->DriverBase, Res->DriverSize) +
+                MoCountCallbacksInArray(arrays.ThreadArray, Res->DriverBase, Res->DriverSize) +
+                MoCountCallbacksInArray(arrays.ProcessArray, Res->DriverBase, Res->DriverSize);
+
+            procType = MoGetValidatedObjectType(L"PsProcessType", L"Process");
+            threadType = MoGetValidatedObjectType(L"PsThreadType", L"Thread");
+            if (procType)
+                Res->ObCallbackCount += MoCountObCallbacksForModule(
+                    procType, Res->DriverBase, Res->DriverSize);
+            if (threadType)
+                Res->ObCallbackCount += MoCountObCallbacksForModule(
+                    threadType, Res->DriverBase, Res->DriverSize);
+        } else {
+            KdPrint(("MO: detect: resolucao dinamica falhou (fail-closed)\n"));
+        }
     }
 
     Res->HookCount = 0;
@@ -354,6 +1106,7 @@ NTSTATUS MoHandleKillerStatus(
 {
     PMO_KILLER_STATUS_REQUEST req;
     PMO_KILLER_STATUS_RESPONSE res;
+    ULONG target;
 
     PAGED_CODE();
 
@@ -362,8 +1115,6 @@ NTSTATUS MoHandleKillerStatus(
         OutLen < sizeof(MO_KILLER_STATUS_RESPONSE)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-
-    ULONG target;
 
     req = (PMO_KILLER_STATUS_REQUEST)Buffer;
     res = (PMO_KILLER_STATUS_RESPONSE)Buffer;
@@ -385,356 +1136,8 @@ NTSTATUS MoHandleKillerStatus(
 }
 
 // ---------------------------------------------------------------------------
-// Neutralizacao data-only de notify routines do Vanguard
+// Log em arquivo (auto-neutralize path)
 // ---------------------------------------------------------------------------
-
-typedef struct _EX_CALLBACK_ROUTINE_BLOCK {
-    EX_RUNDOWN_REF RundownProtect;
-    PEX_CALLBACK_FUNCTION Function;
-    PVOID Context;
-} EX_CALLBACK_ROUTINE_BLOCK, *PEX_CALLBACK_ROUTINE_BLOCK;
-
-typedef struct _MO_CALLBACK_ARRAY_INFO {
-    PCWSTR RoutineName;
-    PULONG_PTR Array;
-    ULONG Removed;
-} MO_CALLBACK_ARRAY_INFO, *PMO_CALLBACK_ARRAY_INFO;
-
-static BOOLEAN MoPointerInModule(
-    _In_ UINT64 Address,
-    _In_ UINT64 ModBase,
-    _In_ UINT64 ModSize)
-{
-    return (Address >= ModBase && Address < ModBase + ModSize);
-}
-
-static BOOLEAN MoIsNtoskrnlDataPointer(
-    _In_ PVOID Pointer,
-    _In_ UINT64 NtosBase,
-    _In_ UINT64 NtosSize)
-{
-    UINT64 addr = (UINT64)(ULONG_PTR)Pointer;
-    if (!MoPointerInModule(addr, NtosBase, NtosSize))
-        return FALSE;
-    // Nao fazemos parse de secoes; apenas alinhamento a 8 e nao nulo.
-    return (addr != 0 && (addr & 0x7) == 0);
-}
-
-static PVOID MoFindCallbackArray(
-    _In_ PVOID ExportAddr,
-    _In_ ULONG ScanBytes,
-    _In_ UINT64 NtosBase,
-    _In_ UINT64 NtosSize)
-{
-    PUCHAR start = (PUCHAR)ExportAddr;
-    PUCHAR end = start + ScanBytes;
-    PUCHAR p;
-
-    for (p = start; p + 6 < end; p++) {
-        BOOLEAN match = FALSE;
-        // Mov/lea RIP-relative de 32 bits:
-        // 48 8B 05 ?? ?? ?? ??  mov rax,[rip+disp]
-        // 48 8D 35 ?? ?? ?? ??  lea rsi,[rip+disp]
-        // 48 8D 0D ?? ?? ?? ??  lea rcx,[rip+disp]
-        // 48 8B 0D ?? ?? ?? ??  mov rcx,[rip+disp]
-        if (p[0] == 0x48 && p[1] == 0x8B) {
-            if (p[2] == 0x05 || p[2] == 0x0D)
-                match = TRUE;
-        } else if (p[0] == 0x48 && p[1] == 0x8D) {
-            if (p[2] == 0x35 || p[2] == 0x0D)
-                match = TRUE;
-        }
-        if (!match)
-            continue;
-
-        LONG rel = *(PLONG)(p + 3);
-        PVOID target = (PVOID)(p + 7 + rel);
-        if (MoIsNtoskrnlDataPointer(target, NtosBase, NtosSize))
-            return target;
-    }
-    return NULL;
-}
-
-static BOOLEAN MoDecodeCallbackEntry(
-    _In_ ULONG_PTR Entry,
-    _Out_ PULONG_PTR Function);
-
-static ULONG MoCountCallbacksInArray(
-    _In_ PULONG_PTR Array,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize);
-
-static ULONG MoCountObCallbacksForModule(
-    _In_ PVOID ObjectType,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize);
-
-static PMO_CALLBACK_OFFSETS MoGetCallbackOffsets(VOID);
-
-static BOOLEAN MoDecodeCallbackEntry(
-    _In_ ULONG_PTR Entry,
-    _Out_ PULONG_PTR Function)
-{
-    PEX_CALLBACK_ROUTINE_BLOCK block;
-    PVOID function;
-
-    *Function = 0;
-    if (Entry == 0)
-        return FALSE;
-
-    // O kernel usa EX_FAST_REF nestes arrays: low nibble = contador de refs.
-    block = (PEX_CALLBACK_ROUTINE_BLOCK)(Entry & ~0xF);
-    if (!MmIsAddressValid(block))
-        return FALSE;
-
-    function = (PVOID)(ULONG_PTR)block->Function;
-    if (!function || !MmIsAddressValid(function))
-        return FALSE;
-
-    *Function = (ULONG_PTR)function;
-    return TRUE;
-}
-
-static ULONG MoDisableCallbacksInArray(
-    _In_ PULONG_PTR Array,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize)
-{
-    ULONG removed = 0;
-    ULONG i;
-
-    if (!Array || !MmIsAddressValid(Array))
-        return 0;
-
-    for (i = 0; i < MO_CALLBACK_ARRAY_SLOTS; i++) {
-        ULONG_PTR entry = Array[i];
-        ULONG_PTR function;
-        if (entry == 0)
-            continue;
-        if (!MoDecodeCallbackEntry(entry, &function))
-            continue;
-        if (MoPointerInModule(function, TargetBase, TargetSize)) {
-            InterlockedExchangePointer((PVOID*)&Array[i], NULL);
-            removed++;
-        }
-    }
-    return removed;
-}
-
-static ULONG MoCountCallbacksInArray(
-    _In_ PULONG_PTR Array,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize)
-{
-    ULONG count = 0;
-    ULONG i;
-
-    if (!Array || !MmIsAddressValid(Array))
-        return 0;
-
-    for (i = 0; i < MO_CALLBACK_ARRAY_SLOTS; i++) {
-        ULONG_PTR entry = Array[i];
-        ULONG_PTR function;
-        if (entry == 0)
-            continue;
-        if (!MoDecodeCallbackEntry(entry, &function))
-            continue;
-        if (MoPointerInModule(function, TargetBase, TargetSize))
-            count++;
-    }
-    return count;
-}
-
-static PMO_CALLBACK_OFFSETS MoGetCallbackOffsets(VOID)
-{
-    RTL_OSVERSIONINFOW ver;
-    ULONG i;
-    NTSTATUS status;
-
-    RtlZeroMemory(&ver, sizeof(ver));
-    ver.dwOSVersionInfoSize = sizeof(ver);
-    status = RtlGetVersion(&ver);
-    if (!NT_SUCCESS(status))
-        return NULL;
-
-    for (i = 0; i < RTL_NUMBER_OF(g_CallbackOffsets); i++) {
-        if (g_CallbackOffsets[i].BuildNumber == ver.dwBuildNumber)
-            return (PMO_CALLBACK_OFFSETS)&g_CallbackOffsets[i];
-    }
-    return NULL;
-}
-
-// Neutralizacao data-only: remove entradas do Vanguard dos arrays de notify
-// routines do kernel. Os offsets dos arrays dependem da build do ntoskrnl.
-static NTSTATUS MoKillerDisableCallbacks(
-    _In_ UINT64 DriverBase,
-    _In_ UINT64 DriverSize,
-    _Out_opt_ PULONG RemovedCount)
-{
-    PMO_CALLBACK_OFFSETS offsets;
-    PSYSTEM_MODULE_INFORMATION_BUFFER mods = NULL;
-    ULONG modsLen = 0;
-    UINT64 ntosBase = 0;
-    PULONG_PTR imageArray = NULL;
-    PULONG_PTR threadArray = NULL;
-    PULONG_PTR procArray = NULL;
-    NTSTATUS status;
-    ULONG removed = 0;
-
-    PAGED_CODE();
-
-    if (RemovedCount)
-        *RemovedCount = 0;
-
-    if (DriverBase == 0 || DriverSize == 0)
-        return STATUS_INVALID_PARAMETER;
-
-    offsets = MoGetCallbackOffsets();
-    if (!offsets)
-        return STATUS_NOT_SUPPORTED;
-
-    status = MoEnumKernelModules(&mods, &modsLen);
-    if (!NT_SUCCESS(status) || !mods)
-        return status;
-
-    if (mods->Count > 0)
-        ntosBase = (UINT64)mods->Module[0].ImageBase;
-
-    MoFreeKernelModules(mods);
-
-    if (ntosBase == 0)
-        return STATUS_UNSUCCESSFUL;
-
-    imageArray = (PULONG_PTR)(ntosBase + offsets->LoadImageRoutineRva);
-    threadArray = (PULONG_PTR)(ntosBase + offsets->CreateThreadRoutineRva);
-    procArray = (PULONG_PTR)(ntosBase + offsets->CreateProcessRoutineRva);
-
-    if (MmIsAddressValid(imageArray))
-        removed += MoDisableCallbacksInArray(imageArray, DriverBase, DriverSize);
-    if (MmIsAddressValid(threadArray))
-        removed += MoDisableCallbacksInArray(threadArray, DriverBase, DriverSize);
-    if (MmIsAddressValid(procArray))
-        removed += MoDisableCallbacksInArray(procArray, DriverBase, DriverSize);
-
-    if (RemovedCount)
-        *RemovedCount = removed;
-
-    return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
-}
-
-#define MO_OBJECT_TYPE_CALLBACKLIST_OFFSET 0xC8
-
-typedef struct _MO_OB_CALLBACK_ENTRY {
-    LIST_ENTRY CallbackList;
-    ULONG      Operations;
-    PVOID      CallbackRegistration;
-    PVOID      ObjectType;
-    PVOID      PreOperation;
-    PVOID      PostOperation;
-} MO_OB_CALLBACK_ENTRY, *PMO_OB_CALLBACK_ENTRY;
-
-static ULONG MoCountObCallbacksForModule(
-    _In_ PVOID ObjectType,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize)
-{
-    PLIST_ENTRY listHead;
-    PLIST_ENTRY entry;
-    ULONG count = 0;
-
-    if (!ObjectType)
-        return 0;
-
-    listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
-    if (!MmIsAddressValid(listHead))
-        return 0;
-
-    for (entry = listHead->Flink; entry != listHead; entry = entry->Flink) {
-        PMO_OB_CALLBACK_ENTRY cb;
-        if (!MmIsAddressValid(entry) || !MmIsAddressValid(entry->Flink))
-            break;
-        cb = CONTAINING_RECORD(entry, MO_OB_CALLBACK_ENTRY, CallbackList);
-        if (!MmIsAddressValid(cb))
-            break;
-        if ((cb->PreOperation && MoPointerInModule((UINT64)cb->PreOperation, TargetBase, TargetSize)) ||
-            (cb->PostOperation && MoPointerInModule((UINT64)cb->PostOperation, TargetBase, TargetSize))) {
-            count++;
-        }
-    }
-    return count;
-}
-
-static ULONG MoDisableObCallbacksForModule(
-    _In_ PVOID ObjectType,
-    _In_ UINT64 TargetBase,
-    _In_ UINT64 TargetSize)
-{
-    PLIST_ENTRY listHead;
-    PLIST_ENTRY entry;
-    ULONG removed = 0;
-    KIRQL oldIrql;
-
-    if (!ObjectType)
-        return 0;
-
-    listHead = (PLIST_ENTRY)((PUCHAR)ObjectType + MO_OBJECT_TYPE_CALLBACKLIST_OFFSET);
-    if (!MmIsAddressValid(listHead))
-        return 0;
-
-    KeRaiseIrql(APC_LEVEL, &oldIrql);
-    for (entry = listHead->Flink; entry != listHead; entry = entry->Flink) {
-        PMO_OB_CALLBACK_ENTRY cb;
-        if (!MmIsAddressValid(entry) || !MmIsAddressValid(entry->Flink))
-            break;
-        cb = CONTAINING_RECORD(entry, MO_OB_CALLBACK_ENTRY, CallbackList);
-        if (!MmIsAddressValid(cb))
-            break;
-        if ((cb->PreOperation && MoPointerInModule((UINT64)cb->PreOperation, TargetBase, TargetSize)) ||
-            (cb->PostOperation && MoPointerInModule((UINT64)cb->PostOperation, TargetBase, TargetSize))) {
-            PLIST_ENTRY next = entry->Flink;
-            RemoveEntryList(entry);
-            removed++;
-            entry = next;
-        }
-    }
-    KeLowerIrql(oldIrql);
-    return removed;
-}
-
-static NTSTATUS MoKillerShieldHandles(_In_ UINT64 DriverBase, _In_ UINT64 DriverSize)
-{
-    UNICODE_STRING procTypeName, threadTypeName;
-    PVOID procType = NULL;
-    PVOID threadType = NULL;
-    ULONG removed = 0;
-
-    PAGED_CODE();
-
-    if (DriverBase == 0 || DriverSize == 0)
-        return STATUS_INVALID_PARAMETER;
-
-    RtlInitUnicodeString(&procTypeName, L"PsProcessType");
-    RtlInitUnicodeString(&threadTypeName, L"PsThreadType");
-
-    procType = MmGetSystemRoutineAddress(&procTypeName);
-    threadType = MmGetSystemRoutineAddress(&threadTypeName);
-
-    // PsProcessType/PsThreadType sao variaveis exportadas do tipo POBJECT_TYPE.
-    // MmGetSystemRoutineAddress retorna o endereco da variavel; precisamos do valor.
-    if (procType)
-        removed += MoDisableObCallbacksForModule(*(PVOID*)procType, DriverBase, DriverSize);
-    if (threadType)
-        removed += MoDisableObCallbacksForModule(*(PVOID*)threadType, DriverBase, DriverSize);
-
-    KdPrint(("MO: disabled %lu Vanguard OB callbacks\n", removed));
-    return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
-}
-
-static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
-{
-    UNREFERENCED_PARAMETER(DriverBase);
-    return STATUS_NOT_IMPLEMENTED;
-}
 
 static VOID MoLogString(_In_ PCSTR line)
 {
@@ -764,10 +1167,47 @@ static VOID MoLogAuto(_In_ PCSTR msg, _In_ NTSTATUS status)
     MoLogString(line);
 }
 
+static VOID MoLogArrays(_In_ PCSTR Tag, _In_ PMO_CALLBACK_ARRAYS Arrays,
+                        _In_ ULONG Detected, _In_ BOOLEAN Arm)
+{
+    char line[512];
+    if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+        "%s %s: ntos=0x%llX-0x%llX img=%p(s%u) thr=%p(s%u) prc=%p(s%u) detected=%u\n",
+        Tag, Arm ? "ARM" : "dry-run",
+        Arrays->NtosBase, Arrays->NtosBase + Arrays->NtosSize,
+        (PVOID)Arrays->LoadImageArray, Arrays->LoadImageScore,
+        (PVOID)Arrays->ThreadArray, Arrays->ThreadScore,
+        (PVOID)Arrays->ProcessArray, Arrays->ProcessScore,
+        Detected)))
+        return;
+    MoLogString(line);
+}
+
+// ---------------------------------------------------------------------------
+// Ciclo de vida do modulo
+// ---------------------------------------------------------------------------
+
+NTSTATUS MoKillerInitialize(VOID)
+{
+    PAGED_CODE();
+    g_KillerInitialized = TRUE;
+    KdPrint(("MO: killer initialized\n"));
+    return STATUS_SUCCESS;
+}
+
+VOID MoKillerCleanup(VOID)
+{
+    PAGED_CODE();
+    g_KillerInitialized = FALSE;
+    KdPrint(("MO: killer cleanup\n"));
+}
+
 // ---------------------------------------------------------------------------
 // Auto-neutralize Vanguard as soon as vgk.sys is mapped.
 // Called from the PsSetLoadImageNotifyRoutine callback installed by the
 // stealth (kdmapper) load path.
+// v0.32: DRY-RUN — resolve dinamicamente, loga enderecos e contagens,
+// zero escrita. Armamento real depende da decisao de re-enable (Fase 4 passo 7).
 // ---------------------------------------------------------------------------
 VOID MoKillerAutoNeutralize(
     _In_opt_ PUNICODE_STRING FullImageName,
@@ -776,7 +1216,8 @@ VOID MoKillerAutoNeutralize(
 {
     MO_KILLER_STATUS_RESPONSE status;
     NTSTATUS st;
-    ULONG removedCount = 0;
+    ULONG detectedCount = 0;
+    ULONG obDetected = 0;
 
     UNREFERENCED_PARAMETER(FullImageName);
     UNREFERENCED_PARAMETER(ProcessId);
@@ -786,7 +1227,7 @@ VOID MoKillerAutoNeutralize(
 
     PAGED_CODE();
 
-    MoLogString("MoKillerAutoNeutralize enter\n");
+    MoLogString("MoKillerAutoNeutralize enter (dry-run v0.32)\n");
 
     if (!g_KillerInitialized) {
         MoLogString("MoKillerAutoNeutralize: killer not initialized\n");
@@ -806,15 +1247,23 @@ VOID MoKillerAutoNeutralize(
         MoLogString(line);
     }
 
-    st = MoKillerDisableCallbacks(status.DriverBase, status.DriverSize, &removedCount);
+    // Dry-run: resolve arrays + conta callbacks do alvo, zero escrita.
+    st = MoKillerDisableCallbacks(status.DriverBase, status.DriverSize,
+                                  FALSE, &detectedCount, NULL);
     if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
-                                      "MoKillerAutoNeutralize: disabled %u notify callbacks (status=0x%08X)\n",
-                                      removedCount, st))) {
+                                      "MoKillerAutoNeutralize: dry-run notify detected=%u (status=0x%08X)\n",
+                                      detectedCount, st))) {
         MoLogString(line);
     }
 
-    st = MoKillerShieldHandles(status.DriverBase, status.DriverSize);
-    MoLogAuto("MoKillerShieldHandles", st);
+    st = MoKillerShieldHandles(status.DriverBase, status.DriverSize,
+                               FALSE, &obDetected, NULL);
+    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                                      "MoKillerAutoNeutralize: dry-run ob detected=%u (status=0x%08X)\n",
+                                      obDetected, st))) {
+        MoLogString(line);
+    }
+    MoLogAuto("MoKillerShieldHandles(dry-run)", st);
 
     MoLogString("MoKillerAutoNeutralize done\n");
 }
@@ -828,6 +1277,16 @@ NTSTATUS MoHandleKillerNeutralize(
     PMO_KILLER_NEUTRALIZE_REQUEST req;
     PMO_KILLER_NEUTRALIZE_RESPONSE res;
     MO_KILLER_STATUS_RESPONSE status;
+    ULONG target;
+    ULONG flags;
+    UINT64 reqBase;
+    UINT64 reqSize;
+    BOOLEAN arm;
+    BOOLEAN explicitTarget;
+    UINT64 targetBase = 0;
+    UINT64 targetSize = 0;
+    ULONG detectedTotal = 0;
+    ULONG detected = 0;
 
     PAGED_CODE();
 
@@ -837,47 +1296,83 @@ NTSTATUS MoHandleKillerNeutralize(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    ULONG target;
-    ULONG flags;
-
     req = (PMO_KILLER_NEUTRALIZE_REQUEST)Buffer;
     res = (PMO_KILLER_NEUTRALIZE_RESPONSE)Buffer;
+
+    // METHOD_BUFFERED: req e res ALIAM o mesmo SystemBuffer. Ler TODOS os
+    // campos do request ANTES de zerar a response (16 bytes): TargetBase mora
+    // no offset 8 e seria apagado pelo zero (mesma classe do bug v0.26).
     target = req->Target;
     flags = req->Flags;
+    reqBase = req->TargetBase;
+    reqSize = req->TargetSize;
     RtlZeroMemory(res, sizeof(*res));
 
-    // Reconhecer o alvo e os flags, mas nao aplicar acoes reais ainda.
-    if (target != MoAcVanguard) {
-        res->Status = MoErrorNotImplemented;
-        *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
-        return STATUS_SUCCESS;
+    {
+        char line[192];
+        if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                "MO neutralize enter: flags=0x%X target=%lu base=0x%llX size=0x%llX inLen=%lu\n",
+                flags, target, reqBase, reqSize, InLen)))
+            MoLogString(line);
     }
 
-    RtlZeroMemory(&status, sizeof(status));
-    MoKillerDetectVanguard(&status);
+    // Sem flag ARM: dry-run — resolve + conta, zero escrita (v0.32).
+    arm = (flags & MO_KILLER_NEUTRALIZE_FLAG_ARM) != 0;
+    explicitTarget = (flags & MO_KILLER_NEUTRALIZE_FLAG_EXPLICIT_TARGET) != 0;
 
-    if ((flags & 0x1) != 0) {
-        if (NT_SUCCESS(MoKillerDisableCallbacks(status.DriverBase, status.DriverSize, NULL))) {
-            res->ActionsTaken |= 0x1;
-        } else {
-            res->ActionsFailed |= 0x1;
+    if (explicitTarget) {
+        // Alvo explicito (teste ARM sem Vanguard): precisa ser modulo carregado.
+        if (!MoIsLoadedModule(reqBase, reqSize)) {
+            res->Status = MoErrorInvalidParameter;
+            res->ActionsFailed = MO_KILLER_NEUTRALIZE_FLAG_DISABLE_CALLBACKS |
+                                 MO_KILLER_NEUTRALIZE_FLAG_SHIELD_HANDLES |
+                                 MO_KILLER_NEUTRALIZE_FLAG_INTERCEPT_COMM;
+            *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
+            return STATUS_SUCCESS;
         }
-    }
-    if ((flags & 0x2) != 0) {
-        if (NT_SUCCESS(MoKillerShieldHandles(status.DriverBase, status.DriverSize))) {
-            res->ActionsTaken |= 0x2;
-        } else {
-            res->ActionsFailed |= 0x2;
+        targetBase = reqBase;
+        targetSize = reqSize;
+    } else {
+        if (target != MoAcVanguard) {
+            res->Status = MoErrorNotImplemented;
+            *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);
+            return STATUS_SUCCESS;
         }
+        RtlZeroMemory(&status, sizeof(status));
+        MoKillerDetectVanguard(&status);
+        targetBase = status.DriverBase;
+        targetSize = status.DriverSize;
     }
-    if ((flags & 0x4) != 0) {
-        if (NT_SUCCESS(MoKillerInterceptDriverComm(status.DriverBase))) {
-            res->ActionsTaken |= 0x4;
+
+    if ((flags & MO_KILLER_NEUTRALIZE_FLAG_DISABLE_CALLBACKS) != 0) {
+        detected = 0;
+        if (NT_SUCCESS(MoKillerDisableCallbacks(targetBase, targetSize,
+                                                arm, &detected, NULL))) {
+            res->ActionsTaken |= MO_KILLER_NEUTRALIZE_FLAG_DISABLE_CALLBACKS;
         } else {
-            res->ActionsFailed |= 0x4;
+            res->ActionsFailed |= MO_KILLER_NEUTRALIZE_FLAG_DISABLE_CALLBACKS;
+        }
+        detectedTotal += detected;
+    }
+    if ((flags & MO_KILLER_NEUTRALIZE_FLAG_SHIELD_HANDLES) != 0) {
+        detected = 0;
+        if (NT_SUCCESS(MoKillerShieldHandles(targetBase, targetSize,
+                                             arm, &detected, NULL))) {
+            res->ActionsTaken |= MO_KILLER_NEUTRALIZE_FLAG_SHIELD_HANDLES;
+        } else {
+            res->ActionsFailed |= MO_KILLER_NEUTRALIZE_FLAG_SHIELD_HANDLES;
+        }
+        detectedTotal += detected;
+    }
+    if ((flags & MO_KILLER_NEUTRALIZE_FLAG_INTERCEPT_COMM) != 0) {
+        if (NT_SUCCESS(MoKillerInterceptDriverComm(targetBase))) {
+            res->ActionsTaken |= MO_KILLER_NEUTRALIZE_FLAG_INTERCEPT_COMM;
+        } else {
+            res->ActionsFailed |= MO_KILLER_NEUTRALIZE_FLAG_INTERCEPT_COMM;
         }
     }
 
+    res->DetectedCount = detectedTotal;
     res->Status = MoSuccess;
 
     *Info = sizeof(MO_KILLER_NEUTRALIZE_RESPONSE);

@@ -261,11 +261,20 @@ static int CmdNeutralize(HANDLE h, int argc, char** argv)
     DWORD returned;
 
     if (argc < 4) {
-        fprintf(stderr, "usage: neutralize <target> <flags>\n");
+        fprintf(stderr, "usage: neutralize <target> <flags> [baseHex sizeHex]  (0x1=callbacks 0x2=handles 0x4=comm 0x8=ARM 0x10=alvo-explicito; sem ARM = dry-run)\n");
         return 1;
     }
     req.Target = (uint32_t)strtoul(argv[2], NULL, 0);
     req.Flags = (uint32_t)strtoul(argv[3], NULL, 0);
+    if (argc >= 6) {
+        req.TargetBase = (uint64_t)strtoull(argv[4], NULL, 16);
+        req.TargetSize = (uint64_t)strtoull(argv[5], NULL, 16);
+        req.Flags |= MO_KILLER_NEUTRALIZE_FLAG_EXPLICIT_TARGET;
+    }
+    fprintf(stderr, "neutralize args: flags=0x%llX base=0x%llX size=0x%llX argc=%d\\n",
+            (unsigned long long)req.Flags,
+            (unsigned long long)req.TargetBase,
+            (unsigned long long)req.TargetSize, argc);
 
     if (!DeviceIoControl(h, MO_IOCTL_KILLER_NEUTRALIZE, &req, sizeof(req),
                          &res, sizeof(res), &returned, NULL)) {
@@ -273,8 +282,8 @@ static int CmdNeutralize(HANDLE h, int argc, char** argv)
         return 1;
     }
 
-    printf("neutralize: status=%u taken=0x%X failed=0x%X\n",
-           res.Status, res.ActionsTaken, res.ActionsFailed);
+    printf("neutralize: status=%u taken=0x%X failed=0x%X detected=%u\n",
+           res.Status, res.ActionsTaken, res.ActionsFailed, res.DetectedCount);
     return 0;
 }
 

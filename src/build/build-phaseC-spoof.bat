@@ -53,7 +53,7 @@ if errorlevel 1 (echo [ERROR] ml64 svm_arch & exit /b 1)
 
 REM Compile kernel sources
 set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm /I..\products\mo_vanguard\inc /I..\products\mo_vanguard\kernel
-set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1
+set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1 /DMO_VANGUARD_ENABLE=1
 
 echo [2/6] compiling driver + HAL + lifecycle_phaseC...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\driver.obj /c ..\hvcore\driver_phaseC.c
@@ -75,17 +75,17 @@ if errorlevel 1 (echo [ERROR] svm/npt_shadow.c & exit /b 1)
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\pci_spoof.obj /c ..\hvcore\svm\pci_spoof.c
 if errorlevel 1 (echo [ERROR] svm/pci_spoof.c & exit /b 1)
 
-REM [3b/6] M+O Vanguard modules DISABLED for isolation test.
-REM "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_vanguard.obj /c ..\products\mo_vanguard\kernel\mo_vanguard.c
-REM if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_vanguard.c & exit /b 1)
-REM "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_ac_killer.obj /c ..\products\mo_vanguard\kernel\mo_ac_killer.c
-REM if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_ac_killer.c & exit /b 1)
-REM "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_cheat_engine.obj /c ..\products\mo_vanguard\kernel\mo_cheat_engine.c
-REM if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_cheat_engine.c & exit /b 1)
-REM "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_secure_channel.obj /c ..\products\mo_vanguard\kernel\mo_secure_channel.c
-REM if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_secure_channel.c & exit /b 1)
-REM "%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_pe_tools.obj /c ..\products\mo_vanguard\kernel\mo_pe_tools.c
-REM if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_pe_tools.c & exit /b 1)
+echo [3b/6] compiling M+O Vanguard modules (v0.32 re-enable, dynamic offsets)...
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_vanguard.obj /c ..\products\mo_vanguard\kernel\mo_vanguard.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_vanguard.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_ac_killer.obj /c ..\products\mo_vanguard\kernel\mo_ac_killer.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_ac_killer.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_cheat_engine.obj /c ..\products\mo_vanguard\kernel\mo_cheat_engine.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_cheat_engine.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_secure_channel.obj /c ..\products\mo_vanguard\kernel\mo_secure_channel.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_secure_channel.c & exit /b 1)
+"%BIN%\cl.exe" %FLAGS% %INC% /Foout\mo_pe_tools.obj /c ..\products\mo_vanguard\kernel\mo_pe_tools.c
+if errorlevel 1 (echo [ERROR] products/mo_vanguard/kernel/mo_pe_tools.c & exit /b 1)
 
 echo [4/6] compiling SafeLab descriptors...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\hal_descriptor.obj /c ..\hvcore\core\hal_descriptor.c
@@ -113,6 +113,8 @@ echo [6/6] linking HvCore_v2.sys...
   /out:out\HvCore_v2.sys ^
   out\driver.obj out\hal.obj out\lifecycle_phaseC.obj out\svm.obj out\npt.obj out\svm_contract.obj ^
   out\npt_shadow.obj out\pci_spoof.obj out\hardware_identity.obj out\smbios.obj ^
+  out\mo_vanguard.obj out\mo_ac_killer.obj out\mo_cheat_engine.obj ^
+  out\mo_secure_channel.obj out\mo_pe_tools.obj ^
   out\svm_arch.obj ^
   out\hal_descriptor.obj out\ept_descriptor.obj out\npt_descriptor.obj ^
   out\vmcs_descriptor.obj out\svm_descriptor.obj out\lifecycle_descriptor.obj ^

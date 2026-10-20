@@ -273,6 +273,17 @@ DRIVER_INITIALIZE HvCoreDriverEntry;
 NTSTATUS HvPhaseCCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 NTSTATUS HvPhaseCDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject);
+
+#if defined(MO_VANGUARD_ENABLE)
+// v0.32: notify de image-load tambem no caminho SCM/BOOT_START (o caminho
+// kdmapper registra em HvStealthInitialize). Necessario para o auto-
+// neutralize disparar quando o vgk carregar apos o HvCoreR15 no boot.
+static VOID HvStealthImageNotify(
+    _In_opt_ PUNICODE_STRING FullImageName,
+    _In_ HANDLE ProcessId,
+    _In_ PIMAGE_INFO ImageInfo);
+static BOOLEAN g_HvLoadImageNotifyRegistered = FALSE;
+#endif
 static VOID HvDumpMceBootState(VOID);
 NTSTATUS HvHalStart(VOID);
 VOID HvHalStop(VOID);
@@ -2216,6 +2227,14 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
         InterlockedExchange64(&g_FirstBootTimestamp, 0);
         return status;
     }
+    // v0.32: auto-neutralize no boot — registra o notify tambem neste caminho.
+    // Nao-fatal: falha deixa o dry-run via IOCTL disponivel.
+    status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
+    if (NT_SUCCESS(status)) {
+        g_HvLoadImageNotifyRegistered = TRUE;
+    } else {
+        KdPrint(("HvCore: PsSetLoadImageNotifyRoutine failed 0x%08X\n", status));
+    }
 #endif
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
@@ -2336,6 +2355,13 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
 #endif
 
 #if defined(MO_VANGUARD_ENABLE)
+    if (g_HvLoadImageNotifyRegistered) {
+        NTSTATUS rmStatus = PsRemoveLoadImageNotifyRoutine(HvStealthImageNotify);
+        if (!NT_SUCCESS(rmStatus)) {
+            KdPrint(("HvCore: PsRemoveLoadImageNotifyRoutine failed 0x%08X\n", rmStatus));
+        }
+        g_HvLoadImageNotifyRegistered = FALSE;
+    }
     MoVanguardCleanup(DriverObject);
 #endif
 

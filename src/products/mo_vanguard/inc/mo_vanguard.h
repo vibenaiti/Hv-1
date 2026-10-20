@@ -81,15 +81,32 @@ typedef struct _MO_KILLER_STATUS_RESPONSE {
     ULONG DataSectionSize;
 } MO_KILLER_STATUS_RESPONSE, *PMO_KILLER_STATUS_RESPONSE;
 
+// Flags de MO_KILLER_NEUTRALIZE_REQUEST.Flags:
+// bit0 (0x1) = desabilitar notify routines (arrays Psp*)
+// bit1 (0x2) = shield de handles (OB callbacks, OBJECT_TYPE.CallbackList)
+// bit2 (0x4) = interceptar comunicacao do driver (nao implementado)
+// bit3 (0x8) = ARM: sem este bit a operacao e dry-run (resolve + conta,
+//              zero escrita); remocao real somente com ARM explicito (v0.32).
+// bit4 (0x10)= alvo explicito: TargetBase/TargetSize do request em vez de
+//              detectar o vgk (validacao ARM com driver dummy, sem Vanguard).
+#define MO_KILLER_NEUTRALIZE_FLAG_DISABLE_CALLBACKS 0x1
+#define MO_KILLER_NEUTRALIZE_FLAG_SHIELD_HANDLES    0x2
+#define MO_KILLER_NEUTRALIZE_FLAG_INTERCEPT_COMM    0x4
+#define MO_KILLER_NEUTRALIZE_FLAG_ARM               0x8
+#define MO_KILLER_NEUTRALIZE_FLAG_EXPLICIT_TARGET   0x10
+
 typedef struct _MO_KILLER_NEUTRALIZE_REQUEST {
     ULONG Target;
-    ULONG Flags;      // bit0=disable callbacks, bit1=unload driver, bit2=kill service
+    ULONG Flags;      // MO_KILLER_NEUTRALIZE_FLAG_*
+    UINT64 TargetBase;   // com FLAG_EXPLICIT_TARGET (deve ser modulo kernel carregado)
+    UINT64 TargetSize;
 } MO_KILLER_NEUTRALIZE_REQUEST, *PMO_KILLER_NEUTRALIZE_REQUEST;
 
 typedef struct _MO_KILLER_NEUTRALIZE_RESPONSE {
     ULONG Status;
     ULONG ActionsTaken;
     ULONG ActionsFailed;
+    ULONG DetectedCount;   // callbacks do alvo detectados (dry-run e arm) — v0.32
 } MO_KILLER_NEUTRALIZE_RESPONSE, *PMO_KILLER_NEUTRALIZE_RESPONSE;
 
 typedef struct _MO_CHEAT_ATTACH_REQUEST {
