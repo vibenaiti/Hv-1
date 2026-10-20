@@ -2220,7 +2220,7 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
-    HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump
+    // HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump (DISABLED for Vanguard coexistence test)
     HvDumpMceBootState();  // R1 MCE hunt: banks AMD sobrevivem warm reset
     HvEntryLog("DriverEntry complete", STATUS_SUCCESS);
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
@@ -4465,7 +4465,9 @@ static VOID HvStealthImageNotify(
         (tail[6] == L's' || tail[6] == L'S'))
     {
         KdPrint(("HvCore Stealth: vgk.sys load detected, auto-neutralizing\n"));
+#if defined(MO_VANGUARD_ENABLE)
         MoKillerAutoNeutralize(FullImageName, ProcessId, ImageInfo);
+#endif
     }
 }
 
@@ -4502,7 +4504,9 @@ static NTSTATUS HvStealthInitialize(VOID)
 
     // Neutralize Vanguard if it is already loaded (SYSTEM_START) before the
     // image-load notify routine fires for subsequent loads.
+#if defined(MO_VANGUARD_ENABLE)
     MoKillerAutoNeutralize(NULL, NULL, NULL);
+#endif
 
     InterlockedExchange(&g_BootInitialized, 1);
     HvWrapperLog("HvStealthInitialize complete\n");

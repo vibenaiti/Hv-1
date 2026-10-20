@@ -34,8 +34,13 @@ Tornar o HvCore_v2 invisivel como *hypervisor* ao software convidado sem depende
 - [x] 6. Build local + testes com bootkit — PASS (CPUID stealth validado).
 - [x] 7. Instalar/verificar bootkit v0.31 e reboot.
 - [x] 8. Executar testes pos-boot — PASS, sem BSOD.
-- [ ] 9. Reinstalar Vanguard manualmente (vgk foi corrompido durante iteracoes anteriores e retorna erro 647 mesmo sem hypervisor ativo; instalador do Valorant baixado em `C:\Windows\Temp\ValorantInstaller.exe` mas precisa de UI para prosseguir).
-- [x] 10. Commit, tag v0.31, push, release com binaries.
+- [x] 9. Reinstalar Vanguard manualmente e testar coexistencia.
+  - Vanguard reinstalado; `vgk`/`vgc` iniciam no boot.
+  - Com M+O Vanguard **habilitado**, ativar hypervisor causou BSOD `0x139 (P1=4)` apos ~30s.
+  - Raiz: offsets hard-coded de notify routines do M+O (`0xCEC360` etc.) sao maiores que `ntoskrnl.exe` (10.8 MB) no Win10 19045; escrita fora do modulo corrompe kernel.
+  - **Mitigacao v0.31.1**: M+O Vanguard removido do build (`/DMO_VANGUARD_ENABLE=1` removido, objetos nao linkados, chamadas protegidas por `#if defined`).
+  - Com M+O desabilitado, hypervisor v0.31 fica estavel (testado >2 min, launch resident OK, `t_cpuid_stealth.exe` PASS).
+- [x] 10. Commit, tag v0.31.1, push, release com binaries.
 
 ## Riscos e mitigacoes
 - **BSOD ao alterar EFER VMCB state**: revertido; `State.Efer` mantem SVME=1 (host necessita para VMRUN).
