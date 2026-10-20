@@ -25,15 +25,26 @@ vgk.sys, ANTES do DriverEntry registrar os callbacks (no notify, detected=0).
    IOCTL ja validado (PASSIVE).
 
 ## Checklist
-- [ ] 1. Implementar timer/DPC/work item + polling-estavel + gate registry.
-- [ ] 2. Build /W4 /WX verde.
-- [ ] 3. Dry-run default inalterado (registry ausente = so loga).
-- [ ] 4. Com MoAutoNeutralizeArm=1: reboot -> vgk carrega -> callbacks zerados
+- [x] 1. Implementar timer/DPC/work item + polling-estavel + gate registry.
+- [x] 2. Build /W4 /WX verde.
+- [x] 3. Dry-run default inalterado (registry ausente = so loga). [boot A: dry-run final detected=6, zero escrita]
+- [x] 4. Com MoAutoNeutralizeArm=1: reboot -> vgk carrega -> callbacks zerados
         automaticamente (mo_cli neutralize 0 0x3 pos-boot: detected=0), vgk
-        RUNNING, zero 0x109.
-- [ ] 5. Unload/reload limpo (sc stop/start HvCoreR15) com timer ativo.
-- [ ] 6. Commit, tag v0.34, release.
+        RUNNING, zero 0x109. [boot B: removed=4+2, post detected=0 notify]
+- [x] 5. Unload/reload limpo (sc stop/start HvCoreR15) com timer ativo.
+        [stop limpo; start exige DSE off (gate de ambiente); OBS: restart manual
+        derruba resident (hvActive=0) ate o proximo boot — caminho de boot nao
+        e afetado]
+- [x] 6. Commit, tag v0.34, release. [9263ed7]
 - [ ] 7. (Soak) PatchGuard janela longa pos-ARM: 24h observando minidumps.
+
+## Fixes do orquestrador sobre o diff do SOL (registro)
+- SOL fez IoGetDeviceObjectPointer(L"\\Device\\HvCoreR15") no init para obter o
+  device p/ IoAllocateWorkItem — falhou em runtime (workitem NULL -> "infra
+  indisponivel"). Fix: MoVanguardInitialize JA recebe HvDeviceObject do
+  HvCoreDriverEntry (estava UNREFERENCED) — assinatura de MoKillerInitialize
+  passou a receber o device direto; stealth path (driver_phaseC.c:4530) passa
+  NULL. Licao: preferir objetos ja em mao a lookup por nome em init paths.
 
 ## Riscos
 - ARM no meio do DriverEntry do vgk (registro parcial): mitigado pelo
