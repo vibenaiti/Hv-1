@@ -26,7 +26,6 @@ NTSTATUS MoVanguardInitialize(
     UNICODE_STRING devName, symLink;
 
     UNREFERENCED_PARAMETER(DriverObject);
-    UNREFERENCED_PARAMETER(HvDeviceObject);
 
     PAGED_CODE();
 
@@ -43,7 +42,7 @@ NTSTATUS MoVanguardInitialize(
     }
 
     // Inicializar submodulos
-    status = MoKillerInitialize();
+    status = MoKillerInitialize(HvDeviceObject);
     if (!NT_SUCCESS(status)) {
         KdPrint(("MO: MoKillerInitialize failed 0x%08X\n", status));
         goto CleanupSymLink;

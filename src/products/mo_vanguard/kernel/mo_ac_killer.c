@@ -13,14 +13,33 @@
 //   (STATUS_NOT_SUPPORTED), zero escrita.
 // - Dry-run padrao: sem MO_KILLER_NEUTRALIZE_FLAG_ARM so resolve e conta;
 //   remocao real somente com ARM explicito.
+//
+// v0.34: auto-neutralize ARMADO no boot com acao retardada.
+// - O image-load notify dispara no MAPPING do vgk.sys, ANTES do DriverEntry
+//   registrar os callbacks (no notify, detected=0). MoKillerAutoNeutralize
+//   agora apenas agenda um ciclo de poll: KTIMER 500ms -> DPC (DISPATCH, so
+//   enfileira work item) -> worker PASSIVE.
+// - O worker faz dry-run count a cada tick e so age quando detected>0 E a
+//   contagem esta estavel por 2 polls consecutivos (registro do DriverEntry
+//   completo). Giveup apos 40 polls (~20s).
+// - Gate de registry: HKLM\SYSTEM\CurrentControlSet\Services\HvCoreR15\
+//   Parameters!MoAutoNeutralizeArm (DWORD). Ausente/0 = dry-run (default,
+//   comportamento v0.32/v0.33); 1 = ARM automatico (callbacks + shield).
+// - Toda alocacao (work item, ref de device) acontece no init, em PASSIVE.
+//   Nada de alloc fora de PASSIVE. Unload-safe: cleanup cancela o timer,
+//   faz flush dos DPCs e espera o worker antes de liberar o work item.
 
 #include <ntddk.h>
 #include <ntstrsafe.h>
 #include "mo_vanguard_internal.h"
 #include "mo_pe_tools.h"
 
+// Forward decl: referenciada pelo alloc_text(INIT) abaixo (C2157).
+static VOID MoKillerReadArmConfig(VOID);
+
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, MoKillerInitialize)
+#pragma alloc_text(INIT, MoKillerReadArmConfig)
 #pragma alloc_text(PAGE, MoKillerCleanup)
 #pragma alloc_text(PAGE, MoHandleKillerStatus)
 #pragma alloc_text(PAGE, MoHandleKillerNeutralize)
@@ -141,6 +160,28 @@ typedef struct _MO_OB_CALLBACK_ENTRY {
 } MO_OB_CALLBACK_ENTRY, *PMO_OB_CALLBACK_ENTRY;
 
 static BOOLEAN g_KillerInitialized = FALSE;
+
+// ---------------------------------------------------------------------------
+// Infra de auto-neutralize retardado (v0.34)
+// KTIMER 500ms -> DPC (DISPATCH, so enfileira work item) -> worker PASSIVE.
+// Toda alocacao acontece no init (PASSIVE); nada de alloc em DISPATCH.
+// ---------------------------------------------------------------------------
+#define MO_AUTO_POLL_PERIOD_MS   500L
+#define MO_AUTO_GIVEUP_POLLS     40L
+
+static KTIMER        g_KillerTimer;
+static KDPC          g_KillerDpc;
+// Auto-reset; sinalizado pelo worker como ultima acao (sync de unload).
+static KEVENT        g_KillerWorkerDone;
+static PIO_WORKITEM  g_KillerWorkItem = NULL;
+// Referencia (ObReferenceObject) sobre o device principal do HvCore
+// (necessaria para IoAllocateWorkItem). Liberada no cleanup.
+static PDEVICE_OBJECT g_KillerDeviceRef = NULL;
+static LONG          g_KillerBusy = 0;         // single-shot: 1 = ciclo em curso
+static LONG          g_KillerWorkerActive = 0; // 1 = work item enfileirado/rodando
+static LONG          g_KillerAttempts = 0;
+static LONG          g_KillerLastDetected = -1;
+static LONG          g_KillerArmed = 0;        // gate registry MoAutoNeutralizeArm
 
 // ---------------------------------------------------------------------------
 // Utilitarios de string / enumeracao
@@ -1184,21 +1225,278 @@ static VOID MoLogArrays(_In_ PCSTR Tag, _In_ PMO_CALLBACK_ARRAYS Arrays,
 }
 
 // ---------------------------------------------------------------------------
+// Auto-neutralize retardado (v0.34): gate de registry + timer/DPC/worker
+// ---------------------------------------------------------------------------
+
+// Forward: rotina do work item (definida abaixo, usada pelo DPC e pelo init).
+static VOID MoKillerNeutralizeWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context);
+
+// Gate de registry: HKLM\SYSTEM\CurrentControlSet\Services\HvCoreR15\
+// Parameters!MoAutoNeutralizeArm (DWORD). Ausente/0 => dry-run (default);
+// 1 => ARM automatico quando a contagem estabilizar. Lido no init (PASSIVE).
+static VOID MoKillerReadArmConfig(VOID)
+{
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    ULONG arm = 0;
+    NTSTATUS status;
+    char line[160];
+
+    PAGED_CODE();
+
+    RtlZeroMemory(table, sizeof(table));
+    table[0].QueryRoutine = NULL;
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"MoAutoNeutralizeArm";
+    table[0].EntryContext = &arm;
+    table[0].DefaultType = REG_DWORD;
+    table[0].DefaultData = &arm;
+    table[0].DefaultLength = sizeof(arm);
+
+    // Caminho absoluto na hive Machine (RTL_REGISTRY_ABSOLUTE).
+    status = RtlQueryRegistryValues(
+        RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+        table, NULL, NULL);
+    if (!NT_SUCCESS(status)) {
+        // Chave/valor ausente: default 0 (dry-run). Nao e' erro funcional.
+        arm = 0;
+    }
+
+    InterlockedExchange(&g_KillerArmed, arm ? 1 : 0);
+    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+            "MoKiller arm gate: MoAutoNeutralizeArm=%lu (status=0x%08X)\n",
+            arm, status))) {
+        MoLogString(line);
+    }
+}
+
+// DPC (DISPATCH): apenas enfileira o work item. O guard interlocked evita
+// enfileirar duas vezes o mesmo PIO_WORKITEM (o contrato do IO manager
+// exige um item enfileirado por vez); o tick seguinte tenta de novo.
+static VOID MoKillerTimerDpc(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(DeferredContext);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (!g_KillerInitialized)
+        return;
+    if (g_KillerWorkItem == NULL)
+        return;
+    if (InterlockedCompareExchange(&g_KillerWorkerActive, 1, 0) != 0)
+        return;
+    IoQueueWorkItem(g_KillerWorkItem, MoKillerNeutralizeWorker,
+                    DelayedWorkQueue, NULL);
+}
+
+// Worker (PASSIVE, system work queue): poll do estado do vgk.
+// - vgk ausente: ate MO_AUTO_GIVEUP_POLLS polls, depois giveup.
+// - vgk presente: dry-run count; age so quando detected>0 E a contagem esta
+//   estavel por 2 polls consecutivos (registro do DriverEntry completo).
+// - armedFlag=1: ARM real (callbacks + shield) + 1 poll de verificacao.
+// - armedFlag=0: dry-run final (comportamento v0.32/v0.33 preservado).
+static VOID MoKillerNeutralizeWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context)
+{
+    MO_KILLER_STATUS_RESPONSE status;
+    UINT64 base;
+    UINT64 size;
+    ULONG det = 0;
+    ULONG detOb = 0;
+    ULONG total;
+    ULONG remA = 0;
+    ULONG remB = 0;
+    ULONG postA = 0;
+    ULONG postB = 0;
+    LONG attempts;
+    LONG last;
+    NTSTATUS stCb;
+    NTSTATUS stOb;
+    char line[256];
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    // Ciclo cancelado/encerrado (busy=0) ou unload em curso: sai sem agir.
+    if (!g_KillerInitialized ||
+        InterlockedCompareExchange(&g_KillerBusy, 0, 0) == 0) {
+        goto Done;
+    }
+
+    RtlZeroMemory(&status, sizeof(status));
+    MoKillerDetectVanguard(&status);
+    if (!status.DriverLoaded || status.DriverBase == 0 || status.DriverSize == 0) {
+        attempts = InterlockedIncrement(&g_KillerAttempts);
+        if (attempts >= MO_AUTO_GIVEUP_POLLS) {
+            MoLogString("MoKiller worker: giveup (vgk ausente apos 40 polls)\n");
+            KeCancelTimer(&g_KillerTimer);
+            InterlockedExchange(&g_KillerBusy, 0);
+        }
+        goto Done;
+    }
+
+    base = status.DriverBase;
+    size = status.DriverSize;
+
+    // Dry-run dos dois vetores: conta callbacks do alvo, zero escrita.
+    stCb = MoKillerDisableCallbacks(base, size, FALSE, &det, NULL);
+    stOb = MoKillerShieldHandles(base, size, FALSE, &detOb, NULL);
+    total = det + detOb;
+
+    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+            "MoKiller worker: poll attempt=%ld detected=%lu (cb=%lu ob=%lu st=0x%08X/0x%08X)\n",
+            InterlockedCompareExchange(&g_KillerAttempts, 0, 0), total,
+            det, detOb, stCb, stOb))) {
+        MoLogString(line);
+    }
+
+    last = InterlockedCompareExchange(&g_KillerLastDetected, 0, 0);
+    if (total > 0 && total == (ULONG)last) {
+        // Estavel por 2 polls consecutivos: registro completo, hora de agir.
+        if (InterlockedCompareExchange(&g_KillerArmed, 0, 0) != 0) {
+            MoKillerDisableCallbacks(base, size, TRUE, NULL, &remA);
+            MoKillerShieldHandles(base, size, TRUE, NULL, &remB);
+            // 1 poll final de verificacao (dry-run, loga post detected).
+            MoKillerDisableCallbacks(base, size, FALSE, &postA, NULL);
+            MoKillerShieldHandles(base, size, FALSE, &postB, NULL);
+            if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                    "MoKiller worker: ARM done removed=%lu+%lu post detected=%lu\n",
+                    remA, remB, postA + postB))) {
+                MoLogString(line);
+            }
+        } else {
+            if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
+                    "MoKiller worker: dry-run final detected=%lu (arm gate off)\n",
+                    total))) {
+                MoLogString(line);
+            }
+        }
+        KeCancelTimer(&g_KillerTimer);
+        InterlockedExchange(&g_KillerBusy, 0);
+        goto Done;
+    }
+
+    InterlockedExchange(&g_KillerLastDetected, (LONG)total);
+    attempts = InterlockedIncrement(&g_KillerAttempts);
+    if (attempts >= MO_AUTO_GIVEUP_POLLS) {
+        MoLogString("MoKiller worker: giveup (detected instavel/zero apos 40 polls)\n");
+        KeCancelTimer(&g_KillerTimer);
+        InterlockedExchange(&g_KillerBusy, 0);
+    }
+
+Done:
+    InterlockedExchange(&g_KillerWorkerActive, 0);
+    KeSetEvent(&g_KillerWorkerDone, IO_NO_INCREMENT, FALSE);
+}
+
+// Agenda o ciclo de auto-neutralize retardado. Idempotente: a busy flag faz
+// single-shot (re-arm enquanto um ciclo esta em curso e' ignorado).
+// Chamado a PASSIVE pelo image-notify e pelo caminho "ja carregado".
+static VOID MoKillerScheduleDelayedNeutralize(VOID)
+{
+    LARGE_INTEGER due;
+
+    if (InterlockedCompareExchange(&g_KillerBusy, 1, 0) != 0)
+        return; // ciclo ja em curso
+
+    if (!g_KillerInitialized || g_KillerWorkItem == NULL) {
+        MoLogString("MoKiller schedule: infra indisponivel (init/workitem)\n");
+        InterlockedExchange(&g_KillerBusy, 0);
+        return;
+    }
+
+    InterlockedExchange(&g_KillerAttempts, 0);
+    InterlockedExchange(&g_KillerLastDetected, -1);
+
+    // 500ms relativo (unidades de 100ns, negativo = relativo).
+    due.QuadPart = -(LONGLONG)MO_AUTO_POLL_PERIOD_MS * 10000LL;
+    KeSetTimerEx(&g_KillerTimer, due, MO_AUTO_POLL_PERIOD_MS, &g_KillerDpc);
+    MoLogString("MoKiller schedule: timer armado (500ms, periodico)\n");
+}
+
+// ---------------------------------------------------------------------------
 // Ciclo de vida do modulo
 // ---------------------------------------------------------------------------
 
-NTSTATUS MoKillerInitialize(VOID)
+NTSTATUS MoKillerInitialize(_In_ PDEVICE_OBJECT HvDeviceObject)
 {
+    PIO_WORKITEM workItem = NULL;
+
     PAGED_CODE();
+
+    if (g_KillerInitialized)
+        return STATUS_SUCCESS;
+
+    KeInitializeTimer(&g_KillerTimer);
+    KeInitializeDpc(&g_KillerDpc, MoKillerTimerDpc, NULL);
+    KeInitializeEvent(&g_KillerWorkerDone, SynchronizationEvent, FALSE);
+    InterlockedExchange(&g_KillerBusy, 0);
+    InterlockedExchange(&g_KillerWorkerActive, 0);
+    InterlockedExchange(&g_KillerAttempts, 0);
+    InterlockedExchange(&g_KillerLastDetected, -1);
+
+    MoKillerReadArmConfig();
+
+    // IoAllocateWorkItem exige um device object: usa o device principal do
+    // HvCore passado pelo caller (MoVanguardInitialize ja recebe de
+    // HvCoreDriverEntry). Referencia extra para o cleanup poder liberar.
+    if (HvDeviceObject == NULL) {
+        MoLogString("MoKiller init: HvDeviceObject NULL (workitem indisponivel)\n");
+    } else {
+        workItem = IoAllocateWorkItem(HvDeviceObject);
+        if (workItem == NULL) {
+            MoLogString("MoKiller init: IoAllocateWorkItem falhou\n");
+        } else {
+            g_KillerWorkItem = workItem;
+            ObReferenceObject(HvDeviceObject);
+            g_KillerDeviceRef = HvDeviceObject;
+        }
+    }
+
     g_KillerInitialized = TRUE;
-    KdPrint(("MO: killer initialized\n"));
+    KdPrint(("MO: killer initialized (v0.34, armed=%ld)\n",
+             InterlockedCompareExchange(&g_KillerArmed, 0, 0)));
     return STATUS_SUCCESS;
 }
 
 VOID MoKillerCleanup(VOID)
 {
     PAGED_CODE();
+
+    // 1) Derruba o gate primeiro: worker em voo sai sem agir.
     g_KillerInitialized = FALSE;
+
+    // 2) Cancela o timer e espera DPCs ja enfileirados terminarem. Apos o
+    //    flush, nenhum work item novo pode ser enfileirado.
+    KeCancelTimer(&g_KillerTimer);
+    KeFlushQueuedDpcs();
+
+    // 3) Espera work item enfileirado/rodando terminar. O worker sinaliza
+    //    g_KillerWorkerDone (auto-reset) como ultima acao de cada execucao.
+    while (InterlockedCompareExchange(&g_KillerWorkerActive, 0, 0) != 0) {
+        KeWaitForSingleObject(&g_KillerWorkerDone, Executive, KernelMode,
+                              FALSE, NULL);
+    }
+
+    // 4) Libera o work item e a referencia do device (PASSIVE).
+    if (g_KillerWorkItem != NULL) {
+        IoFreeWorkItem(g_KillerWorkItem);
+        g_KillerWorkItem = NULL;
+    }
+    if (g_KillerDeviceRef != NULL) {
+        ObDereferenceObject(g_KillerDeviceRef);
+        g_KillerDeviceRef = NULL;
+    }
+
+    InterlockedExchange(&g_KillerBusy, 0);
     KdPrint(("MO: killer cleanup\n"));
 }
 
@@ -1206,64 +1504,32 @@ VOID MoKillerCleanup(VOID)
 // Auto-neutralize Vanguard as soon as vgk.sys is mapped.
 // Called from the PsSetLoadImageNotifyRoutine callback installed by the
 // stealth (kdmapper) load path.
-// v0.32: DRY-RUN — resolve dinamicamente, loga enderecos e contagens,
-// zero escrita. Armamento real depende da decisao de re-enable (Fase 4 passo 7).
+// v0.34: ACAO RETARDADA — o notify dispara no MAPPING do vgk.sys, ANTES do
+// DriverEntry registrar os callbacks (detected=0 neste ponto). Esta funcao
+// apenas agenda o ciclo de poll (KTIMER 500ms -> DPC -> worker PASSIVE),
+// que espera a contagem estabilizar por 2 ticks antes de agir. O caminho
+// "ja carregado" (NULL,NULL,NULL) tambem agenda: o poll resolve no 1o tick.
+// O gate de registry decide entre dry-run (default) e ARM automatico.
 // ---------------------------------------------------------------------------
 VOID MoKillerAutoNeutralize(
     _In_opt_ PUNICODE_STRING FullImageName,
     _In_ HANDLE ProcessId,
     _In_ PIMAGE_INFO ImageInfo)
 {
-    MO_KILLER_STATUS_RESPONSE status;
-    NTSTATUS st;
-    ULONG detectedCount = 0;
-    ULONG obDetected = 0;
-
     UNREFERENCED_PARAMETER(FullImageName);
     UNREFERENCED_PARAMETER(ProcessId);
     UNREFERENCED_PARAMETER(ImageInfo);
 
-    char line[256];
-
     PAGED_CODE();
 
-    MoLogString("MoKillerAutoNeutralize enter (dry-run v0.32)\n");
+    MoLogString("MoKillerAutoNeutralize enter (v0.34 delayed schedule)\n");
 
     if (!g_KillerInitialized) {
         MoLogString("MoKillerAutoNeutralize: killer not initialized\n");
         return;
     }
 
-    RtlZeroMemory(&status, sizeof(status));
-    MoKillerDetectVanguard(&status);
-    if (!status.DriverLoaded || status.DriverBase == 0 || status.DriverSize == 0) {
-        MoLogString("MoKillerAutoNeutralize: vgk not found\n");
-        return;
-    }
-
-    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
-                                      "MoKillerAutoNeutralize: vgk base=0x%llX size=0x%llX\n",
-                                      status.DriverBase, status.DriverSize))) {
-        MoLogString(line);
-    }
-
-    // Dry-run: resolve arrays + conta callbacks do alvo, zero escrita.
-    st = MoKillerDisableCallbacks(status.DriverBase, status.DriverSize,
-                                  FALSE, &detectedCount, NULL);
-    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
-                                      "MoKillerAutoNeutralize: dry-run notify detected=%u (status=0x%08X)\n",
-                                      detectedCount, st))) {
-        MoLogString(line);
-    }
-
-    st = MoKillerShieldHandles(status.DriverBase, status.DriverSize,
-                               FALSE, &obDetected, NULL);
-    if (NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line),
-                                      "MoKillerAutoNeutralize: dry-run ob detected=%u (status=0x%08X)\n",
-                                      obDetected, st))) {
-        MoLogString(line);
-    }
-    MoLogAuto("MoKillerShieldHandles(dry-run)", st);
+    MoKillerScheduleDelayedNeutralize();
 
     MoLogString("MoKillerAutoNeutralize done\n");
 }

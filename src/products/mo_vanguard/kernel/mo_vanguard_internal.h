@@ -6,7 +6,7 @@
 #include "../inc/mo_vanguard.h"
 
 // Submódulos
-NTSTATUS MoKillerInitialize(VOID);
+NTSTATUS MoKillerInitialize(_In_ PDEVICE_OBJECT HvDeviceObject);
 VOID     MoKillerCleanup(VOID);
 
 // Auto-neutralize Vanguard when vgk.sys is mapped (stealth load path).

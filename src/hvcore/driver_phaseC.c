@@ -4527,7 +4527,9 @@ static NTSTATUS HvStealthInitialize(VOID)
     }
 
 #if defined(MO_VANGUARD_ENABLE)
-    status = MoKillerInitialize();
+    // Stealth/kdmapper path: sem device object proprio -> work item do
+    // auto-neutralize fica indisponivel (schedule loga e nao agenda).
+    status = MoKillerInitialize(NULL);
     if (!NT_SUCCESS(status)) {
         HvWrapperLog2("HvStealthInitialize MoKillerInitialize failed", status);
         HvHalStop();
