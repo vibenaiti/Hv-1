@@ -13,6 +13,12 @@ cd /d %~dp0
 
 if not defined WDK_ROOT set WDK_ROOT=C:\hv\wdk
 if not defined MSVC_ROOT set MSVC_ROOT=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC
+REM NESTED_PROBE (v0.33 Fase 5 etapa 1): sonda de observacao do init do vgk
+REM (shadow VM_CR/VM_HSAVE_PA sem tocar hardware, dump do VMCB12 no VMRUN,
+REM intercepts temporarios VMLOAD/VMSAVE/STGI/CLGI/SKINIT, ring ->
+REM C:\hvstack_v2\logs\svm-probe.log). Default LIGADO nesta fase.
+REM Para compilar SEM a sonda (v0.32 bit-a-bit): set NESTED_PROBE=0
+if not defined NESTED_PROBE set NESTED_PROBE=1
 set VER=10.0.28000.0
 
 set WDK=%WDK_ROOT%\Microsoft.Windows.WDK.x64.10.0.28000.2526\c
@@ -54,6 +60,8 @@ if errorlevel 1 (echo [ERROR] ml64 svm_arch & exit /b 1)
 REM Compile kernel sources
 set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm /I..\products\mo_vanguard\inc /I..\products\mo_vanguard\kernel
 set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1 /DMO_VANGUARD_ENABLE=1
+if "%NESTED_PROBE%"=="1" set FLAGS=%FLAGS% /DNESTED_PROBE_ENABLE=1
+echo [build] NESTED_PROBE=%NESTED_PROBE%
 
 echo [2/6] compiling driver + HAL + lifecycle_phaseC...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\driver.obj /c ..\hvcore\driver_phaseC.c

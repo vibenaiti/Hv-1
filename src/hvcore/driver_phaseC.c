@@ -347,6 +347,13 @@ NTSTATUS HvHalTpmResetTelemetry(VOID);
 NTSTATUS HvHalTpmRestoreTelemetry(
     _In_ const HVLAB_TPM_TELEMETRY* persistedTelemetry);
 VOID SvmTpmSetValidationMode(BOOLEAN enabled);
+#if defined(NESTED_PROBE_ENABLE)
+// NESTED_PROBE (Fase 5 etapa 1): sonda de observacao do init do vgk.
+// Implementacao em svm_phaseC.c. Init em PASSIVE (aloca work item + cache de
+// ranges RAM); Shutdown faz flush final e libera o work item (bancada).
+VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject);
+VOID SvmProbeShutdown(VOID);
+#endif
 NTSTATUS SvmPhaseFRestoreConfig(
     _In_ const HVLAB_PHASEF_REQUEST* persistedConfig);
 NTSTATUS SvmNptRestoreTelemetry(
@@ -2215,6 +2222,11 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
         return status;
     }
 
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE: init nao-fatal (work item + cache de ranges de RAM).
+    SvmProbeInit(g_DeviceObject);
+#endif
+
 #if defined(MO_VANGUARD_ENABLE)
     status = MoVanguardInitialize(DriverObject, g_DeviceObject);
     if (!NT_SUCCESS(status)) {
@@ -2366,6 +2378,11 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
 #endif
 
     HvHalStop();
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE: flush final sincrono + drena/libera o work item.
+    // DEVE rodar antes de IoDeleteDevice (dono do work item).
+    SvmProbeShutdown();
+#endif
     InterlockedExchange(&g_FirstBootDetected, 0);
     InterlockedExchange64(&g_FirstBootTimestamp, 0);
     IoDeleteSymbolicLink(&g_DosName);

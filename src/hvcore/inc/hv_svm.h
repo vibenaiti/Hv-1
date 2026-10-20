@@ -408,6 +408,15 @@ typedef struct _SVM_VCPU {
     UINT32 LastValidCpuid[4];
     BOOLEAN LastValidCpuidInitialized;
     UCHAR Reserved2[3];
+
+    // NESTED_PROBE (Fase 5 etapa 1): shadow CRU dos MSRs SVM do guest.
+    // NUNCA aplicado ao hardware (VM_CR.LOCK trava SVM ate reboot; HSAVE_PA
+    // desalinhado/estranho = #GP real ou corrupcao do state-save do host).
+    // So tem efeito com /DNESTED_PROBE_ENABLE=1; sem o gate, zerados/inertes.
+    UINT64 ProbeShadowVmCr;    // init 0; RDMSR devolve o que o guest escreveu
+    UINT64 ProbeShadowHsavePa; // init 0; idem
+    LONG   ProbeVmrunCount;    // VMRUNs interceptados neste vCPU
+    LONG   ProbeReserved;
 } SVM_VCPU, *PSVM_VCPU;
 
 #define SVM_PRIV(v) ((PSVM_VCPU)(v)->BackendPrivate)

@@ -29,6 +29,12 @@
 
 HV_GLOBAL g_Hv;
 
+#if defined(NESTED_PROBE_ENABLE)
+// NESTED_PROBE (Fase 5 etapa 1): flush sincrono do ring da sonda no stop.
+// Implementacao em svm_phaseC.c. PASSIVE apenas.
+VOID SvmProbeFlushSync(VOID);
+#endif
+
 // Fase R1 — definidas junto ao teardown no fim do arquivo
 static ULONG HvEjectAllResidentCpus(VOID);
 // Watchdog de residencia: janela configuravel por launch (WatchdogEjectSeconds;
@@ -941,6 +947,12 @@ NTSTATUS HvStopMultiCpu(VOID)
     // DPC deste driver fique pendurado na fila quando o cleanup liberar os
     // vCPUs (DPC orfao -> ponteiro selvagem -> 0x50 pós-unload).
     KeFlushQueuedDpcs();
+
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE: flush sincrono do ring no stop (PASSIVE; arquivo:
+    // C:\hvstack_v2\logs\svm-probe.log). Cobre o "eject/stop" do contrato.
+    SvmProbeFlushSync();
+#endif
 
 #if defined(NPT_SHADOW_ENABLE)
     for (ULONG i = 0; i < HV_MAX_CPUS; i++) {

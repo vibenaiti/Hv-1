@@ -271,10 +271,6 @@ static int CmdNeutralize(HANDLE h, int argc, char** argv)
         req.TargetSize = (uint64_t)strtoull(argv[5], NULL, 16);
         req.Flags |= MO_KILLER_NEUTRALIZE_FLAG_EXPLICIT_TARGET;
     }
-    fprintf(stderr, "neutralize args: flags=0x%llX base=0x%llX size=0x%llX argc=%d\\n",
-            (unsigned long long)req.Flags,
-            (unsigned long long)req.TargetBase,
-            (unsigned long long)req.TargetSize, argc);
 
     if (!DeviceIoControl(h, MO_IOCTL_KILLER_NEUTRALIZE, &req, sizeof(req),
                          &res, sizeof(res), &returned, NULL)) {
