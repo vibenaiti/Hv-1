@@ -41,6 +41,7 @@ static volatile LONG64 g_PhaseDVcpuPrepareCount;
 static volatile LONG64 g_PhaseDLastVmcbTscOffset;
 static volatile LONG64 g_PhaseDLastShadowEfer;
 static volatile LONG64 g_PhaseDLastShadowApicBase;
+static volatile LONG64 g_PhaseDLastShadowVmCr;
 static volatile LONG g_PhaseDInterceptMask;
 static volatile LONG g_PhaseDValidationMask;
 static volatile LONG g_PhaseDActiveCpuCount;
@@ -1325,6 +1326,10 @@ VOID SvmBuildMsrpm(
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_APIC_BASE, TRUE, TRUE);
     (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_EFER, TRUE, TRUE);
 
+    // Fase 3: nao interceptamos MSRs SVM (VM_CR, HSAVE_PA, HWCR, etc.).
+    // Em v0.30 esses MSRs passavam nativamente e o vgk inicializava.
+    // Interceptar e shadow-los torna o ambiente inconsistente para o vgk.
+
     // Generic HIC identity MSR rules: only fully-masked (full-replace) rules
     // are armed.  Partial-mask rules would require reading the native MSR in
     // the VMEXIT hot path, which risks #GP on guest-controlled MSRs; leave
@@ -1621,6 +1626,15 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     }
     InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
                         HVLAB_PHASEC_STAGE_SVME_ENABLED);
+
+    // Stealth: capture sanitized VM_CR now that SVME is enabled.  The guest
+    // sees a bare-metal value that looks like SVM is fused off in BIOS:
+    // SVME_DISABLE=1 (bit 4) and the lock key (bit 3) are set, matching
+    // EFER.SVME=0 and CPUID.80000001.ECX[2]=0.
+    p->ShadowVmCr = (__readmsr(MSR_AMD_VM_CR) | VM_CR_SVME_DISABLE) |
+                    (1ULL << 3);
+    InterlockedExchange64(&g_PhaseDLastShadowVmCr, (LONG64)p->ShadowVmCr);
+
     p->RootActive = TRUE;
     return 0;
 }
@@ -1716,9 +1730,12 @@ static BOOLEAN SvmConfigureGuestTranslationControl(
 
 static VOID SvmConfigureGuestSystemCallState(
     _Inout_ PSVM_VMCB vmcb,
-    _In_ UINT64 originalEfer)
+    _In_ PSVM_VCPU p)
 {
-    vmcb->State.Efer = originalEfer | EFER_SVME | SVM_EFER_NXE;
+    // Stealth is enforced via MSR intercept (RDMSR EFER returns ShadowEfer).
+    // Keep SVME=1 in the VMCB guest state to avoid architectural mismatches
+    // that can invalidate VMRUN or confuse the processor on early exits.
+    vmcb->State.Efer = p->OriginalEfer | EFER_SVME | SVM_EFER_NXE;
     vmcb->State.Star = __readmsr(SVM_MSR_STAR);
     vmcb->State.Lstar = __readmsr(SVM_MSR_LSTAR);
     vmcb->State.Cstar = __readmsr(SVM_MSR_CSTAR);
@@ -1745,8 +1762,9 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
 
     PSVM_VMCB vmcb = p->Vmcb;
 
-    // CPUID uses the existing root handler. MSR protection is restricted to
-    // EFER, IA32_APIC_BASE, and IA32_TSC; every other MSRPM bit remains clear.
+    // CPUID uses the existing root handler. MSR protection intercepts EFER,
+    // IA32_APIC_BASE, IA32_TSC, and SVM-related MSRs for stealth; the MSRPM
+    // is built by SvmBuildMsrpm and may also include identity-profile rules.
     vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_CPUID |
                                    SVM_INTERCEPT1_MSR_PROT;
     vmcb->Control.InterceptMisc2 = SVM_INTERCEPT2_VMRUN |
@@ -1813,7 +1831,7 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     vmcb->State.Idtr.Base = idtr.Base;
     vmcb->State.Cpl = 0;
 
-    SvmConfigureGuestSystemCallState(vmcb, p->OriginalEfer);
+    SvmConfigureGuestSystemCallState(vmcb, p);
     vmcb->State.Cr4 = __readcr4();
     p->HostCr3 = __readcr3();
     if (p->HostCr3 == 0) {
@@ -2097,15 +2115,21 @@ static __forceinline VOID SvmSanitizeCpuidResult(
         info[2] &= ~(1 << 31);   // clear CPUID.1.ECX[31] hypervisor present
     }
 
+    // Fase 3: esconder a *presenca do hypervisor*, nao a propria tecnologia
+    // SVM.  Em v0.30 o vgk inicializava normalmente com EFER.SVME=1 visivel
+    // e CPUID.80000001.ECX[2]=1; forcar ambos para 0 quebra a inicializacao
+    // do vgk (erro 647).  Mantemos SVM exposto como em bare-metal habilitado
+    // no BIOS, so limpamos assinaturas sinteticas de hypervisor.
+    if (leaf == CPUID_AMD_SVM_REVISION ||
+        leaf == CPUID_AMD_SEV_FEATURES) {
+        // SVM revision / SEV leaves sao legiveis quando SVM esta disponivel.
+        return;
+    }
+
     if (leaf >= 0x40000000U && leaf <= 0x4000FFFFU) {
-        if (p->LastValidCpuidInitialized) {
-            info[0] = (int)p->LastValidCpuid[0];
-            info[1] = (int)p->LastValidCpuid[1];
-            info[2] = (int)p->LastValidCpuid[2];
-            info[3] = (int)p->LastValidCpuid[3];
-        } else {
-            info[0] = info[1] = info[2] = info[3] = 0;
-        }
+        // Always return zeros for synthetic/hypervisor vendor leaves; never
+        // mirror a cached real leaf, which would leak hypervisor-like signatures.
+        info[0] = info[1] = info[2] = info[3] = 0;
         return;
     }
 
@@ -2221,65 +2245,181 @@ static __forceinline BOOLEAN SvmApplyIdentityMsrRule(
     return TRUE;
 }
 
-static __forceinline BOOLEAN SvmHandleMsrShadow(
+static __forceinline BOOLEAN SvmIsStealthMsr(UINT32 msr)
+{
+    switch (msr) {
+    case MSR_IA32_TSC:
+    case MSR_IA32_APIC_BASE:
+    case MSR_AMD_EFER:
+    case MSR_AMD_VM_CR:
+    case MSR_AMD_VM_HSAVE_PA:
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+    case MSR_K7_HWCR:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static __forceinline UINT64 SvmReadStealthMsr(PSVM_VCPU p, UINT32 msr)
+{
+    switch (msr) {
+    case MSR_IA32_TSC:
+        return HvHalReadTscOffset(p->DynamicTscOffset);
+    case MSR_IA32_APIC_BASE:
+        return p->ShadowApicBase;
+    case MSR_AMD_EFER:
+        return p->ShadowEfer;
+    case MSR_AMD_VM_CR:
+        return p->ShadowVmCr;
+    case MSR_AMD_VM_HSAVE_PA:
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+        return 0;
+    case MSR_K7_HWCR:
+        // Report SVM as fused off in BIOS (SVM_LOCK=1), consistent with
+        // EFER.SVME=0, CPUID.80000001.ECX[2]=0 and VM_CR.SVME_DISABLE=1.
+        return __readmsr(MSR_K7_HWCR) | HWCR_SVM_LOCK;
+    default:
+        return 0;
+    }
+}
+
+static __forceinline VOID SvmWriteStealthMsr(
+    PSVM_VCPU p, UINT32 msr, UINT64 value)
+{
+    switch (msr) {
+    case MSR_IA32_TSC: {
+        UINT64 hostTsc = __rdtsc();
+        // TSC-HARDEN: um write de IA32_TSC nao pode fazer o guest TSC
+        // regredir em relacao ao ultimo valor observado. Clampar para o
+        // maximo preserva a ilusao de um TSC monotonico.
+        if (value < p->LastGuestTsc)
+            value = p->LastGuestTsc;
+        p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, value);
+        p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+        p->LastGuestTsc = value;
+        InterlockedExchange64(
+            &g_PhaseDLastVmcbTscOffset,
+            (LONG64)p->DynamicTscOffset);
+        InterlockedIncrement64(&p->TscWriteCount);
+        InterlockedIncrement64(&g_PhaseDTscWriteCount);
+        break;
+    }
+    case MSR_IA32_APIC_BASE:
+        p->ShadowApicBase = value;
+        InterlockedExchange64(
+            &g_PhaseDLastShadowApicBase, (LONG64)value);
+        break;
+    case MSR_AMD_EFER:
+        // Preserve v0.30 behavior: let the guest write EFER freely, including
+        // setting SVME.  Hiding SVME here made Vanguard fail to initialize
+        // (error 647) because it verifies it can enable SVM.
+        p->ShadowEfer = value;
+        InterlockedExchange64(
+            &g_PhaseDLastShadowEfer, (LONG64)p->ShadowEfer);
+        break;
+    case MSR_AMD_VM_CR:
+        // Keep the fuse-off illusion: guest writes cannot clear SVME_DISABLE
+        // or the lock key.
+        p->ShadowVmCr = (value | VM_CR_SVME_DISABLE) | (1ULL << 3);
+        InterlockedExchange64(
+            &g_PhaseDLastShadowVmCr, (LONG64)p->ShadowVmCr);
+        break;
+    case MSR_AMD_VM_HSAVE_PA:
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+        // Swallow writes to SVM MSRs without touching host hardware.
+        break;
+    case MSR_K7_HWCR:
+        // Swallow: the guest cannot change the SVM fuse state.
+        break;
+    }
+}
+
+static BOOLEAN SvmHandleMsrShadow(
     PSVM_VCPU p, PGUEST_REGS regs)
 {
     UINT32 msr = (UINT32)regs->Rcx;
     BOOLEAN write = (p->Vmcb->Control.ExitInfo1 != 0);
     const HVLAB_IDENTITY_MSR_RULE* rule;
-    UINT64 value;
+    UINT64 value = 0;
 
-    if (msr != MSR_IA32_TSC && msr != MSR_IA32_APIC_BASE &&
-        msr != MSR_AMD_EFER) {
-        rule = SvmFindIdentityMsrRule(p, msr);
-        if (rule)
-            return SvmApplyIdentityMsrRule(p, regs, rule, write);
-        return FALSE;
-    }
-
-    if (!write) {
-        if (msr == MSR_IA32_TSC)
-            value = HvHalReadTscOffset(p->DynamicTscOffset);
-        else if (msr == MSR_IA32_APIC_BASE)
-            value = p->ShadowApicBase;
-        else
-            value = p->ShadowEfer;
-
-        regs->Rax = (UINT32)value;
-        regs->Rdx = (UINT32)(value >> 32);
-        p->Vmcb->State.Rax = regs->Rax;
-        p->LastGuestTsc = msr == MSR_IA32_TSC ? value : p->LastGuestTsc;
-        InterlockedIncrement64(&p->MsrReadCount);
-        InterlockedIncrement64(&g_PhaseDMsrReadCount);
-    } else {
-        value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
-        if (msr == MSR_IA32_TSC) {
-            UINT64 hostTsc = __rdtsc();
-            UINT64 newGuestTsc = value;
-            // TSC-HARDEN: um write de IA32_TSC nao pode fazer o guest TSC
-            // regredir em relacao ao ultimo valor observado. Clampar para o
-            // maximo preserva a ilusao de um TSC monotonico.
-            if (newGuestTsc < p->LastGuestTsc)
-                newGuestTsc = p->LastGuestTsc;
-            p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, newGuestTsc);
-            p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
-            p->LastGuestTsc = newGuestTsc;
-            InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
-                                  (LONG64)p->DynamicTscOffset);
-            InterlockedIncrement64(&p->TscWriteCount);
-            InterlockedIncrement64(&g_PhaseDTscWriteCount);
-        } else if (msr == MSR_IA32_APIC_BASE) {
-            p->ShadowApicBase = value;
-            InterlockedExchange64(&g_PhaseDLastShadowApicBase, (LONG64)value);
+    // Stealth MSRs: emulate the requested access without touching host state.
+    if (SvmIsStealthMsr(msr)) {
+        if (!write) {
+            value = SvmReadStealthMsr(p, msr);
+            regs->Rax = (UINT32)value;
+            regs->Rdx = (UINT32)(value >> 32);
+            p->Vmcb->State.Rax = regs->Rax;
+            if (msr == MSR_IA32_TSC)
+                p->LastGuestTsc = value;
+            InterlockedIncrement64(&p->MsrReadCount);
+            InterlockedIncrement64(&g_PhaseDMsrReadCount);
         } else {
-            p->ShadowEfer = value;
-            InterlockedExchange64(&g_PhaseDLastShadowEfer, (LONG64)value);
+            value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
+            SvmWriteStealthMsr(p, msr, value);
+            InterlockedIncrement64(&p->MsrWriteCount);
+            InterlockedIncrement64(&g_PhaseDMsrWriteCount);
         }
-        InterlockedIncrement64(&p->MsrWriteCount);
-        InterlockedIncrement64(&g_PhaseDMsrWriteCount);
+        SvmAdvanceGuestRip(p);
+        return TRUE;
     }
 
-    SvmAdvanceGuestRip(p);
+    // Identity-profile rules: full-replace only.
+    rule = SvmFindIdentityMsrRule(p, msr);
+    if (rule)
+        return SvmApplyIdentityMsrRule(p, regs, rule, write);
+
+    // Fallback pass-through: the MSR is intercepted but has no specific handler.
+    // Try to execute the native operation; if it faults (#GP), deliver the same
+    // #GP to the guest so it observes bare-metal behavior for unknown MSRs.
+    {
+        BOOLEAN nativeFault = FALSE;
+        if (!write) {
+            __try {
+                value = __readmsr(msr);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                nativeFault = TRUE;
+            }
+            if (!nativeFault) {
+                regs->Rax = (UINT32)value;
+                regs->Rdx = (UINT32)(value >> 32);
+                p->Vmcb->State.Rax = regs->Rax;
+                InterlockedIncrement64(&p->MsrReadCount);
+                InterlockedIncrement64(&g_PhaseDMsrReadCount);
+            }
+        } else {
+            value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
+            __try {
+                __writemsr(msr, value);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                nativeFault = TRUE;
+            }
+            if (!nativeFault) {
+                InterlockedIncrement64(&p->MsrWriteCount);
+                InterlockedIncrement64(&g_PhaseDMsrWriteCount);
+            }
+        }
+        if (nativeFault) {
+            // Inject #GP(0) at the current RIP; do not advance RIP.
+            p->Vmcb->Control.EventInj =
+                (1ULL << 31) |          // VALID
+                (1ULL << 11) |          // EV (error code valid)
+                (3ULL << 8) |           // type = exception
+                (0ULL << 32) |          // error code = 0
+                13ULL;                  // vector = #GP
+        } else {
+            SvmAdvanceGuestRip(p);
+        }
+    }
     return TRUE;
 }
 
@@ -2912,10 +3052,19 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
     // morto = corrupcao/hang silencioso (foi o freeze da bancada). Aqui o
     // diagnostico ja esta gravado em p->Failure/g_Hv: bugcheck com dump.
     if (p->ResidentActive && action == SVM_ACTION_LAUNCH_FAIL) {
+        ULONG_PTR param3, param4;
+        if (code == SVM_EXIT_MSR) {
+            // Diagnostic: report the MSR index (RCX) and guest RIP so we can
+            // identify which intercepted MSR lacks a handler.
+            param3 = (ULONG_PTR)regs->Rcx;
+            param4 = (ULONG_PTR)vmcb->State.Rip;
+        } else {
+            param3 = (ULONG_PTR)vmcb->Control.ExitInfo1;
+            param4 = (ULONG_PTR)vmcb->Control.ExitInfo2;
+        }
         KeBugCheckEx(HV_BUGCHECK_RESIDENT_EXIT,
                      (ULONG_PTR)vcpu->CpuIndex, (ULONG_PTR)code,
-                     (ULONG_PTR)vmcb->Control.ExitInfo1,
-                     (ULONG_PTR)vmcb->Control.ExitInfo2);
+                     param3, param4);
     }
     // R1 freeze-hunt: slow dispatch completo.
     if (vcpu->CpuIndex < HV_MAX_CPUS) {
