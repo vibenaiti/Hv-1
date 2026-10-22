@@ -12,3 +12,4 @@ VOID      NptDestroy(PEPT_STATE npt);
 BOOLEAN   NptSplit2Mb(PEPT_STATE npt, UINT64 gpa);
 UINT64*   NptGetPte(PEPT_STATE npt, UINT64 gpa);
 UINT64    NptGetEptp(PEPT_STATE npt);
+ULONG     NptHideVmmPages(_Inout_ PEPT_STATE npt);

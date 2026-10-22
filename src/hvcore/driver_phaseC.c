@@ -269,10 +269,21 @@ C_ASSERT(__alignof(HVLAB_FIRMWARE_PCR_STATE) == 64);
 C_ASSERT(sizeof(HV_MSR_TSC_POLICY) == 32);
 
 // Forward declarations
-DRIVER_INITIALIZE DriverEntry;
+DRIVER_INITIALIZE HvCoreDriverEntry;
 NTSTATUS HvPhaseCCreateClose(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 NTSTATUS HvPhaseCDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
 VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject);
+
+#if defined(MO_VANGUARD_ENABLE)
+// v0.32: notify de image-load tambem no caminho SCM/BOOT_START (o caminho
+// kdmapper registra em HvStealthInitialize). Necessario para o auto-
+// neutralize disparar quando o vgk carregar apos o HvCoreR15 no boot.
+static VOID HvStealthImageNotify(
+    _In_opt_ PUNICODE_STRING FullImageName,
+    _In_ HANDLE ProcessId,
+    _In_ PIMAGE_INFO ImageInfo);
+static BOOLEAN g_HvLoadImageNotifyRegistered = FALSE;
+#endif
 static VOID HvDumpMceBootState(VOID);
 NTSTATUS HvHalStart(VOID);
 VOID HvHalStop(VOID);
@@ -336,6 +347,13 @@ NTSTATUS HvHalTpmResetTelemetry(VOID);
 NTSTATUS HvHalTpmRestoreTelemetry(
     _In_ const HVLAB_TPM_TELEMETRY* persistedTelemetry);
 VOID SvmTpmSetValidationMode(BOOLEAN enabled);
+#if defined(NESTED_PROBE_ENABLE)
+// NESTED_PROBE (Fase 5 etapa 1): sonda de observacao do init do vgk.
+// Implementacao em svm_phaseC.c. Init em PASSIVE (aloca work item + cache de
+// ranges RAM); Shutdown faz flush final e libera o work item (bancada).
+VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject);
+VOID SvmProbeShutdown(VOID);
+#endif
 NTSTATUS SvmPhaseFRestoreConfig(
     _In_ const HVLAB_PHASEF_REQUEST* persistedConfig);
 NTSTATUS SvmNptRestoreTelemetry(
@@ -1958,7 +1976,30 @@ static NTSTATUS HvStateControl(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+static VOID HvEntryLog(const char* msg, NTSTATUS status)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\hvstack_v2\\logs\\hvcore-entry.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    char line[256];
+    size_t len;
+    LARGE_INTEGER offset;
+    offset.QuadPart = -1; // FILE_WRITE_TO_END_OF_FILE
+
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                  NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                  FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0)))
+        return;
+
+    RtlStringCbPrintfA(line, sizeof(line), "%s: 0x%08X\n", msg, status);
+    RtlStringCbLengthA(line, sizeof(line), &len);
+    ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, line, (ULONG)len, &offset, NULL);
+    ZwClose(hFile);
+}
+
+NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
     LARGE_INTEGER firstBootTime;
@@ -2144,8 +2185,19 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     RtlInitUnicodeString(&g_DeviceName, HVLAB_DEVICE_NAME);
     RtlInitUnicodeString(&g_DosName, HVLAB_DOS_NAME);
 
+    HvEntryLog("before IoCreateDevice", 0);
+    {
+        char nameBuf[128];
+        ANSI_STRING ansi;
+        ansi.Buffer = nameBuf;
+        ansi.MaximumLength = sizeof(nameBuf);
+        if (NT_SUCCESS(RtlUnicodeStringToAnsiString(&ansi, &g_DeviceName, FALSE))) {
+            HvEntryLog(nameBuf, 0);
+        }
+    }
     status = IoCreateDevice(DriverObject, 0, &g_DeviceName, FILE_DEVICE_UNKNOWN,
                             FILE_DEVICE_SECURE_OPEN, FALSE, &g_DeviceObject);
+    HvEntryLog("IoCreateDevice", status);
     if (!NT_SUCCESS(status)) {
         HvHalStop();
         InterlockedExchange(&g_FirstBootDetected, 0);
@@ -2160,6 +2212,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     DriverObject->DriverUnload = HvPhaseCUnload;
 
     status = IoCreateSymbolicLink(&g_DosName, &g_DeviceName);
+    HvEntryLog("IoCreateSymbolicLink", status);
     if (!NT_SUCCESS(status)) {
         IoDeleteDevice(g_DeviceObject);
         g_DeviceObject = NULL;
@@ -2168,6 +2221,11 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         InterlockedExchange64(&g_FirstBootTimestamp, 0);
         return status;
     }
+
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE: init nao-fatal (work item + cache de ranges de RAM).
+    SvmProbeInit(g_DeviceObject);
+#endif
 
 #if defined(MO_VANGUARD_ENABLE)
     status = MoVanguardInitialize(DriverObject, g_DeviceObject);
@@ -2181,12 +2239,21 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         InterlockedExchange64(&g_FirstBootTimestamp, 0);
         return status;
     }
+    // v0.32: auto-neutralize no boot — registra o notify tambem neste caminho.
+    // Nao-fatal: falha deixa o dry-run via IOCTL disponivel.
+    status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
+    if (NT_SUCCESS(status)) {
+        g_HvLoadImageNotifyRegistered = TRUE;
+    } else {
+        KdPrint(("HvCore: PsSetLoadImageNotifyRoutine failed 0x%08X\n", status));
+    }
 #endif
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
-    HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump
+    // HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump (DISABLED for Vanguard coexistence test)
     HvDumpMceBootState();  // R1 MCE hunt: banks AMD sobrevivem warm reset
+    HvEntryLog("DriverEntry complete", STATUS_SUCCESS);
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
     return STATUS_SUCCESS;
 }
@@ -2300,10 +2367,22 @@ VOID HvPhaseCUnload(_In_ PDRIVER_OBJECT DriverObject)
 #endif
 
 #if defined(MO_VANGUARD_ENABLE)
+    if (g_HvLoadImageNotifyRegistered) {
+        NTSTATUS rmStatus = PsRemoveLoadImageNotifyRoutine(HvStealthImageNotify);
+        if (!NT_SUCCESS(rmStatus)) {
+            KdPrint(("HvCore: PsRemoveLoadImageNotifyRoutine failed 0x%08X\n", rmStatus));
+        }
+        g_HvLoadImageNotifyRegistered = FALSE;
+    }
     MoVanguardCleanup(DriverObject);
 #endif
 
     HvHalStop();
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE: flush final sincrono + drena/libera o work item.
+    // DEVE rodar antes de IoDeleteDevice (dono do work item).
+    SvmProbeShutdown();
+#endif
     InterlockedExchange(&g_FirstBootDetected, 0);
     InterlockedExchange64(&g_FirstBootTimestamp, 0);
     IoDeleteSymbolicLink(&g_DosName);
@@ -4351,5 +4430,153 @@ HvPhaseCDispatch(
 
     Irp->IoStatus.Status = status;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static VOID HvWrapperLog(const char* msg)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\Windows\\Temp\\wrapper.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    SIZE_T len = strlen(msg);
+    LARGE_INTEGER offset;
+    offset.QuadPart = -1; // FILE_WRITE_TO_END_OF_FILE
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)msg, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
+static VOID HvWrapperLog2(const char* msg, NTSTATUS status)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\Windows\\Temp\\wrapper.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    char line[256];
+    SIZE_T len;
+    LARGE_INTEGER offset;
+    offset.QuadPart = -1;
+    if (!NT_SUCCESS(RtlStringCbPrintfA(line, sizeof(line), "%s 0x%08X\n", msg, status)) ||
+        !NT_SUCCESS(RtlStringCbLengthA(line, sizeof(line), &len)))
+        return;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)line, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
+// Stealth entry for manual mapping (kdmapper/KDU).  The temporary DRIVER_OBJECT
+// supplied by the loader is destroyed after DriverEntry returns, so creating a
+// device object here is useless (it is torn down with the driver object).  The
+// hypervisor and the image-load notify routine persist because they live in the
+// manually mapped image and in global kernel lists, respectively.
+static VOID HvStealthImageNotify(
+    _In_opt_ PUNICODE_STRING FullImageName,
+    _In_ HANDLE ProcessId,
+    _In_ PIMAGE_INFO ImageInfo)
+{
+    UNREFERENCED_PARAMETER(ProcessId);
+
+    if (!FullImageName || !FullImageName->Buffer || !ImageInfo)
+        return;
+
+    // Trigger on vgk.sys being mapped.  The notify fires before the driver's
+    // entry point runs, so we can strip its callbacks before Vanguard starts.
+    if (FullImageName->Length < 14 * sizeof(WCHAR))
+        return;
+
+    PCWSTR tail = FullImageName->Buffer +
+                  (FullImageName->Length / sizeof(WCHAR)) - 7;
+    if (tail < FullImageName->Buffer)
+        return;
+
+    // case-insensitive compare for "vgk.sys" (Unicode lower/upper)
+    if ((tail[0] == L'v' || tail[0] == L'V') &&
+        (tail[1] == L'g' || tail[1] == L'G') &&
+        (tail[2] == L'k' || tail[2] == L'K') &&
+        tail[3] == L'.' &&
+        (tail[4] == L's' || tail[4] == L'S') &&
+        (tail[5] == L'y' || tail[5] == L'Y') &&
+        (tail[6] == L's' || tail[6] == L'S'))
+    {
+        KdPrint(("HvCore Stealth: vgk.sys load detected, auto-neutralizing\n"));
+#if defined(MO_VANGUARD_ENABLE)
+        MoKillerAutoNeutralize(FullImageName, ProcessId, ImageInfo);
+#endif
+    }
+}
+
+static NTSTATUS HvStealthInitialize(VOID)
+{
+    NTSTATUS status;
+
+    HvWrapperLog("HvStealthInitialize enter\n");
+
+    status = HvHalStart();
+    if (!NT_SUCCESS(status)) {
+        HvWrapperLog2("HvStealthInitialize HvHalStart failed", status);
+        return status;
+    }
+
+#if defined(MO_VANGUARD_ENABLE)
+    // Stealth/kdmapper path: sem device object proprio -> work item do
+    // auto-neutralize fica indisponivel (schedule loga e nao agenda).
+    status = MoKillerInitialize(NULL);
+    if (!NT_SUCCESS(status)) {
+        HvWrapperLog2("HvStealthInitialize MoKillerInitialize failed", status);
+        HvHalStop();
+        return status;
+    }
+#endif
+
+    status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
+    if (!NT_SUCCESS(status)) {
+        HvWrapperLog2("HvStealthInitialize PsSetLoadImageNotifyRoutine failed", status);
+#if defined(MO_VANGUARD_ENABLE)
+        MoKillerCleanup();
+#endif
+        HvHalStop();
+        return status;
+    }
+
+    // Neutralize Vanguard if it is already loaded (SYSTEM_START) before the
+    // image-load notify routine fires for subsequent loads.
+#if defined(MO_VANGUARD_ENABLE)
+    MoKillerAutoNeutralize(NULL, NULL, NULL);
+#endif
+
+    InterlockedExchange(&g_BootInitialized, 1);
+    HvWrapperLog("HvStealthInitialize complete\n");
+    return STATUS_SUCCESS;
+}
+
+// Wrapper entry point: if manually mapped (kdmapper/KDU), DriverObject is invalid.
+// Use the stealth path that does not rely on a surviving DRIVER_OBJECT.
+NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
+{
+    NTSTATUS status;
+
+    HvWrapperLog("DriverEntry enter\n");
+
+    // Heuristic: a valid SCM-loaded driver object has Type == IO_TYPE_DRIVER and Size set.
+    if (DriverObject != NULL &&
+        DriverObject->Type == IO_TYPE_DRIVER &&
+        DriverObject->Size == sizeof(DRIVER_OBJECT))
+    {
+        status = HvCoreDriverEntry(DriverObject, RegistryPath);
+        HvWrapperLog("DriverEntry SCM exit\n");
+        return status;
+    }
+
+    status = HvStealthInitialize();
+    HvWrapperLog2("DriverEntry mapped exit status=", status);
     return status;
 }

@@ -19,6 +19,7 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 // CPUID
 #define CPUID_AMD_EXT_FEATURES      0x80000001
 #define CPUID_AMD_SVM_REVISION      0x8000000A
+#define CPUID_AMD_SEV_FEATURES      0x8000001F
 #define CPUID_AMD_ECX_SVM           (1U << 2)
 #define CPUID_AMD_EDX_NPT           (1U << 0)
 #define CPUID_AMD_EDX_NRIPS         (1U << 3)
@@ -30,7 +31,13 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define EFER_SVME                   (1ULL << 12)
 #define MSR_AMD_VM_CR               0xC0010114
 #define VM_CR_SVME_DISABLE          (1ULL << 4)
+#define MSR_AMD_IGNNE               0xC0010115
+#define MSR_AMD_SMM_CTL             0xC0010116
 #define MSR_AMD_VM_HSAVE_PA         0xC0010117
+#define MSR_AMD_SVM_KEY_MSR         0xC0010118
+#define MSR_AMD_SEV_STATUS          0xC0010131
+#define MSR_K7_HWCR                 0xC0010015
+#define HWCR_SVM_LOCK               (1ULL << 16)
 
 // VMCB intercepts / exits (AMD APM Appendix B/C)
 #define SVM_INTERCEPT1_CR_READ      (1U << 0)   // bit 0 = intercept CR0/2/3/4/8 reads
@@ -63,6 +70,12 @@ typedef struct _NPT_SHADOW_VCPU_STATE NPT_SHADOW_VCPU_STATE,
 #define SVM_EXIT_MSR                0x7CULL
 #define SVM_EXIT_VMRUN              0x80ULL
 #define SVM_EXIT_VMMCALL            0x81ULL
+#define SVM_EXIT_VMLOAD             0x82ULL
+#define SVM_EXIT_VMSAVE             0x83ULL
+#define SVM_EXIT_STGI               0x84ULL
+#define SVM_EXIT_CLGI               0x85ULL
+#define SVM_EXIT_SKINIT             0x87ULL
+#define SVM_EXIT_RSM                0x88ULL
 #define SVM_EXIT_NPF                0x400ULL
 #define SVM_EXIT_HLT                0x78ULL
 #define SVM_EXIT_EXCEPTION_DB       0x41ULL
@@ -355,6 +368,11 @@ typedef struct _SVM_VCPU {
     UINT64 TscRatio;
     UINT64 ShadowEfer;
     UINT64 ShadowApicBase;
+    UINT64 ShadowVmCr;
+    // Cache PASSIVE do HWCR nativo (capturado no vCPU prep). O exit path NAO
+    // pode rdmsr: SEH nao despacha sobre a stack de vmexit (qualquer #GP ai =
+    // 0x139 FAST_FAIL_INCORRECT_STACK — dump 102026-8062-01).
+    UINT64 ShadowHwcr;
     UINT64 MsrTscGeneration;
     volatile LONG64 MsrReadCount;
     volatile LONG64 MsrWriteCount;
@@ -394,6 +412,15 @@ typedef struct _SVM_VCPU {
     UINT32 LastValidCpuid[4];
     BOOLEAN LastValidCpuidInitialized;
     UCHAR Reserved2[3];
+
+    // NESTED_PROBE (Fase 5 etapa 1): shadow CRU dos MSRs SVM do guest.
+    // NUNCA aplicado ao hardware (VM_CR.LOCK trava SVM ate reboot; HSAVE_PA
+    // desalinhado/estranho = #GP real ou corrupcao do state-save do host).
+    // So tem efeito com /DNESTED_PROBE_ENABLE=1; sem o gate, zerados/inertes.
+    UINT64 ProbeShadowVmCr;    // init 0; RDMSR devolve o que o guest escreveu
+    UINT64 ProbeShadowHsavePa; // init 0; idem
+    LONG   ProbeVmrunCount;    // VMRUNs interceptados neste vCPU
+    LONG   ProbeReserved;
 } SVM_VCPU, *PSVM_VCPU;
 
 #define SVM_PRIV(v) ((PSVM_VCPU)(v)->BackendPrivate)

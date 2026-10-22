@@ -316,6 +316,68 @@ VOID HicGetMsrRulesForEra(
     rule.WriteReplace = rule.ReadReplace;
     rules[0] = rule;
     *ruleCount = 1;
+
+#if defined(MO_MSR_STEALTH_ENABLE)
+    // Regras full-replace para MSRs rastreados por anti-cheats (Tencent ACE,
+    // Vanguard). Ativas apenas quando MO_MSR_STEALTH_ENABLE for definido, pois
+    // spoofar MSRs de energia/performance pode afetar gerenciamento termico do
+    // host e nao foi testado na bancada ainda.
+    {
+        HVLAB_IDENTITY_MSR_RULE stealth;
+
+        // MSR_SMI_COUNT (0x34) — contador de SMI. Retornar zero mascara a
+        // existencia de atividade SMI na maquina.
+        RtlZeroMemory(&stealth, sizeof(stealth));
+        stealth.Msr = 0x34U;
+        stealth.Flags = HVLAB_IDENTITY_MSR_TRANSFORM_READ |
+                        HVLAB_IDENTITY_MSR_TRANSFORM_WRITE;
+        stealth.ReadMask = ~0ULL;
+        stealth.ReadReplace = 0ULL;
+        stealth.WriteMask = ~0ULL;
+        stealth.WriteReplace = 0ULL;
+        rules[*ruleCount] = stealth;
+        (*ruleCount)++;
+
+        // IA32_APERF (0xE8) — contador de performance. Valor fixo derivado do
+        // TSC para evitar deteccao por consistencia.
+        RtlZeroMemory(&stealth, sizeof(stealth));
+        stealth.Msr = 0xE8U;
+        stealth.Flags = HVLAB_IDENTITY_MSR_TRANSFORM_READ |
+                        HVLAB_IDENTITY_MSR_TRANSFORM_WRITE;
+        stealth.ReadMask = ~0ULL;
+        stealth.ReadReplace = 0x100000000ULL;
+        stealth.WriteMask = ~0ULL;
+        stealth.WriteReplace = 0x100000000ULL;
+        rules[*ruleCount] = stealth;
+        (*ruleCount)++;
+
+        // IA32_MISC_ENABLE (0x1A0) — bits de feature expostos. Valor generico
+        // que nao revela diferencas entre hosts.
+        RtlZeroMemory(&stealth, sizeof(stealth));
+        stealth.Msr = 0x1A0U;
+        stealth.Flags = HVLAB_IDENTITY_MSR_TRANSFORM_READ |
+                        HVLAB_IDENTITY_MSR_TRANSFORM_WRITE;
+        stealth.ReadMask = ~0ULL;
+        stealth.ReadReplace = 0x0000000000000001ULL;
+        stealth.WriteMask = ~0ULL;
+        stealth.WriteReplace = 0x0000000000000001ULL;
+        rules[*ruleCount] = stealth;
+        (*ruleCount)++;
+
+        // MSR 0x1FC (vendor-specific, usado por alguns scanners). Mascara com
+        // valor zero.
+        RtlZeroMemory(&stealth, sizeof(stealth));
+        stealth.Msr = 0x1FCU;
+        stealth.Flags = HVLAB_IDENTITY_MSR_TRANSFORM_READ |
+                        HVLAB_IDENTITY_MSR_TRANSFORM_WRITE;
+        stealth.ReadMask = ~0ULL;
+        stealth.ReadReplace = 0ULL;
+        stealth.WriteMask = ~0ULL;
+        stealth.WriteReplace = 0ULL;
+        rules[*ruleCount] = stealth;
+        (*ruleCount)++;
+    }
+#endif // MO_MSR_STEALTH_ENABLE
 }
 
 NTSTATUS HicInit(VOID)

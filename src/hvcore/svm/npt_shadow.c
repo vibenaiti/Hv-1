@@ -383,6 +383,33 @@ NTSTATUS NptShadowVcpuInit(PVCPU vcpu)
     if (!vcpu)
         return STATUS_INVALID_PARAMETER;
 
+    // Fase 6.5c (relaunch re-init): o state sobrevive ao eject (frames nunca
+    // sao liberados — FIX-R0). Relancar ALOCAVA um state novo por cima do
+    // antigo: vazamento por launch e a restore queue da leg morta era
+    // descartada sem drenar. Reusar: drena a queue (restaura PTEs originais
+    // na NPT reutilizada), zera contadores volateis e rearma as regioes.
+    if (vcpu->NptShadowState) {
+        PNPT_SHADOW_VCPU_STATE reuse =
+            (PNPT_SHADOW_VCPU_STATE)vcpu->NptShadowState;
+        UINT64 pendingGpa;
+        if (reuse->Magic != 'VCSN')
+            return STATUS_DATA_ERROR;
+        while (NptShadowDequeueRestore(vcpu, &pendingGpa)) {
+            const NPT_SHADOW_PAGE* sp = NptShadowFindPage(pendingGpa);
+            if (sp)
+                NptShadowRestoreOriginal(vcpu, pendingGpa, sp);
+        }
+        reuse->Npt = SVM_PRIV(vcpu)->Npt;
+        reuse->ShadowActive = TRUE;
+        reuse->LastViolationGpa = 0;
+        reuse->LastViolationTime = 0;
+        reuse->ViolationCount = 0;
+        reuse->ShadowSwaps = 0;
+        reuse->ShadowRestores = 0;
+        NptShadowArmAllRegions(vcpu);
+        return STATUS_SUCCESS;
+    }
+
     PNPT_SHADOW_VCPU_STATE shadowState = ExAllocatePool2(POOL_FLAG_NON_PAGED,
                                                           sizeof(NPT_SHADOW_VCPU_STATE),
                                                           NPT_SHADOW_TAG);

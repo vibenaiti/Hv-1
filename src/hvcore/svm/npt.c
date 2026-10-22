@@ -104,6 +104,7 @@ static BOOLEAN NptLargePageIsEntirelyRam(PHYSICAL_MEMORY_RANGE* ranges,
 // estendido até a largura física da CPU p/ MMIO alto (cap 1TB/512GB).
 // Sem 1GB pages: walk sempre PML4->PDPT->PD — simplifica split (Stage C).
 // ----------------------------------------------------------------------------
+ULONG NptHideVmmPages(_Inout_ PEPT_STATE ept);   // fwd (definida abaixo)
 PEPT_STATE NptBuildIdentity(VOID)
 {
     PHYSICAL_MEMORY_RANGE* ranges = MmGetPhysicalMemoryRanges();
@@ -138,8 +139,9 @@ PEPT_STATE NptBuildIdentity(VOID)
     ULONG nPdpt = (ULONG)((maxGpa + (NPT_GPA_1GB * NPT_ENTRIES) - 1) /
                           (NPT_GPA_1GB * NPT_ENTRIES));
     ULONG nPd   = (ULONG)(maxGpa / NPT_GPA_1GB);
-    // PML4 + PDPTs + PDs + margem p/ PTs de split (Stage C).
-    ULONG regCap = 1 + nPdpt + nPd + 64;
+    // PML4 + PDPTs + PDs + margem p/ PTs de split (Stage C) + margem p/ os
+    // splits do HIDE_VMM (uma PT por frame de 2MB que contem tabelas).
+    ULONG regCap = 1 + nPdpt + nPd + 64 + 512;
 
     PEPT_STATE ept = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*ept), HV_TAG_NPT);
     if (!ept) { ExFreePool(ranges); return NULL; }
@@ -185,6 +187,11 @@ PEPT_STATE NptBuildIdentity(VOID)
         }
     }
     ExFreePool(ranges);
+#if !defined(HV_NPT_HIDE_VMM) || (HV_NPT_HIDE_VMM != 0)
+    // Default ON (Fase 6.5e): tabelas NPT invisiveis p/ o guest — acesso vira
+    // #NPF fail-loud (HVR1 c/ dump) em vez de corrupcao silenciosa.
+    ept->HiddenVmmPages = NptHideVmmPages(ept);
+#endif
     KdPrint(("HvCore/NPT: identity 0..%llx tabelas=%lu\n",
              maxGpa, ept->RegistryCount));
     return ept;
@@ -261,4 +268,36 @@ UINT64* NptGetPte(PEPT_STATE ept, UINT64 gpa)
     UINT64* pt = NptPaToVa(ept, pde & NPT_ADDR_MASK);
     if (!pt) return NULL;
     return &pt[NPT_PT_IDX(gpa)];
+}
+
+// ----------------------------------------------------------------------------
+// HV_NPT_HIDE_VMM (default ON; /DHV_NPT_HIDE_VMM=0 desliga):
+// as paginas fisicas das TABELAS NPT ficam NOT-PRESENT no NPT do guest
+// (padrao hvpp; LUNE checklist #2 "regiao do VMM = not-present").
+// Motivo (Fase 6.5, dumps 102026-5421/13359): ponteiros do kernel do guest
+// apareciam corrompidos com valores com cara de PA/PTE 30-75s apos o launch —
+// com as tabelas escondidas, qualquer acesso do guest a elas vira #NPF ->
+// caminho de falha HVR1 COM dump (evidencia) em vez de corromper em silencio.
+// O host (root mode) nao usa NPT — zero efeito no proprio hypervisor.
+// Roda em PASSIVE, dentro do build, antes de qualquer VMRUN.
+// ----------------------------------------------------------------------------
+ULONG NptHideVmmPages(_Inout_ PEPT_STATE ept)
+{
+    if (!ept || !ept->Registry) return 0;
+    ULONG hidden = 0;
+    // Fixpoint: o split registra PTs novas no MESMO registry — elas tambem
+    // sao tabelas NPT e devem ser escondidas; RegistryCount e' re-lido a cada
+    // iteracao. Termina: cada frame de 2MB splita uma unica vez. Esconder so
+    // afeta o que o GUEST enxerga (o walker de hardware le SPA direto).
+    for (ULONG i = 0; i < ept->RegistryCount; i++) {
+        UINT64 pa = ept->Registry[i].Pa;
+        if (!pa) continue;
+        if (!NptSplit2Mb(ept, pa)) continue;   // registry cheio/edge: parcial
+        UINT64* pte = NptGetPte(ept, pa);
+        if (!pte || !(*pte & NPT_PRESENT)) continue;
+        *pte = *pte & ~(UINT64)NPT_PRESENT;
+        hidden++;
+    }
+    KdPrint(("HvCore/NPT: VMM pages hidden no guest NPT: %lu\n", hidden));
+    return hidden;
 }

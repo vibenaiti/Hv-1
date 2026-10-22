@@ -49,7 +49,7 @@ typedef struct _DS_STATUS_OUTPUT {
 } DS_STATUS_OUTPUT, *PDS_STATUS_OUTPUT;
 #pragma pack(pop)
 
-#define HVLAB_PHASEC_DOS_PATH L"\\\\.\\HvCorePhaseC"
+#define HVLAB_PHASEC_DOS_PATH HVLAB_DOS_PATH
 #define FIRMWARE_PROVIDER_RSMB 0x52534D42UL
 #define HVLAB_SFW_TABLE_INFORMATION_CLASS 76
 #define HVLAB_SFW_TABLE_GET 1
@@ -548,9 +548,10 @@ static VOID PrintStatus(const HVLAB_STATUS* status)
                    status->PerCpuExitInFlight[cpu],
                    (unsigned long long)status->PerCpuLastExitBeginTsc[cpu],
                    (unsigned long long)status->PerCpuLastExitEndTsc[cpu]);
-            printf("  rip=%llx rflags=%llx info2=%llx pfpend=%llu\n",
+            printf("  rip=%llx rflags=%llx info1=%llx info2=%llx pfpend=%llu\n",
                    (unsigned long long)status->PerCpuLastGuestRip[cpu],
                    (unsigned long long)status->PerCpuLastGuestRflags[cpu],
+                   (unsigned long long)status->PerCpuLastExitInfo1[cpu],
                    (unsigned long long)status->PerCpuLastExitInfo2[cpu],
                    (unsigned long long)status->PerCpuPfPendingEventCount[cpu]);
         }

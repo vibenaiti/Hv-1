@@ -5,6 +5,9 @@
 // ============================================================================
 #include <ntifs.h>
 #include <intrin.h>
+#if defined(NESTED_PROBE_ENABLE)
+#include <ntstrsafe.h>
+#endif
 #include "hardware/hv_hal.h"
 #include "hv_svm.h"
 #include "svm/svm_runtime_api.h"
@@ -41,6 +44,7 @@ static volatile LONG64 g_PhaseDVcpuPrepareCount;
 static volatile LONG64 g_PhaseDLastVmcbTscOffset;
 static volatile LONG64 g_PhaseDLastShadowEfer;
 static volatile LONG64 g_PhaseDLastShadowApicBase;
+static volatile LONG64 g_PhaseDLastShadowVmCr;
 static volatile LONG g_PhaseDInterceptMask;
 static volatile LONG g_PhaseDValidationMask;
 static volatile LONG g_PhaseDActiveCpuCount;
@@ -1291,9 +1295,16 @@ static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
 
     offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_TSC);
     shift = (MSR_IA32_TSC & 3U) * 2U;
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    // HV_BISECT_TSC_ZERO: so o bit de LEITURA do TSC e' armado.
+    if (offset >= 0 && (bitmap[offset] & (UCHAR)(1U << shift)) ==
+                       (UCHAR)(1U << shift))
+        mask |= HVLAB_MSR_TSC_INTERCEPT_TSC;
+#else
     if (offset >= 0 && (bitmap[offset] & (UCHAR)(3U << shift)) ==
                        (UCHAR)(3U << shift))
         mask |= HVLAB_MSR_TSC_INTERCEPT_TSC;
+#endif
 
     offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_APIC_BASE);
     shift = (MSR_IA32_APIC_BASE & 3U) * 2U;
@@ -1307,7 +1318,21 @@ static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
                        (UCHAR)(3U << shift))
         mask |= HVLAB_MSR_TSC_INTERCEPT_EFER;
 
+#if defined(NESTED_PROBE_ENABLE)
+    // Probe arma +4 bits (VM_CR rd/wr + VM_HSAVE_PA rd/wr) alem dos 6 base.
+    // HV_BISECT_TSC_ZERO tira o write do TSC: 5 base (9 com probe).
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    if (bitCount == 9U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#else
+    if (bitCount == 10U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#endif
+#else
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    if (bitCount == 5U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#else
     if (bitCount == 6U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#endif
+#endif
         mask |= HVLAB_MSR_TSC_VALIDATE_ONLY_REQUIRED;
     return mask;
 }
@@ -1321,9 +1346,36 @@ VOID SvmBuildMsrpm(
     ULONG i;
 
     RtlZeroMemory(bitmap, 0x4000);
+#if !defined(HV_BISECT_NO_TSC_MSR)
+    // BISECT (HV_BISECT_NO_TSC_MSR=1): TSC/APIC_BASE passam nativos. EFER
+    // permanece interceptado (illusion SVME=0 depende dele). Com TSC nativo
+    // um WRMSR guest desloca o TSC real sem atualizar TscOffset — aceitavel
+    // numa perna de bissecao, proibido em producao.
+#if defined(HV_BISECT_TSC_ZERO)
+    // BISECT (HV_BISECT_TSC_ZERO=1): TscOffset=0 fixo (ver SvmVcpuAlloc e
+    // SvmPrepareLaunch) e WRMSR TSC passa NATIVO (sem write-intercept). O
+    // read-intercept permanece e devolve host TSC + 0 — comportamento de
+    // bare metal. Um WRMSR guest desloca o TSC real do core: aceitavel numa
+    // perna de bissecao, proibido em producao.
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, FALSE);
+#else
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, TRUE);
+#endif
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_APIC_BASE, TRUE, TRUE);
+#endif
     (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_EFER, TRUE, TRUE);
+
+    // Fase 3: nao interceptamos MSRs SVM (VM_CR, HSAVE_PA, HWCR, etc.).
+    // Em v0.30 esses MSRs passavam nativamente e o vgk inicializava.
+    // Interceptar e shadow-los torna o ambiente inconsistente para o vgk.
+#if defined(NESTED_PROBE_ENABLE)
+    // NESTED_PROBE (Fase 5 etapa 1): intercepta VM_CR/VM_HSAVE_PA read+write.
+    // O handler (SvmMsrShadowValue/SvmTryMsrShadowWrite) NUNCA aplica ao
+    // hardware — shadow cru per-vCPU + ring. Sem este gate: comportamento
+    // v0.32 inalterado (sem intercept).
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_VM_CR, TRUE, TRUE);
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_VM_HSAVE_PA, TRUE, TRUE);
+#endif
 
     // Generic HIC identity MSR rules: only fully-masked (full-replace) rules
     // are armed.  Partial-mask rules would require reading the native MSR in
@@ -1418,7 +1470,14 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
     RtlZeroMemory(p, sizeof(*p));
     RtlZeroMemory(&msrTscPolicy, sizeof(msrTscPolicy));
     HvPhaseDReadMsrTscPolicy(&msrTscPolicy);
+#if defined(HV_BISECT_TSC_ZERO)
+    // BISECT (HV_BISECT_TSC_ZERO=1): offset inicial SEMPRE 0 por vCPU,
+    // ignorando a policy global. Sem write-intercept (SvmBuildMsrpm) o
+    // DynamicTscOffset nunca muda durante a residencia.
+    p->DynamicTscOffset = 0;
+#else
     p->DynamicTscOffset = msrTscPolicy.TscOffset;
+#endif
     p->MsrTscGeneration = msrTscPolicy.Generation;
     __cpuidex(svmInfo, 0x8000000A, 0);
     p->Nrips = (((UINT32)svmInfo[3] & CPUID_AMD_EDX_NRIPS) != 0U);
@@ -1592,6 +1651,9 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     // has SVME=1 in the host, but a guest RDMSR of EFER will not see it.
     p->ShadowEfer = p->OriginalEfer & ~EFER_SVME;
     p->ShadowApicBase = __readmsr(MSR_IA32_APIC_BASE);
+    // Cache do HWCR nativo em PASSIVE (stack normal, SEH valido aqui) — o exit
+    // path usa o shadow e nunca faz rdmsr (ver invariante em hv_svm.h).
+    p->ShadowHwcr = __readmsr(MSR_K7_HWCR);
     // SOL #3: captura DRs do host nativo para restaurar no eject.
     p->HostDr0 = __readdr(0);
     p->HostDr1 = __readdr(1);
@@ -1621,6 +1683,15 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     }
     InterlockedExchange(&g_Hv.ProbeStage[vcpu->CpuIndex],
                         HVLAB_PHASEC_STAGE_SVME_ENABLED);
+
+    // Stealth: capture sanitized VM_CR now that SVME is enabled.  The guest
+    // sees a bare-metal value that looks like SVM is fused off in BIOS:
+    // SVME_DISABLE=1 (bit 4) and the lock key (bit 3) are set, matching
+    // EFER.SVME=0 and CPUID.80000001.ECX[2]=0.
+    p->ShadowVmCr = (__readmsr(MSR_AMD_VM_CR) | VM_CR_SVME_DISABLE) |
+                    (1ULL << 3);
+    InterlockedExchange64(&g_PhaseDLastShadowVmCr, (LONG64)p->ShadowVmCr);
+
     p->RootActive = TRUE;
     return 0;
 }
@@ -1716,9 +1787,12 @@ static BOOLEAN SvmConfigureGuestTranslationControl(
 
 static VOID SvmConfigureGuestSystemCallState(
     _Inout_ PSVM_VMCB vmcb,
-    _In_ UINT64 originalEfer)
+    _In_ PSVM_VCPU p)
 {
-    vmcb->State.Efer = originalEfer | EFER_SVME | SVM_EFER_NXE;
+    // Stealth is enforced via MSR intercept (RDMSR EFER returns ShadowEfer).
+    // Keep SVME=1 in the VMCB guest state to avoid architectural mismatches
+    // that can invalidate VMRUN or confuse the processor on early exits.
+    vmcb->State.Efer = p->OriginalEfer | EFER_SVME | SVM_EFER_NXE;
     vmcb->State.Star = __readmsr(SVM_MSR_STAR);
     vmcb->State.Lstar = __readmsr(SVM_MSR_LSTAR);
     vmcb->State.Cstar = __readmsr(SVM_MSR_CSTAR);
@@ -1745,12 +1819,32 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
 
     PSVM_VMCB vmcb = p->Vmcb;
 
-    // CPUID uses the existing root handler. MSR protection is restricted to
-    // EFER, IA32_APIC_BASE, and IA32_TSC; every other MSRPM bit remains clear.
+    // CPUID uses the existing root handler. MSR protection intercepts EFER,
+    // IA32_APIC_BASE, IA32_TSC, and SVM-related MSRs for stealth; the MSRPM
+    // is built by SvmBuildMsrpm and may also include identity-profile rules.
+#if defined(HV_BISECT_NO_CPUID)
+    // BISECT: sem intercept de CPUID — guest ve CPUID 100% nativo (sem
+    // sanitize de leaf 1/0x40000000, sem regras HIC). SvmShadowSetCpuidIntercept
+    // tambem e' neutralizado sob esta flag (shadow.c).
+    vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_MSR_PROT;
+#else
     vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_CPUID |
                                    SVM_INTERCEPT1_MSR_PROT;
+#endif
     vmcb->Control.InterceptMisc2 = SVM_INTERCEPT2_VMRUN |
                                    SVM_INTERCEPT2_VMMCALL;
+#if defined(NESTED_PROBE_ENABLE) && !defined(HV_BISECT_NO_PROBE_INSTR)
+    // NESTED_PROBE: intercepts temporarios de observacao. Os exits caem no
+    // case gated do fast dispatcher (log no ring + falha controlada atual).
+    // SKINIT NUNCA e' executado.
+    // BISECT (HV_BISECT_NO_PROBE_INSTR=1): nao arma VMLOAD/VMSAVE/STGI/CLGI/
+    // SKINIT. Os bits MSR do probe (VM_CR/HSAVE_PA em SvmBuildMsrpm) ficam.
+    vmcb->Control.InterceptMisc2 |= SVM_INTERCEPT2_VMLOAD |
+                                    SVM_INTERCEPT2_VMSAVE |
+                                    SVM_INTERCEPT2_STGI |
+                                    SVM_INTERCEPT2_CLGI |
+                                    SVM_INTERCEPT2_SKINIT;
+#endif
     // R1 0x50 hunt: #PF intercept DESLIGADO na bissecao E3 — a doenca raiz
     // (dumps 1-2) pre-existe ao intercept; ligar adiciona risco de injecao
     // errada. O case SVM_EXIT_EXCEPTION_PF fica pronto p/ reuso cirurgico.
@@ -1775,7 +1869,13 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
         UINT64 programEnd;
         LONG sampleIndex;
 
+#if defined(HV_BISECT_TSC_ZERO)
+        // BISECT (HV_BISECT_TSC_ZERO=1): TscOffset=0 fixo — guest TSC ==
+        // host TSC, sem depender de DynamicTscOffset.
+        vmcb->Control.TscOffset = 0;
+#else
         vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+#endif
         _mm_lfence();
         programEnd = __rdtsc();
         InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
@@ -1813,7 +1913,7 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     vmcb->State.Idtr.Base = idtr.Base;
     vmcb->State.Cpl = 0;
 
-    SvmConfigureGuestSystemCallState(vmcb, p->OriginalEfer);
+    SvmConfigureGuestSystemCallState(vmcb, p);
     vmcb->State.Cr4 = __readcr4();
     p->HostCr3 = __readcr3();
     if (p->HostCr3 == 0) {
@@ -2045,6 +2145,427 @@ VOID SvmRestorePanic(PVCPU vcpu, UINT64 hostRflags)
     __assume(0);
 }
 
+#if defined(NESTED_PROBE_ENABLE)
+// ===========================================================================
+// NESTED_PROBE (Fase 5 etapa 1) — sonda de OBSERVACAO do init do vgk.
+// So existe com /DNESTED_PROBE_ENABLE=1. Sem o gate, NADA aqui e compilado:
+// MSRPM, intercepts e handlers ficam bit-a-bit iguais a v0.32.
+//
+// O que a sonda faz:
+//   1. MSRPM passa a interceptar VM_CR (0xC0010114) e VM_HSAVE_PA
+//      (0xC0010117) read+write. WRMSR NUNCA chega ao hardware (VM_CR.LOCK
+//      trava SVM ate reboot; HSAVE_PA desalinhado = #GP real): o valor vai
+//      para shadow cru per-vCPU (init 0) e o RDMSR devolve o shadow.
+//   2. SVM_EXIT_VMRUN: antes do caminho atual de falha (LAUNCH_FAIL, que e
+//      preservado), despeja o VMCB12 apontado pelo RAX do guest (NPT 1:1 =>
+//      GPA=PA), gated por MmIsAddressValid + range RAM cacheado + SEH.
+//   3. Intercepts temporarios VMLOAD/VMSAVE/STGI/CLGI/SKINIT: loga no ring e
+//      segue o caminho de falha controlada atual. SKINIT NUNCA executa.
+//   4. CPUID 0x80000001/0x8000000A: loga leaf + regs retornados (rate-limit).
+//   5. Ring 256 entradas estaticas; flush p/ C:\hvstack_v2\logs\svm-probe.log
+//      via work item PASSIVE (>128 pendentes) + flush sincrono no stop/unload.
+//
+// Layout do ring (48B/entrada):
+//   Tsc  = RDTSC no exit
+//   Cpu  = indice do vCPU (0xFFFFFFFF = contexto de sistema)
+//   Code = SVM_PROBE_CODE_*
+//   A..D = payload dependente do code (ver cada SvmProbeRecord call-site)
+// ===========================================================================
+#define SVM_PROBE_RING_CAPACITY     256U
+#define SVM_PROBE_FLUSH_THRESHOLD   128U
+#define SVM_PROBE_PHYS_RANGE_MAX    32U
+#define SVM_PROBE_VMRUN_DUMP_LIMIT  4    // dumps completos de VMCB12 por vCPU
+#define SVM_PROBE_CPUID_LOG_LIMIT   64   // entradas de CPUID por leaf (global)
+
+#define SVM_PROBE_CODE_VMCB12_HDR    1U  // A=vmrunCount B=vmcb12Gpa C=rip D=readStatus
+#define SVM_PROBE_CODE_VMCB12_FIELD  2U  // A=fieldId B=value
+#define SVM_PROBE_CODE_INSTR         3U  // A=exitCode B=rip C=guestRax
+#define SVM_PROBE_CODE_MSR_READ      4U  // A=msr B=valor devolvido C=rip
+#define SVM_PROBE_CODE_MSR_WRITE     5U  // A=msr B=valor escrito (NAO aplicado) C=rip
+#define SVM_PROBE_CODE_CPUID         6U  // A=leaf|subleaf<<32 B=eax|ebx<<32 C=ecx|edx<<32 D=rip
+#define SVM_PROBE_CODE_VMRUN_SUMMARY 7U  // A=vmrunCount B=vmcb12Gpa C=rip (pos dump-limit)
+#define SVM_PROBE_CODE_MARKER        8U  // A=markerId (1=init 2=stop-flush 3=shutdown)
+
+// IDs de campo do dump VMCB12 (A da entrada VMCB12_FIELD)
+#define SVM_PROBE_F_INTERCEPT_MISC1   1U
+#define SVM_PROBE_F_INTERCEPT_MISC2   2U
+#define SVM_PROBE_F_EXCEPTIONS        3U
+#define SVM_PROBE_F_IOPM_BASE_PA      4U
+#define SVM_PROBE_F_MSRPM_BASE_PA     5U
+#define SVM_PROBE_F_TSC_OFFSET        6U
+#define SVM_PROBE_F_GUEST_ASID        7U
+#define SVM_PROBE_F_TLB_CONTROL       8U
+#define SVM_PROBE_F_VINTR_CTRL        9U   // int_ctl (offset 0x60)
+#define SVM_PROBE_F_EVENT_INJ        10U
+#define SVM_PROBE_F_NP_ENABLE        11U   // resposta da pergunta decisiva: nNPT?
+#define SVM_PROBE_F_EFER             12U
+#define SVM_PROBE_F_CR0              13U
+#define SVM_PROBE_F_CR4              14U
+#define SVM_PROBE_F_ENTRY_RIP        15U
+
+// SKINIT real e' 0x86 (hv_svm.h define 0x87, que na AMD e' RDTSCP — header
+// nao e' tocado nesta fase; cobrimos os dois valores no dispatcher).
+#define SVM_PROBE_EXIT_SKINIT_REAL   0x86ULL
+
+#pragma pack(push, 1)
+typedef struct _SVM_PROBE_ENTRY {
+    UINT64 Tsc;
+    UINT32 Cpu;
+    UINT32 Code;
+    UINT64 A;
+    UINT64 B;
+    UINT64 C;
+    UINT64 D;
+} SVM_PROBE_ENTRY, *PSVM_PROBE_ENTRY;
+#pragma pack(pop)
+C_ASSERT(sizeof(SVM_PROBE_ENTRY) == 48);
+
+static SVM_PROBE_ENTRY g_ProbeRing[SVM_PROBE_RING_CAPACITY];
+static volatile LONG64 g_ProbeWriteIndex;   // total de registros (monotonico)
+static volatile LONG64 g_ProbeFlushIndex;   // total ja despejado em arquivo
+static volatile LONG g_ProbeOverflow;       // 1 = produtor passou do flush
+static volatile LONG g_ProbeWorkQueued;     // 1 = work item pendente/rodando
+static volatile LONG g_ProbeWorkActive;     // 1 = callback do work item ativo
+static volatile LONG g_ProbeStopping;       // 1 = nao agenda mais work item
+static PIO_WORKITEM g_ProbeWorkItem;        // alocado em PASSIVE (DriverEntry)
+static volatile LONG g_ProbeCpuidLogCount[2]; // [0]=0x80000001 [1]=0x8000000A
+static PHYSICAL_MEMORY_RANGE g_ProbePhysRanges[SVM_PROBE_PHYS_RANGE_MAX];
+static ULONG g_ProbePhysRangeCount;
+static volatile LONG g_ProbePhysRangesReady;
+static LONG g_ProbeDirTried;                // criacao de diretorio: 1 tentativa
+
+static const char* SvmProbeCodeName(_In_ ULONG code)
+{
+    switch (code) {
+    case SVM_PROBE_CODE_VMCB12_HDR:    return "VMCB12_HDR";
+    case SVM_PROBE_CODE_VMCB12_FIELD:  return "VMCB12_FLD";
+    case SVM_PROBE_CODE_INSTR:         return "INSTR";
+    case SVM_PROBE_CODE_MSR_READ:      return "MSR_RD";
+    case SVM_PROBE_CODE_MSR_WRITE:     return "MSR_WR";
+    case SVM_PROBE_CODE_CPUID:         return "CPUID";
+    case SVM_PROBE_CODE_VMRUN_SUMMARY: return "VMRUN_SUM";
+    case SVM_PROBE_CODE_MARKER:        return "MARKER";
+    default:                           return "????";
+    }
+}
+
+static VOID SvmProbeFlushToFile(VOID);
+static VOID SvmProbeFlushWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context);
+
+// Produtor unico por slot via Interlocked; roda em qualquer IRQL, sem alloc.
+static VOID SvmProbeRecord(
+    _In_ ULONG cpu,
+    _In_ ULONG code,
+    _In_ UINT64 a,
+    _In_ UINT64 b,
+    _In_ UINT64 c,
+    _In_ UINT64 d)
+{
+    LONG64 idx = InterlockedIncrement64(&g_ProbeWriteIndex) - 1;
+    LONG64 flushed = InterlockedCompareExchange64(&g_ProbeFlushIndex, 0, 0);
+    PSVM_PROBE_ENTRY e =
+        &g_ProbeRing[(ULONG)idx & (SVM_PROBE_RING_CAPACITY - 1U)];
+
+    e->Tsc = __rdtsc();
+    e->Cpu = cpu;
+    e->Code = code;
+    e->A = a;
+    e->B = b;
+    e->C = c;
+    e->D = d;
+
+    if ((idx - flushed) >= (LONG64)SVM_PROBE_RING_CAPACITY)
+        InterlockedExchange(&g_ProbeOverflow, 1);
+
+    if (!g_ProbeStopping && g_ProbeWorkItem != NULL &&
+        (idx - flushed) >= (LONG64)SVM_PROBE_FLUSH_THRESHOLD &&
+        InterlockedCompareExchange(&g_ProbeWorkQueued, 1, 0) == 0) {
+        IoQueueWorkItem(g_ProbeWorkItem, SvmProbeFlushWorker,
+                        DelayedWorkQueue, NULL);
+    }
+}
+
+// Garante C:\hvstack_v2\logs (uma tentativa por boot; falha nao e' fatal).
+static VOID SvmProbeEnsureLogDir(VOID)
+{
+    static const UNICODE_STRING dir1 =
+        RTL_CONSTANT_STRING(L"\\DosDevices\\C:\\hvstack_v2");
+    static const UNICODE_STRING dir2 =
+        RTL_CONSTANT_STRING(L"\\DosDevices\\C:\\hvstack_v2\\logs");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE h;
+
+    if (InterlockedExchange(&g_ProbeDirTried, 1) != 0)
+        return;
+
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&dir1,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa,
+                                &iosb, NULL, FILE_ATTRIBUTE_DIRECTORY,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                FILE_OPEN_IF,
+                                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                                NULL, 0))) {
+        ZwClose(h);
+    }
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&dir2,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa,
+                                &iosb, NULL, FILE_ATTRIBUTE_DIRECTORY,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                FILE_OPEN_IF,
+                                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                                NULL, 0))) {
+        ZwClose(h);
+    }
+}
+
+// Drain do ring p/ svm-probe.log (append). PASSIVE_LEVEL apenas.
+static VOID SvmProbeFlushToFile(VOID)
+{
+    static const UNICODE_STRING logPath = RTL_CONSTANT_STRING(
+        L"\\DosDevices\\C:\\hvstack_v2\\logs\\svm-probe.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE file = NULL;
+    NTSTATUS status;
+    LONG64 lo, hi;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+
+    InitializeObjectAttributes(&oa, (PUNICODE_STRING)&logPath,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwCreateFile(&file, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                          NULL, FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+                          FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                          NULL, 0);
+    if (status == STATUS_OBJECT_PATH_NOT_FOUND) {
+        SvmProbeEnsureLogDir();
+        status = ZwCreateFile(&file, FILE_APPEND_DATA | SYNCHRONIZE, &oa,
+                              &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
+                              FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+                              NULL, 0);
+    }
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("HvCore/PROBE: flush open failed 0x%08X\n", status));
+        return;
+    }
+
+    hi = InterlockedCompareExchange64(&g_ProbeWriteIndex, 0, 0);
+    lo = InterlockedCompareExchange64(&g_ProbeFlushIndex, 0, 0);
+    if ((hi - lo) > (LONG64)SVM_PROBE_RING_CAPACITY) {
+        lo = hi - (LONG64)SVM_PROBE_RING_CAPACITY;  // janela perdida
+        InterlockedExchange(&g_ProbeOverflow, 1);
+    }
+
+    if (InterlockedCompareExchange(&g_ProbeOverflow, 0, 0) != 0) {
+        CHAR line[96];
+        RtlStringCchPrintfA(line, sizeof(line),
+            "!!! OVERFLOW tsc=%llu writeIdx=%lld flushIdx=%lld\r\n",
+            __rdtsc(), hi, lo);
+        ZwWriteFile(file, NULL, NULL, NULL, &iosb,
+                    line, (ULONG)strlen(line), NULL, NULL);
+        InterlockedExchange(&g_ProbeOverflow, 0);
+    }
+
+    for (; lo < hi; ++lo) {
+        const SVM_PROBE_ENTRY* e =
+            &g_ProbeRing[(ULONG)lo & (SVM_PROBE_RING_CAPACITY - 1U)];
+        CHAR line[192];
+        RtlStringCchPrintfA(line, sizeof(line),
+            "%016llx cpu=%02u %-10s a=%016llx b=%016llx c=%016llx d=%016llx\r\n",
+            e->Tsc, e->Cpu, SvmProbeCodeName(e->Code),
+            e->A, e->B, e->C, e->D);
+        ZwWriteFile(file, NULL, NULL, NULL, &iosb,
+                    line, (ULONG)strlen(line), NULL, NULL);
+    }
+    InterlockedExchange64(&g_ProbeFlushIndex, hi);
+    ZwClose(file);
+}
+
+static VOID SvmProbeFlushWorker(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    InterlockedIncrement(&g_ProbeWorkActive);
+    SvmProbeFlushToFile();
+    InterlockedDecrement(&g_ProbeWorkActive);
+    InterlockedExchange(&g_ProbeWorkQueued, 0);
+
+    // Chegaram mais entradas durante o flush? Reagenda uma vez.
+    if (!g_ProbeStopping &&
+        (InterlockedCompareExchange64(&g_ProbeWriteIndex, 0, 0) -
+         InterlockedCompareExchange64(&g_ProbeFlushIndex, 0, 0)) >=
+            (LONG64)SVM_PROBE_FLUSH_THRESHOLD &&
+        InterlockedCompareExchange(&g_ProbeWorkQueued, 1, 0) == 0) {
+        IoQueueWorkItem(g_ProbeWorkItem, SvmProbeFlushWorker,
+                        DelayedWorkQueue, NULL);
+    }
+}
+
+static BOOLEAN SvmProbePhysRangeContains(_In_ UINT64 pa)
+{
+    ULONG i;
+    if (!g_ProbePhysRangesReady)
+        return FALSE;
+    for (i = 0; i < g_ProbePhysRangeCount; ++i) {
+        UINT64 base = (UINT64)g_ProbePhysRanges[i].BaseAddress.QuadPart;
+        UINT64 end = base + (UINT64)g_ProbePhysRanges[i].NumberOfBytes.QuadPart;
+        if (pa >= base && pa < end)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+// Captura do VMCB12 no SVM_EXIT_VMRUN. RAX do guest = VMCB12 GPA; com NPT
+// 1:1 (GPA=PA) lemos a pagina fisica via mapping temporario. Guards em
+// cascata: alinhamento -> range RAM cacheado em PASSIVE -> IRQL -> mapping ->
+// MmIsAddressValid -> SEH. Qualquer falha vira readStatus no HDR (nunca
+// bugcheck por culpa da sonda). Apos a captura o caller segue o caminho de
+// falha atual (LAUNCH_FAIL) — a sonda OBSERVA, nao conserta.
+static VOID SvmProbeCaptureVmrun(_In_ PSVM_VCPU p, _In_ PGUEST_REGS regs)
+{
+    ULONG cpu = (ULONG)KeGetCurrentProcessorNumber();
+    UINT64 vmcb12Gpa = regs->Rax;
+    UINT64 rip = p->Vmcb->State.Rip;
+    LONG count = InterlockedIncrement(&p->ProbeVmrunCount);
+    UINT64 readStatus = 1;   // 0=ok 1=skip 2=desalinhado 3=fora de RAM
+                             // 4=IRQL alto 5=VA invalido 6=excecao na leitura
+
+    if (count > SVM_PROBE_VMRUN_DUMP_LIMIT) {
+        SvmProbeRecord(cpu, SVM_PROBE_CODE_VMRUN_SUMMARY,
+                       (UINT64)count, vmcb12Gpa, rip, 0);
+        return;
+    }
+
+    if ((vmcb12Gpa & (PAGE_SIZE - 1ULL)) != 0) {
+        readStatus = 2;
+    } else if (!SvmProbePhysRangeContains(vmcb12Gpa)) {
+        readStatus = 3;
+    } else if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        readStatus = 4;
+    } else {
+        PHYSICAL_ADDRESS pa;
+        PVOID va;
+        pa.QuadPart = (LONGLONG)vmcb12Gpa;
+        va = MmGetVirtualForPhysical(pa);
+        if (!MmIsAddressValid(va)) {
+            readStatus = 5;
+        } else {
+            UINT64 f[15] = {0};
+            ULONG i;
+            __try {
+                PSVM_VMCB v12 = (PSVM_VMCB)va;
+                f[0]  = v12->Control.InterceptMisc1;
+                f[1]  = v12->Control.InterceptMisc2;
+                f[2]  = v12->Control.InterceptExceptions;
+                f[3]  = v12->Control.IopmBasePa;
+                f[4]  = v12->Control.MsrpmBasePa;
+                f[5]  = v12->Control.TscOffset;
+                f[6]  = v12->Control.GuestAsid;
+                f[7]  = v12->Control.TlbControl;
+                f[8]  = v12->Control.VirtualInterrupt;
+                f[9]  = v12->Control.EventInj;
+                f[10] = v12->Control.NpEnable;
+                f[11] = v12->State.Efer;
+                f[12] = v12->State.Cr0;
+                f[13] = v12->State.Cr4;
+                f[14] = v12->State.Rip;
+                readStatus = 0;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                readStatus = 6;
+            }
+            if (readStatus == 0) {
+                for (i = 0; i < 15U; ++i) {
+                    SvmProbeRecord(cpu, SVM_PROBE_CODE_VMCB12_FIELD,
+                                   (UINT64)(i + 1U), f[i], 0, 0);
+                }
+            }
+        }
+    }
+
+    SvmProbeRecord(cpu, SVM_PROBE_CODE_VMCB12_HDR,
+                   (UINT64)count, vmcb12Gpa, rip, readStatus);
+}
+
+// Cache de ranges de RAM em PASSIVE (valida GPA do VMCB12 antes de mapear).
+static VOID SvmProbeCachePhysRanges(VOID)
+{
+    PPHYSICAL_MEMORY_RANGE ranges;
+    ULONG i, n = 0;
+
+    ranges = MmGetPhysicalMemoryRanges();
+    if (ranges == NULL)
+        return;
+    for (i = 0; i < SVM_PROBE_PHYS_RANGE_MAX; ++i) {
+        if (ranges[i].BaseAddress.QuadPart == 0 &&
+            ranges[i].NumberOfBytes.QuadPart == 0)
+            break;
+        g_ProbePhysRanges[i] = ranges[i];
+        n++;
+    }
+    ExFreePool(ranges);
+    g_ProbePhysRangeCount = n;
+    InterlockedExchange(&g_ProbePhysRangesReady, 1);
+}
+
+// PASSIVE (DriverEntry, apos IoCreateDevice). Falhas nao-fatais: a sonda
+// degrada para "sem flush em arquivo" / "sem dump de VMCB12".
+VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    g_ProbeWorkItem = IoAllocateWorkItem(DeviceObject);
+    if (g_ProbeWorkItem == NULL)
+        KdPrint(("HvCore/PROBE: IoAllocateWorkItem falhou (flush desligado)\n"));
+    SvmProbeCachePhysRanges();
+    SvmProbeRecord(0xFFFFFFFFU, SVM_PROBE_CODE_MARKER, 1,
+                   (UINT64)g_ProbePhysRangeCount, 0, 0);
+}
+
+// Flush sincrono no stop (HvStopMultiCpu, PASSIVE).
+VOID SvmProbeFlushSync(VOID)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return;
+    SvmProbeRecord(0xFFFFFFFFU, SVM_PROBE_CODE_MARKER, 2, 0, 0, 0);
+    SvmProbeFlushToFile();
+}
+
+// Unload (HvPhaseCUnload, PASSIVE, antes de IoDeleteDevice).
+VOID SvmProbeShutdown(VOID)
+{
+    LARGE_INTEGER delay;
+    LONG wait;
+
+    InterlockedExchange(&g_ProbeStopping, 1);
+    SvmProbeRecord(0xFFFFFFFFU, SVM_PROBE_CODE_MARKER, 3, 0, 0, 0);
+    SvmProbeFlushToFile();  // flush final sincrono
+
+    // Drena work item pendente/ativo (bounded ~200ms) antes de liberar.
+    delay.QuadPart = -10000LL;  // 1ms
+    for (wait = 0; wait < 200; ++wait) {
+        if (g_ProbeWorkQueued == 0 && g_ProbeWorkActive == 0)
+            break;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    if (g_ProbeWorkItem != NULL) {
+        IoFreeWorkItem(g_ProbeWorkItem);
+        g_ProbeWorkItem = NULL;
+    }
+}
+#endif // NESTED_PROBE_ENABLE
+
 // ---------------------------------------------------------------------------
 // Phase C fast/fail VMEXIT split
 // ---------------------------------------------------------------------------
@@ -2097,15 +2618,21 @@ static __forceinline VOID SvmSanitizeCpuidResult(
         info[2] &= ~(1 << 31);   // clear CPUID.1.ECX[31] hypervisor present
     }
 
+    // Fase 3: esconder a *presenca do hypervisor*, nao a propria tecnologia
+    // SVM.  Em v0.30 o vgk inicializava normalmente com EFER.SVME=1 visivel
+    // e CPUID.80000001.ECX[2]=1; forcar ambos para 0 quebra a inicializacao
+    // do vgk (erro 647).  Mantemos SVM exposto como em bare-metal habilitado
+    // no BIOS, so limpamos assinaturas sinteticas de hypervisor.
+    if (leaf == CPUID_AMD_SVM_REVISION ||
+        leaf == CPUID_AMD_SEV_FEATURES) {
+        // SVM revision / SEV leaves sao legiveis quando SVM esta disponivel.
+        return;
+    }
+
     if (leaf >= 0x40000000U && leaf <= 0x4000FFFFU) {
-        if (p->LastValidCpuidInitialized) {
-            info[0] = (int)p->LastValidCpuid[0];
-            info[1] = (int)p->LastValidCpuid[1];
-            info[2] = (int)p->LastValidCpuid[2];
-            info[3] = (int)p->LastValidCpuid[3];
-        } else {
-            info[0] = info[1] = info[2] = info[3] = 0;
-        }
+        // Always return zeros for synthetic/hypervisor vendor leaves; never
+        // mirror a cached real leaf, which would leak hypervisor-like signatures.
+        info[0] = info[1] = info[2] = info[3] = 0;
         return;
     }
 
@@ -2221,65 +2748,197 @@ static __forceinline BOOLEAN SvmApplyIdentityMsrRule(
     return TRUE;
 }
 
-static __forceinline BOOLEAN SvmHandleMsrShadow(
+static __forceinline BOOLEAN SvmIsStealthMsr(UINT32 msr)
+{
+    switch (msr) {
+    case MSR_IA32_TSC:
+    case MSR_IA32_APIC_BASE:
+    case MSR_AMD_EFER:
+    case MSR_AMD_VM_CR:
+    case MSR_AMD_VM_HSAVE_PA:
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+    case MSR_K7_HWCR:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static __forceinline UINT64 SvmReadStealthMsr(PSVM_VCPU p, UINT32 msr)
+{
+    switch (msr) {
+    case MSR_IA32_TSC:
+        return HvHalReadTscOffset(p->DynamicTscOffset);
+    case MSR_IA32_APIC_BASE:
+        return p->ShadowApicBase;
+    case MSR_AMD_EFER:
+        return p->ShadowEfer;
+    case MSR_AMD_VM_CR:
+#if defined(NESTED_PROBE_ENABLE)
+        // NESTED_PROBE: shadow CRU (init 0) em vez da ilusao fuse-off. O vgk
+        // precisa ver SVM limpo para prosseguir ate o VMRUN (alvo da sonda).
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_MSR_READ, (UINT64)msr,
+                       p->ProbeShadowVmCr, p->Vmcb->State.Rip, 0);
+        return p->ProbeShadowVmCr;
+#else
+        return p->ShadowVmCr;
+#endif
+    case MSR_AMD_VM_HSAVE_PA:
+#if defined(NESTED_PROBE_ENABLE)
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_MSR_READ, (UINT64)msr,
+                       p->ProbeShadowHsavePa, p->Vmcb->State.Rip, 0);
+        return p->ProbeShadowHsavePa;
+#endif
+        // FALLTHROUGH (sem probe): HSAVE_PA nunca e' exposto ao guest.
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+        return 0;
+    case MSR_K7_HWCR:
+        // Report SVM as fused off in BIOS (SVM_LOCK=1), consistent with
+        // EFER.SVME=0, CPUID.80000001.ECX[2]=0 and VM_CR.SVME_DISABLE=1.
+        // v0.34b: usa o shadow capturado no prep — rdmsr no exit path e'
+        // fatal (SEH nao despacha sobre a stack de vmexit -> 0x139).
+        return p->ShadowHwcr | HWCR_SVM_LOCK;
+    default:
+        return 0;
+    }
+}
+
+static __forceinline VOID SvmWriteStealthMsr(
+    PSVM_VCPU p, UINT32 msr, UINT64 value)
+{
+    switch (msr) {
+    case MSR_IA32_TSC: {
+        UINT64 hostTsc = __rdtsc();
+        // TSC-HARDEN: um write de IA32_TSC nao pode fazer o guest TSC
+        // regredir em relacao ao ultimo valor observado. Clampar para o
+        // maximo preserva a ilusao de um TSC monotonico.
+        if (value < p->LastGuestTsc)
+            value = p->LastGuestTsc;
+        p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, value);
+        p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+        p->LastGuestTsc = value;
+        InterlockedExchange64(
+            &g_PhaseDLastVmcbTscOffset,
+            (LONG64)p->DynamicTscOffset);
+        InterlockedIncrement64(&p->TscWriteCount);
+        InterlockedIncrement64(&g_PhaseDTscWriteCount);
+        break;
+    }
+    case MSR_IA32_APIC_BASE:
+        p->ShadowApicBase = value;
+        InterlockedExchange64(
+            &g_PhaseDLastShadowApicBase, (LONG64)value);
+        break;
+    case MSR_AMD_EFER:
+        // Preserve v0.30 behavior: let the guest write EFER freely, including
+        // setting SVME.  Hiding SVME here made Vanguard fail to initialize
+        // (error 647) because it verifies it can enable SVM.
+        p->ShadowEfer = value;
+        InterlockedExchange64(
+            &g_PhaseDLastShadowEfer, (LONG64)p->ShadowEfer);
+        break;
+    case MSR_AMD_VM_CR:
+#if defined(NESTED_PROBE_ENABLE)
+        // NESTED_PROBE: NUNCA aplicar ao hardware — VM_CR.LOCK (bit 3) trava
+        // SVM ate reboot. Armazena o valor CRU no shadow per-vCPU e loga.
+        p->ProbeShadowVmCr = value;
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_MSR_WRITE, (UINT64)msr,
+                       value, p->Vmcb->State.Rip, 0);
+        break;
+#else
+        // Keep the fuse-off illusion: guest writes cannot clear SVME_DISABLE
+        // or the lock key.
+        p->ShadowVmCr = (value | VM_CR_SVME_DISABLE) | (1ULL << 3);
+        InterlockedExchange64(
+            &g_PhaseDLastShadowVmCr, (LONG64)p->ShadowVmCr);
+        break;
+#endif
+    case MSR_AMD_VM_HSAVE_PA:
+#if defined(NESTED_PROBE_ENABLE)
+        // NESTED_PROBE: NUNCA aplicar — HSAVE_PA desalinhado = #GP real e um
+        // HSAVE estranho corromperia o state-save do host no proximo exit.
+        p->ProbeShadowHsavePa = value;
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_MSR_WRITE, (UINT64)msr,
+                       value, p->Vmcb->State.Rip, 0);
+        break;
+#endif
+        // FALLTHROUGH (sem probe): swallow como os demais MSRs SVM.
+    case MSR_AMD_SVM_KEY_MSR:
+    case MSR_AMD_SMM_CTL:
+    case MSR_AMD_IGNNE:
+    case MSR_AMD_SEV_STATUS:
+        // Swallow writes to SVM MSRs without touching host hardware.
+        break;
+    case MSR_K7_HWCR:
+        // Swallow: the guest cannot change the SVM fuse state.
+        break;
+    }
+}
+
+static BOOLEAN SvmHandleMsrShadow(
     PSVM_VCPU p, PGUEST_REGS regs)
 {
     UINT32 msr = (UINT32)regs->Rcx;
     BOOLEAN write = (p->Vmcb->Control.ExitInfo1 != 0);
     const HVLAB_IDENTITY_MSR_RULE* rule;
-    UINT64 value;
+    UINT64 value = 0;
 
-    if (msr != MSR_IA32_TSC && msr != MSR_IA32_APIC_BASE &&
-        msr != MSR_AMD_EFER) {
-        rule = SvmFindIdentityMsrRule(p, msr);
-        if (rule)
-            return SvmApplyIdentityMsrRule(p, regs, rule, write);
-        return FALSE;
-    }
-
-    if (!write) {
-        if (msr == MSR_IA32_TSC)
-            value = HvHalReadTscOffset(p->DynamicTscOffset);
-        else if (msr == MSR_IA32_APIC_BASE)
-            value = p->ShadowApicBase;
-        else
-            value = p->ShadowEfer;
-
-        regs->Rax = (UINT32)value;
-        regs->Rdx = (UINT32)(value >> 32);
-        p->Vmcb->State.Rax = regs->Rax;
-        p->LastGuestTsc = msr == MSR_IA32_TSC ? value : p->LastGuestTsc;
-        InterlockedIncrement64(&p->MsrReadCount);
-        InterlockedIncrement64(&g_PhaseDMsrReadCount);
-    } else {
-        value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
-        if (msr == MSR_IA32_TSC) {
-            UINT64 hostTsc = __rdtsc();
-            UINT64 newGuestTsc = value;
-            // TSC-HARDEN: um write de IA32_TSC nao pode fazer o guest TSC
-            // regredir em relacao ao ultimo valor observado. Clampar para o
-            // maximo preserva a ilusao de um TSC monotonico.
-            if (newGuestTsc < p->LastGuestTsc)
-                newGuestTsc = p->LastGuestTsc;
-            p->DynamicTscOffset = HvHalComputeTscOffset(hostTsc, newGuestTsc);
-            p->Vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
-            p->LastGuestTsc = newGuestTsc;
-            InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
-                                  (LONG64)p->DynamicTscOffset);
-            InterlockedIncrement64(&p->TscWriteCount);
-            InterlockedIncrement64(&g_PhaseDTscWriteCount);
-        } else if (msr == MSR_IA32_APIC_BASE) {
-            p->ShadowApicBase = value;
-            InterlockedExchange64(&g_PhaseDLastShadowApicBase, (LONG64)value);
+    // Stealth MSRs: emulate the requested access without touching host state.
+    if (SvmIsStealthMsr(msr)) {
+        if (!write) {
+            value = SvmReadStealthMsr(p, msr);
+            regs->Rax = (UINT32)value;
+            regs->Rdx = (UINT32)(value >> 32);
+            p->Vmcb->State.Rax = regs->Rax;
+            if (msr == MSR_IA32_TSC)
+                p->LastGuestTsc = value;
+            InterlockedIncrement64(&p->MsrReadCount);
+            InterlockedIncrement64(&g_PhaseDMsrReadCount);
         } else {
-            p->ShadowEfer = value;
-            InterlockedExchange64(&g_PhaseDLastShadowEfer, (LONG64)value);
+            value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
+            SvmWriteStealthMsr(p, msr, value);
+            InterlockedIncrement64(&p->MsrWriteCount);
+            InterlockedIncrement64(&g_PhaseDMsrWriteCount);
         }
-        InterlockedIncrement64(&p->MsrWriteCount);
-        InterlockedIncrement64(&g_PhaseDMsrWriteCount);
+        SvmAdvanceGuestRip(p);
+        return TRUE;
     }
 
-    SvmAdvanceGuestRip(p);
+    // Identity-profile rules: full-replace only.
+    rule = SvmFindIdentityMsrRule(p, msr);
+    if (rule)
+        return SvmApplyIdentityMsrRule(p, regs, rule, write);
+
+    // Fallback pass-through: o MSR e' interceptado mas nao tem handler.
+    // INVARIANTE (v0.34b, evidencia: dump 102026-8062-01, 0x139 arg1=4
+    // FAST_FAIL_INCORRECT_STACK): o exit path roda sobre a stack de vmexit do
+    // vCPU, onde o dispatcher de SEH nao consegue resolver RtlpGetStackLimitsEx
+    // — qualquer __try/__except em torno de rdmsr/wrmsr nativo aqui vira
+    // fast-fail e BSOD. Portanto NUNCA acessar o hardware neste caminho:
+    // injetar #GP(0) direto (comportamento bare-metal para MSR inexistente).
+    // O probe registra o acesso para diagnostico (qual MSR o guest tentou).
+    {
+#if defined(NESTED_PROBE_ENABLE)
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(),
+                       write ? SVM_PROBE_CODE_MSR_WRITE : SVM_PROBE_CODE_MSR_READ,
+                       (UINT64)msr, 0xFBADFBADFBADFBADULL,
+                       p->Vmcb->State.Rip, 0);
+#endif
+        UNREFERENCED_PARAMETER(value);
+        // Inject #GP(0) at the current RIP; do not advance RIP.
+        p->Vmcb->Control.EventInj =
+            (1ULL << 31) |          // VALID
+            (1ULL << 11) |          // EV (error code valid)
+            (3ULL << 8) |           // type = exception
+            (0ULL << 32) |          // error code = 0
+            13ULL;                  // vector = #GP
+    }
     return TRUE;
 }
 
@@ -2299,7 +2958,12 @@ static __forceinline BOOLEAN SvmHandleNpf(
     LONG64 entry;
     LONG64 disabled;
 
-#if defined(NPT_SHADOW_ENABLE)
+#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS)
+    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1): NPT 1:1 puro — shadow NUNCA
+    // consultado; qualquer #NPF cai no caminho de erro. NptShadowVcpuInit
+    // tambem e' pulado no worker (lifecycle_phaseC.c). TPM watch / write-watch
+    // / validation slots sao opt-in via IOCTL (nunca armados pelo launch),
+    // entao continuam compilados: sem efeito quando desarmados.
     if (NptShadowHandleViolation(vcpu, regs, gpa, errorCode)) {
         vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
         vmcb->Control.CleanBits = 0;
@@ -2610,6 +3274,11 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     if (dbgCpu < HV_MAX_CPUS) {
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitCode[dbgCpu],
                               (LONG64)vmcb->Control.ExitCode);
+        // R1 freeze-hunt 3: ExitInfo1 no ENTRY (MSR: 0=rd/1=wr; NPF: error
+        // code). O case #PF reescreve ExitInfo1 p/ refletir evento em voo —
+        // por isso a captura e' aqui, antes de qualquer handler tocar o VMCB.
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitInfo1[dbgCpu],
+                              (LONG64)vmcb->Control.ExitInfo1);
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitBeginTsc[dbgCpu],
                               (LONG64)__rdtsc());
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastGuestRip[dbgCpu],
@@ -2632,6 +3301,34 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
 
     switch (vmcb->Control.ExitCode) {
     case SVM_EXIT_CPUID:
+#if defined(NESTED_PROBE_ENABLE)
+    {
+        // RIP capturado ANTES do handler (que ja avanca o RIP no emulate).
+        UINT64 probeRip = vmcb->State.Rip;
+        UINT32 probeLeaf = (UINT32)vmcb->State.Rax;
+        begin = SvmPhaseGReadTsc();
+        handled = SvmHandleCpuidEmulatedActive(p, regs) ||
+                  SvmHandleCpuidPassThrough(p, regs);
+        end = SvmPhaseGReadTsc();
+        SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_CPUID, end - begin);
+        if (handled &&
+            (probeLeaf == 0x80000001U || probeLeaf == 0x8000000AU)) {
+            // Rate-limit global por leaf: o vgk le essas folhas poucas vezes
+            // no init; sem limite um loop de deteccao inundaria o ring.
+            ULONG slot = (probeLeaf == 0x80000001U) ? 0U : 1U;
+            if (InterlockedIncrement(&g_ProbeCpuidLogCount[slot]) <=
+                SVM_PROBE_CPUID_LOG_LIMIT) {
+                SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_CPUID,
+                    (UINT64)probeLeaf,
+                    (UINT64)(UINT32)regs->Rax | ((UINT64)(UINT32)regs->Rbx << 32),
+                    (UINT64)(UINT32)regs->Rcx | ((UINT64)(UINT32)regs->Rdx << 32),
+                    probeRip);
+            }
+        }
+        action = handled ? SvmFastResume : SvmFastSlow;
+        break;
+    }
+#else
         begin = SvmPhaseGReadTsc();
         handled = SvmHandleCpuidEmulatedActive(p, regs) ||
                   SvmHandleCpuidPassThrough(p, regs);
@@ -2639,6 +3336,7 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
         SvmPhaseGRecordPath(HVLAB_PHASEG_PATH_CPUID, end - begin);
         action = handled ? SvmFastResume : SvmFastSlow;
         break;
+#endif
 
     case SVM_EXIT_MSR:
         begin = SvmPhaseGReadTsc();
@@ -2783,6 +3481,30 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
         }
         break;
 
+#if defined(NESTED_PROBE_ENABLE)
+    case SVM_EXIT_VMRUN:
+        // NESTED_PROBE: captura o VMCB12 (RAX do guest = GPA; NPT 1:1) e
+        // SEGUE o caminho atual de falha (SvmFastSlow -> LAUNCH_FAIL no
+        // slow dispatcher). A sonda observa; nao conserta ainda.
+        SvmProbeCaptureVmrun(p, regs);
+        action = SvmFastSlow;
+        break;
+
+    case SVM_EXIT_VMLOAD:
+    case SVM_EXIT_VMSAVE:
+    case SVM_EXIT_STGI:
+    case SVM_EXIT_CLGI:
+    case SVM_EXIT_SKINIT:            // 0x87 no header (AMD: 0x87=RDTSCP)
+    case SVM_PROBE_EXIT_SKINIT_REAL: // 0x86 = SKINIT de verdade
+        // NUNCA executar (SKINIT de verdade entregaria o SLB ao PSP). Loga
+        // e segue a falha controlada atual — identico ao default de v0.32.
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(), SVM_PROBE_CODE_INSTR,
+                       (ULONG)vmcb->Control.ExitCode, vmcb->State.Rip,
+                       vmcb->State.Rax, 0);
+        action = SvmFastSlow;
+        break;
+#endif
+
     default:
         action = SvmFastSlow;
         break;
@@ -2912,10 +3634,19 @@ ULONG HvSvmDispatchExitFailure(PGUEST_REGS regs, PVCPU vcpu)
     // morto = corrupcao/hang silencioso (foi o freeze da bancada). Aqui o
     // diagnostico ja esta gravado em p->Failure/g_Hv: bugcheck com dump.
     if (p->ResidentActive && action == SVM_ACTION_LAUNCH_FAIL) {
+        ULONG_PTR param3, param4;
+        if (code == SVM_EXIT_MSR) {
+            // Diagnostic: report the MSR index (RCX) and guest RIP so we can
+            // identify which intercepted MSR lacks a handler.
+            param3 = (ULONG_PTR)regs->Rcx;
+            param4 = (ULONG_PTR)vmcb->State.Rip;
+        } else {
+            param3 = (ULONG_PTR)vmcb->Control.ExitInfo1;
+            param4 = (ULONG_PTR)vmcb->Control.ExitInfo2;
+        }
         KeBugCheckEx(HV_BUGCHECK_RESIDENT_EXIT,
                      (ULONG_PTR)vcpu->CpuIndex, (ULONG_PTR)code,
-                     (ULONG_PTR)vmcb->Control.ExitInfo1,
-                     (ULONG_PTR)vmcb->Control.ExitInfo2);
+                     param3, param4);
     }
     // R1 freeze-hunt: slow dispatch completo.
     if (vcpu->CpuIndex < HV_MAX_CPUS) {

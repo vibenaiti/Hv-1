@@ -1,8 +1,35 @@
-// mo_cheat_engine.c — Módulo O: kernel-level cheat engine framework
+// mo_cheat_engine.c — Modulo O: kernel-level cheat engine framework
 // Foco: memory introspection / read / write / scan via hypervisor L0
+//
+// Fase atual: attach por PsLookupProcessByProcessId + KeStackAttachProcess,
+// leitura/escrita via MmGetPhysicalAddress + MmCopyMemory(MM_COPY_MEMORY_PHYSICAL).
+// Isso cobre o scaffolding sem depender do hypervisor estar ativo. A versao final
+// usara walk de page tables guest e NPT shadow.
 
-#include <ntddk.h>
+#include <ntifs.h>
+#include <ntimage.h>
 #include "mo_vanguard_internal.h"
+
+#if !defined(_WIN64)
+#error This module requires x64 kernel.
+#endif
+
+NTKERNELAPI PPEB PsGetProcessPeb(_In_ PEPROCESS Process);
+
+// PROCESS_* access masks usadas por ZwOpenProcess (definidas em winnt.h,
+// nao incluida automaticamente no WDK kernel).
+#ifndef PROCESS_QUERY_INFORMATION
+#define PROCESS_QUERY_INFORMATION (0x0400)
+#endif
+#ifndef PROCESS_VM_READ
+#define PROCESS_VM_READ           (0x0010)
+#endif
+#ifndef PROCESS_VM_WRITE
+#define PROCESS_VM_WRITE          (0x0020)
+#endif
+#ifndef PROCESS_VM_OPERATION
+#define PROCESS_VM_OPERATION      (0x0008)
+#endif
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(INIT, MoCheatEngineInitialize)
@@ -14,12 +41,188 @@
 #pragma alloc_text(PAGE, MoHandleCheatProtect)
 #endif
 
+#define MO_MAX_ATTACHED_PROCESSES 16
+
+typedef struct _MO_ATTACHED_PROCESS {
+    ULONG       ProcessId;
+    PEPROCESS   Process;
+    UINT64      Cr3;
+    UINT64      Peb;
+    UINT64      BaseAddress;
+    ULONG_PTR   BaseSize;
+    BOOLEAN     Active;
+} MO_ATTACHED_PROCESS, *PMO_ATTACHED_PROCESS;
+
 static BOOLEAN g_CheatEngineInitialized = FALSE;
+static MO_ATTACHED_PROCESS g_Attached[MO_MAX_ATTACHED_PROCESSES];
+static KSPIN_LOCK g_AttachedLock;
+
+static PMO_ATTACHED_PROCESS MoCheatFindProcess(_In_ ULONG ProcessId)
+{
+    PMO_ATTACHED_PROCESS slot = NULL;
+    KIRQL oldIrql;
+    ULONG i;
+
+    PAGED_CODE();
+
+    KeAcquireSpinLock(&g_AttachedLock, &oldIrql);
+    for (i = 0; i < MO_MAX_ATTACHED_PROCESSES; i++) {
+        if (g_Attached[i].Active && g_Attached[i].ProcessId == ProcessId) {
+            slot = &g_Attached[i];
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_AttachedLock, oldIrql);
+    return slot;
+}
+
+static UINT64 MoGetProcessCr3(_In_ PEPROCESS Process)
+{
+    // Win10 19041: KPROCESS.DirectoryTableBase at EPROCESS+0x28.
+    // EPROCESS starts with KPROCESS (Pcb), so DirectoryTableBase is at offset 0x28.
+    return *(PUINT64)((PUCHAR)Process + 0x28);
+}
+
+static BOOLEAN MoReadProcessPebImageBase(
+    _In_ PEPROCESS Process,
+    _In_ UINT64 Peb,
+    _Out_ PUINT64 ImageBase,
+    _Out_ PULONG ImageSize)
+{
+    KAPC_STATE apcState;
+    UINT64 base = 0;
+    ULONG size = 0;
+    BOOLEAN ok = FALSE;
+
+    PAGED_CODE();
+    *ImageBase = 0;
+    *ImageSize = 0;
+    if (!Peb)
+        return FALSE;
+
+    KeStackAttachProcess(Process, &apcState);
+    __try {
+        // PEB+0x10 = ImageBaseAddress (user-mode pointer).
+        ProbeForRead((PVOID)Peb, sizeof(PVOID), sizeof(PVOID));
+        base = *(PUINT64)((PUCHAR)Peb + 0x10);
+        if (base) {
+            // Read optional header SizeOfImage at base+0x3C + 0x50.
+            PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)(ULONG_PTR)base;
+            ProbeForRead(dos, sizeof(IMAGE_DOS_HEADER), sizeof(UCHAR));
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((PUCHAR)base + dos->e_lfanew);
+                ProbeForRead(nt, sizeof(IMAGE_NT_HEADERS), sizeof(UCHAR));
+                if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                    size = nt->OptionalHeader.SizeOfImage;
+                    ok = TRUE;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = FALSE;
+    }
+    KeUnstackDetachProcess(&apcState);
+
+    if (ok) {
+        *ImageBase = base;
+        *ImageSize = size;
+    }
+    return ok;
+}
+
+static PMO_ATTACHED_PROCESS MoCheatAttachProcessEx(
+    _In_ ULONG ProcessId,
+    _In_ PEPROCESS Process)
+{
+    PMO_ATTACHED_PROCESS slot = NULL;
+    PMO_ATTACHED_PROCESS existing;
+    KIRQL oldIrql;
+    ULONG i;
+    UINT64 peb;
+    UINT64 imageBase = 0;
+    ULONG imageSize = 0;
+
+    PAGED_CODE();
+
+    if (!Process)
+        return NULL;
+
+    existing = MoCheatFindProcess(ProcessId);
+    if (existing) {
+        ObDereferenceObject(Process);
+        return existing;
+    }
+
+    peb = (UINT64)(ULONG_PTR)PsGetProcessPeb(Process);
+    if (peb) {
+        MoReadProcessPebImageBase(Process, peb, &imageBase, &imageSize);
+    }
+
+    KeAcquireSpinLock(&g_AttachedLock, &oldIrql);
+    for (i = 0; i < MO_MAX_ATTACHED_PROCESSES; i++) {
+        if (!g_Attached[i].Active) {
+            slot = &g_Attached[i];
+            break;
+        }
+    }
+    if (slot) {
+        slot->ProcessId = ProcessId;
+        slot->Process = Process;
+        slot->Cr3 = MoGetProcessCr3(Process);
+        slot->Peb = peb;
+        slot->BaseAddress = imageBase;
+        slot->BaseSize = imageSize;
+        slot->Active = TRUE;
+    }
+    KeReleaseSpinLock(&g_AttachedLock, oldIrql);
+
+    if (!slot) {
+        ObDereferenceObject(Process);
+        return NULL;
+    }
+
+    KdPrint(("MO: attached PID %lu CR3=0x%llX Peb=0x%llX Base=0x%llX Size=0x%IX\n",
+             ProcessId, slot->Cr3, slot->Peb, slot->BaseAddress, slot->BaseSize));
+    return slot;
+}
+
+static PMO_ATTACHED_PROCESS MoCheatAttachProcess(_In_ ULONG ProcessId)
+{
+    NTSTATUS status;
+    PEPROCESS process = NULL;
+
+    PAGED_CODE();
+
+    status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)ProcessId, &process);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("MO: PsLookupProcessByProcessId(%lu) failed 0x%08X\n", ProcessId, status));
+        return NULL;
+    }
+    return MoCheatAttachProcessEx(ProcessId, process);
+}
+
+static VOID MoCheatDetachProcess(_In_ PMO_ATTACHED_PROCESS Slot)
+{
+    KIRQL oldIrql;
+
+    PAGED_CODE();
+
+    if (!Slot)
+        return;
+
+    KeAcquireSpinLock(&g_AttachedLock, &oldIrql);
+    if (Slot->Process) {
+        ObDereferenceObject(Slot->Process);
+    }
+    RtlZeroMemory(Slot, sizeof(*Slot));
+    KeReleaseSpinLock(&g_AttachedLock, oldIrql);
+}
 
 NTSTATUS MoCheatEngineInitialize(VOID)
 {
     PAGED_CODE();
-    // TODO: inicializar tabela de processos attachados, pools de scan
+    KeInitializeSpinLock(&g_AttachedLock);
+    RtlZeroMemory(g_Attached, sizeof(g_Attached));
     g_CheatEngineInitialized = TRUE;
     KdPrint(("MO: cheat engine initialized\n"));
     return STATUS_SUCCESS;
@@ -27,7 +230,16 @@ NTSTATUS MoCheatEngineInitialize(VOID)
 
 VOID MoCheatEngineCleanup(VOID)
 {
+    ULONG i;
+
     PAGED_CODE();
+
+    for (i = 0; i < MO_MAX_ATTACHED_PROCESSES; i++) {
+        if (g_Attached[i].Active) {
+            ObDereferenceObject(g_Attached[i].Process);
+        }
+    }
+    RtlZeroMemory(g_Attached, sizeof(g_Attached));
     g_CheatEngineInitialized = FALSE;
     KdPrint(("MO: cheat engine cleanup\n"));
 }
@@ -40,6 +252,9 @@ NTSTATUS MoHandleCheatAttach(
 {
     PMO_CHEAT_ATTACH_REQUEST req;
     PMO_CHEAT_ATTACH_RESPONSE res;
+    PMO_ATTACHED_PROCESS slot;
+    ULONG pid;
+    ULONG flags;
 
     PAGED_CODE();
     *Info = 0;
@@ -49,15 +264,70 @@ NTSTATUS MoHandleCheatAttach(
     }
 
     req = (PMO_CHEAT_ATTACH_REQUEST)Buffer;
+    pid = req->ProcessId;
+    flags = req->Flags;
+
     res = (PMO_CHEAT_ATTACH_RESPONSE)Buffer;
     RtlZeroMemory(res, sizeof(*res));
 
-    // TODO: resolver EPROCESS, CR3, PEB, base image do processo alvo
-    UNREFERENCED_PARAMETER(req);
+    UNREFERENCED_PARAMETER(flags);
+
+    slot = MoCheatAttachProcess(pid);
+    if (!slot) {
+        res->Status = MoErrorTargetNotFound;
+        *Info = sizeof(MO_CHEAT_ATTACH_RESPONSE);
+        return STATUS_SUCCESS;
+    }
 
     res->Status = MoSuccess;
+    res->Cr3 = slot->Cr3;
+    res->Peb = slot->Peb;
+    res->BaseAddress = slot->BaseAddress;
+    res->BaseSize = slot->BaseSize;
+
     *Info = sizeof(MO_CHEAT_ATTACH_RESPONSE);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS MoCopyProcessMemory(
+    _In_ PMO_ATTACHED_PROCESS Slot,
+    _In_ UINT64 Address,
+    _In_ ULONG Size,
+    _In_ BOOLEAN Write,
+    _Inout_ PVOID Data)
+{
+    NTSTATUS status = STATUS_SUCCESS;
+    KAPC_STATE apcState;
+    SIZE_T copied = 0;
+    PUCHAR guestVa = (PUCHAR)(ULONG_PTR)Address;
+
+    PAGED_CODE();
+
+    if (!Slot || !Slot->Active)
+        return STATUS_INVALID_PARAMETER;
+    if (Size == 0)
+        return STATUS_SUCCESS;
+
+    KeStackAttachProcess(Slot->Process, &apcState);
+    __try {
+        if (Write) {
+            ProbeForWrite(guestVa, Size, 1);
+            RtlCopyMemory(guestVa, Data, Size);
+            copied = Size;
+        } else {
+            ProbeForRead(guestVa, Size, 1);
+            RtlCopyMemory(Data, guestVa, Size);
+            copied = Size;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        status = GetExceptionCode();
+        copied = 0;
+    }
+    KeUnstackDetachProcess(&apcState);
+
+    if (NT_SUCCESS(status) && copied == 0)
+        status = STATUS_UNSUCCESSFUL;
+    return status;
 }
 
 NTSTATUS MoHandleCheatRead(
@@ -66,13 +336,57 @@ NTSTATUS MoHandleCheatRead(
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info)
 {
+    PMO_CHEAT_RW_REQUEST req;
+    PMO_CHEAT_RW_RESPONSE res;
+    PMO_ATTACHED_PROCESS slot;
+    NTSTATUS status;
+    ULONG dataOff, maxSize;
+    ULONG pid;
+    UINT64 address;
+    ULONG size;
+
     PAGED_CODE();
     *Info = 0;
-    // TODO: walk page tables, traduzir VA→GPA, ler via NPT shadow ou MmCopyMemory
-    UNREFERENCED_PARAMETER(Buffer);
-    UNREFERENCED_PARAMETER(InLen);
-    UNREFERENCED_PARAMETER(OutLen);
-    return STATUS_NOT_IMPLEMENTED;
+
+    dataOff = FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data);
+    if (InLen < dataOff + sizeof(((PMO_CHEAT_RW_REQUEST)0)->Data))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    req = (PMO_CHEAT_RW_REQUEST)Buffer;
+    if (InLen < dataOff + req->Size)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    pid = req->ProcessId;
+    address = req->Address;
+    size = req->Size;
+
+    maxSize = (OutLen > (ULONG)FIELD_OFFSET(MO_CHEAT_RW_RESPONSE, Data))
+                ? OutLen - (ULONG)FIELD_OFFSET(MO_CHEAT_RW_RESPONSE, Data)
+                : 0;
+    if (size > maxSize)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    res = (PMO_CHEAT_RW_RESPONSE)Buffer;
+    RtlZeroMemory(res, OutLen);
+
+    slot = MoCheatFindProcess(pid);
+    if (!slot) {
+        res->Status = MoErrorNotInitialized;
+        *Info = sizeof(MO_CHEAT_RW_RESPONSE);
+        return STATUS_SUCCESS;
+    }
+
+    status = MoCopyProcessMemory(slot, address, size, FALSE, res->Data);
+    if (NT_SUCCESS(status)) {
+        res->Status = MoSuccess;
+        res->Transferred = size;
+        *Info = (ULONG)FIELD_OFFSET(MO_CHEAT_RW_RESPONSE, Data) + size;
+    } else {
+        res->Status = MoErrorGeneric;
+        res->Transferred = 0;
+        *Info = sizeof(MO_CHEAT_RW_RESPONSE);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS MoHandleCheatWrite(
@@ -81,13 +395,53 @@ NTSTATUS MoHandleCheatWrite(
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info)
 {
+    PMO_CHEAT_RW_REQUEST req;
+    PMO_CHEAT_RW_RESPONSE res;
+    PMO_ATTACHED_PROCESS slot;
+    NTSTATUS status;
+    ULONG dataOff;
+    ULONG pid;
+    UINT64 address;
+    ULONG size;
+    PUCHAR data;
+
     PAGED_CODE();
     *Info = 0;
-    // TODO: walk page tables, traduzir VA→GPA, escrever via NPT shadow
-    UNREFERENCED_PARAMETER(Buffer);
-    UNREFERENCED_PARAMETER(InLen);
     UNREFERENCED_PARAMETER(OutLen);
-    return STATUS_NOT_IMPLEMENTED;
+
+    dataOff = FIELD_OFFSET(MO_CHEAT_RW_REQUEST, Data);
+    if (InLen < dataOff + sizeof(((PMO_CHEAT_RW_REQUEST)0)->Data))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    req = (PMO_CHEAT_RW_REQUEST)Buffer;
+    if (InLen < dataOff + req->Size)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    pid = req->ProcessId;
+    address = req->Address;
+    size = req->Size;
+    data = req->Data;
+
+    res = (PMO_CHEAT_RW_RESPONSE)Buffer;
+    RtlZeroMemory(res, sizeof(*res));
+
+    slot = MoCheatFindProcess(pid);
+    if (!slot) {
+        res->Status = MoErrorNotInitialized;
+        *Info = sizeof(MO_CHEAT_RW_RESPONSE);
+        return STATUS_SUCCESS;
+    }
+
+    status = MoCopyProcessMemory(slot, address, size, TRUE, data);
+    if (NT_SUCCESS(status)) {
+        res->Status = MoSuccess;
+        res->Transferred = size;
+    } else {
+        res->Status = MoErrorGeneric;
+        res->Transferred = 0;
+    }
+    *Info = sizeof(MO_CHEAT_RW_RESPONSE);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS MoHandleCheatScan(
@@ -96,13 +450,94 @@ NTSTATUS MoHandleCheatScan(
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info)
 {
+    PMO_CHEAT_SCAN_REQUEST req;
+    PMO_CHEAT_SCAN_RESULT res;
+    PMO_ATTACHED_PROCESS slot;
+    ULONG patOff, maxMatches;
+    UINT64 addr;
+    PUCHAR page = NULL;
+    NTSTATUS status;
+    ULONG matchCount = 0;
+    ULONG pid;
+    UINT64 startVa, endVa;
+    ULONG patLen;
+    PUCHAR pattern;
+
     PAGED_CODE();
     *Info = 0;
-    // TODO: scan físico de memória do processo por pattern
-    UNREFERENCED_PARAMETER(Buffer);
-    UNREFERENCED_PARAMETER(InLen);
-    UNREFERENCED_PARAMETER(OutLen);
-    return STATUS_NOT_IMPLEMENTED;
+
+    patOff = FIELD_OFFSET(MO_CHEAT_SCAN_REQUEST, Pattern);
+    if (InLen < patOff + sizeof(((PMO_CHEAT_SCAN_REQUEST)0)->Pattern))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    req = (PMO_CHEAT_SCAN_REQUEST)Buffer;
+    if (InLen < patOff + req->PatternLength)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    pid = req->ProcessId;
+    startVa = req->StartVa;
+    endVa = req->EndVa;
+    patLen = req->PatternLength;
+    pattern = req->Pattern;
+
+    if (OutLen < sizeof(MO_CHEAT_SCAN_RESULT))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    res = (PMO_CHEAT_SCAN_RESULT)Buffer;
+    RtlZeroMemory(res, sizeof(*res));
+
+    slot = MoCheatFindProcess(pid);
+    if (!slot) {
+        res->Status = MoErrorNotInitialized;
+        *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+        return STATUS_SUCCESS;
+    }
+
+    if (patLen == 0 || startVa >= endVa) {
+        res->Status = MoErrorInvalidParameter;
+        *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+        return STATUS_SUCCESS;
+    }
+
+    page = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, 'MOSC');
+    if (!page) {
+        res->Status = MoErrorGeneric;
+        *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+        return STATUS_SUCCESS;
+    }
+
+    maxMatches = RTL_NUMBER_OF(res->Matches);
+
+    for (addr = startVa; addr + patLen <= endVa; addr += PAGE_SIZE) {
+        ULONG chunk = (endVa - addr > PAGE_SIZE) ? PAGE_SIZE : (ULONG)(endVa - addr);
+        ULONG i;
+        if (chunk < patLen)
+            break;
+
+        status = MoCopyProcessMemory(slot, addr, chunk, FALSE, page);
+        if (!NT_SUCCESS(status))
+            continue;
+
+        for (i = 0; i <= chunk - patLen; i++) {
+            if (RtlCompareMemory(page + i, pattern, patLen) == patLen) {
+                if (matchCount < maxMatches) {
+                    res->Matches[matchCount] = addr + i;
+                }
+                matchCount++;
+                if (matchCount >= maxMatches)
+                    goto Done;
+            }
+        }
+    }
+
+Done:
+    if (page)
+        ExFreePoolWithTag(page, 'MOSC');
+
+    res->Status = MoSuccess;
+    res->MatchCount = matchCount;
+    *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS MoHandleCheatProtect(
@@ -111,11 +546,19 @@ NTSTATUS MoHandleCheatProtect(
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info)
 {
+    PMO_CHEAT_ATTACH_REQUEST req; // mesmo layout: PID + flags
+
     PAGED_CODE();
     *Info = 0;
-    // TODO: NPT shadow em páginas do processo alvo para esconder modificações
-    UNREFERENCED_PARAMETER(Buffer);
-    UNREFERENCED_PARAMETER(InLen);
     UNREFERENCED_PARAMETER(OutLen);
+
+    if (InLen < sizeof(MO_CHEAT_ATTACH_REQUEST))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    req = (PMO_CHEAT_ATTACH_REQUEST)Buffer;
+    UNREFERENCED_PARAMETER(req);
+
+    // TODO: NPT shadow write-watch na regiao do processo alvo. Requer hypervisor
+    // ativo e integracao com NptShadowRegisterRegion. Ainda nao implementado.
     return STATUS_NOT_IMPLEMENTED;
 }

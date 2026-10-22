@@ -34,6 +34,10 @@ typedef struct _EPT_STATE {
     // Statistics
     UINT64  SplitCount;
     UINT64  ViolationCount;
+
+    // Fase 6.5e: quantas paginas de tabela NPT ficaram not-present no guest
+    // (HV_NPT_HIDE_VMM; 0 = desligado).
+    ULONG   HiddenVmmPages;
 } EPT_STATE, *PEPT_STATE;
 
 // EPT Page Record (for registry)

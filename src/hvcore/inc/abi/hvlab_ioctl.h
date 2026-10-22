@@ -5,9 +5,9 @@
 // ============================================================================
 #pragma once
 
-#define HVLAB_DEVICE_NAME L"\\Device\\HvCorePhaseC"
-#define HVLAB_DOS_NAME    L"\\DosDevices\\HvCorePhaseC"
-#define HVLAB_DOS_PATH    L"\\\\.\\HvCorePhaseC"
+#define HVLAB_DEVICE_NAME     L"\\Device\\HvCoreR15"
+#define HVLAB_DOS_NAME        L"\\DosDevices\\Global\\HvCoreR15"
+#define HVLAB_DOS_PATH        L"\\\\.\\HvCoreR15"
 
 #define HVLAB_IOCTL_BASE 0x800
 #define HVLAB_IOCTL_STATUS \
@@ -1661,6 +1661,9 @@ typedef struct _HVLAB_STATUS {
     UINT32 SmbiosHookCallCount;
     UINT64 SmbiosHookTarget;
     UINT8  SmbiosHookPrologue[16];
+    // R1 freeze-hunt 3 (append-only): ExitInfo1 do ultimo exit por CPU,
+    // capturado no entry do fast dispatch antes de qualquer handler.
+    UINT64 PerCpuLastExitInfo1[HVLAB_PHASEC_MAX_CPUS];
 } HVLAB_STATUS, *PHVLAB_STATUS;
 
 #ifndef HVLAB_CPUID_RESULT_DEFINED

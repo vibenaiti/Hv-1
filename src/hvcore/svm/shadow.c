@@ -196,6 +196,10 @@ VOID HvP3Check(PHV_P3_CHECK r)
 // CPUID — o tell de timing #1); ON quando ha regra CPUID no profile.
 VOID SvmShadowSetCpuidIntercept(BOOLEAN on)
 {
+#if defined(HV_BISECT_NO_CPUID)
+    // BISECT: CPUID intercept nunca pode ser (re)armado sob esta flag.
+    on = FALSE;
+#endif
     for (ULONG i = 0; i < g_Hv.CpuCount; i++) {
         PVCPU v = g_Hv.Vcpus[i];
         if (!v || !v->Launched)
