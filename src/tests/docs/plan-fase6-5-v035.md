@@ -59,15 +59,48 @@
   lancado (VmEntryCount=0) — nao exercita o caminho do bug.
 - Decisao: validar a ARVORE (build 241664 bytes), nao o seal.
 
-## Checklist desta rodada
-- [x] 1. Build /W4 /WX verde da arvore (241664 bytes).
-- [ ] 2. Deploy do build da arvore + reboot; confirmar heartbeat + driver ativo.
-- [ ] 3. Rodada de estresse: canary armado + ciclos launch resident / eject
-       automatico (wd=60s) por >= 40 min. PASS = zero freeze, zero dump,
-       canary sem mismatch, VmExitCount crescendo a cada leg.
-- [ ] 4. Se freeze/0xA recorrer: perna de bissecao HV_BISECT_NO_NPT_EXTRAS
-       (shadow fora) e depois HV_BISECT_TSC_ZERO; coletar dump via canary.
-- [ ] 5. Atualizar vault (handoff) + hv1-status.md; push do commit.
+## Resultados das rodadas (2026-10-22 UTC, bancada win10 19045, 12 CPUs AMD)
+Metodologia: heartbeat winup (beat 15s -> VPS :9876; gap >40s = freeze) +
+contadores hvctl. Freeze NUNCA gera dump. wd=600 = residencia sem eject.
+
+| Leg | Build | Flags | Resultado |
+|---|---|---|---|
+| tree v0.35 | 37e7aab6 | (default) | freeze +16s, +2s (2 boots) |
+| NO_NPT_EXTRAS | 4fec97ce | shadow off | freeze ~68s (perto do eject wd=60) |
+| HIDE_VMM=0 | 5224b86e | 6.5e off | freeze ~40s residencia pura |
+| MINIMAL | 7ec6f4d8 | TUDO off (CPUID/TSC-MSR/probe/NPT-extras/TSC_ZERO/HIDE) | **12min LIMPO**, eject limpo, VmExit=22 |
+| TSC_ONLY | b81c01e8 | TSC on, resto off | **12min LIMPO**, VmExit=22 (RDMSR TSC raro — perna quase inerte) |
+| CPUID_ON | 573f4c72 | CPUID+TSC on, resto off | **freeze ~40s residencia pura** |
+
+## CONCLUSAO DE BISSECAO (verificada)
+O gatilho do freeze e' o **CPUID intercept** (ou a frequencia de exits que ele
+cria — CPUID e' o exit mais frequente no Windows; minimal/TSC tiveram ~22
+exits/12min, legs com CPUID ~233 exits/60s e freezam). Inocentados: NPT
+shadow, HIDE_VMM (6.5e), eject/watchdog timers, TSC MSR path.
+
+## Hipoteses refinadas no caminho CPUID
+1. Frequencia: alguma janela de corrupcao no caminho comum de exit/VMRUN so
+   e' atingida sob alta taxa de exits (race no descriptor host / VmcbPa em
+   [rsp] — hipotese consolidada da captura 3).
+2. Handler CPUID: __cpuidex em root (GIF=0) + writes em regs/Vmcb->State.Rax
+   + SvmShadowApplyCpuidRules (bounded, estatico — improvavel).
+3. NESTED_PROBE: SvmProbeRecord no caminho CPUID faz IoQueueWorkItem a partir
+   do contexto de vmexit (root mode) — mesmo mecanismo do VMRUN_SUMMARY.
+   Discriminador: leg CPUID_ON + NESTED_PROBE=0.
+
+## Proximas pernas (bancada up)
+- [x] A. CPUID_ON + NESTED_PROBE=0 (47b0a0c6) — **12min LIMPO, 160423 exits,
+      eject limpo**. => CORRUPTOR = NESTED_PROBE (SvmProbeRecord ->
+      IoQueueWorkItem de root mode/GIF=0 ao atingir flush threshold).
+      Frequencia de exits inocentada (160k exits sem freeze). Handler CPUID
+      inocentado. O probe era a carga ativa nas legs que freezaram (CPUID
+      alimenta o ring ate o threshold; MINIMAL/TSC tinham ~22 exits = ring
+      nunca enchia).
+- [ ] B. Fix estrutural do probe (flush movido p/ PASSIVE: flag + timer ou
+      so no stop via SvmProbeFlushSync) — pre-requisito p/ re-ligar a sonda.
+      ATE LA: NESTED_PROBE default 0 no build bat (v0.36).
+- [ ] C. Validacao final v0.36 (c59e3839 = full features, probe OFF):
+      20 ciclos launch/eject wd=60 + 12min residencia pura wd=600.
 
 ## Riscos
 - Freeze exige reset FISICO (sem kd vivo no netbook nao ha .reboot remoto).

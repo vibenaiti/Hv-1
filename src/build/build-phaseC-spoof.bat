@@ -16,9 +16,18 @@ if not defined MSVC_ROOT set MSVC_ROOT=C:\Program Files (x86)\Microsoft Visual S
 REM NESTED_PROBE (v0.33 Fase 5 etapa 1): sonda de observacao do init do vgk
 REM (shadow VM_CR/VM_HSAVE_PA sem tocar hardware, dump do VMCB12 no VMRUN,
 REM intercepts temporarios VMLOAD/VMSAVE/STGI/CLGI/SKINIT, ring ->
-REM C:\hvstack_v2\logs\svm-probe.log). Default LIGADO nesta fase.
-REM Para compilar SEM a sonda (v0.32 bit-a-bit): set NESTED_PROBE=0
-if not defined NESTED_PROBE set NESTED_PROBE=1
+REM C:\hvstack_v2\logs\svm-probe.log). Default DESLIGADO (ver nota Fase 6.5).
+REM Para compilar COM a sonda (diagnostico puntual): set NESTED_PROBE=1
+REM Fase 6.5 (2026-10-22): default VIRADO para 0 — bissecao em bancada provou
+REM que a sonda e' a fonte dos freezes mudos/0xA KiTimerWaitTest:
+REM SvmProbeRecord roda no fast dispatch (root mode, GIF=0, stack de vmexit) e
+REM chama IoQueueWorkItem ao atingir o flush threshold -> corrupcao das filas
+REM de trabalho/timer do kernel (freeze sem dump; PML4 do System corrompida).
+REM Evidencia: CPUID_ON+probe = freeze ~40s; CPUID_ON+NESTED_PROBE=0 = 12min
+REM limpo com 160423 exits; MINIMAL/TSC_ONLY (probe on, ~22 exits) limpos —
+REM o ring so atinge o threshold sob exits frequentes (CPUID).
+REM NAO re-ligar sem antes mover o flush para contexto PASSIVE (flag + timer).
+if not defined NESTED_PROBE set NESTED_PROBE=0
 REM BISECT (Fase 6.5): gates de bissecao do resident. Default = comportamento
 REM atual. Armar via env var =1 antes de chamar o batch, ex:
 REM   set HV_BISECT_NO_TSC_MSR=1 && build-phaseC-spoof.bat
