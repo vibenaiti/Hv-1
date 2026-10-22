@@ -94,6 +94,81 @@ VOID MoVanguardCleanup(_In_ PDRIVER_OBJECT DriverObject)
     KdPrint(("MO: M+O Vanguard module cleaned up\n"));
 }
 
+// ---------------------------------------------------------------------------
+// Canal stealth (INTERCEPT_COMM): hook de IRP_MJ_DEVICE_CONTROL em
+// \Device\Null. Driver benigno, sempre presente, dispatch original apenas
+// completa IRPs — pass-through total exceto IOCTLs MO_* (function 0xC00+),
+// que vao para MoVanguardDispatchIoctl. Usado no caminho mapeado (KDU/
+// kdmapper), onde nao ha DRIVER_OBJECT sobrevivente nem device proprio.
+//
+// Invariantes:
+// - Idempotente por instancia (g_OrigNullDeviceControl != NULL => ja instalou).
+// - Duplo map encadeia handlers: o orig de cada imagem aponta para o hook da
+//   imagem anterior, que filtra e repassa — a cadeia resolve ate o dispatch
+//   real do Null. Sem recursao infinita porque cada elo filtra a range MO
+//   antes de delegar.
+// - NUNCA desinstala nem dereferencia o FileObject: driver mapeado nao
+//   descarrega; restaurar o slot criaria race com IRP em voo (licao (6) SMBIOS).
+// - IRQL: IRP_MJ_DEVICE_CONTROL chega em PASSIVE_LEVEL; o dispatch alvo
+//   (MoVanguardDispatchIoctl) e' o mesmo do caminho SCM.
+// ---------------------------------------------------------------------------
+
+#define MO_STEALTH_IOCTL_FUNC_MIN  MO_IOCTL_BASE
+#define MO_STEALTH_IOCTL_FUNC_MAX  (MO_IOCTL_BASE + 0x3F)
+
+static PDRIVER_DISPATCH g_OrigNullDeviceControl = NULL;
+
+static NTSTATUS MoNullHookDeviceControl(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION irpStack = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = irpStack->Parameters.DeviceIoControl.IoControlCode;
+    ULONG deviceType = (code >> 16) & 0xFFFF;
+    ULONG func = (code >> 2) & 0xFFF;
+
+    if (deviceType == FILE_DEVICE_UNKNOWN &&
+        func >= MO_STEALTH_IOCTL_FUNC_MIN && func <= MO_STEALTH_IOCTL_FUNC_MAX) {
+        return MoVanguardDispatchIoctl(DeviceObject, Irp);
+    }
+    return g_OrigNullDeviceControl(DeviceObject, Irp);
+}
+
+NTSTATUS MoStealthChannelInstall(VOID)
+{
+    UNICODE_STRING nullName;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT nullDev = NULL;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (g_OrigNullDeviceControl != NULL) {
+        return STATUS_SUCCESS; // esta instancia ja instalou
+    }
+
+    RtlInitUnicodeString(&nullName, L"\\Device\\Null");
+    status = IoGetDeviceObjectPointer(&nullName, FILE_READ_DATA, &fileObj, &nullDev);
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("MO: stealth channel: abrir \\Device\\Null falhou 0x%08X\n", status));
+        return status;
+    }
+
+    // fileObj fica referenciado de proposito (nunca desinstalamos).
+    g_OrigNullDeviceControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&nullDev->DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)MoNullHookDeviceControl);
+
+    KdPrint(("MO: stealth channel ativo em \\Device\\Null (orig=%p)\n",
+             g_OrigNullDeviceControl));
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN MoStealthChannelActive(VOID)
+{
+    return g_OrigNullDeviceControl != NULL;
+}
+
 NTSTATUS MoVanguardDispatchIoctl(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp)

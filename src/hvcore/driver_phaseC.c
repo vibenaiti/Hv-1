@@ -2018,6 +2018,60 @@ typedef struct _HV_LDR_ENTRY_MINI {
 
 static LONG g_HvStealthUnlinked = 0;
 
+// ---------------------------------------------------------------------------
+// v0.37b stealth: spoof do Secure Boot state para o Vanguard.
+// Evidencia 2026-10-22: flip manual de UEFISecureBootEnabled mudou o erro do
+// jogo (VAN "secure boot off" -> VAN 57) => vgk LE a chave de registry
+// HKLM\SYSTEM\CCS\Control\SecureBoot\State!UEFISecureBootEnabled. O winload
+// regrava o valor real (0) a cada boot; como o HvCore e' BOOT_START e o vgk e'
+// SYSTEM_START, escrever 1 aqui no DriverEntry faz o vgk ler SB=on.
+// Gate: Parameters!StealthSecureBootSpoof (DWORD, default 1; 0 desliga).
+// ---------------------------------------------------------------------------
+static VOID HvStealthSpoofSecureBootState(VOID)
+{
+    ULONG gate = 1;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS st;
+    HANDLE hKey = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING keyPath, valName;
+    ULONG one = 1;
+
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"StealthSecureBootSpoof";
+    table[0].EntryContext = &gate;
+    table[0].DefaultType = REG_DWORD;
+    table[0].DefaultData = &gate;
+    table[0].DefaultLength = sizeof(gate);
+    st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+        table, NULL, NULL);
+    if (!NT_SUCCESS(st))
+        gate = 1;
+    if (!gate)
+        return;
+
+    RtlInitUnicodeString(&keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE |
+                               OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwOpenKey(&hKey, KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(st)) {
+        KdPrint(("HvCore: SB spoof - abertura da chave falhou 0x%08X\n", st));
+        return;
+    }
+    RtlInitUnicodeString(&valName, L"UEFISecureBootEnabled");
+    st = ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &one, sizeof(one));
+    ZwClose(hKey);
+    if (NT_SUCCESS(st)) {
+        HvEntryLog("stealth: SecureBoot state spoof=1 pre-vgk", STATUS_SUCCESS);
+        KdPrint(("HvCore: SB spoof OK (UEFISecureBootEnabled=1 antes do vgk)\n"));
+    } else {
+        KdPrint(("HvCore: SB spoof - escrita falhou 0x%08X\n", st));
+    }
+}
+
 static VOID HvStealthUnlinkModuleList(_In_ PDRIVER_OBJECT DriverObject)
 {
     ULONG gate = 1;
@@ -2080,6 +2134,10 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
     InterlockedExchange(&g_BootInitialized, 0);
     if (InterlockedCompareExchange(&g_FirstBootDetected, 1, 0) != 0)
         return STATUS_ALREADY_REGISTERED;
+
+    // v0.37b: spoof SB o mais cedo possivel — vgk (SYSTEM_START) le a chave
+    // no proprio DriverEntry; temos que escrever antes dele existir.
+    HvStealthSpoofSecureBootState();
 
     KeQuerySystemTimePrecise(&firstBootTime);
     InterlockedExchange64(&g_FirstBootTimestamp, firstBootTime.QuadPart);
@@ -4606,6 +4664,16 @@ static NTSTATUS HvStealthInitialize(VOID)
         HvWrapperLog2("HvStealthInitialize MoKillerInitialize failed", status);
         HvHalStop();
         return status;
+    }
+
+    // Canal de controle: hook de IRP_MJ_DEVICE_CONTROL em \Device\Null
+    // (nao ha device proprio no caminho mapeado). Nao-fatal: hv e neutralize
+    // continuam funcionais sem o canal.
+    status = MoStealthChannelInstall();
+    if (!NT_SUCCESS(status)) {
+        HvWrapperLog2("HvStealthInitialize MoStealthChannelInstall failed", status);
+    } else {
+        HvWrapperLog("HvStealthInitialize stealth channel ok\n");
     }
 #endif
 
