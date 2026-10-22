@@ -118,18 +118,36 @@ VOID MoVanguardCleanup(_In_ PDRIVER_OBJECT DriverObject)
 
 static PDRIVER_DISPATCH g_OrigNullDeviceControl = NULL;
 
+// Classificador unico do canal: ranges de IOCTL do HvCore (todas
+// FILE_DEVICE_UNKNOWN): HVLAB 0x800-0x814, tactical/NPT/boot/etc
+// 0xB98-0xBB2, MO 0xC00-0xC3F. Tudo encaminha para HvPhaseCDispatch, que
+// roteia a range MO internamente — um so ponto de entrada, mesma semantica
+// do device SCM (\\Device\\HvCoreR15).
+static BOOLEAN MoStealthIsHvCoreIoctl(_In_ ULONG Code)
+{
+    ULONG deviceType = (Code >> 16) & 0xFFFF;
+    ULONG func = (Code >> 2) & 0xFFF;
+
+    if (deviceType != FILE_DEVICE_UNKNOWN)
+        return FALSE;
+    if (func >= 0x800 && func <= 0x814)  // HVLAB_IOCTL_BASE..+20
+        return TRUE;
+    if (func >= 0xB98 && func <= 0xBB2)  // IOCTL_HV_TACTICAL_* .. NPT_SHADOW_PEEK
+        return TRUE;
+    if (func >= MO_STEALTH_IOCTL_FUNC_MIN && func <= MO_STEALTH_IOCTL_FUNC_MAX)
+        return TRUE;
+    return FALSE;
+}
+
 static NTSTATUS MoNullHookDeviceControl(
     _In_ PDEVICE_OBJECT DeviceObject,
     _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION irpStack = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = irpStack->Parameters.DeviceIoControl.IoControlCode;
-    ULONG deviceType = (code >> 16) & 0xFFFF;
-    ULONG func = (code >> 2) & 0xFFF;
 
-    if (deviceType == FILE_DEVICE_UNKNOWN &&
-        func >= MO_STEALTH_IOCTL_FUNC_MIN && func <= MO_STEALTH_IOCTL_FUNC_MAX) {
-        return MoVanguardDispatchIoctl(DeviceObject, Irp);
+    if (MoStealthIsHvCoreIoctl(code)) {
+        return HvPhaseCDispatch(DeviceObject, Irp);
     }
     return g_OrigNullDeviceControl(DeviceObject, Irp);
 }

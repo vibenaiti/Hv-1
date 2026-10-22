@@ -164,9 +164,35 @@ static HANDLE OpenDevice(VOID)
                                 GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 NULL, OPEN_EXISTING, 0, NULL);
-    if (device == INVALID_HANDLE_VALUE)
+    if (device != INVALID_HANDLE_VALUE)
+        return device;
+
+    // Fallback: canal stealth (INTERCEPT_COMM). Driver mapeado via KDU nao
+    // tem \\.\HvCoreR15; o modulo hooka IRP_MJ_DEVICE_CONTROL de \Device\Null.
+    // \\.\NUL abre SEMPRE — validar com IOCTL_STATUS (Version==3 e tamanho
+    // exato; o Null real completaria com Information=0).
+    device = CreateFileW(L"\\\\.\\NUL",
+                         GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, 0, NULL);
+    if (device == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "OpenDevice failed: %lu\n", GetLastError());
-    return device;
+        return device;
+    }
+    {
+        HVLAB_STATUS probe;
+        DWORD bytes = 0;
+        ZeroMemory(&probe, sizeof(probe));
+        if (DeviceIoControl(device, HVLAB_IOCTL_STATUS, NULL, 0,
+                            &probe, sizeof(probe), &bytes, NULL) &&
+            bytes == sizeof(probe) && probe.Version == 3 && probe.DriverLoaded == 1) {
+            fprintf(stderr, "[canal stealth via \\\\.\\NUL]\n");
+            return device;
+        }
+    }
+    CloseHandle(device);
+    fprintf(stderr, "OpenDevice: canal stealth nao respondeu (hook ausente?)\n");
+    return INVALID_HANDLE_VALUE;
 }
 
 static BOOL QueryStatus(HANDLE device, HVLAB_STATUS* status)

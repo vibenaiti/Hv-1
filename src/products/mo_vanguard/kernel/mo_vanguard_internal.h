@@ -5,6 +5,10 @@
 #include <ntddk.h>
 #include "../inc/mo_vanguard.h"
 
+// Dispatch principal do HvCore (driver_phaseC.c) — o canal stealth
+// (mo_vanguard.c) encaminha as ranges HVLAB/tactical/MO para ele.
+NTSTATUS HvPhaseCDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
+
 // Submódulos
 NTSTATUS MoKillerInitialize(_In_ PDEVICE_OBJECT HvDeviceObject);
 VOID     MoKillerCleanup(VOID);
