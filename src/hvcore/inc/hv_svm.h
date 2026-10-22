@@ -369,6 +369,10 @@ typedef struct _SVM_VCPU {
     UINT64 ShadowEfer;
     UINT64 ShadowApicBase;
     UINT64 ShadowVmCr;
+    // Cache PASSIVE do HWCR nativo (capturado no vCPU prep). O exit path NAO
+    // pode rdmsr: SEH nao despacha sobre a stack de vmexit (qualquer #GP ai =
+    // 0x139 FAST_FAIL_INCORRECT_STACK — dump 102026-8062-01).
+    UINT64 ShadowHwcr;
     UINT64 MsrTscGeneration;
     volatile LONG64 MsrReadCount;
     volatile LONG64 MsrWriteCount;

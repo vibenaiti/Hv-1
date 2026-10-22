@@ -1295,9 +1295,16 @@ static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
 
     offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_TSC);
     shift = (MSR_IA32_TSC & 3U) * 2U;
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    // HV_BISECT_TSC_ZERO: so o bit de LEITURA do TSC e' armado.
+    if (offset >= 0 && (bitmap[offset] & (UCHAR)(1U << shift)) ==
+                       (UCHAR)(1U << shift))
+        mask |= HVLAB_MSR_TSC_INTERCEPT_TSC;
+#else
     if (offset >= 0 && (bitmap[offset] & (UCHAR)(3U << shift)) ==
                        (UCHAR)(3U << shift))
         mask |= HVLAB_MSR_TSC_INTERCEPT_TSC;
+#endif
 
     offset = SvmMsrpmByteOffsetPhaseC(MSR_IA32_APIC_BASE);
     shift = (MSR_IA32_APIC_BASE & 3U) * 2U;
@@ -1313,9 +1320,18 @@ static ULONG SvmValidateMsrpm(_In_reads_bytes_(0x4000) const UCHAR* bitmap)
 
 #if defined(NESTED_PROBE_ENABLE)
     // Probe arma +4 bits (VM_CR rd/wr + VM_HSAVE_PA rd/wr) alem dos 6 base.
+    // HV_BISECT_TSC_ZERO tira o write do TSC: 5 base (9 com probe).
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    if (bitCount == 9U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#else
     if (bitCount == 10U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#endif
+#else
+#if defined(HV_BISECT_TSC_ZERO) && !defined(HV_BISECT_NO_TSC_MSR)
+    if (bitCount == 5U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
 #else
     if (bitCount == 6U && mask == HVLAB_MSR_TSC_REQUIRED_INTERCEPTS)
+#endif
 #endif
         mask |= HVLAB_MSR_TSC_VALIDATE_ONLY_REQUIRED;
     return mask;
@@ -1330,8 +1346,23 @@ VOID SvmBuildMsrpm(
     ULONG i;
 
     RtlZeroMemory(bitmap, 0x4000);
+#if !defined(HV_BISECT_NO_TSC_MSR)
+    // BISECT (HV_BISECT_NO_TSC_MSR=1): TSC/APIC_BASE passam nativos. EFER
+    // permanece interceptado (illusion SVME=0 depende dele). Com TSC nativo
+    // um WRMSR guest desloca o TSC real sem atualizar TscOffset — aceitavel
+    // numa perna de bissecao, proibido em producao.
+#if defined(HV_BISECT_TSC_ZERO)
+    // BISECT (HV_BISECT_TSC_ZERO=1): TscOffset=0 fixo (ver SvmVcpuAlloc e
+    // SvmPrepareLaunch) e WRMSR TSC passa NATIVO (sem write-intercept). O
+    // read-intercept permanece e devolve host TSC + 0 — comportamento de
+    // bare metal. Um WRMSR guest desloca o TSC real do core: aceitavel numa
+    // perna de bissecao, proibido em producao.
+    (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, FALSE);
+#else
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_TSC, TRUE, TRUE);
+#endif
     (VOID)SvmSetMsrIntercept(bitmap, MSR_IA32_APIC_BASE, TRUE, TRUE);
+#endif
     (VOID)SvmSetMsrIntercept(bitmap, MSR_AMD_EFER, TRUE, TRUE);
 
     // Fase 3: nao interceptamos MSRs SVM (VM_CR, HSAVE_PA, HWCR, etc.).
@@ -1439,7 +1470,14 @@ NTSTATUS SvmVcpuAlloc(PVCPU vcpu)
     RtlZeroMemory(p, sizeof(*p));
     RtlZeroMemory(&msrTscPolicy, sizeof(msrTscPolicy));
     HvPhaseDReadMsrTscPolicy(&msrTscPolicy);
+#if defined(HV_BISECT_TSC_ZERO)
+    // BISECT (HV_BISECT_TSC_ZERO=1): offset inicial SEMPRE 0 por vCPU,
+    // ignorando a policy global. Sem write-intercept (SvmBuildMsrpm) o
+    // DynamicTscOffset nunca muda durante a residencia.
+    p->DynamicTscOffset = 0;
+#else
     p->DynamicTscOffset = msrTscPolicy.TscOffset;
+#endif
     p->MsrTscGeneration = msrTscPolicy.Generation;
     __cpuidex(svmInfo, 0x8000000A, 0);
     p->Nrips = (((UINT32)svmInfo[3] & CPUID_AMD_EDX_NRIPS) != 0U);
@@ -1613,6 +1651,9 @@ UINT32 SvmRootEnter(PVCPU vcpu)
     // has SVME=1 in the host, but a guest RDMSR of EFER will not see it.
     p->ShadowEfer = p->OriginalEfer & ~EFER_SVME;
     p->ShadowApicBase = __readmsr(MSR_IA32_APIC_BASE);
+    // Cache do HWCR nativo em PASSIVE (stack normal, SEH valido aqui) — o exit
+    // path usa o shadow e nunca faz rdmsr (ver invariante em hv_svm.h).
+    p->ShadowHwcr = __readmsr(MSR_K7_HWCR);
     // SOL #3: captura DRs do host nativo para restaurar no eject.
     p->HostDr0 = __readdr(0);
     p->HostDr1 = __readdr(1);
@@ -1781,14 +1822,23 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
     // CPUID uses the existing root handler. MSR protection intercepts EFER,
     // IA32_APIC_BASE, IA32_TSC, and SVM-related MSRs for stealth; the MSRPM
     // is built by SvmBuildMsrpm and may also include identity-profile rules.
+#if defined(HV_BISECT_NO_CPUID)
+    // BISECT: sem intercept de CPUID — guest ve CPUID 100% nativo (sem
+    // sanitize de leaf 1/0x40000000, sem regras HIC). SvmShadowSetCpuidIntercept
+    // tambem e' neutralizado sob esta flag (shadow.c).
+    vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_MSR_PROT;
+#else
     vmcb->Control.InterceptMisc1 = SVM_INTERCEPT1_CPUID |
                                    SVM_INTERCEPT1_MSR_PROT;
+#endif
     vmcb->Control.InterceptMisc2 = SVM_INTERCEPT2_VMRUN |
                                    SVM_INTERCEPT2_VMMCALL;
-#if defined(NESTED_PROBE_ENABLE)
+#if defined(NESTED_PROBE_ENABLE) && !defined(HV_BISECT_NO_PROBE_INSTR)
     // NESTED_PROBE: intercepts temporarios de observacao. Os exits caem no
     // case gated do fast dispatcher (log no ring + falha controlada atual).
     // SKINIT NUNCA e' executado.
+    // BISECT (HV_BISECT_NO_PROBE_INSTR=1): nao arma VMLOAD/VMSAVE/STGI/CLGI/
+    // SKINIT. Os bits MSR do probe (VM_CR/HSAVE_PA em SvmBuildMsrpm) ficam.
     vmcb->Control.InterceptMisc2 |= SVM_INTERCEPT2_VMLOAD |
                                     SVM_INTERCEPT2_VMSAVE |
                                     SVM_INTERCEPT2_STGI |
@@ -1819,7 +1869,13 @@ UINT64 SvmPrepareLaunch(PVCPU vcpu, UINT64 guestRsp, UINT64 guestRip)
         UINT64 programEnd;
         LONG sampleIndex;
 
+#if defined(HV_BISECT_TSC_ZERO)
+        // BISECT (HV_BISECT_TSC_ZERO=1): TscOffset=0 fixo — guest TSC ==
+        // host TSC, sem depender de DynamicTscOffset.
+        vmcb->Control.TscOffset = 0;
+#else
         vmcb->Control.TscOffset = (UINT64)p->DynamicTscOffset;
+#endif
         _mm_lfence();
         programEnd = __rdtsc();
         InterlockedExchange64(&g_PhaseDLastVmcbTscOffset,
@@ -2745,7 +2801,9 @@ static __forceinline UINT64 SvmReadStealthMsr(PSVM_VCPU p, UINT32 msr)
     case MSR_K7_HWCR:
         // Report SVM as fused off in BIOS (SVM_LOCK=1), consistent with
         // EFER.SVME=0, CPUID.80000001.ECX[2]=0 and VM_CR.SVME_DISABLE=1.
-        return __readmsr(MSR_K7_HWCR) | HWCR_SVM_LOCK;
+        // v0.34b: usa o shadow capturado no prep — rdmsr no exit path e'
+        // fatal (SEH nao despacha sobre a stack de vmexit -> 0x139).
+        return p->ShadowHwcr | HWCR_SVM_LOCK;
     default:
         return 0;
     }
@@ -2857,47 +2915,29 @@ static BOOLEAN SvmHandleMsrShadow(
     if (rule)
         return SvmApplyIdentityMsrRule(p, regs, rule, write);
 
-    // Fallback pass-through: the MSR is intercepted but has no specific handler.
-    // Try to execute the native operation; if it faults (#GP), deliver the same
-    // #GP to the guest so it observes bare-metal behavior for unknown MSRs.
+    // Fallback pass-through: o MSR e' interceptado mas nao tem handler.
+    // INVARIANTE (v0.34b, evidencia: dump 102026-8062-01, 0x139 arg1=4
+    // FAST_FAIL_INCORRECT_STACK): o exit path roda sobre a stack de vmexit do
+    // vCPU, onde o dispatcher de SEH nao consegue resolver RtlpGetStackLimitsEx
+    // — qualquer __try/__except em torno de rdmsr/wrmsr nativo aqui vira
+    // fast-fail e BSOD. Portanto NUNCA acessar o hardware neste caminho:
+    // injetar #GP(0) direto (comportamento bare-metal para MSR inexistente).
+    // O probe registra o acesso para diagnostico (qual MSR o guest tentou).
     {
-        BOOLEAN nativeFault = FALSE;
-        if (!write) {
-            __try {
-                value = __readmsr(msr);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                nativeFault = TRUE;
-            }
-            if (!nativeFault) {
-                regs->Rax = (UINT32)value;
-                regs->Rdx = (UINT32)(value >> 32);
-                p->Vmcb->State.Rax = regs->Rax;
-                InterlockedIncrement64(&p->MsrReadCount);
-                InterlockedIncrement64(&g_PhaseDMsrReadCount);
-            }
-        } else {
-            value = ((UINT64)(UINT32)regs->Rdx << 32) | (UINT32)regs->Rax;
-            __try {
-                __writemsr(msr, value);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                nativeFault = TRUE;
-            }
-            if (!nativeFault) {
-                InterlockedIncrement64(&p->MsrWriteCount);
-                InterlockedIncrement64(&g_PhaseDMsrWriteCount);
-            }
-        }
-        if (nativeFault) {
-            // Inject #GP(0) at the current RIP; do not advance RIP.
-            p->Vmcb->Control.EventInj =
-                (1ULL << 31) |          // VALID
-                (1ULL << 11) |          // EV (error code valid)
-                (3ULL << 8) |           // type = exception
-                (0ULL << 32) |          // error code = 0
-                13ULL;                  // vector = #GP
-        } else {
-            SvmAdvanceGuestRip(p);
-        }
+#if defined(NESTED_PROBE_ENABLE)
+        SvmProbeRecord((ULONG)KeGetCurrentProcessorNumber(),
+                       write ? SVM_PROBE_CODE_MSR_WRITE : SVM_PROBE_CODE_MSR_READ,
+                       (UINT64)msr, 0xFBADFBADFBADFBADULL,
+                       p->Vmcb->State.Rip, 0);
+#endif
+        UNREFERENCED_PARAMETER(value);
+        // Inject #GP(0) at the current RIP; do not advance RIP.
+        p->Vmcb->Control.EventInj =
+            (1ULL << 31) |          // VALID
+            (1ULL << 11) |          // EV (error code valid)
+            (3ULL << 8) |           // type = exception
+            (0ULL << 32) |          // error code = 0
+            13ULL;                  // vector = #GP
     }
     return TRUE;
 }
@@ -2918,7 +2958,12 @@ static __forceinline BOOLEAN SvmHandleNpf(
     LONG64 entry;
     LONG64 disabled;
 
-#if defined(NPT_SHADOW_ENABLE)
+#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS)
+    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1): NPT 1:1 puro — shadow NUNCA
+    // consultado; qualquer #NPF cai no caminho de erro. NptShadowVcpuInit
+    // tambem e' pulado no worker (lifecycle_phaseC.c). TPM watch / write-watch
+    // / validation slots sao opt-in via IOCTL (nunca armados pelo launch),
+    // entao continuam compilados: sem efeito quando desarmados.
     if (NptShadowHandleViolation(vcpu, regs, gpa, errorCode)) {
         vmcb->Control.TlbControl = SVM_TLB_FLUSH_ENTIRE;
         vmcb->Control.CleanBits = 0;
@@ -3229,6 +3274,11 @@ ULONG HvSvmDispatchExitFast(PGUEST_REGS regs, PVCPU vcpu)
     if (dbgCpu < HV_MAX_CPUS) {
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitCode[dbgCpu],
                               (LONG64)vmcb->Control.ExitCode);
+        // R1 freeze-hunt 3: ExitInfo1 no ENTRY (MSR: 0=rd/1=wr; NPF: error
+        // code). O case #PF reescreve ExitInfo1 p/ refletir evento em voo —
+        // por isso a captura e' aqui, antes de qualquer handler tocar o VMCB.
+        InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitInfo1[dbgCpu],
+                              (LONG64)vmcb->Control.ExitInfo1);
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastExitBeginTsc[dbgCpu],
                               (LONG64)__rdtsc());
         InterlockedExchange64((volatile LONG64*)&g_Hv.PerCpuLastGuestRip[dbgCpu],

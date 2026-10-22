@@ -163,6 +163,9 @@ typedef struct _HV_GLOBAL {
     volatile LONG64 PerCpuLastGuestRflags[HV_MAX_CPUS];
     // R1 0x50 hunt: ExitInfo2 do ultimo exit (#PF interceptado = CR2 do guest).
     volatile LONG64 PerCpuLastExitInfo2[HV_MAX_CPUS];
+    // R1 freeze-hunt 3: ExitInfo1 capturado no ENTRY do fast dispatch
+    // (MSR: 0=rd/1=wr; NPF: error code). Escrito antes dos handlers.
+    volatile LONG64 PerCpuLastExitInfo1[HV_MAX_CPUS];
     // SOL #1: quantos #PF chegaram com evento em voo (ExitIntInfo.V=1).
     volatile LONG64 PerCpuPfPendingEventCount[HV_MAX_CPUS];
 
@@ -365,6 +368,7 @@ static __forceinline VOID HvTelemetrySnapshot(PHVLAB_STATUS st)
         st->PerCpuLastGuestRip[i] = (UINT64)g_Hv.PerCpuLastGuestRip[i];
         st->PerCpuLastGuestRflags[i] = (UINT64)g_Hv.PerCpuLastGuestRflags[i];
         st->PerCpuLastExitInfo2[i] = (UINT64)g_Hv.PerCpuLastExitInfo2[i];
+        st->PerCpuLastExitInfo1[i] = (UINT64)g_Hv.PerCpuLastExitInfo1[i];
         st->PerCpuPfPendingEventCount[i] = (UINT64)g_Hv.PerCpuPfPendingEventCount[i];
         for (ULONG s = 0; s < HVLAB_PHASEC_TIMING_STAGES; s++) {
             st->PerCpuTimingSampleCount[i][s] = g_Hv.PerCpuTimingSampleCount[i][s];

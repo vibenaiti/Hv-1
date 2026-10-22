@@ -109,7 +109,12 @@ static PVCPU HvAllocVcpu(ULONG cpu, NTSTATUS* allocStatus)
             // monotonicidade a partir deste launch.
             RtlZeroMemory(&tscPolicy, sizeof(tscPolicy));
             HvPhaseDReadMsrTscPolicy(&tscPolicy);
+#if defined(HV_BISECT_TSC_ZERO)
+            // BISECT (HV_BISECT_TSC_ZERO=1): offset SEMPRE 0 no reuse tambem.
+            rp->DynamicTscOffset = 0;
+#else
             rp->DynamicTscOffset = tscPolicy.TscOffset;
+#endif
             rp->MsrTscGeneration = tscPolicy.Generation;
             rp->LastGuestTsc = 0;
             // O MSRPM e as mascaras de validacao sao zeradas por
@@ -440,7 +445,9 @@ static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context)
         return code;
     }
 
-#if defined(NPT_SHADOW_ENABLE)
+#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS)
+    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1): sem estado de shadow por vCPU —
+    // NPT fica 1:1 puro (o handler de NPF em svm_phaseC.c tambem e' gated).
     {
         NTSTATUS nptShadowStatus = NptShadowVcpuInit(g_Hv.Vcpus[cpu]);
         if (!NT_SUCCESS(nptShadowStatus)) {
@@ -779,6 +786,32 @@ static VOID HvResidentEjectDpc(
     g_Hal->Eject(v);
     InterlockedExchange(&g_Hv.ProbeStage[cpu], HVLAB_PHASEC_STAGE_EJECTED);
     InterlockedExchange(&s_EjectDone[cpu], 1);
+
+    // Fase 6.5b (relaunch fix): eject deixa estado CLEAN. Quando o ULTIMO
+    // residente confirma, a residencia terminou de fato: transiciona
+    // On->Off para destravar o proximo 'hvctl launch' sem depender do
+    // phasef teardown (unico stop path existente; hvctl nao tem stop).
+    // Sem isto, apos eject automatico o driver fica wedged em On e o
+    // relance retorna DEVICE_BUSY. Fail-closed: qualquer CPU ainda em
+    // RESIDENT/EJECTING (eject ambiguo ou DPC perdido) mantem On. CAS
+    // idempotente; inocuo contra o stop normal (Stopping -> ... -> Off)
+    // e contra o watchdog stale (HvWatchdogBugcheckDpc sai cedo se != On).
+    // Os timers da leg morta sao cancelados no re-arm (HvArmResidentWatchdog).
+    if (g_Hv.State == HvStateOn) {
+        ULONG j;
+        BOOLEAN anyAlive = FALSE;
+        for (j = 0; j < HV_MAX_CPUS; j++) {
+            LONG st = g_Hv.ProbeStage[j];
+            if (g_Hv.Vcpus[j] &&
+                (st == HVLAB_PHASEC_STAGE_RESIDENT ||
+                 st == HVLAB_PHASEC_STAGE_EJECTING)) {
+                anyAlive = TRUE;
+                break;
+            }
+        }
+        if (!anyAlive)
+            InterlockedCompareExchange(&g_Hv.State, HvStateOff, HvStateOn);
+    }
 }
 
 // Ejeta todos os CPUs residentes. Retorna quantos ficaram sem ack (timeout).
@@ -905,6 +938,16 @@ static VOID HvWatchdogBugcheckDpc(
 static VOID HvArmResidentWatchdog(VOID)
 {
     LARGE_INTEGER due;
+    // Fase 6.5b (relaunch fix): cancelar ANTES de re-inicializar. O stop
+    // normal (HvStopMultiCpu) ja cancela, mas o ciclo eject-automatico ->
+    // relaunch NAO passa por cancel: s_WdBugcheckTimer da leg anterior
+    // (armado no launch para wd+30s) pode seguir ENFILEIRADO. Re-inicializar
+    // KTIMER enfileirado corrompe a fila de timers do kernel (freeze total,
+    // sem BSOD/dump); e se o bugcheck stale disparar na residencia NOVA, ele
+    // le ProbeStage==RESIDENT e bugchecka 0x48565232 espurio. Cancel e'
+    // idempotente em timer idle/expirado.
+    KeCancelTimer(&s_WdEjectTimer);
+    KeCancelTimer(&s_WdBugcheckTimer);
     KeInitializeTimer(&s_WdEjectTimer);
     KeInitializeDpc(&s_WdEjectDpc, HvWatchdogEjectDpc, NULL);
     KeInitializeTimer(&s_WdBugcheckTimer);

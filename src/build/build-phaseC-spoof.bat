@@ -19,6 +19,22 @@ REM intercepts temporarios VMLOAD/VMSAVE/STGI/CLGI/SKINIT, ring ->
 REM C:\hvstack_v2\logs\svm-probe.log). Default LIGADO nesta fase.
 REM Para compilar SEM a sonda (v0.32 bit-a-bit): set NESTED_PROBE=0
 if not defined NESTED_PROBE set NESTED_PROBE=1
+REM BISECT (Fase 6.5): gates de bissecao do resident. Default = comportamento
+REM atual. Armar via env var =1 antes de chamar o batch, ex:
+REM   set HV_BISECT_NO_TSC_MSR=1 && build-phaseC-spoof.bat
+REM   HV_BISECT_NO_CPUID       guest ve CPUID nativo (sem intercept)
+REM   HV_BISECT_NO_TSC_MSR     TSC/APIC_BASE nativos (EFER segue interceptado)
+REM   HV_BISECT_NO_PROBE_INSTR sem intercept VMLOAD/VMSAVE/STGI/CLGI/SKINIT
+REM   HV_BISECT_NO_NPT_EXTRAS  NPT 1:1 puro (sem NPT shadow per-vCPU)
+REM   HV_BISECT_TSC_ZERO       TscOffset=0 fixo, WRMSR TSC nativo (sem
+REM                            write-intercept), RDMSR TSC = host+0
+for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO) do (
+    if "!%%V!"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /D%%V=1
+)
+REM HV_NPT_HIDE_VMM (Fase 6.5e): default ON — tabelas NPT not-present p/ guest.
+REM Polaridade invertida: so definir a flag quando o usuario DESLIGA (=0).
+if "%HV_NPT_HIDE_VMM%"=="0" set BISECT_FLAGS=!BISECT_FLAGS! /DHV_NPT_HIDE_VMM=0
+if not defined BISECT_FLAGS set BISECT_FLAGS=
 set VER=10.0.28000.0
 
 set WDK=%WDK_ROOT%\Microsoft.Windows.WDK.x64.10.0.28000.2526\c
@@ -61,7 +77,8 @@ REM Compile kernel sources
 set INC=/I"%WDK%\Include\%VER%\km" /I"%WDK%\Include\%VER%\km\crt" /I"%SDK%\Include\%VER%\shared" /I"%MSVC%\include" /I..\hvcore\inc /I..\hvcore\inc\sprint4 /I..\hvcore\svm /I..\products\mo_vanguard\inc /I..\products\mo_vanguard\kernel
 set FLAGS=/nologo /kernel /GS- /W4 /WX /wd4005 /wd4142 /wd4189 /wd4100 /wd4146 /O2 /D_AMD64_=1 /DPOOL_NX_OPTIN=1 /DHARDWARE_IDENTITY_ENABLE=1 /DSMBIOS_SPOOF_ENABLE=1 /DNPT_SHADOW_ENABLE=1 /DPCI_SPOOF_ENABLE=1 /DMO_VANGUARD_ENABLE=1
 if "%NESTED_PROBE%"=="1" set FLAGS=%FLAGS% /DNESTED_PROBE_ENABLE=1
-echo [build] NESTED_PROBE=%NESTED_PROBE%
+if defined BISECT_FLAGS set FLAGS=%FLAGS%%BISECT_FLAGS%
+echo [build] NESTED_PROBE=%NESTED_PROBE% BISECT=[%BISECT_FLAGS%]
 
 echo [2/6] compiling driver + HAL + lifecycle_phaseC...
 "%BIN%\cl.exe" %FLAGS% %INC% /Foout\driver.obj /c ..\hvcore\driver_phaseC.c
