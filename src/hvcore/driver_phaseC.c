@@ -1999,6 +1999,76 @@ static VOID HvEntryLog(const char* msg, NTSTATUS status)
     ZwClose(hFile);
 }
 
+// ---------------------------------------------------------------------------
+// v0.37 stealth: unlink do PsLoadedModuleList.
+// Evidencia 2026-10-22 (bancada, vgk 1.19.1-18): EfiGuard ativo SEM HvCore =
+// vgc RUNNING + Valorant abre; com HvCore carregado = vgc exit 128 (VAN -79).
+// Vetor de deteccao = o modulo HvCore visivel (driver nao-WHQL listado).
+// Unlink das 3 listas esconde o modulo de NtQuerySystemInformation /
+// EnumDrivers / walks manuais de PsLoadedModuleList. PatchGuard NAO verifica
+// a lista de modulos (seguro em 19045). DriverSection continua valido para o
+// IO manager; so a enumeracao some.
+// Gate: Parameters!StealthModuleUnlink (DWORD, default 1; 0 = desliga).
+// ---------------------------------------------------------------------------
+typedef struct _HV_LDR_ENTRY_MINI {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+} HV_LDR_ENTRY_MINI, *PHV_LDR_ENTRY_MINI;
+
+static LONG g_HvStealthUnlinked = 0;
+
+static VOID HvStealthUnlinkModuleList(_In_ PDRIVER_OBJECT DriverObject)
+{
+    ULONG gate = 1;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS st;
+    int i;
+
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"StealthModuleUnlink";
+    table[0].EntryContext = &gate;
+    table[0].DefaultType = REG_DWORD;
+    table[0].DefaultData = &gate;
+    table[0].DefaultLength = sizeof(gate);
+    st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+        table, NULL, NULL);
+    if (!NT_SUCCESS(st))
+        gate = 1;
+    if (!gate) {
+        KdPrint(("HvCore: stealth unlink DESLIGADO via registry\n"));
+        return;
+    }
+    if (InterlockedCompareExchange(&g_HvStealthUnlinked, 1, 0) != 0)
+        return;
+
+    __try {
+        PHV_LDR_ENTRY_MINI e =
+            (PHV_LDR_ENTRY_MINI)DriverObject->DriverSection;
+        if (e && MmIsAddressValid(e)) {
+            PLIST_ENTRY lists[3];
+            lists[0] = &e->InLoadOrderLinks;
+            lists[1] = &e->InMemoryOrderLinks;
+            lists[2] = &e->InInitializationOrderLinks;
+            for (i = 0; i < 3; i++) {
+                PLIST_ENTRY l = lists[i];
+                if (MmIsAddressValid(l->Flink) && MmIsAddressValid(l->Blink) &&
+                    l->Flink->Blink == l && l->Blink->Flink == l) {
+                    RemoveEntryList(l);
+                    l->Flink = l;
+                    l->Blink = l;
+                }
+            }
+            HvEntryLog("stealth: modulo fora de PsLoadedModuleList", STATUS_SUCCESS);
+            KdPrint(("HvCore: stealth unlink OK (modulo invisivel a enumeracao)\n"));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KdPrint(("HvCore: stealth unlink FALHOU (excecao) - modulo segue visivel\n"));
+    }
+}
+
 NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
@@ -2251,7 +2321,9 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
-    // HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump (DISABLED for Vanguard coexistence test)
+    // v0.37: por ultimo — depois do unlink o modulo nao aparece mais em
+    // enumeracoes (inclusive as nossas; MoKiller acha o vgk, nao a si mesmo).
+    HvStealthUnlinkModuleList(DriverObject);
     HvDumpMceBootState();  // R1 MCE hunt: banks AMD sobrevivem warm reset
     HvEntryLog("DriverEntry complete", STATUS_SUCCESS);
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
