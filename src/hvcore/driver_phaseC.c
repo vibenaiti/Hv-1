@@ -4703,14 +4703,41 @@ static NTSTATUS HvStealthInitialize(VOID)
     HvWrapperLog("HvStealthInitialize probe init ok\n");
 #endif
 
-    status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
-    if (!NT_SUCCESS(status)) {
-        HvWrapperLog2("HvStealthInitialize PsSetLoadImageNotifyRoutine failed", status);
+    // PG-SAFE (SB-on, 2026-10-23): PatchGuard vigia os arrays de notify
+    // routines — callback apontando para imagem NAO-listada (mapeada via
+    // KDU) e' flagrado como 0x109 Arg4=0x18 (kernel notification callout
+    // modification), observado em bancada ~25min apos o map. No caminho
+    // mapeado o notify NAO e' registrado por default; a observacao de carga
+    // do vgk fica a cargo de poll/timer (MoKiller ja degrada sem workitem
+    // no mapeado mesmo). Gate de diagnostico: Parameters!StealthImageNotify
+    // (DWORD) = 1 religa (bench apenas — vai derrubar via PG em minutos).
+    {
+        ULONG notifyGate = 0;
+        RTL_QUERY_REGISTRY_TABLE gateTable[2];
+        RtlZeroMemory(gateTable, sizeof(gateTable));
+        gateTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+        gateTable[0].Name = L"StealthImageNotify";
+        gateTable[0].EntryContext = &notifyGate;
+        gateTable[0].DefaultType = REG_DWORD;
+        gateTable[0].DefaultData = &notifyGate;
+        gateTable[0].DefaultLength = sizeof(notifyGate);
+        (VOID)RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+            gateTable, NULL, NULL);
+
+        if (notifyGate != 0) {
+            status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
+            if (!NT_SUCCESS(status)) {
+                HvWrapperLog2("HvStealthInitialize PsSetLoadImageNotifyRoutine failed", status);
 #if defined(MO_VANGUARD_ENABLE)
-        MoKillerCleanup();
+                MoKillerCleanup();
 #endif
-        HvHalStop();
-        return status;
+                HvHalStop();
+                return status;
+            }
+        } else {
+            HvWrapperLog("HvStealthInitialize image-notify SKIPPED (PG-safe default)\n");
+        }
     }
 
     // Neutralize Vanguard if it is already loaded (SYSTEM_START) before the

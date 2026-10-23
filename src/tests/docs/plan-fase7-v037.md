@@ -29,3 +29,20 @@ PatchGuard nao verifica a lista de modulos — seguro em 19045.
 - Objetos remanescentes visiveis: \Driver\HvCoreR15 (Object Manager), device
   + symlink, notify routine registrada. Se o vgk enumerar isso, proxima camada.
 - MoAutoNeutralizeArm segue 0 nesta bancada.
+
+## ADENDO (2026-10-23) — SB ON real: mapped path + PatchGuard vivo
+
+Ambiente virou SB ON (firmware) — Vanguard exige. Consequencias:
+- EfiGuard/bootkit morto com SB; HvCoreR15 BOOT_START unsigned = repair loop
+  (winload 0xc0000428). Servico deixado start=disabled. Carga vigente:
+  **kdu -prv 30 (AMDRyzenMasterDriver) -map**, funciona com SB ON (VBS off).
+- **PatchGuard VIVO** (EfiGuard nao desarma mais): 0x109 Arg4=0x18 (notify
+  callout modification) pegou PsSetLoadImageNotifyRoutine de imagem
+  nao-listada ~26-40min pos-map (BSOD 15:27, dump 102326-13234-01).
+- Fix v0.41: caminho mapeado NAO registra image-notify por default (gate
+  StealthImageNotify=1 so p/ diagnostico). Soak validacao: 90min mapped-idle
+  limpo, canal stealth vivo, zero dumps. Risco residual: hook MajorFunction
+  do \Driver\Null pode dar 0x109/0x1c (driver-object corruption) — se
+  ocorrer, canal migra p/ shared-memory polling (zero superficie PG).
+- kdnet impossivel com SB (debug flag bloqueada). Diagnostico: dumps +
+  probe-pull + canary.
