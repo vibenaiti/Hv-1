@@ -351,8 +351,10 @@ VOID SvmTpmSetValidationMode(BOOLEAN enabled);
 // NESTED_PROBE (Fase 5 etapa 1): sonda de observacao do init do vgk.
 // Implementacao em svm_phaseC.c. Init em PASSIVE (aloca work item + cache de
 // ranges RAM); Shutdown faz flush final e libera o work item (bancada).
-VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject);
+VOID SvmProbeInit(VOID);
 VOID SvmProbeShutdown(VOID);
+NTSTATUS SvmProbeDumpIoctl(_Inout_ PVOID Buffer, _In_ ULONG InLen, _In_ ULONG OutLen, _Out_ PULONG_PTR Info);
+NTSTATUS SvmProbeReadPhysIoctl(_Inout_ PVOID Buffer, _In_ ULONG InLen, _In_ ULONG OutLen, _Out_ PULONG_PTR Info);
 #endif
 NTSTATUS SvmPhaseFRestoreConfig(
     _In_ const HVLAB_PHASEF_REQUEST* persistedConfig);
@@ -2351,8 +2353,8 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
     }
 
 #if defined(NESTED_PROBE_ENABLE)
-    // NESTED_PROBE: init nao-fatal (work item + cache de ranges de RAM).
-    SvmProbeInit(g_DeviceObject);
+    // NESTED_PROBE: init nao-fatal (cache de ranges de RAM; drain por IOCTL).
+    SvmProbeInit();
 #endif
 
 #if defined(MO_VANGUARD_ENABLE)
@@ -4551,6 +4553,23 @@ HvPhaseCDispatch(
         break;
     }
 
+    case HVLAB_IOCTL_PROBE_DUMP: {
+#if defined(NESTED_PROBE_ENABLE)
+        status = SvmProbeDumpIoctl(buffer, inLen, outLen, &Irp->IoStatus.Information);
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
+        break;
+    }
+    case HVLAB_IOCTL_PROBE_READPHYS: {
+#if defined(NESTED_PROBE_ENABLE)
+        status = SvmProbeReadPhysIoctl(buffer, inLen, outLen, &Irp->IoStatus.Information);
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
+        break;
+    }
+
     default:
         KdPrint(("HvCore Phase C: Unknown IOCTL=0x%08X, expected: STATUS=0x%08X, CPUID=0x%08X, LAUNCH=0x%08X, TEST=0x%08X\\n",
                  code, HVLAB_IOCTL_STATUS, HVLAB_IOCTL_CPUID, HVLAB_IOCTL_LAUNCH, HVLAB_IOCTL_TEST_SUPPORT));
@@ -4675,6 +4694,13 @@ static NTSTATUS HvStealthInitialize(VOID)
     } else {
         HvWrapperLog("HvStealthInitialize stealth channel ok\n");
     }
+#endif
+
+#if defined(NESTED_PROBE_ENABLE)
+    // Sonda de observacao nested: init no caminho mapeado tambem (sem work
+    // item — drain exclusivo por IOCTL HVLAB_IOCTL_PROBE_DUMP).
+    SvmProbeInit();
+    HvWrapperLog("HvStealthInitialize probe init ok\n");
 #endif
 
     status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);

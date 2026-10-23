@@ -130,7 +130,7 @@ static BOOLEAN MoStealthIsHvCoreIoctl(_In_ ULONG Code)
 
     if (deviceType != FILE_DEVICE_UNKNOWN)
         return FALSE;
-    if (func >= 0x800 && func <= 0x814)  // HVLAB_IOCTL_BASE..+20
+    if (func >= 0x800 && func <= 0x816)  // HVLAB_IOCTL_BASE..+22 (PROBE_*)
         return TRUE;
     if (func >= 0xB98 && func <= 0xBB2)  // IOCTL_HV_TACTICAL_* .. NPT_SHADOW_PEEK
         return TRUE;

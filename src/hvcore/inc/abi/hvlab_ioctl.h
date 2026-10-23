@@ -60,6 +60,60 @@
 // R3: read the disk serial chosen by the active HIC profile.
 #define HVLAB_IOCTL_DISK_SPOOF_STATUS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 19, METHOD_BUFFERED, FILE_READ_ACCESS)
+// PROBE-PULL (NESTED_PROBE): drena o ring de observacao nested via pull
+// (usermode chama; kernel NUNCA empurra — o flush por work item a partir do
+// vmexit foi a causa raiz dos freezes pre-v0.36). Sem NESTED_PROBE_ENABLE o
+// caso retorna STATUS_NOT_SUPPORTED.
+#define HVLAB_IOCTL_PROBE_DUMP \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 21, METHOD_BUFFERED, FILE_READ_ACCESS)
+// PROBE-PULL: leitura fisica tardia (dump do VMCB12 etc.) em PASSIVE —
+// substitui a leitura no exit (v0.41; a leitura no exit travava em GIF=0).
+#define HVLAB_IOCTL_PROBE_READPHYS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, HVLAB_IOCTL_BASE + 22, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define HVLAB_PROBE_READPHYS_MAX  4096U
+
+typedef struct _HVLAB_PROBE_READPHYS_REQUEST {
+    UINT64 Gpa;    // endereco fisico (com NPT 1:1, GPA==PA)
+    UINT32 Size;   // 1..HVLAB_PROBE_READPHYS_MAX
+} HVLAB_PROBE_READPHYS_REQUEST, *PHVLAB_PROBE_READPHYS_REQUEST;
+
+typedef struct _HVLAB_PROBE_READPHYS_RESPONSE {
+    UINT32 Status;  // 0 = ok
+    UINT32 Size;    // bytes validos apos este header
+    // seguido por Size bytes de dados
+} HVLAB_PROBE_READPHYS_RESPONSE, *PHVLAB_PROBE_READPHYS_RESPONSE;
+
+// Entrada do ring de probe (48B; layout identico ao ring kernel).
+#pragma pack(push, 1)
+typedef struct _HVLAB_PROBE_ENTRY {
+    UINT64 Tsc;
+    UINT32 Cpu;
+    UINT32 Code;
+    UINT64 A;
+    UINT64 B;
+    UINT64 C;
+    UINT64 D;
+} HVLAB_PROBE_ENTRY, *PHVLAB_PROBE_ENTRY;
+#pragma pack(pop)
+
+// Codes do ring (espelho dos SVM_PROBE_CODE_* do kernel).
+#define HVLAB_PROBE_CODE_VMCB12_HDR    1U  // A=vmrunCount B=vmcb12Gpa C=rip D=readStatus
+#define HVLAB_PROBE_CODE_VMCB12_FIELD  2U  // A=fieldId B=value
+#define HVLAB_PROBE_CODE_INSTR         3U  // A=exitCode B=rip C=guestRax
+#define HVLAB_PROBE_CODE_MSR_READ      4U  // A=msr B=valor devolvido C=rip
+#define HVLAB_PROBE_CODE_MSR_WRITE     5U  // A=msr B=valor escrito (NAO aplicado) C=rip
+#define HVLAB_PROBE_CODE_CPUID         6U  // A=leaf|subleaf<<32 B=eax|ebx<<32 C=ecx|edx<<32 D=rip
+#define HVLAB_PROBE_CODE_VMRUN_SUMMARY 7U  // A=vmrunCount B=vmcb12Gpa C=rip
+#define HVLAB_PROBE_CODE_MARKER        8U  // A=markerId (1=init 2=stop-flush 3=shutdown)
+
+typedef struct _HVLAB_PROBE_DUMP_RESPONSE {
+    UINT64 WrittenTotal;    // total produzido desde o boot
+    UINT64 FlushedTotal;    // total drenado (pos-drain)
+    UINT32 Overflow;        // 1 = produtor passou do consumidor (houve perda)
+    UINT32 Count;           // entradas validas apos este header
+    // seguido por Count * sizeof(HVLAB_PROBE_ENTRY)
+} HVLAB_PROBE_DUMP_RESPONSE, *PHVLAB_PROBE_DUMP_RESPONSE;
 
 #define IOCTL_HV_TACTICAL_INJECT_ANOMALY \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0xB98, METHOD_BUFFERED, FILE_ANY_ACCESS)

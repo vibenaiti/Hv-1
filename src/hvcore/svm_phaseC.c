@@ -10,6 +10,7 @@
 #endif
 #include "hardware/hv_hal.h"
 #include "hv_svm.h"
+#include "abi/hvlab_ioctl.h"
 #include "svm/svm_runtime_api.h"
 #include "npt/npt_runtime_api.h"
 #include "ept.h"
@@ -2208,15 +2209,9 @@ VOID SvmRestorePanic(PVCPU vcpu, UINT64 hostRflags)
 #define SVM_PROBE_EXIT_SKINIT_REAL   0x86ULL
 
 #pragma pack(push, 1)
-typedef struct _SVM_PROBE_ENTRY {
-    UINT64 Tsc;
-    UINT32 Cpu;
-    UINT32 Code;
-    UINT64 A;
-    UINT64 B;
-    UINT64 C;
-    UINT64 D;
-} SVM_PROBE_ENTRY, *PSVM_PROBE_ENTRY;
+// Layout unificado com a ABI (hvlab_ioctl.h, HVLAB_PROBE_ENTRY) — o drain por
+// IOCTL devolve as entradas cruas, sem conversao.
+typedef HVLAB_PROBE_ENTRY SVM_PROBE_ENTRY, *PSVM_PROBE_ENTRY;
 #pragma pack(pop)
 C_ASSERT(sizeof(SVM_PROBE_ENTRY) == 48);
 
@@ -2224,10 +2219,7 @@ static SVM_PROBE_ENTRY g_ProbeRing[SVM_PROBE_RING_CAPACITY];
 static volatile LONG64 g_ProbeWriteIndex;   // total de registros (monotonico)
 static volatile LONG64 g_ProbeFlushIndex;   // total ja despejado em arquivo
 static volatile LONG g_ProbeOverflow;       // 1 = produtor passou do flush
-static volatile LONG g_ProbeWorkQueued;     // 1 = work item pendente/rodando
-static volatile LONG g_ProbeWorkActive;     // 1 = callback do work item ativo
 static volatile LONG g_ProbeStopping;       // 1 = nao agenda mais work item
-static PIO_WORKITEM g_ProbeWorkItem;        // alocado em PASSIVE (DriverEntry)
 static volatile LONG g_ProbeCpuidLogCount[2]; // [0]=0x80000001 [1]=0x8000000A
 static PHYSICAL_MEMORY_RANGE g_ProbePhysRanges[SVM_PROBE_PHYS_RANGE_MAX];
 static ULONG g_ProbePhysRangeCount;
@@ -2250,9 +2242,6 @@ static const char* SvmProbeCodeName(_In_ ULONG code)
 }
 
 static VOID SvmProbeFlushToFile(VOID);
-static VOID SvmProbeFlushWorker(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_opt_ PVOID Context);
 
 // Produtor unico por slot via Interlocked; roda em qualquer IRQL, sem alloc.
 static VOID SvmProbeRecord(
@@ -2279,12 +2268,10 @@ static VOID SvmProbeRecord(
     if ((idx - flushed) >= (LONG64)SVM_PROBE_RING_CAPACITY)
         InterlockedExchange(&g_ProbeOverflow, 1);
 
-    if (!g_ProbeStopping && g_ProbeWorkItem != NULL &&
-        (idx - flushed) >= (LONG64)SVM_PROBE_FLUSH_THRESHOLD &&
-        InterlockedCompareExchange(&g_ProbeWorkQueued, 1, 0) == 0) {
-        IoQueueWorkItem(g_ProbeWorkItem, SvmProbeFlushWorker,
-                        DelayedWorkQueue, NULL);
-    }
+    // PROBE-PULL (v0.40): NUNCA agendar work item aqui — IoQueueWorkItem a
+    // partir do vmexit (root mode, GIF=0) foi a causa raiz dos freezes
+    // pre-v0.36. O ring so' e' drenado por pull: IOCTL HVLAB_IOCTL_PROBE_DUMP
+    // (PASSIVE, contexto do chamador) ou flush sincrono no stop/unload.
 }
 
 // Garante C:\hvstack_v2\logs (uma tentativa por boot; falha nao e' fatal).
@@ -2392,27 +2379,54 @@ static VOID SvmProbeFlushToFile(VOID)
     ZwClose(file);
 }
 
-static VOID SvmProbeFlushWorker(
-    _In_ PDEVICE_OBJECT DeviceObject,
-    _In_opt_ PVOID Context)
+// PROBE-PULL (v0.40): drain do ring por IOCTL (PASSIVE_LEVEL, contexto do
+NTSTATUS SvmProbeDumpIoctl(
+    _Inout_ PVOID Buffer,
+    _In_ ULONG InLen,
+    _In_ ULONG OutLen,
+    _Out_ PULONG_PTR Info)
 {
-    UNREFERENCED_PARAMETER(DeviceObject);
-    UNREFERENCED_PARAMETER(Context);
+    PHVLAB_PROBE_DUMP_RESPONSE res;
+    PHVLAB_PROBE_ENTRY out;
+    LONG64 writeIdx, flushIdx, start, avail;
+    ULONG maxCount, count, i;
 
-    InterlockedIncrement(&g_ProbeWorkActive);
-    SvmProbeFlushToFile();
-    InterlockedDecrement(&g_ProbeWorkActive);
-    InterlockedExchange(&g_ProbeWorkQueued, 0);
+    UNREFERENCED_PARAMETER(InLen);
+    PAGED_CODE();
 
-    // Chegaram mais entradas durante o flush? Reagenda uma vez.
-    if (!g_ProbeStopping &&
-        (InterlockedCompareExchange64(&g_ProbeWriteIndex, 0, 0) -
-         InterlockedCompareExchange64(&g_ProbeFlushIndex, 0, 0)) >=
-            (LONG64)SVM_PROBE_FLUSH_THRESHOLD &&
-        InterlockedCompareExchange(&g_ProbeWorkQueued, 1, 0) == 0) {
-        IoQueueWorkItem(g_ProbeWorkItem, SvmProbeFlushWorker,
-                        DelayedWorkQueue, NULL);
+    *Info = 0;
+    if (Buffer == NULL || OutLen < sizeof(HVLAB_PROBE_DUMP_RESPONSE))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    res = (PHVLAB_PROBE_DUMP_RESPONSE)Buffer;
+    writeIdx = InterlockedCompareExchange64(&g_ProbeWriteIndex, 0, 0);
+    flushIdx = InterlockedCompareExchange64(&g_ProbeFlushIndex, 0, 0);
+
+    start = flushIdx;
+    if (writeIdx - start > (LONG64)SVM_PROBE_RING_CAPACITY)
+        start = writeIdx - (LONG64)SVM_PROBE_RING_CAPACITY;
+    avail = writeIdx - start;
+
+    maxCount = (OutLen - (ULONG)sizeof(HVLAB_PROBE_DUMP_RESPONSE)) /
+               (ULONG)sizeof(HVLAB_PROBE_ENTRY);
+    count = (avail < (LONG64)maxCount) ? (ULONG)avail : maxCount;
+
+    out = (PHVLAB_PROBE_ENTRY)(res + 1);
+    for (i = 0; i < count; ++i) {
+        const SVM_PROBE_ENTRY* e =
+            &g_ProbeRing[(ULONG)(start + i) & (SVM_PROBE_RING_CAPACITY - 1U)];
+        out[i] = *e; // copia crua (48B); entrada parcial possivel sob race
     }
+
+    InterlockedExchange64(&g_ProbeFlushIndex, start + count);
+
+    res->WrittenTotal = (UINT64)writeIdx;
+    res->FlushedTotal = (UINT64)(start + count);
+    res->Overflow = (ULONG)InterlockedCompareExchange(&g_ProbeOverflow, 0, 0);
+    res->Count = count;
+    *Info = (ULONG_PTR)(sizeof(HVLAB_PROBE_DUMP_RESPONSE) +
+                        (SIZE_T)count * sizeof(HVLAB_PROBE_ENTRY));
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN SvmProbePhysRangeContains(_In_ UINT64 pa)
@@ -2429,20 +2443,18 @@ static BOOLEAN SvmProbePhysRangeContains(_In_ UINT64 pa)
     return FALSE;
 }
 
-// Captura do VMCB12 no SVM_EXIT_VMRUN. RAX do guest = VMCB12 GPA; com NPT
-// 1:1 (GPA=PA) lemos a pagina fisica via mapping temporario. Guards em
-// cascata: alinhamento -> range RAM cacheado em PASSIVE -> IRQL -> mapping ->
-// MmIsAddressValid -> SEH. Qualquer falha vira readStatus no HDR (nunca
-// bugcheck por culpa da sonda). Apos a captura o caller segue o caminho de
-// falha atual (LAUNCH_FAIL) — a sonda OBSERVA, nao conserta.
+// Captura do VMCB12 no SVM_EXIT_VMRUN. RAX do guest = VMCB12 GPA.
+// v0.41 (dump tardio): NUNCA ler/mapear memoria no exit (root mode, GIF=0 —
+// MmGetVirtualForPhysical/MmIsAddressValid aqui travaram a bancada na sessao
+// de observacao do vgk). O exit registra SO metadados (count/gpa/rip) com
+// readStatus=1 (skip); o conteudo do VMCB12 e' lido depois, em PASSIVE, via
+// HVLAB_IOCTL_PROBE_READPHYS com os guards completos.
 static VOID SvmProbeCaptureVmrun(_In_ PSVM_VCPU p, _In_ PGUEST_REGS regs)
 {
     ULONG cpu = (ULONG)KeGetCurrentProcessorNumber();
     UINT64 vmcb12Gpa = regs->Rax;
     UINT64 rip = p->Vmcb->State.Rip;
     LONG count = InterlockedIncrement(&p->ProbeVmrunCount);
-    UINT64 readStatus = 1;   // 0=ok 1=skip 2=desalinhado 3=fora de RAM
-                             // 4=IRQL alto 5=VA invalido 6=excecao na leitura
 
     if (count > SVM_PROBE_VMRUN_DUMP_LIMIT) {
         SvmProbeRecord(cpu, SVM_PROBE_CODE_VMRUN_SUMMARY,
@@ -2450,54 +2462,61 @@ static VOID SvmProbeCaptureVmrun(_In_ PSVM_VCPU p, _In_ PGUEST_REGS regs)
         return;
     }
 
-    if ((vmcb12Gpa & (PAGE_SIZE - 1ULL)) != 0) {
-        readStatus = 2;
-    } else if (!SvmProbePhysRangeContains(vmcb12Gpa)) {
-        readStatus = 3;
-    } else if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
-        readStatus = 4;
-    } else {
-        PHYSICAL_ADDRESS pa;
-        PVOID va;
-        pa.QuadPart = (LONGLONG)vmcb12Gpa;
-        va = MmGetVirtualForPhysical(pa);
-        if (!MmIsAddressValid(va)) {
-            readStatus = 5;
-        } else {
-            UINT64 f[15] = {0};
-            ULONG i;
-            __try {
-                PSVM_VMCB v12 = (PSVM_VMCB)va;
-                f[0]  = v12->Control.InterceptMisc1;
-                f[1]  = v12->Control.InterceptMisc2;
-                f[2]  = v12->Control.InterceptExceptions;
-                f[3]  = v12->Control.IopmBasePa;
-                f[4]  = v12->Control.MsrpmBasePa;
-                f[5]  = v12->Control.TscOffset;
-                f[6]  = v12->Control.GuestAsid;
-                f[7]  = v12->Control.TlbControl;
-                f[8]  = v12->Control.VirtualInterrupt;
-                f[9]  = v12->Control.EventInj;
-                f[10] = v12->Control.NpEnable;
-                f[11] = v12->State.Efer;
-                f[12] = v12->State.Cr0;
-                f[13] = v12->State.Cr4;
-                f[14] = v12->State.Rip;
-                readStatus = 0;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                readStatus = 6;
-            }
-            if (readStatus == 0) {
-                for (i = 0; i < 15U; ++i) {
-                    SvmProbeRecord(cpu, SVM_PROBE_CODE_VMCB12_FIELD,
-                                   (UINT64)(i + 1U), f[i], 0, 0);
-                }
-            }
-        }
-    }
-
     SvmProbeRecord(cpu, SVM_PROBE_CODE_VMCB12_HDR,
-                   (UINT64)count, vmcb12Gpa, rip, readStatus);
+                   (UINT64)count, vmcb12Gpa, rip, 1 /* skip: dump tardio */);
+}
+
+// Leitura fisica tardia (PASSIVE_LEVEL, contexto do IOCTL). Guards:
+// range RAM cacheado -> tamanho capado -> MmMapIoSpace -> SEH.
+NTSTATUS SvmProbeReadPhysIoctl(
+    _Inout_ PVOID Buffer,
+    _In_ ULONG InLen,
+    _In_ ULONG OutLen,
+    _Out_ PULONG_PTR Info)
+{
+    PHVLAB_PROBE_READPHYS_REQUEST req;
+    UINT64 gpa;
+    ULONG size;
+    PHYSICAL_ADDRESS pa;
+    PVOID va = NULL;
+
+    PAGED_CODE();
+
+    *Info = 0;
+    if (Buffer == NULL || InLen < sizeof(HVLAB_PROBE_READPHYS_REQUEST))
+        return STATUS_BUFFER_TOO_SMALL;
+
+    req = (PHVLAB_PROBE_READPHYS_REQUEST)Buffer;
+    gpa = req->Gpa;
+    size = req->Size;
+
+    if (size == 0 || size > HVLAB_PROBE_READPHYS_MAX)
+        return STATUS_INVALID_PARAMETER;
+    if (OutLen < (ULONG)sizeof(HVLAB_PROBE_READPHYS_RESPONSE) + size)
+        return STATUS_BUFFER_TOO_SMALL;
+    if (!SvmProbePhysRangeContains(gpa) ||
+        !SvmProbePhysRangeContains(gpa + size - 1))
+        return STATUS_ACCESS_DENIED; // fora de RAM cacheada: nunca mapear
+
+    pa.QuadPart = (LONGLONG)gpa;
+    va = MmMapIoSpace(pa, size, MmCached);
+    if (va == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    __try {
+        RtlCopyMemory((PUCHAR)Buffer + sizeof(HVLAB_PROBE_READPHYS_RESPONSE),
+                      va, size);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        MmUnmapIoSpace(va, size);
+        return STATUS_UNSUCCESSFUL;
+    }
+    MmUnmapIoSpace(va, size);
+
+    RtlZeroMemory(Buffer, sizeof(HVLAB_PROBE_READPHYS_RESPONSE));
+    ((PHVLAB_PROBE_READPHYS_RESPONSE)Buffer)->Status = 0;
+    ((PHVLAB_PROBE_READPHYS_RESPONSE)Buffer)->Size = size;
+    *Info = (ULONG_PTR)(sizeof(HVLAB_PROBE_READPHYS_RESPONSE) + size);
+    return STATUS_SUCCESS;
 }
 
 // Cache de ranges de RAM em PASSIVE (valida GPA do VMCB12 antes de mapear).
@@ -2521,13 +2540,12 @@ static VOID SvmProbeCachePhysRanges(VOID)
     InterlockedExchange(&g_ProbePhysRangesReady, 1);
 }
 
-// PASSIVE (DriverEntry, apos IoCreateDevice). Falhas nao-fatais: a sonda
-// degrada para "sem flush em arquivo" / "sem dump de VMCB12".
-VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject)
+// PASSIVE (DriverEntry SCM apos IoCreateDevice, ou HvStealthInitialize no
+// caminho mapeado). Falhas nao-fatais. PROBE-PULL (v0.40): sem work item —
+// o drain e' exclusivamente por IOCTL (HVLAB_IOCTL_PROBE_DUMP) + flush
+// sincrono no stop/unload. DeviceObject nao e' mais usado.
+VOID SvmProbeInit(VOID)
 {
-    g_ProbeWorkItem = IoAllocateWorkItem(DeviceObject);
-    if (g_ProbeWorkItem == NULL)
-        KdPrint(("HvCore/PROBE: IoAllocateWorkItem falhou (flush desligado)\n"));
     SvmProbeCachePhysRanges();
     SvmProbeRecord(0xFFFFFFFFU, SVM_PROBE_CODE_MARKER, 1,
                    (UINT64)g_ProbePhysRangeCount, 0, 0);
@@ -2545,24 +2563,9 @@ VOID SvmProbeFlushSync(VOID)
 // Unload (HvPhaseCUnload, PASSIVE, antes de IoDeleteDevice).
 VOID SvmProbeShutdown(VOID)
 {
-    LARGE_INTEGER delay;
-    LONG wait;
-
     InterlockedExchange(&g_ProbeStopping, 1);
     SvmProbeRecord(0xFFFFFFFFU, SVM_PROBE_CODE_MARKER, 3, 0, 0, 0);
     SvmProbeFlushToFile();  // flush final sincrono
-
-    // Drena work item pendente/ativo (bounded ~200ms) antes de liberar.
-    delay.QuadPart = -10000LL;  // 1ms
-    for (wait = 0; wait < 200; ++wait) {
-        if (g_ProbeWorkQueued == 0 && g_ProbeWorkActive == 0)
-            break;
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
-    if (g_ProbeWorkItem != NULL) {
-        IoFreeWorkItem(g_ProbeWorkItem);
-        g_ProbeWorkItem = NULL;
-    }
 }
 #endif // NESTED_PROBE_ENABLE
 

@@ -107,3 +107,46 @@ shadow, HIDE_VMM (6.5e), eject/watchdog timers, TSC MSR path.
   winup-signal detecta (gap de beats) mas nao recupera.
 - Canary T_CANARY_BUGCHECK=1: mismatch vira bugcheck com dump (auto-reboot
   se configurado) — preferivel a freeze mudo.
+
+## ADENDO 5 (2026-10-23) — v0.40 probe-pull validado + reinterpretacao da assinatura
+
+### v0.40 (probe-pull) — VALIDADO em bancada
+- Rework: ring NESTED_PROBE drena SO por pull (IOCTL PROBE_DUMP) ou flush
+  sincrono no stop; IoQueueWorkItem de vmexit removido de vez. VMCB12 dump
+  tardio via IOCTL PROBE_READPHYS (PASSIVE, guards completos) em vez de ler
+  no exit (GIF=0). Cliente: `hvctl_phaseC probedump` / `proberead <gpa> <sz>`.
+- Aceite (bancada 10/23, driver mapeado kdu -prv 30, SB ON): resident
+  0xFFE wd=600 com CPUID intercept + probe ON (config que freezava em ~40s
+  pre-v0.36): 10min limpos, 57.834 exits, eject limpo EjectCount=11/11,
+  canal stealth (\\.\NUL) vivo antes/durante/depois, probedump drenou ring
+  com resident ativo. Build verde /W4 /WX.
+- Observacao: morte do canal stealth vista 2x em 10/23 ~5min pos-launch NAO
+  reproduziu nas 3 rodadas seguintes (idle 12min ok, resident 10min ok,
+  probedump ok). Estacionada; sonda pronta para capturar se voltar.
+
+### REINTERPRETACAO (evidencia): a "assinatura de corrupcao" {0x00B40F40,
+0x2FD3FBFF75C237FF} sao os RESULTADOS NORMAIS de CPUID leaf 0x80000001
+(EBX=BrandId=0x00B40F40; ECX=0x75C237FF; EDX=0x2FD3FBFF — feature masks AMD).
+O anel da sonda mostra esses valores em TODOS os exits CPUID 0x80000001
+(CPU1). Ou seja: o escritor selvagem da Fase 6.5 gravava ESTADO DE REGISTROS
+DE GUEST (quad de resultado CPUID) em memoria kernel arbitraria — reforca a
+hipotese 3 (state-save VMRUN/VMSAVE com VmcbPa/descriptor desviado), NAO um
+scribbler com valores "phys-shaped". Os qwords misteriosos do winlogon/
+svchost/timers eram EBX/ECX/EDX de CPUID 80000001.
+Corolario: qualquer campo kernel com 0x00B40F40 ou 0x2FD3FBFF75C237FF sob
+resident = evidencia de write de guest-state fora do lugar, nao de ataque
+externo.
+
+### AMBIENTE NOVO (10/23): SECURE BOOT ON real na bancada
+- Firmware com SB ON (Confirm-SecureBootUEFI=True; winload regrava
+  UEFISecureBootEnabled=1; era 0 antes). BCD perdeu as flags de debug
+  (kdnet morto com SB). EfiGuard/bootkit NAO roda com SB => HvCoreR15
+  BOOT_START unsigned = winload rejeita => loop de Automatic Repair
+  (0xc0000428, sem dump, sem kd, SrtTrail ausente).
+- Caminho de carga vigente: **mapeado via KDU provider 30
+  (AMDRyzenMasterDriver) — FUNCIONA COM SB ON** (VBS/HVCI off:
+  vsmlaunchtype=Off). Ferramenta: C:\hvstack_v2\kdu\bin\kdu.exe,
+  tools\kdumap.ps1. wrapper.log confirma "mapped exit status=0".
+- Servico HvCoreR15 deixado em start=disabled para nao envenenar boot.
+- BYOVD (KDU/mapping) vira O caminho de carga enquanto SB estiver on —
+  alinhado com a diretriz do projeto.
