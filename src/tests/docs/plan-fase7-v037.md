@@ -46,3 +46,13 @@ Ambiente virou SB ON (firmware) — Vanguard exige. Consequencias:
   ocorrer, canal migra p/ shared-memory polling (zero superficie PG).
 - kdnet impossivel com SB (debug flag bloqueada). Diagnostico: dumps +
   probe-pull + canary.
+
+## ADENDO 2 (2026-10-24) — B3: captura P0 vgk sob resident (probe-pull)
+
+- Setup: v0.41 mapeado (kdu prv30) + resident 0xFFE wd=600 + NESTED_PROBE=1,
+  vgk RUNNING (SB on). Sistema estavel durante toda a captura.
+- CAPTURA: vgk sonda RDMSR 0x4B564D00 (KVM para-virt MSR base, "KVM\0" LE)
+  de vgk+0x2E26B7, ~0.6/s continuo. Nosso fallback = #GP(0) = comportamento
+  bare metal. Primeiro check de VM-detection do vgk verificado EM VIVO.
+- OPEN: como o SVM_EXIT_MSR e' entregue para MSR fora das faixas da MSRPM.
+- Detalhe completo no vault: BYOVD-evidence-gaps.md (captura 2026-10-24).
