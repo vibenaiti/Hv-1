@@ -77,3 +77,32 @@ ontem (pre-v0.41): multiplos maps encadeados + image-notify ativo. Hipotese:
 elo de cadeia de hook stale entre instancias de map. Mitigacao vigente:
 hv-load.ps1 impede map duplo (checa canal antes), image-notify fora do
 mapeado (v0.41). Se recurrir sob v0.42+: reabrir com dump full.
+
+## ADENDO 4 (2026-10-24) — bisseccao resident-freeze (ambiente novo SB-on)
+
+Contexto: apos o dia de mudancas (SB on, Vanguard ativo, varios freezes),
+resident full-config voltou a freezar em <25s (3x, v0.42/v0.43 probe on).
+A/B com binario v0.40-probe (estavel de manha, leg D 10min limpos) TAMBEM
+freezou a tarde => NAO e' regressao de codigo v0.42/43; o ambiente mudou.
+
+Pernas (v0.43 base, resident 0xFFE wd=300, bench 19045 SB-on, vgk degraded):
+
+| Perna | Flags | Resultado |
+|---|---|---|
+| MINIMAL | tudo off | estavel |
+| +CPUID | so CPUID | estavel |
+| +TSC | CPUID+TSC | estavel (105k exits, eject limpo) |
+| +NPT_EXTRAS | +shadow per-vCPU | estavel (102k exits, eject limpo) |
+| +HIDE_VMM | full features, probe off | estavel (101k exits, eject limpo) |
+| +PROBE | NESTED_PROBE=1, probe-instr off | **FREEZE <25s** |
+
+Conclusao: no ambiente atual NESTED_PROBE=1 e' letal mesmo sem work item e
+sem probe-instr (o ring record em si, em root mode, sob carga — mesma
+familia da fase 6.5; o probe-pull moveu o flush p/ PASSIVE mas o PRODUTOR
+segue no vmexit). Regra: NESTED_PROBE so em diagnostico controlado com
+expectativa de freeze. Producao = probe OFF (default desde v0.36).
+
+Adicional: canal stealth morreu 3x sem resident/vgk — v0.43 adiciona
+watchdog self-healing (detecta, classifica RESTORE vs SOBRESCRITA, re-arma,
+loga C:\hvstack_v2\logs\channel-watchdog.log; slot VA/PA logados no install
+para NPT write-watch futuro).
