@@ -183,6 +183,7 @@ static VOID MoChannelWatchdogThread(_In_opt_ PVOID Context)
                                      (UINT64)__rdtsc(), 0);
             }
         }
+        MoSniffDrainPending();  // v0.46b: flush do ring de conteudo do sniffer
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);

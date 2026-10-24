@@ -73,3 +73,7 @@ NTSTATUS MoHandleCheatProtect(
     _In_ ULONG InLen,
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info);
+
+// v0.46b: drain do ring de conteudo do sniffer vgk (mo_ac_killer.c),
+// chamado pelo watchdog thread do canal (PASSIVE).
+VOID MoSniffDrainPending(VOID);

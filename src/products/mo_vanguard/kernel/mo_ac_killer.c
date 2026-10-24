@@ -1104,50 +1104,148 @@ static VOID MoLogSniffContent(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR
     }
 }
 
+// v0.46b: ring de conteudo (a completion do IRP pode vir em DISPATCH —
+// sem file I/O la; o watchdog thread drena em PASSIVE).
+#define MO_SNIFF_RING_CAP 64
+typedef struct _MO_SNIFF_RING_ENTRY {
+    ULONG Code;
+    ULONG Len;
+    UCHAR Data[32];
+} MO_SNIFF_RING_ENTRY;
+static MO_SNIFF_RING_ENTRY g_SniffRing[MO_SNIFF_RING_CAP];
+static volatile LONG g_SniffRingHead = 0;
+static volatile LONG g_SniffRingTail = 0;
+
+static VOID MoSniffRingPush(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR* Data,
+                            _In_ ULONG Len)
+{
+    LONG head = g_SniffRingHead;
+    LONG next = (head + 1) % MO_SNIFF_RING_CAP;
+    MO_SNIFF_RING_ENTRY* e;
+    if (next == g_SniffRingTail)
+        return; // cheio: dropa (melhor que travar o dispatch do vgk)
+    e = &g_SniffRing[head];
+    e->Code = Code;
+    e->Len = Len > 32 ? 32 : Len;
+    RtlCopyMemory(e->Data, Data, e->Len);
+    MemoryBarrier();
+    g_SniffRingHead = next;
+}
+
+// Chamado pelo watchdog thread (mo_vanguard.c) em PASSIVE a cada ciclo.
+VOID MoSniffDrainPending(VOID)
+{
+    while (g_SniffRingTail != g_SniffRingHead) {
+        MO_SNIFF_RING_ENTRY* e = &g_SniffRing[g_SniffRingTail];
+        MO_SNIFF_RING_ENTRY snap;
+        RtlCopyMemory(&snap, e, sizeof(snap));
+        g_SniffRingTail = (g_SniffRingTail + 1) % MO_SNIFF_RING_CAP;
+        MoLogSniffContent(snap.Code, snap.Data, snap.Len);
+    }
+}
+
+// Completion no MESMO stack location (hook de dispatch, nao filtro):
+// IoCompleteRequest chama a completion do slot corrente ao completar.
+// Guardamos a completion original e encadeamos.
+typedef struct _MO_SNIFF_CTX {
+    ULONG Code;
+    PIO_COMPLETION_ROUTINE OldRoutine;
+    PVOID OldContext;
+    UCHAR OldControl;
+} MO_SNIFF_CTX;
+
+static NTSTATUS MoVgkSniffCompletion(_In_ PDEVICE_OBJECT DeviceObject,
+                                     _In_ PIRP Irp, _In_reads_bytes_opt_(_Inexpressible_(0)) PVOID Ctx)
+{
+    MO_SNIFF_CTX* ctx = (MO_SNIFF_CTX*)Ctx;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    if (ctx && NT_SUCCESS(Irp->IoStatus.Status)) {
+        PVOID sb = Irp->AssociatedIrp.SystemBuffer;
+        ULONG outLen = (ULONG)Irp->IoStatus.Information;
+        ULONG code = ctx->Code;
+        if (sb && outLen > 0) {
+            // FNV por codigo: so' empurra se o conteudo mudou ou 1/256
+            // (heartbeat a 80/s inundaria o ring de 64).
+            static UINT64 s_LastHash[8];
+            static ULONG s_Ctr[8];
+            ULONG slot = (code == 0x22C038) ? 0 : (code == 0x22C00C) ? 1 :
+                         (code == 0x22C098) ? 2 : (code == 0x22C014) ? 3 :
+                         (code == 0x22C034) ? 4 : 5;
+            ULONG n = outLen > 32 ? 32 : outLen;
+            const UCHAR* p = (const UCHAR*)sb;
+            UINT64 h = 1469598103934665603ULL;
+            ULONG i;
+            for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+            if (h != s_LastHash[slot] || (++s_Ctr[slot] & 0xFF) == 0) {
+                s_LastHash[slot] = h;
+                MoSniffRingPush(code, p, n);
+            }
+        }
+    }
+    if (ctx) {
+        PIO_COMPLETION_ROUTINE oldR = ctx->OldRoutine;
+        PVOID oldC = ctx->OldContext;
+        UCHAR oldCtrl = ctx->OldControl;
+        ExFreePoolWithTag(ctx, 'coMS');
+        if (oldR) {
+            BOOLEAN invoke =
+                (NT_SUCCESS(Irp->IoStatus.Status) && (oldCtrl & SL_INVOKE_ON_SUCCESS)) ||
+                (Irp->IoStatus.Status == STATUS_CANCELLED && (oldCtrl & SL_INVOKE_ON_CANCEL)) ||
+                (!NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Status != STATUS_CANCELLED &&
+                 (oldCtrl & SL_INVOKE_ON_ERROR));
+            if (invoke)
+                return oldR(DeviceObject, Irp, oldC);
+            if (Irp->PendingReturned)
+                IoMarkIrpPending(Irp);
+            return STATUS_SUCCESS;
+        }
+    }
+    if (Irp->PendingReturned)
+        IoMarkIrpPending(Irp);
+    return STATUS_SUCCESS;
+}
+
+static BOOLEAN MoSniffIsHotCode(_In_ ULONG code)
+{
+    return code == 0x0022C038 || code == 0x0022C00C ||
+           code == 0x0022C098 || code == 0x0022C014 ||
+           code == 0x0022C034;   // liveness do vgc (LUNE)
+}
+
 static NTSTATUS MoVgkHookDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
                                        _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
-    NTSTATUS st;
+    BOOLEAN isPassive = (KeGetCurrentIrql() == PASSIVE_LEVEL);
+    BOOLEAN hot = MoSniffIsHotCode(code) && (code & 3) == METHOD_BUFFERED;
 
     // PASSIVE apenas (IRP_MJ_DEVICE_CONTROL chega em PASSIVE; belt & suspenders
     // porque SEH nao existe em imagem mapeada — v0.42).
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+    if (isPassive) {
         MoLogSniff(code,
                    sp->Parameters.DeviceIoControl.InputBufferLength,
                    sp->Parameters.DeviceIoControl.OutputBufferLength);
     }
-    st = g_VgkOrigDeviceControl(DeviceObject, Irp);
 
-    // v0.46: captura de CONTEUDO (fase 1.5) — somente nos 4 codigos quentes
-    // do protocolo (0x22C038 jogo, 0x22C00C/0x22C098/0x22C014 vgc), metodo
-    // BUFFERED, PASSIVE, sucesso. Filtro por mudanca: loga so quando o
-    // conteudo muda (heartbeat estatico = 1 linha; nonceado = variacao
-    // visivel) + amostra 1/256 p/ detectar drift lento.
-    if (KeGetCurrentIrql() == PASSIVE_LEVEL && NT_SUCCESS(st) &&
-        (code == 0x0022C038 || code == 0x0022C00C ||
-         code == 0x0022C098 || code == 0x0022C014) &&
-        (code & 3) == METHOD_BUFFERED) {
-        PVOID sb = Irp->AssociatedIrp.SystemBuffer;
-        ULONG outLen = (ULONG)Irp->IoStatus.Information;
-        if (sb && outLen > 0) {
-            static UINT64 s_LastHash[4];
-            static ULONG s_SampleCtr[4];
-            ULONG slot = (code == 0x22C038) ? 0 : (code == 0x22C00C) ? 1 :
-                         (code == 0x22C098) ? 2 : 3;
-            ULONG n = outLen > 32 ? 32 : outLen;
-            const UCHAR* p = (const UCHAR*)sb;
-            UINT64 h = 1469598103934665603ULL;   // FNV-1a
-            ULONG i;
-            for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
-            if (h != s_LastHash[slot] || (++s_SampleCtr[slot] & 0xFF) == 0) {
-                s_LastHash[slot] = h;
-                MoLogSniffContent(code, p, n);
-            }
+    // v0.46c: hook de dispatch NAO e' filtro de stack — completion so' funciona
+    // no slot CORRENTE (save/chain da original). IoSetCompletionRoutine em
+    // "next" nunca era chamado (estava abaixo do completer — por isso a
+    // captura de conteudo da v0.46/b ficou muda).
+    if (hot) {
+        MO_SNIFF_CTX* ctx = (MO_SNIFF_CTX*)ExAllocatePoolWithTag(
+            NonPagedPoolNx, sizeof(MO_SNIFF_CTX), 'coMS');
+        if (ctx) {
+            ctx->Code = code;
+            ctx->OldRoutine = sp->CompletionRoutine;
+            ctx->OldContext = sp->Context;
+            ctx->OldControl = sp->Control;
+            sp->CompletionRoutine = MoVgkSniffCompletion;
+            sp->Context = ctx;
+            sp->Control = SL_INVOKE_ON_SUCCESS;
         }
     }
-    return st;
+    return g_VgkOrigDeviceControl(DeviceObject, Irp);
 }
 
 static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)

@@ -120,3 +120,17 @@ Captura com jogo ativo (v0.44, sniffer pass-through em \Driver\vgk):
 - v0.46: sniffer agora captura CONTEUDO (out-buffer hex, 32B) dos 4 codigos
   quentes, filtro por mudanca (FNV) + amostra 1/256. Proxima sessao de jogo
   responde: heartbeat estatico (replay puro) ou nonceado (spoof assistido).
+
+## ADENDO 6 (2026-10-24) — v0.46c sniffer com conteudo + write fisico invisivel em lobby
+
+- Sniffer completion corrigido (v0.46c): completion no slot CORRENTE com
+  save/chain da original (o "next" nunca dispara em hook de dispatch).
+  Conteudo das respostas do vgk capturado ao vivo.
+- Estrutura das respostas (RC4 keystream reutilizado): heartbeat 0x22C038 =
+  [5B variantes][FF039F constante]; constante = plaintext fixo sob keystream
+  reutilizado (campo "saudavel"). Variante = provavel contador/timestamp.
+- WRITE FISICO (v0.45, CR3-walk+PHYSICAL) no processo do jogo em lobby:
+  mesmos bytes no header E bytes diferentes no .text (acidente, restaurado):
+  sessao viva 13+ min (janela de morte anterior era <90s via API hooked).
+  => o kill de ontem era o IAT hook em MmCopyVirtualMemory (LUNE confirmou
+  a existencia do hook). Lobby != partida: validacao em match pendente.
