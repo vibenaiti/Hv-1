@@ -69,3 +69,11 @@ Memory / MmCopyMemory(PHYSICAL) (NTSTATUS, sem excecao). Regra dura
 documentada na skill hv-stack: SEH proibido no caminho mapeado.
 IFT registration REJEITADA (tradeoff stealth: IFT enumeravel por AC).
 Validacao runtime: src/tests/scripts/validate-v042.ps1 (bench sem jogo).
+
+### d1 (102226-9109-01): call indireto para pagina nao-mapeada (escopo parcial)
+Cadeia ffffc60f`9dcbd5dc -> ffffc60f`9dcbeb8f (mesma imagem nao-listada, ~5KB
+de distancia, alvo unmapped) — nao e' vgk (listado, outro range). Regime de
+ontem (pre-v0.41): multiplos maps encadeados + image-notify ativo. Hipotese:
+elo de cadeia de hook stale entre instancias de map. Mitigacao vigente:
+hv-load.ps1 impede map duplo (checa canal antes), image-notify fora do
+mapeado (v0.41). Se recurrir sob v0.42+: reabrir com dump full.
