@@ -154,3 +154,46 @@ exits atrasou mas NAO e' a causa. Fato: lobby+resident 13 min OK; Range+
 resident congela (ambas as builds). Suspeita seguinte: carga 3D/GPU
 (dxgmms2) ou rampa de scan do vgk em 3D. Resident+jogo segue PROIBIDO.
 A taxa de exits segue valendo como overhead, mas nao como causa do freeze.
+
+## ADENDO 8 (2026-10-24) — plano de estabilizacao (planner+reviewer) — portao sintetico
+
+Origem: /home/hermes/hv1-plano-estabilizacao-2026-10-24.md + review
+(hv1-plano-review-2026-10-24.md, APROVADO-COM-RESSALVAS).
+
+Hipoteses do freeze resident+Range (sem dump, tela preta):
+- H1: NPF livelock em regiao NPT-shadow sob carga 3D (dxgmms2 varre fisica).
+- H4 (nova, reviewer): wedge de timer/DPC/watchdog — explica freeze mudo
+  mesmo a 1,3 exits/s (watchdog thread self-heal / regras r7/r12 da casa).
+- H3: scan profundo do vgk em 3D tropeca na nossa imagem/shadows.
+
+Testes discriminadores (pernas >=15 min — 2x o freeze observado; 3 min NAO
+discrimina):
+- T1: resident game-mode + carga 3D sintetica SEM Vanguard (boot stock, NAO
+  abrir Riot Client; vgk/vgc STOPPED). Congelou -> bug nosso (H1/H4). Limpo
+  -> ingrediente e' o vgk (H3).
+- T2: mesmo T1 com build HV_GAME_NOSHADOW=1 (NPT 1:1 puro, sem shadows).
+- H4: mesmo T1 com HV_BISECT_NO_WATCHDOG=1 (sem watchdog thread; efeito
+  colateral: desliga o drain do sniffer de conteudo).
+- Instrumentacao de toda perna: heartbeat winup-signal (gap>40s=freeze) +
+  stall por VmExitCount+LastGuestRip (rip= em hvctl status; RIP em root =
+  wedge nosso; em guest = IRQ nao entregue).
+- Simulacro de scan (sem jogo): CR3-walk fisico massivo multithread (12
+  threads pinnadas) lendo shadow GPAs + RDMSR 0x4B564D00 a 1kHz.
+
+Arquitetura decidida: SVM-EFEMERO por janela (NPT split) e' o alvo;
+resident-continuo-com-jogo REBAIXADO a ferramenta de dev. O2 (write sob
+SVM-efemero) BLOQUEADO ate a causa raiz do freeze estar morta (janela curta
+nao contorna livelock); janela armada alvo <2s (ScanThread 30s).
+
+Ordem de marcos: M1 (spoof heartbeat 0x22C038, mapped sem SVM; aceite: lobby
+10 min, ~80/s atendidos pelo hook, zero chegando ao vgk, sem kick) ->
+O1 (CE write fisico em partida; CONTA BURNER obrigatoria + cooldown 48-72h
+pos qualquer kick/VAN por delayed ban waves) -> M2 (neutralize callbacks +
+spoof ativo; aceite verde-lobby + 1 partida curta) -> O2.
+
+Portao: binario novo so gasta sessao de jogo depois de T1+simulacro limpos.
+Soak mapped com hook do vgk armado SEM jogo >=40 min antes de M1 (PG 0x1c).
+
+Flags novas no build: HV_GAME_NOSHADOW=1, HV_BISECT_NO_WATCHDOG=1.
+Binarios do portao: C:\hv\HvCore_v2-gamemode.sys / -gm-noshadow.sys /
+-gm-nowd.sys.

@@ -258,6 +258,7 @@ NTSTATUS MoStealthChannelInstall(VOID)
             (UINT64)(UINT_PTR)&nullDev->DriverObject->
                 MajorFunction[IRP_MJ_DEVICE_CONTROL],
             (UINT64)slotPa.QuadPart);
+#if !defined(HV_BISECT_NO_WATCHDOG)
         if (InterlockedCompareExchange(&g_ChannelWatchdogStarted, 1, 0) == 0) {
             HANDLE th = NULL;
             if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL,
@@ -268,6 +269,11 @@ NTSTATUS MoStealthChannelInstall(VOID)
                                      (UINT64)__rdtsc(), 0);
             }
         }
+#else
+        // H4 (Adendo 8): sem watchdog thread (sem self-heal, sem drain do
+        // sniffer) — perna de diagnostico do freeze resident+Range.
+        MoChannelWatchdogLog("[WATCHDOG] DISABLED (HV_BISECT_NO_WATCHDOG)\n", 0, 0);
+#endif
     }
 
     KdPrint(("MO: stealth channel ativo em \\Device\\Null (orig=%p)\n",

@@ -2961,8 +2961,8 @@ static __forceinline BOOLEAN SvmHandleNpf(
     LONG64 entry;
     LONG64 disabled;
 
-#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS)
-    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1): NPT 1:1 puro — shadow NUNCA
+#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS) && !defined(HV_GAME_NOSHADOW)
+    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1) / GAME-NOSHADOW: NPT 1:1 puro — shadow NUNCA
     // consultado; qualquer #NPF cai no caminho de erro. NptShadowVcpuInit
     // tambem e' pulado no worker (lifecycle_phaseC.c). TPM watch / write-watch
     // / validation slots sao opt-in via IOCTL (nunca armados pelo launch),

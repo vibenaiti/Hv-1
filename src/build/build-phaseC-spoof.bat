@@ -37,7 +37,11 @@ REM   HV_BISECT_NO_PROBE_INSTR sem intercept VMLOAD/VMSAVE/STGI/CLGI/SKINIT
 REM   HV_BISECT_NO_NPT_EXTRAS  NPT 1:1 puro (sem NPT shadow per-vCPU)
 REM   HV_BISECT_TSC_ZERO       TscOffset=0 fixo, WRMSR TSC nativo (sem
 REM                            write-intercept), RDMSR TSC = host+0
-for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO) do (
+REM   HV_GAME_NOSHADOW         (Adendo 8/T2) nenhuma NPT shadow registrada —
+REM                            NPT 1:1 puro (SMBIOS/PCI-ECAM/per-vCPU off)
+REM   HV_BISECT_NO_WATCHDOG    (Adendo 8/H4) sem watchdog thread do canal
+REM                            (sem self-heal, sem drain do sniffer)
+for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO HV_GAME_NOSHADOW HV_BISECT_NO_WATCHDOG) do (
     if "!%%V!"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /D%%V=1
 )
 REM HV_NPT_HIDE_VMM (Fase 6.5e): default ON — tabelas NPT not-present p/ guest.
