@@ -144,3 +144,13 @@ Game-mode build (HV_BISECT_NO_CPUID=1) + resident 0xffe + jogo no The Range:
   exits (vgk chama CPUID ~70k/s), nao incompatibilidade SVM.
 - DECISAO: sessoes com jogo = game-mode (CPUID nativo) como default.
   TODO: preset "game" no build bat + soaks longos game-mode+jogo.
+
+## ADENDO 7b (2026-10-24) — CORRECAO: hipotese da taxa FALSIFICADA
+
+O adendo 7 concluiu cedo demais. Com game-mode (CPUID nativo, ~1,3 exits/s)
+o resident+jogo no The Range CONGELOU em ~7-8 min (tela preta, sem dump,
+hard reset manual). Com CPUID interceptado era ~3 min. Logo: a taxa de
+exits atrasou mas NAO e' a causa. Fato: lobby+resident 13 min OK; Range+
+resident congela (ambas as builds). Suspeita seguinte: carga 3D/GPU
+(dxgmms2) ou rampa de scan do vgk em 3D. Resident+jogo segue PROIBIDO.
+A taxa de exits segue valendo como overhead, mas nao como causa do freeze.
