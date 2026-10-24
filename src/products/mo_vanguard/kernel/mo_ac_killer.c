@@ -143,6 +143,8 @@ typedef struct _MO_CALLBACK_ARRAYS {
 static VOID MoLogArrays(_In_ PCSTR Tag, _In_ PMO_CALLBACK_ARRAYS Arrays,
                         _In_ ULONG Detected, _In_ BOOLEAN Arm);
 static VOID MoLogString(_In_ PCSTR line);
+static VOID MoLogAuto(_In_ PCSTR msg, _In_ NTSTATUS status);
+NTKERNELAPI PCHAR PsGetProcessImageFileName(_In_ PEPROCESS Process);
 
 // Layout verificado por LUNE 2026-10-20 (angut nt_internals.hpp + EDRBlind,
 // concordantes): ListEntry +0x00, Operations +0x10, Enabled +0x14,
@@ -1024,10 +1026,90 @@ static NTSTATUS MoKillerShieldHandles(
     return (removed > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
+// ---------------------------------------------------------------------------
+// v0.44: sniffer do canal vgc<->vgk (aprendizado do protocolo — fase 1 do
+// INTERCEPT_COMM). Hook pass-through de IRP_MJ_DEVICE_CONTROL em
+// \Driver\vgk (device \Device\vgk_PLZNOHACK, enumerado 10/24 via objenum).
+// Loga cada IOCTL (code, lens, pid, processo) em mo-vgk-sniff.log.
+// PG: hook em driver object de terceiro — mesma classe do hook de \Null
+// (que sobreviveu); observar 0x109/0x1c. NAO modifica nada: pass-through
+// total. O modo spoof (fase 2) vem depois do protocolo mapeado.
+// ---------------------------------------------------------------------------
+static PDRIVER_DISPATCH g_VgkOrigDeviceControl = NULL;
+static volatile LONG g_VgkSniffActive = 0;
+
+static VOID MoLogSniff(_In_ ULONG Code, _In_ ULONG InLen, _In_ ULONG OutLen)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\hvstack_v2\\logs\\mo-vgk-sniff.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    LARGE_INTEGER offset;
+    char line[192];
+    SIZE_T len;
+    const char* proc;
+
+    offset.QuadPart = -1;
+    proc = PsGetProcessImageFileName(PsGetCurrentProcess());
+    if (!NT_SUCCESS(RtlStringCchPrintfA(line, sizeof(line),
+            "io=0x%08X in=%lu out=%lu pid=%I64u proc=%s\n",
+            Code, InLen, OutLen,
+            (UINT64)(UINT_PTR)PsGetCurrentProcessId(),
+            proc ? proc : "?")))
+        return;
+    if (!NT_SUCCESS(RtlStringCbLengthA(line, sizeof(line), &len)))
+        return;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)line, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
+static NTSTATUS MoVgkHookDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
+                                       _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+
+    // PASSIVE apenas (IRP_MJ_DEVICE_CONTROL chega em PASSIVE; belt & suspenders
+    // porque SEH nao existe em imagem mapeada — v0.42).
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        MoLogSniff(sp->Parameters.DeviceIoControl.IoControlCode,
+                   sp->Parameters.DeviceIoControl.InputBufferLength,
+                   sp->Parameters.DeviceIoControl.OutputBufferLength);
+    }
+    return g_VgkOrigDeviceControl(DeviceObject, Irp);
+}
+
 static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
 {
+    NTSTATUS status;
+    UNICODE_STRING devName;
+    PFILE_OBJECT fileObj = NULL;
+    PDEVICE_OBJECT vgkDev = NULL;
+
     UNREFERENCED_PARAMETER(DriverBase);
-    return STATUS_NOT_IMPLEMENTED;
+    PAGED_CODE();
+
+    if (g_VgkOrigDeviceControl != NULL)
+        return STATUS_SUCCESS; // idempotente
+
+    RtlInitUnicodeString(&devName, L"\\Device\\vgk_PLZNOHACK");
+    status = IoGetDeviceObjectPointer(&devName, FILE_READ_DATA, &fileObj, &vgkDev);
+    if (!NT_SUCCESS(status)) {
+        MoLogAuto("INTERCEPT_COMM: open \\Device\\vgk_PLZNOHACK", status);
+        return status;
+    }
+
+    // fileObj fica referenciado de proposito (nao desinstalamos).
+    g_VgkOrigDeviceControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
+        (PVOID*)&vgkDev->DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL],
+        (PVOID)MoVgkHookDeviceControl);
+    InterlockedExchange(&g_VgkSniffActive, 1);
+    MoLogAuto("INTERCEPT_COMM: sniff armado em \\Driver\\vgk", STATUS_SUCCESS);
+    return STATUS_SUCCESS;
 }
 
 // ---------------------------------------------------------------------------
