@@ -63,3 +63,6 @@ kdu -prv 30 -ps <pid>    # remove PPL -> taskkill/TerminateProcess normal
 Victim persistido: `C:\hv\AMDRyzenMasterDriver.sys` (LOLDrivers mirror, sha256 7e81beae78e1..., build 2018, device `\\.\AMDRyzenMasterDriverV13`). Build: `src\tools\byovd\build-byovd.bat`. Load via `byovd-phys load` (SCM demand-start; driver ASSINADO — SB on nao bloqueia, blocklist MS desabilitada).
 
 **Known issue (10/23)**: `kdu -prv 30 -dmp` com HvCore RESIDENT ativo = freeze mudo (sem dump; reboot). Sem resident: limpo. Regra: primitivas de victim driver SEM resident armado; com resident, usar as primitivas do proprio HvCore (proberead/NPT).
+
+## Ferramentas auxiliares
+- `objenum.c` — enumera Object Manager (\??, \Device, \Driver) de user-mode p/ achar devices de drivers alvo. Foi assim que achamos `\Device\vgk_PLZNOHACK` (10/24).
