@@ -134,3 +134,13 @@ Captura com jogo ativo (v0.44, sniffer pass-through em \Driver\vgk):
   sessao viva 13+ min (janela de morte anterior era <90s via API hooked).
   => o kill de ontem era o IAT hook em MmCopyVirtualMemory (LUNE confirmou
   a existencia do hook). Lobby != partida: validacao em match pendente.
+
+## ADENDO 7 (2026-10-24) — CONFIRMADO: freeze com jogo = taxa de exits CPUID
+
+Game-mode build (HV_BISECT_NO_CPUID=1) + resident 0xffe + jogo no The Range:
+- Taxa: ~1,3 exits/s (vs ~500.000/s com CPUID interceptado = flood do vgk).
+- 5+ min estavel, jogo vivo, zero freeze, eject limpo.
+- CAUSA RAIZ CONFIRMADA: o freeze de resident+jogo era o flood de CPUID
+  exits (vgk chama CPUID ~70k/s), nao incompatibilidade SVM.
+- DECISAO: sessoes com jogo = game-mode (CPUID nativo) como default.
+  TODO: preset "game" no build bat + soaks longos game-mode+jogo.
