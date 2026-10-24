@@ -1068,19 +1068,86 @@ static VOID MoLogSniff(_In_ ULONG Code, _In_ ULONG InLen, _In_ ULONG OutLen)
     }
 }
 
+// v0.46: loga conteudo (hex) das respostas do vgk p/ os codigos quentes.
+static VOID MoLogSniffContent(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR* Data,
+                              _In_ ULONG Len)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\hvstack_v2\\logs\\mo-vgk-sniff-content.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    LARGE_INTEGER offset;
+    char line[8 + 32 * 3 + 8];
+    SIZE_T len;
+    ULONG i;
+    char* w;
+
+    offset.QuadPart = -1;
+    if (!NT_SUCCESS(RtlStringCchPrintfA(line, sizeof(line), "io=0x%08X out=", Code)))
+        return;
+    w = line + strlen(line);
+    for (i = 0; i < Len && i < 32; i++) {
+        if (!NT_SUCCESS(RtlStringCchPrintfA(w, (SIZE_T)(line + sizeof(line) - w),
+                                            "%02X", Data[i])))
+            break;
+        w += 2;
+    }
+    (VOID)RtlStringCchPrintfA(w, (SIZE_T)(line + sizeof(line) - w), "\n");
+    if (!NT_SUCCESS(RtlStringCbLengthA(line, sizeof(line), &len)))
+        return;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)line, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
 static NTSTATUS MoVgkHookDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
                                        _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+    NTSTATUS st;
 
     // PASSIVE apenas (IRP_MJ_DEVICE_CONTROL chega em PASSIVE; belt & suspenders
     // porque SEH nao existe em imagem mapeada — v0.42).
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        MoLogSniff(sp->Parameters.DeviceIoControl.IoControlCode,
+        MoLogSniff(code,
                    sp->Parameters.DeviceIoControl.InputBufferLength,
                    sp->Parameters.DeviceIoControl.OutputBufferLength);
     }
-    return g_VgkOrigDeviceControl(DeviceObject, Irp);
+    st = g_VgkOrigDeviceControl(DeviceObject, Irp);
+
+    // v0.46: captura de CONTEUDO (fase 1.5) — somente nos 4 codigos quentes
+    // do protocolo (0x22C038 jogo, 0x22C00C/0x22C098/0x22C014 vgc), metodo
+    // BUFFERED, PASSIVE, sucesso. Filtro por mudanca: loga so quando o
+    // conteudo muda (heartbeat estatico = 1 linha; nonceado = variacao
+    // visivel) + amostra 1/256 p/ detectar drift lento.
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL && NT_SUCCESS(st) &&
+        (code == 0x0022C038 || code == 0x0022C00C ||
+         code == 0x0022C098 || code == 0x0022C014) &&
+        (code & 3) == METHOD_BUFFERED) {
+        PVOID sb = Irp->AssociatedIrp.SystemBuffer;
+        ULONG outLen = (ULONG)Irp->IoStatus.Information;
+        if (sb && outLen > 0) {
+            static UINT64 s_LastHash[4];
+            static ULONG s_SampleCtr[4];
+            ULONG slot = (code == 0x22C038) ? 0 : (code == 0x22C00C) ? 1 :
+                         (code == 0x22C098) ? 2 : 3;
+            ULONG n = outLen > 32 ? 32 : outLen;
+            const UCHAR* p = (const UCHAR*)sb;
+            UINT64 h = 1469598103934665603ULL;   // FNV-1a
+            ULONG i;
+            for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+            if (h != s_LastHash[slot] || (++s_SampleCtr[slot] & 0xFF) == 0) {
+                s_LastHash[slot] = h;
+                MoLogSniffContent(code, p, n);
+            }
+        }
+    }
+    return st;
 }
 
 static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)

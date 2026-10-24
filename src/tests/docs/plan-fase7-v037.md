@@ -106,3 +106,17 @@ Adicional: canal stealth morreu 3x sem resident/vgk — v0.43 adiciona
 watchdog self-healing (detecta, classifica RESTORE vs SOBRESCRITA, re-arma,
 loga C:\hvstack_v2\logs\channel-watchdog.log; slot VA/PA logados no install
 para NPT write-watch futuro).
+
+## ADENDO 5 (2026-10-24) — protocolo vgc<->vgk mapeado (sniffer em jogo ao vivo)
+
+Captura com jogo ativo (v0.44, sniffer pass-through em \Driver\vgk):
+- DOIS canais: JOGO fala direto com vgk: 0x22C038 in8/out8 ~80/s (heartbeat
+  liveness — o critico); vgc: 0x22C00C (8/12), 0x22C098 (38/9), 0x22C014
+  (16/16) + ~16 codigos raros de init/config.
+- Sem jogo: vgc so manda 2 IOCTLs no start e para.
+- exit 59 = heartbeat quebrado (ScanThread/liveness); LUNE confirma:
+  vgc valida CONTEUDO (resposta errada = exit 0x94); publico: device nome
+  antigo "gobbledygook" (1.19.1 = vgk_PLZNOHACK), 55 IOCTLs RC4.
+- v0.46: sniffer agora captura CONTEUDO (out-buffer hex, 32B) dos 4 codigos
+  quentes, filtro por mudanca (FNV) + amostra 1/256. Proxima sessao de jogo
+  responde: heartbeat estatico (replay puro) ou nonceado (spoof assistido).
