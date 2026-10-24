@@ -2477,8 +2477,6 @@ NTSTATUS SvmProbeReadPhysIoctl(
     PHVLAB_PROBE_READPHYS_REQUEST req;
     UINT64 gpa;
     ULONG size;
-    PHYSICAL_ADDRESS pa;
-    PVOID va = NULL;
 
     PAGED_CODE();
 
@@ -2498,19 +2496,21 @@ NTSTATUS SvmProbeReadPhysIoctl(
         !SvmProbePhysRangeContains(gpa + size - 1))
         return STATUS_ACCESS_DENIED; // fora de RAM cacheada: nunca mapear
 
-    pa.QuadPart = (LONGLONG)gpa;
-    va = MmMapIoSpace(pa, size, MmCached);
-    if (va == NULL)
-        return STATUS_INSUFFICIENT_RESOURCES;
-
-    __try {
-        RtlCopyMemory((PUCHAR)Buffer + sizeof(HVLAB_PROBE_READPHYS_RESPONSE),
-                      va, size);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        MmUnmapIoSpace(va, size);
-        return STATUS_UNSUCCESSFUL;
+    {
+        // v0.42: MmCopyMemory(MM_COPY_MEMORY_PHYSICAL) em vez de
+        // MmMapIoSpace+__try — retorna NTSTATUS sem excecao, seguro em
+        // imagem mapeada (SEH nao despacha). Guard de range RAM ja aplicado
+        // acima (nunca MMIO).
+        MM_COPY_ADDRESS src;
+        SIZE_T copied = 0;
+        NTSTATUS cst;
+        src.PhysicalAddress.QuadPart = (LONGLONG)gpa;
+        cst = MmCopyMemory(
+            (PUCHAR)Buffer + sizeof(HVLAB_PROBE_READPHYS_RESPONSE),
+            src, size, MM_COPY_MEMORY_PHYSICAL, &copied);
+        if (!NT_SUCCESS(cst) || copied != size)
+            return STATUS_UNSUCCESSFUL;
     }
-    MmUnmapIoSpace(va, size);
 
     RtlZeroMemory(Buffer, sizeof(HVLAB_PROBE_READPHYS_RESPONSE));
     ((PHVLAB_PROBE_READPHYS_RESPONSE)Buffer)->Status = 0;
