@@ -314,6 +314,109 @@ NTSTATUS MoHandleCheatAttach(
     return STATUS_SUCCESS;
 }
 
+// v0.45: R/W de processo por CR3-walk + acesso FISICO.
+// Motivo (evidencia LUNE 2026-10-24): vgk hooka MmCopyVirtualMemory por IAT
+// (e so ela). O caminho MmCopyVirtualMemory do v0.42 passa PELO gancho do
+// vgk. Este caminho nao chama API de processo nenhuma: traduz VA->PA andando
+// as tabelas de pagina do alvo via leitura fisica e acessa o PA direto.
+// Sem attach, sem handle, sem SEH (fisico nao falta apos walk validado).
+#define MO_PAGE_PRESENT  0x1ULL
+#define MO_PAGE_PS       0x80ULL   // large page (2MB/1GB)
+#define MO_PA_MASK       0x000FFFFFFFFFF000ULL
+
+static BOOLEAN MoPhysRead(_In_ UINT64 Pa, _Out_ PVOID Buf, _In_ ULONG Size)
+{
+    MM_COPY_ADDRESS src;
+    SIZE_T copied = 0;
+    NTSTATUS st;
+    src.PhysicalAddress.QuadPart = (LONGLONG)Pa;
+    st = MmCopyMemory(Buf, src, Size, MM_COPY_MEMORY_PHYSICAL, &copied);
+    return NT_SUCCESS(st) && copied == Size;
+}
+
+static BOOLEAN MoPhysWrite(_In_ UINT64 Pa, _In_ const VOID* Buf, _In_ ULONG Size)
+{
+    PHYSICAL_ADDRESS pa;
+    PVOID va;
+    pa.QuadPart = (LONGLONG)Pa;
+    va = MmMapIoSpace(pa, Size, MmCached);   // RAM mapeada nao falta (walk validou)
+    if (!va)
+        return FALSE;
+    RtlCopyMemory(va, Buf, Size);
+    MmUnmapIoSpace(va, Size);
+    return TRUE;
+}
+
+// Traduz VA->PA pelas tabelas do alvo (4 niveis, large pages 2M/1G).
+static BOOLEAN MoTranslateVa(_In_ UINT64 Cr3, _In_ UINT64 Va, _Out_ UINT64* PaOut)
+{
+    UINT64 entry;
+    UINT64 table = Cr3 & MO_PA_MASK;
+    int level;
+
+    *PaOut = 0;
+    for (level = 3; level >= 0; --level) {
+        // PML4 idx = Va>>39, PDPT = >>30, PD = >>21, PT = >>12
+        UINT64 idx = (Va >> (12 + level * 9)) & 0x1FFULL;
+        if (!MoPhysRead(table + idx * 8, &entry, sizeof(entry)))
+            return FALSE;
+        if (!(entry & MO_PAGE_PRESENT))
+            return FALSE;
+        if (level == 2 && (entry & MO_PAGE_PS)) {   // 1GB
+            *PaOut = (entry & 0x000FFFFFC0000000ULL) | (Va & 0x3FFFFFFFULL);
+            return TRUE;
+        }
+        if (level == 1 && (entry & MO_PAGE_PS)) {   // 2MB
+            *PaOut = (entry & 0x000FFFFFFFE00000ULL) | (Va & 0x1FFFFFULL);
+            return TRUE;
+        }
+        table = entry & MO_PA_MASK;
+    }
+    *PaOut = table | (Va & 0xFFFULL);
+    return TRUE;
+}
+
+static NTSTATUS MoCopyProcessMemoryPhys(
+    _In_ PMO_ATTACHED_PROCESS Slot,
+    _In_ UINT64 Address,
+    _In_ ULONG Size,
+    _In_ BOOLEAN Write,
+    _Inout_ PVOID Data)
+{
+    ULONG done = 0;
+    PUCHAR data = (PUCHAR)Data;
+
+    PAGED_CODE();
+
+    if (!Slot || !Slot->Active)
+        return STATUS_INVALID_PARAMETER;
+    if (Size == 0)
+        return STATUS_SUCCESS;
+    if (Slot->Cr3 == 0)
+        return STATUS_UNSUCCESSFUL;
+
+    while (done < Size) {
+        UINT64 pa;
+        ULONG chunk;
+        ULONG pageOff = (ULONG)((Address + done) & 0xFFFULL);
+
+        if (!MoTranslateVa(Slot->Cr3, Address + done, &pa))
+            return STATUS_UNSUCCESSFUL;   // pagina nao-presente no alvo
+        chunk = PAGE_SIZE - pageOff;
+        if (chunk > Size - done)
+            chunk = Size - done;
+        if (Write) {
+            if (!MoPhysWrite(pa, data + done, chunk))
+                return STATUS_UNSUCCESSFUL;
+        } else {
+            if (!MoPhysRead(pa, data + done, chunk))
+                return STATUS_UNSUCCESSFUL;
+        }
+        done += chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS MoCopyProcessMemory(
     _In_ PMO_ATTACHED_PROCESS Slot,
     _In_ UINT64 Address,
@@ -331,15 +434,13 @@ static NTSTATUS MoCopyProcessMemory(
     if (Size == 0)
         return STATUS_SUCCESS;
 
-    // v0.42: MmCopyVirtualMemory em vez de KeStackAttachProcess +
-    // ProbeFor*/RtlCopyMemory sob __try. Motivo: no caminho MAPEADO (kdu,
-    // SB on) a imagem nao e' listada — RtlLookupFunctionTable nao acha nosso
-    // .pdata e SEH NAO DESPACHA: qualquer excecao (ex.: ProbeForWrite em VA
-    // ruim do jogo) vira 0x1E mesmo dentro de __try (evidencia: dump
-    // 102226-12984-01, ProbeForWrite <- imagem nao-listada, ctx Valorant).
-    // MmCopyVirtualMemory retorna NTSTATUS sem excecao — seguro em imagem
-    // mapeada. Data = buffer do IOCTL (SystemBuffer, VA kernel valida no
-    // contexto do chamador); PreviousMode=KernelMode (sem re-probe).
+    // v0.45: caminho primario = CR3-walk fisico (invisivel ao IAT hook do
+    // vgk em MmCopyVirtualMemory). Fallback: MmCopyVirtualMemory (coberto
+    // pelo hook — usar so se o walk falhar por motivo transitório).
+    status = MoCopyProcessMemoryPhys(Slot, Address, Size, Write, Data);
+    if (NT_SUCCESS(status))
+        return status;
+
     if (Write) {
         status = MmCopyVirtualMemory(PsGetCurrentProcess(), Data,
                                      Slot->Process, (PVOID)(ULONG_PTR)Address,
