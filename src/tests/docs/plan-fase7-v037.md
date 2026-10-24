@@ -56,3 +56,16 @@ Ambiente virou SB ON (firmware) — Vanguard exige. Consequencias:
   bare metal. Primeiro check de VM-detection do vgk verificado EM VIVO.
 - OPEN: como o SVM_EXIT_MSR e' entregue para MSR fora das faixas da MSRPM.
 - Detalhe completo no vault: BYOVD-evidence-gaps.md (captura 2026-10-24).
+
+## ADENDO 3 (2026-10-24) — root cause 0x1E: SEH morto em imagem mapeada
+
+Dumps 102226-9109-01 e 102226-12984-01 (10/22 noite, ctx VALORANT): 0x1E
+KMODE_EXCEPTION_NOT_HANDLED em nt!ProbeForWrite/AV com retorno em imagem
+NAO-listada (nossa, mapeada). Mecanismo: imagem mapeada via kdu nao entra na
+PsLoadedModuleList/inverted function table -> RtlLookupFunctionTable falha
+-> SEH nao despacha NEM sob __try/__except -> qualquer fault vira BSOD.
+Fix v0.42: caminhos de memoria do CE e proberead migrados p/ MmCopyVirtual
+Memory / MmCopyMemory(PHYSICAL) (NTSTATUS, sem excecao). Regra dura
+documentada na skill hv-stack: SEH proibido no caminho mapeado.
+IFT registration REJEITADA (tradeoff stealth: IFT enumeravel por AC).
+Validacao runtime: src/tests/scripts/validate-v042.ps1 (bench sem jogo).
