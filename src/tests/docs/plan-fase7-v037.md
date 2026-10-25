@@ -261,3 +261,18 @@ Soak 45min v0.49 mapeado + hook MajorFunction[14] \Driver\vgk armado, SEM
 jogo: zero 0x109/0x1c, zero eventos [SNIFF-WD] (vgk nao auto-verifica a
 propria dispatch table), canal vivo. Hook do vgk liberado p/ sessoes com
 jogo. Proximo: M2-shadow (1 sessao burner).
+
+## ADENDO 12 (2026-10-25) — modulo M FECHADO como intel; neutralizacao ativa CONGELADA
+
+M2-shadow executado (lobby, 2026-10-25 ~00:00 local):
+- neutralize 0 0x9 (callbacks+ARM): taken=0x1, 4 callbacks removidos.
+- Heartbeat 0x22C038 NUNCA parou (2-5/ciclo continuo pos-ARM) — liveness OK.
+- Burst 0x22C098 x37 ~1min pos-ARM = telemetria de tamper do vgk -> VAN 128.
+- CONCLUSAO: deteccao e' por CONTEUDO/telemetria, nao por heartbeat. Remover
+  callbacks nao quebra o protocolo; o vgk REPORTA a violacao.
+- DECISAO (Felipe, 2026-10-25): M = modulo de inteligencia (sniffer +
+  watchdog do slot — ja entregue e validado). Neutralizacao ativa CONGELADA
+  (custo de conta nao se paga; O ja entrega o produto sem tocar no vgk).
+  Spike futuro se necessario: relay+filtro suprimindo telemetria 0x22C098.
+- Foco total: modulo O. Proximo marco = O1 (write fisico em partida real,
+  conta burner, cooldown 48-72h se kick/VAN).
