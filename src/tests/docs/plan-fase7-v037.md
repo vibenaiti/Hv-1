@@ -290,3 +290,12 @@ Swiftplay completa com v0.49 mapeado (sem resident — CE e' mapped-only):
   repetir testes de escrita.
 - MODULO O FUNCIONALMENTE PRONTO: attach/read/write invisiveis em campo.
   Restam (nao-bloqueantes): scan de valores, pointer-map, O2 (janela SVM).
+
+## ADENDO 14 (2026-10-25) — cooldown ignorado (decisao do dono); modulo O avanca: WALL
+
+Decisao do Felipe: ignorar a janela de cooldown 48-72h; risco aceito.
+Proxima frente: attach do modulo CE em features — comecando por WALL
+(ESP/radar: posicoes de jogadores lidas via CE read fisico).
+Roteiro: (1) validar mo_cli scan em processo do jogo; (2) localizar a
+cadeia de entidades (UE4: GObjects/GNames/actors) no binario atual;
+(3) extrair posicoes; (4) world-to-screen + overlay (radar primeiro).
