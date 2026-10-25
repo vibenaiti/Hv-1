@@ -221,3 +221,12 @@ RAM reservado via boot) ou ofuscar layout. Track: fila de stealth.
 
 Pendente: validacao resident+The Range com hide=0 (sessao de jogo — portao
 sintetico PASSOU, autorizada a proxima sessao).
+
+## ADENDO 10 (2026-10-25) — resident+The Range VALIDADO com v0.48
+
+Resident 0xffe (wd=1800) + Valorant no The Range: 29 min continuos, jogo
+vivo, ~1,3 exits/s, zero anomalia. Cenario que morria em 3-8min passa
+dobrado. Resident+jogo LIBERADO (build v0.48 = game-mode + hide OFF).
+Fecha a saga do freeze: causa raiz (Adendo 9) -> fix -> portao sintetico
+-> validacao real. Proximo: M1 (spoof heartbeat) na proxima sessao; O1
+(write em partida) so em conta burner.
