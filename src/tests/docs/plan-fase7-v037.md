@@ -197,3 +197,27 @@ Soak mapped com hook do vgk armado SEM jogo >=40 min antes de M1 (PG 0x1c).
 Flags novas no build: HV_GAME_NOSHADOW=1, HV_BISECT_NO_WATCHDOG=1.
 Binarios do portao: C:\hv\HvCore_v2-gamemode.sys / -gm-noshadow.sys /
 -gm-nowd.sys.
+
+## ADENDO 9 (2026-10-25) — CAUSA RAIZ DO FREEZE: NptHideVmmPages (CONFIRMADO A/B)
+
+Evidencia: BSOD HVR1 102426-9171-01.dmp = CPU2, exit 0x400 (NPF),
+err=0x100000004 (user, not-present), GPA 0x1A2508F98 (RAM ~6,6GB).
+Mecanismo (npt.c NptHideVmmPages): tabelas NPT sao SPAs alocados pelo guest
+(launch); esconde-las no NPT limpa NPT_PRESENT em GPAs que o guest ainda
+considera RAM usavel. Sob pressao de memoria (churn 3D / The Range) o
+Windows toca a pagina minada -> #NPF -> freeze/HVR1. Idle nunca toca ->
+estavel por horas. Explica TODO o historico (lobby OK, Range morre,
+'taxa de exits' era coincidente).
+
+A/B no churn sintetico (d3d12-churn 512MB/ciclo):
+- hide=1: morte em ~2min (freeze) e ~5-8min (BSOD HVR1)
+- hide=0: 16 MIN limpos, 44567 ciclos, 22,8 TB churneados, resident vivo
+
+FIX PRODUCAO (v0.48): HV_NPT_HIDE_VMM default OFF no build bat (ligar =1 so
+p/ diagnostico). DIVIDA DE STEALTH: tabelas NPT ficam legiveis no fisico do
+guest — vgk pode reconhecer estrutura NPT AMD em varredura fisica. Mitigacao
+futura: alocar tabelas em faixa fisica fora do mapa do guest (ex.: topo de
+RAM reservado via boot) ou ofuscar layout. Track: fila de stealth.
+
+Pendente: validacao resident+The Range com hide=0 (sessao de jogo — portao
+sintetico PASSOU, autorizada a proxima sessao).

@@ -44,9 +44,13 @@ REM                            (sem self-heal, sem drain do sniffer)
 for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO HV_GAME_NOSHADOW HV_BISECT_NO_WATCHDOG) do (
     if "!%%V!"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /D%%V=1
 )
-REM HV_NPT_HIDE_VMM (Fase 6.5e): default ON — tabelas NPT not-present p/ guest.
-REM Polaridade invertida: so definir a flag quando o usuario DESLIGA (=0).
-if "%HV_NPT_HIDE_VMM%"=="0" set BISECT_FLAGS=!BISECT_FLAGS! /DHV_NPT_HIDE_VMM=0
+REM HV_NPT_HIDE_VMM: default OFF desde 2026-10-24 (Adendo 9) — esconder as
+REM tabelas NPT minava paginas de RAM do guest (not-present em GPA usavel):
+REM sob pressao de memoria o Windows tocava a pagina minada = #NPF = HVR1
+REM (causa raiz de TODOS os freezes resident+carga, confirmado A/B no churn:
+REM hide=1 morre em 2-8min; hide=0 16min limpos / 22,8TB). Stealth das
+REM tabelas fica como divida (ver Adendo 9). Ligar so p/ diagnostico: =1.
+if not "%HV_NPT_HIDE_VMM%"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /DHV_NPT_HIDE_VMM=0
 if not defined BISECT_FLAGS set BISECT_FLAGS=
 set VER=10.0.28000.0
 

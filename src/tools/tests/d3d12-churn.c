@@ -28,7 +28,9 @@ int main(int argc, char** argv)
 
     hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device,
                            (void**)&dev);
+    setvbuf(stdout, NULL, _IONBF, 0);  // sem buffer: log sobrevive a crash/freeze
     if (FAILED(hr)) { printf("device fail 0x%lx\n", hr); return 1; }
+    printf("device ok\n");
 
     {
         D3D12_COMMAND_QUEUE_DESC qd = {0};
