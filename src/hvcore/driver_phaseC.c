@@ -351,8 +351,10 @@ VOID SvmTpmSetValidationMode(BOOLEAN enabled);
 // NESTED_PROBE (Fase 5 etapa 1): sonda de observacao do init do vgk.
 // Implementacao em svm_phaseC.c. Init em PASSIVE (aloca work item + cache de
 // ranges RAM); Shutdown faz flush final e libera o work item (bancada).
-VOID SvmProbeInit(_In_ PDEVICE_OBJECT DeviceObject);
+VOID SvmProbeInit(VOID);
 VOID SvmProbeShutdown(VOID);
+NTSTATUS SvmProbeDumpIoctl(_Inout_ PVOID Buffer, _In_ ULONG InLen, _In_ ULONG OutLen, _Out_ PULONG_PTR Info);
+NTSTATUS SvmProbeReadPhysIoctl(_Inout_ PVOID Buffer, _In_ ULONG InLen, _In_ ULONG OutLen, _Out_ PULONG_PTR Info);
 #endif
 NTSTATUS SvmPhaseFRestoreConfig(
     _In_ const HVLAB_PHASEF_REQUEST* persistedConfig);
@@ -1999,6 +2001,130 @@ static VOID HvEntryLog(const char* msg, NTSTATUS status)
     ZwClose(hFile);
 }
 
+// ---------------------------------------------------------------------------
+// v0.37 stealth: unlink do PsLoadedModuleList.
+// Evidencia 2026-10-22 (bancada, vgk 1.19.1-18): EfiGuard ativo SEM HvCore =
+// vgc RUNNING + Valorant abre; com HvCore carregado = vgc exit 128 (VAN -79).
+// Vetor de deteccao = o modulo HvCore visivel (driver nao-WHQL listado).
+// Unlink das 3 listas esconde o modulo de NtQuerySystemInformation /
+// EnumDrivers / walks manuais de PsLoadedModuleList. PatchGuard NAO verifica
+// a lista de modulos (seguro em 19045). DriverSection continua valido para o
+// IO manager; so a enumeracao some.
+// Gate: Parameters!StealthModuleUnlink (DWORD, default 1; 0 = desliga).
+// ---------------------------------------------------------------------------
+typedef struct _HV_LDR_ENTRY_MINI {
+    LIST_ENTRY InLoadOrderLinks;
+    LIST_ENTRY InMemoryOrderLinks;
+    LIST_ENTRY InInitializationOrderLinks;
+} HV_LDR_ENTRY_MINI, *PHV_LDR_ENTRY_MINI;
+
+static LONG g_HvStealthUnlinked = 0;
+
+// ---------------------------------------------------------------------------
+// v0.37b stealth: spoof do Secure Boot state para o Vanguard.
+// Evidencia 2026-10-22: flip manual de UEFISecureBootEnabled mudou o erro do
+// jogo (VAN "secure boot off" -> VAN 57) => vgk LE a chave de registry
+// HKLM\SYSTEM\CCS\Control\SecureBoot\State!UEFISecureBootEnabled. O winload
+// regrava o valor real (0) a cada boot; como o HvCore e' BOOT_START e o vgk e'
+// SYSTEM_START, escrever 1 aqui no DriverEntry faz o vgk ler SB=on.
+// Gate: Parameters!StealthSecureBootSpoof (DWORD, default 1; 0 desliga).
+// ---------------------------------------------------------------------------
+static VOID HvStealthSpoofSecureBootState(VOID)
+{
+    ULONG gate = 1;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS st;
+    HANDLE hKey = NULL;
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING keyPath, valName;
+    ULONG one = 1;
+
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"StealthSecureBootSpoof";
+    table[0].EntryContext = &gate;
+    table[0].DefaultType = REG_DWORD;
+    table[0].DefaultData = &gate;
+    table[0].DefaultLength = sizeof(gate);
+    st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+        table, NULL, NULL);
+    if (!NT_SUCCESS(st))
+        gate = 1;
+    if (!gate)
+        return;
+
+    RtlInitUnicodeString(&keyPath,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State");
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE |
+                               OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwOpenKey(&hKey, KEY_SET_VALUE, &oa);
+    if (!NT_SUCCESS(st)) {
+        KdPrint(("HvCore: SB spoof - abertura da chave falhou 0x%08X\n", st));
+        return;
+    }
+    RtlInitUnicodeString(&valName, L"UEFISecureBootEnabled");
+    st = ZwSetValueKey(hKey, &valName, 0, REG_DWORD, &one, sizeof(one));
+    ZwClose(hKey);
+    if (NT_SUCCESS(st)) {
+        HvEntryLog("stealth: SecureBoot state spoof=1 pre-vgk", STATUS_SUCCESS);
+        KdPrint(("HvCore: SB spoof OK (UEFISecureBootEnabled=1 antes do vgk)\n"));
+    } else {
+        KdPrint(("HvCore: SB spoof - escrita falhou 0x%08X\n", st));
+    }
+}
+
+static VOID HvStealthUnlinkModuleList(_In_ PDRIVER_OBJECT DriverObject)
+{
+    ULONG gate = 1;
+    RTL_QUERY_REGISTRY_TABLE table[2];
+    NTSTATUS st;
+    int i;
+
+    RtlZeroMemory(table, sizeof(table));
+    table[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+    table[0].Name = L"StealthModuleUnlink";
+    table[0].EntryContext = &gate;
+    table[0].DefaultType = REG_DWORD;
+    table[0].DefaultData = &gate;
+    table[0].DefaultLength = sizeof(gate);
+    st = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+        L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+        table, NULL, NULL);
+    if (!NT_SUCCESS(st))
+        gate = 1;
+    if (!gate) {
+        KdPrint(("HvCore: stealth unlink DESLIGADO via registry\n"));
+        return;
+    }
+    if (InterlockedCompareExchange(&g_HvStealthUnlinked, 1, 0) != 0)
+        return;
+
+    __try {
+        PHV_LDR_ENTRY_MINI e =
+            (PHV_LDR_ENTRY_MINI)DriverObject->DriverSection;
+        if (e && MmIsAddressValid(e)) {
+            PLIST_ENTRY lists[3];
+            lists[0] = &e->InLoadOrderLinks;
+            lists[1] = &e->InMemoryOrderLinks;
+            lists[2] = &e->InInitializationOrderLinks;
+            for (i = 0; i < 3; i++) {
+                PLIST_ENTRY l = lists[i];
+                if (MmIsAddressValid(l->Flink) && MmIsAddressValid(l->Blink) &&
+                    l->Flink->Blink == l && l->Blink->Flink == l) {
+                    RemoveEntryList(l);
+                    l->Flink = l;
+                    l->Blink = l;
+                }
+            }
+            HvEntryLog("stealth: modulo fora de PsLoadedModuleList", STATUS_SUCCESS);
+            KdPrint(("HvCore: stealth unlink OK (modulo invisivel a enumeracao)\n"));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        KdPrint(("HvCore: stealth unlink FALHOU (excecao) - modulo segue visivel\n"));
+    }
+}
+
 NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     NTSTATUS status;
@@ -2010,6 +2136,10 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
     InterlockedExchange(&g_BootInitialized, 0);
     if (InterlockedCompareExchange(&g_FirstBootDetected, 1, 0) != 0)
         return STATUS_ALREADY_REGISTERED;
+
+    // v0.37b: spoof SB o mais cedo possivel — vgk (SYSTEM_START) le a chave
+    // no proprio DriverEntry; temos que escrever antes dele existir.
+    HvStealthSpoofSecureBootState();
 
     KeQuerySystemTimePrecise(&firstBootTime);
     InterlockedExchange64(&g_FirstBootTimestamp, firstBootTime.QuadPart);
@@ -2223,8 +2353,8 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
     }
 
 #if defined(NESTED_PROBE_ENABLE)
-    // NESTED_PROBE: init nao-fatal (work item + cache de ranges de RAM).
-    SvmProbeInit(g_DeviceObject);
+    // NESTED_PROBE: init nao-fatal (cache de ranges de RAM; drain por IOCTL).
+    SvmProbeInit();
 #endif
 
 #if defined(MO_VANGUARD_ENABLE)
@@ -2251,7 +2381,9 @@ NTSTATUS HvCoreDriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRIN
 
     g_Hv.TscFrequencyHz = HvHalQueryTscFrequency();
     InterlockedExchange(&g_BootInitialized, 1);
-    // HvBenchHeartbeatStart(); // BENCH R1: hang -> bugcheck com dump (DISABLED for Vanguard coexistence test)
+    // v0.37: por ultimo — depois do unlink o modulo nao aparece mais em
+    // enumeracoes (inclusive as nossas; MoKiller acha o vgk, nao a si mesmo).
+    HvStealthUnlinkModuleList(DriverObject);
     HvDumpMceBootState();  // R1 MCE hunt: banks AMD sobrevivem warm reset
     HvEntryLog("DriverEntry complete", STATUS_SUCCESS);
     KdPrint(("HvCore Phase C: DriverEntry complete, TSC freq=%llu Hz\n", g_Hv.TscFrequencyHz));
@@ -4421,6 +4553,23 @@ HvPhaseCDispatch(
         break;
     }
 
+    case HVLAB_IOCTL_PROBE_DUMP: {
+#if defined(NESTED_PROBE_ENABLE)
+        status = SvmProbeDumpIoctl(buffer, inLen, outLen, &Irp->IoStatus.Information);
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
+        break;
+    }
+    case HVLAB_IOCTL_PROBE_READPHYS: {
+#if defined(NESTED_PROBE_ENABLE)
+        status = SvmProbeReadPhysIoctl(buffer, inLen, outLen, &Irp->IoStatus.Information);
+#else
+        status = STATUS_NOT_SUPPORTED;
+#endif
+        break;
+    }
+
     default:
         KdPrint(("HvCore Phase C: Unknown IOCTL=0x%08X, expected: STATUS=0x%08X, CPUID=0x%08X, LAUNCH=0x%08X, TEST=0x%08X\\n",
                  code, HVLAB_IOCTL_STATUS, HVLAB_IOCTL_CPUID, HVLAB_IOCTL_LAUNCH, HVLAB_IOCTL_TEST_SUPPORT));
@@ -4535,16 +4684,60 @@ static NTSTATUS HvStealthInitialize(VOID)
         HvHalStop();
         return status;
     }
+
+    // Canal de controle: hook de IRP_MJ_DEVICE_CONTROL em \Device\Null
+    // (nao ha device proprio no caminho mapeado). Nao-fatal: hv e neutralize
+    // continuam funcionais sem o canal.
+    status = MoStealthChannelInstall();
+    if (!NT_SUCCESS(status)) {
+        HvWrapperLog2("HvStealthInitialize MoStealthChannelInstall failed", status);
+    } else {
+        HvWrapperLog("HvStealthInitialize stealth channel ok\n");
+    }
 #endif
 
-    status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
-    if (!NT_SUCCESS(status)) {
-        HvWrapperLog2("HvStealthInitialize PsSetLoadImageNotifyRoutine failed", status);
-#if defined(MO_VANGUARD_ENABLE)
-        MoKillerCleanup();
+#if defined(NESTED_PROBE_ENABLE)
+    // Sonda de observacao nested: init no caminho mapeado tambem (sem work
+    // item — drain exclusivo por IOCTL HVLAB_IOCTL_PROBE_DUMP).
+    SvmProbeInit();
+    HvWrapperLog("HvStealthInitialize probe init ok\n");
 #endif
-        HvHalStop();
-        return status;
+
+    // PG-SAFE (SB-on, 2026-10-23): PatchGuard vigia os arrays de notify
+    // routines — callback apontando para imagem NAO-listada (mapeada via
+    // KDU) e' flagrado como 0x109 Arg4=0x18 (kernel notification callout
+    // modification), observado em bancada ~25min apos o map. No caminho
+    // mapeado o notify NAO e' registrado por default; a observacao de carga
+    // do vgk fica a cargo de poll/timer (MoKiller ja degrada sem workitem
+    // no mapeado mesmo). Gate de diagnostico: Parameters!StealthImageNotify
+    // (DWORD) = 1 religa (bench apenas — vai derrubar via PG em minutos).
+    {
+        ULONG notifyGate = 0;
+        RTL_QUERY_REGISTRY_TABLE gateTable[2];
+        RtlZeroMemory(gateTable, sizeof(gateTable));
+        gateTable[0].Flags = RTL_QUERY_REGISTRY_DIRECT;
+        gateTable[0].Name = L"StealthImageNotify";
+        gateTable[0].EntryContext = &notifyGate;
+        gateTable[0].DefaultType = REG_DWORD;
+        gateTable[0].DefaultData = &notifyGate;
+        gateTable[0].DefaultLength = sizeof(notifyGate);
+        (VOID)RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE,
+            L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\HvCoreR15\\Parameters",
+            gateTable, NULL, NULL);
+
+        if (notifyGate != 0) {
+            status = PsSetLoadImageNotifyRoutine(HvStealthImageNotify);
+            if (!NT_SUCCESS(status)) {
+                HvWrapperLog2("HvStealthInitialize PsSetLoadImageNotifyRoutine failed", status);
+#if defined(MO_VANGUARD_ENABLE)
+                MoKillerCleanup();
+#endif
+                HvHalStop();
+                return status;
+            }
+        } else {
+            HvWrapperLog("HvStealthInitialize image-notify SKIPPED (PG-safe default)\n");
+        }
     }
 
     // Neutralize Vanguard if it is already loaded (SYSTEM_START) before the

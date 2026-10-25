@@ -26,6 +26,11 @@
 #define MO_IOCTL_CHEAT_SCAN         CTL_CODE(FILE_DEVICE_UNKNOWN, MO_IOCTL_BASE + 0x13, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define MO_IOCTL_CHEAT_PROTECT      CTL_CODE(FILE_DEVICE_UNKNOWN, MO_IOCTL_BASE + 0x14, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
+// Bit 31 de MO_PING_RESPONSE.Flags: resposta veio do modulo M+O (marcador de
+// canal). Permite ao cliente validar o canal stealth via \\.\Null (que abre
+// mesmo sem o hook instalado e completaria o IOCTL sem escrever nada).
+#define MO_PING_FLAG_CHANNEL_MARKER 0x80000000UL
+
 typedef enum _MO_STATUS {
     MoSuccess = 0,
     MoErrorGeneric = 1,
@@ -163,5 +168,12 @@ VOID     MoVanguardCleanup(_In_ PDRIVER_OBJECT DriverObject);
 NTSTATUS MoVanguardDispatchIoctl(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP Irp);
+
+// Canal stealth (INTERCEPT_COMM): hook de IRP_MJ_DEVICE_CONTROL em
+// \Device\Null para servir IOCTLs MO_* quando o driver esta mapeado
+// (KDU/kdmapper) e nao ha device proprio. Idempotente por instancia;
+// duplo map encadeia handlers (resolve ate o dispatch real do Null).
+NTSTATUS MoStealthChannelInstall(VOID);
+BOOLEAN  MoStealthChannelActive(VOID);
 
 #endif // _KERNEL_MODE

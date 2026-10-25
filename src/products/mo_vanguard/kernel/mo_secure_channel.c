@@ -52,7 +52,7 @@ NTSTATUS MoHandlePing(
     }
 
     res->Status = MoSuccess;
-    res->Flags = 0;
+    res->Flags = MO_PING_FLAG_CHANNEL_MARKER;
     res->DriverBase = 0;                // exportar base do driver quando util
     res->HypervisorActive = (g_Hv.State == HvStateOn) ? 1 : 0;
 

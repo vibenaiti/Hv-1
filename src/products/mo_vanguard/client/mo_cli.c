@@ -6,9 +6,11 @@
 #include <stdlib.h>
 #include "../inc/mo_vanguard.h"
 
+static int g_ChannelIsNull = 0;
+
 static HANDLE OpenMoDevice(VOID)
 {
-    return CreateFileA(
+    HANDLE h = CreateFileA(
         "\\\\.\\MoVanguard",
         GENERIC_READ | GENERIC_WRITE,
         0,
@@ -16,6 +18,38 @@ static HANDLE OpenMoDevice(VOID)
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
         NULL);
+    if (h != INVALID_HANDLE_VALUE)
+        return h;
+
+    // Fallback: canal stealth (INTERCEPT_COMM). Driver mapeado via KDU/
+    // kdmapper nao tem device proprio; o modulo hooka IRP_MJ_DEVICE_CONTROL
+    // de \Device\Null. \\.\Null abre SEMPRE, mesmo sem o hook — validar com
+    // PING e exigir o marcador de canal na resposta.
+    h = CreateFileA(
+        "\\\\.\\NUL",
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return h;
+
+    {
+        MO_PING_REQUEST req = { '1POM', 1 };
+        MO_PING_RESPONSE res = { 0 };
+        DWORD returned = 0;
+        if (DeviceIoControl(h, MO_IOCTL_PING, &req, sizeof(req),
+                            &res, sizeof(res), &returned, NULL) &&
+            returned == sizeof(res) &&
+            (res.Flags & MO_PING_FLAG_CHANNEL_MARKER) != 0) {
+            g_ChannelIsNull = 1;
+            return h;
+        }
+    }
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
 }
 
 static int CmdPing(HANDLE h)
@@ -298,7 +332,7 @@ int main(int argc, char** argv)
 
     h = OpenMoDevice();
     if (h == INVALID_HANDLE_VALUE) {
-        fprintf(stderr, "Failed to open MoVanguard device: %lu\n", GetLastError());
+        fprintf(stderr, "Failed to open MoVanguard device (SCM) ou canal stealth \\\\.\\NUL: %lu\n", GetLastError());
         return 1;
     }
 

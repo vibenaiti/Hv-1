@@ -59,18 +59,94 @@
   lancado (VmEntryCount=0) — nao exercita o caminho do bug.
 - Decisao: validar a ARVORE (build 241664 bytes), nao o seal.
 
-## Checklist desta rodada
-- [x] 1. Build /W4 /WX verde da arvore (241664 bytes).
-- [ ] 2. Deploy do build da arvore + reboot; confirmar heartbeat + driver ativo.
-- [ ] 3. Rodada de estresse: canary armado + ciclos launch resident / eject
-       automatico (wd=60s) por >= 40 min. PASS = zero freeze, zero dump,
-       canary sem mismatch, VmExitCount crescendo a cada leg.
-- [ ] 4. Se freeze/0xA recorrer: perna de bissecao HV_BISECT_NO_NPT_EXTRAS
-       (shadow fora) e depois HV_BISECT_TSC_ZERO; coletar dump via canary.
-- [ ] 5. Atualizar vault (handoff) + hv1-status.md; push do commit.
+## Resultados das rodadas (2026-10-22 UTC, bancada win10 19045, 12 CPUs AMD)
+Metodologia: heartbeat winup (beat 15s -> VPS :9876; gap >40s = freeze) +
+contadores hvctl. Freeze NUNCA gera dump. wd=600 = residencia sem eject.
+
+| Leg | Build | Flags | Resultado |
+|---|---|---|---|
+| tree v0.35 | 37e7aab6 | (default) | freeze +16s, +2s (2 boots) |
+| NO_NPT_EXTRAS | 4fec97ce | shadow off | freeze ~68s (perto do eject wd=60) |
+| HIDE_VMM=0 | 5224b86e | 6.5e off | freeze ~40s residencia pura |
+| MINIMAL | 7ec6f4d8 | TUDO off (CPUID/TSC-MSR/probe/NPT-extras/TSC_ZERO/HIDE) | **12min LIMPO**, eject limpo, VmExit=22 |
+| TSC_ONLY | b81c01e8 | TSC on, resto off | **12min LIMPO**, VmExit=22 (RDMSR TSC raro — perna quase inerte) |
+| CPUID_ON | 573f4c72 | CPUID+TSC on, resto off | **freeze ~40s residencia pura** |
+
+## CONCLUSAO DE BISSECAO (verificada)
+O gatilho do freeze e' o **CPUID intercept** (ou a frequencia de exits que ele
+cria — CPUID e' o exit mais frequente no Windows; minimal/TSC tiveram ~22
+exits/12min, legs com CPUID ~233 exits/60s e freezam). Inocentados: NPT
+shadow, HIDE_VMM (6.5e), eject/watchdog timers, TSC MSR path.
+
+## Hipoteses refinadas no caminho CPUID
+1. Frequencia: alguma janela de corrupcao no caminho comum de exit/VMRUN so
+   e' atingida sob alta taxa de exits (race no descriptor host / VmcbPa em
+   [rsp] — hipotese consolidada da captura 3).
+2. Handler CPUID: __cpuidex em root (GIF=0) + writes em regs/Vmcb->State.Rax
+   + SvmShadowApplyCpuidRules (bounded, estatico — improvavel).
+3. NESTED_PROBE: SvmProbeRecord no caminho CPUID faz IoQueueWorkItem a partir
+   do contexto de vmexit (root mode) — mesmo mecanismo do VMRUN_SUMMARY.
+   Discriminador: leg CPUID_ON + NESTED_PROBE=0.
+
+## Proximas pernas (bancada up)
+- [x] A. CPUID_ON + NESTED_PROBE=0 (47b0a0c6) — **12min LIMPO, 160423 exits,
+      eject limpo**. => CORRUPTOR = NESTED_PROBE (SvmProbeRecord ->
+      IoQueueWorkItem de root mode/GIF=0 ao atingir flush threshold).
+      Frequencia de exits inocentada (160k exits sem freeze). Handler CPUID
+      inocentado. O probe era a carga ativa nas legs que freezaram (CPUID
+      alimenta o ring ate o threshold; MINIMAL/TSC tinham ~22 exits = ring
+      nunca enchia).
+- [ ] B. Fix estrutural do probe (flush movido p/ PASSIVE: flag + timer ou
+      so no stop via SvmProbeFlushSync) — pre-requisito p/ re-ligar a sonda.
+      ATE LA: NESTED_PROBE default 0 no build bat (v0.36).
+- [ ] C. Validacao final v0.36 (c59e3839 = full features, probe OFF):
+      20 ciclos launch/eject wd=60 + 12min residencia pura wd=600.
 
 ## Riscos
 - Freeze exige reset FISICO (sem kd vivo no netbook nao ha .reboot remoto).
   winup-signal detecta (gap de beats) mas nao recupera.
 - Canary T_CANARY_BUGCHECK=1: mismatch vira bugcheck com dump (auto-reboot
   se configurado) — preferivel a freeze mudo.
+
+## ADENDO 5 (2026-10-23) — v0.40 probe-pull validado + reinterpretacao da assinatura
+
+### v0.40 (probe-pull) — VALIDADO em bancada
+- Rework: ring NESTED_PROBE drena SO por pull (IOCTL PROBE_DUMP) ou flush
+  sincrono no stop; IoQueueWorkItem de vmexit removido de vez. VMCB12 dump
+  tardio via IOCTL PROBE_READPHYS (PASSIVE, guards completos) em vez de ler
+  no exit (GIF=0). Cliente: `hvctl_phaseC probedump` / `proberead <gpa> <sz>`.
+- Aceite (bancada 10/23, driver mapeado kdu -prv 30, SB ON): resident
+  0xFFE wd=600 com CPUID intercept + probe ON (config que freezava em ~40s
+  pre-v0.36): 10min limpos, 57.834 exits, eject limpo EjectCount=11/11,
+  canal stealth (\\.\NUL) vivo antes/durante/depois, probedump drenou ring
+  com resident ativo. Build verde /W4 /WX.
+- Observacao: morte do canal stealth vista 2x em 10/23 ~5min pos-launch NAO
+  reproduziu nas 3 rodadas seguintes (idle 12min ok, resident 10min ok,
+  probedump ok). Estacionada; sonda pronta para capturar se voltar.
+
+### REINTERPRETACAO (evidencia): a "assinatura de corrupcao" {0x00B40F40,
+0x2FD3FBFF75C237FF} sao os RESULTADOS NORMAIS de CPUID leaf 0x80000001
+(EBX=BrandId=0x00B40F40; ECX=0x75C237FF; EDX=0x2FD3FBFF — feature masks AMD).
+O anel da sonda mostra esses valores em TODOS os exits CPUID 0x80000001
+(CPU1). Ou seja: o escritor selvagem da Fase 6.5 gravava ESTADO DE REGISTROS
+DE GUEST (quad de resultado CPUID) em memoria kernel arbitraria — reforca a
+hipotese 3 (state-save VMRUN/VMSAVE com VmcbPa/descriptor desviado), NAO um
+scribbler com valores "phys-shaped". Os qwords misteriosos do winlogon/
+svchost/timers eram EBX/ECX/EDX de CPUID 80000001.
+Corolario: qualquer campo kernel com 0x00B40F40 ou 0x2FD3FBFF75C237FF sob
+resident = evidencia de write de guest-state fora do lugar, nao de ataque
+externo.
+
+### AMBIENTE NOVO (10/23): SECURE BOOT ON real na bancada
+- Firmware com SB ON (Confirm-SecureBootUEFI=True; winload regrava
+  UEFISecureBootEnabled=1; era 0 antes). BCD perdeu as flags de debug
+  (kdnet morto com SB). EfiGuard/bootkit NAO roda com SB => HvCoreR15
+  BOOT_START unsigned = winload rejeita => loop de Automatic Repair
+  (0xc0000428, sem dump, sem kd, SrtTrail ausente).
+- Caminho de carga vigente: **mapeado via KDU provider 30
+  (AMDRyzenMasterDriver) — FUNCIONA COM SB ON** (VBS/HVCI off:
+  vsmlaunchtype=Off). Ferramenta: C:\hvstack_v2\kdu\bin\kdu.exe,
+  tools\kdumap.ps1. wrapper.log confirma "mapped exit status=0".
+- Servico HvCoreR15 deixado em start=disabled para nao envenenar boot.
+- BYOVD (KDU/mapping) vira O caminho de carga enquanto SB estiver on —
+  alinhado com a diretriz do projeto.

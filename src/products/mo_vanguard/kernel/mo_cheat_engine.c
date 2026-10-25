@@ -57,6 +57,19 @@ static BOOLEAN g_CheatEngineInitialized = FALSE;
 static MO_ATTACHED_PROCESS g_Attached[MO_MAX_ATTACHED_PROCESSES];
 static KSPIN_LOCK g_AttachedLock;
 
+// WDK 10.0.28000 nao declara MmCopyVirtualMemory para kernel aqui —
+// prototype manual (existe desde Win10 TH1, nt!MmCopyVirtualMemory).
+NTKERNELAPI
+NTSTATUS
+MmCopyVirtualMemory(
+    _In_ PEPROCESS SourceProcess,
+    _In_ PVOID SourceAddress,
+    _In_ PEPROCESS TargetProcess,
+    _Out_ PVOID TargetAddress,
+    _In_ SIZE_T BufferSize,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _Out_ PSIZE_T ReturnSize);
+
 static PMO_ATTACHED_PROCESS MoCheatFindProcess(_In_ ULONG ProcessId)
 {
     PMO_ATTACHED_PROCESS slot = NULL;
@@ -89,10 +102,10 @@ static BOOLEAN MoReadProcessPebImageBase(
     _Out_ PUINT64 ImageBase,
     _Out_ PULONG ImageSize)
 {
-    KAPC_STATE apcState;
     UINT64 base = 0;
     ULONG size = 0;
     BOOLEAN ok = FALSE;
+    SIZE_T copied = 0;
 
     PAGED_CODE();
     *ImageBase = 0;
@@ -100,28 +113,40 @@ static BOOLEAN MoReadProcessPebImageBase(
     if (!Peb)
         return FALSE;
 
-    KeStackAttachProcess(Process, &apcState);
-    __try {
-        // PEB+0x10 = ImageBaseAddress (user-mode pointer).
-        ProbeForRead((PVOID)Peb, sizeof(PVOID), sizeof(PVOID));
-        base = *(PUINT64)((PUCHAR)Peb + 0x10);
-        if (base) {
-            // Read optional header SizeOfImage at base+0x3C + 0x50.
-            PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)(ULONG_PTR)base;
-            ProbeForRead(dos, sizeof(IMAGE_DOS_HEADER), sizeof(UCHAR));
-            if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
-                PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)((PUCHAR)base + dos->e_lfanew);
-                ProbeForRead(nt, sizeof(IMAGE_NT_HEADERS), sizeof(UCHAR));
-                if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                    size = nt->OptionalHeader.SizeOfImage;
-                    ok = TRUE;
-                }
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = FALSE;
+    // v0.42: sem attach/SEH — MmCopyVirtualMemory e' seguro em imagem
+    // mapeada (SEH nao despacha; ver MoCopyProcessMemory).
+    // PEB+0x10 = ImageBaseAddress (user-mode pointer).
+    if (!NT_SUCCESS(MmCopyVirtualMemory(Process, (PVOID)(ULONG_PTR)(Peb + 0x10),
+                                        PsGetCurrentProcess(), &base,
+                                        sizeof(base), KernelMode, &copied)) ||
+        copied != sizeof(base) || base == 0) {
+        return FALSE;
     }
-    KeUnstackDetachProcess(&apcState);
+    {
+        // DOS header + NT headers via leitura cruzada (sem tocar VA do alvo
+        // diretamente — excecao nao e' opcao no mapeado).
+        IMAGE_DOS_HEADER dos;
+        IMAGE_NT_HEADERS nt;
+        RtlZeroMemory(&dos, sizeof(dos));
+        RtlZeroMemory(&nt, sizeof(nt));
+        copied = 0;
+        if (!NT_SUCCESS(MmCopyVirtualMemory(Process, (PVOID)(ULONG_PTR)base,
+                                            PsGetCurrentProcess(), &dos,
+                                            sizeof(dos), KernelMode, &copied)) ||
+            copied != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+            return FALSE;
+        }
+        copied = 0;
+        if (!NT_SUCCESS(MmCopyVirtualMemory(Process,
+                                            (PVOID)(ULONG_PTR)(base + dos.e_lfanew),
+                                            PsGetCurrentProcess(), &nt,
+                                            sizeof(nt), KernelMode, &copied)) ||
+            copied != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE) {
+            return FALSE;
+        }
+        size = nt.OptionalHeader.SizeOfImage;
+        ok = TRUE;
+    }
 
     if (ok) {
         *ImageBase = base;
@@ -289,6 +314,109 @@ NTSTATUS MoHandleCheatAttach(
     return STATUS_SUCCESS;
 }
 
+// v0.45: R/W de processo por CR3-walk + acesso FISICO.
+// Motivo (evidencia LUNE 2026-10-24): vgk hooka MmCopyVirtualMemory por IAT
+// (e so ela). O caminho MmCopyVirtualMemory do v0.42 passa PELO gancho do
+// vgk. Este caminho nao chama API de processo nenhuma: traduz VA->PA andando
+// as tabelas de pagina do alvo via leitura fisica e acessa o PA direto.
+// Sem attach, sem handle, sem SEH (fisico nao falta apos walk validado).
+#define MO_PAGE_PRESENT  0x1ULL
+#define MO_PAGE_PS       0x80ULL   // large page (2MB/1GB)
+#define MO_PA_MASK       0x000FFFFFFFFFF000ULL
+
+static BOOLEAN MoPhysRead(_In_ UINT64 Pa, _Out_ PVOID Buf, _In_ ULONG Size)
+{
+    MM_COPY_ADDRESS src;
+    SIZE_T copied = 0;
+    NTSTATUS st;
+    src.PhysicalAddress.QuadPart = (LONGLONG)Pa;
+    st = MmCopyMemory(Buf, src, Size, MM_COPY_MEMORY_PHYSICAL, &copied);
+    return NT_SUCCESS(st) && copied == Size;
+}
+
+static BOOLEAN MoPhysWrite(_In_ UINT64 Pa, _In_ const VOID* Buf, _In_ ULONG Size)
+{
+    PHYSICAL_ADDRESS pa;
+    PVOID va;
+    pa.QuadPart = (LONGLONG)Pa;
+    va = MmMapIoSpace(pa, Size, MmCached);   // RAM mapeada nao falta (walk validou)
+    if (!va)
+        return FALSE;
+    RtlCopyMemory(va, Buf, Size);
+    MmUnmapIoSpace(va, Size);
+    return TRUE;
+}
+
+// Traduz VA->PA pelas tabelas do alvo (4 niveis, large pages 2M/1G).
+static BOOLEAN MoTranslateVa(_In_ UINT64 Cr3, _In_ UINT64 Va, _Out_ UINT64* PaOut)
+{
+    UINT64 entry;
+    UINT64 table = Cr3 & MO_PA_MASK;
+    int level;
+
+    *PaOut = 0;
+    for (level = 3; level >= 0; --level) {
+        // PML4 idx = Va>>39, PDPT = >>30, PD = >>21, PT = >>12
+        UINT64 idx = (Va >> (12 + level * 9)) & 0x1FFULL;
+        if (!MoPhysRead(table + idx * 8, &entry, sizeof(entry)))
+            return FALSE;
+        if (!(entry & MO_PAGE_PRESENT))
+            return FALSE;
+        if (level == 2 && (entry & MO_PAGE_PS)) {   // 1GB
+            *PaOut = (entry & 0x000FFFFFC0000000ULL) | (Va & 0x3FFFFFFFULL);
+            return TRUE;
+        }
+        if (level == 1 && (entry & MO_PAGE_PS)) {   // 2MB
+            *PaOut = (entry & 0x000FFFFFFFE00000ULL) | (Va & 0x1FFFFFULL);
+            return TRUE;
+        }
+        table = entry & MO_PA_MASK;
+    }
+    *PaOut = table | (Va & 0xFFFULL);
+    return TRUE;
+}
+
+static NTSTATUS MoCopyProcessMemoryPhys(
+    _In_ PMO_ATTACHED_PROCESS Slot,
+    _In_ UINT64 Address,
+    _In_ ULONG Size,
+    _In_ BOOLEAN Write,
+    _Inout_ PVOID Data)
+{
+    ULONG done = 0;
+    PUCHAR data = (PUCHAR)Data;
+
+    PAGED_CODE();
+
+    if (!Slot || !Slot->Active)
+        return STATUS_INVALID_PARAMETER;
+    if (Size == 0)
+        return STATUS_SUCCESS;
+    if (Slot->Cr3 == 0)
+        return STATUS_UNSUCCESSFUL;
+
+    while (done < Size) {
+        UINT64 pa;
+        ULONG chunk;
+        ULONG pageOff = (ULONG)((Address + done) & 0xFFFULL);
+
+        if (!MoTranslateVa(Slot->Cr3, Address + done, &pa))
+            return STATUS_UNSUCCESSFUL;   // pagina nao-presente no alvo
+        chunk = PAGE_SIZE - pageOff;
+        if (chunk > Size - done)
+            chunk = Size - done;
+        if (Write) {
+            if (!MoPhysWrite(pa, data + done, chunk))
+                return STATUS_UNSUCCESSFUL;
+        } else {
+            if (!MoPhysRead(pa, data + done, chunk))
+                return STATUS_UNSUCCESSFUL;
+        }
+        done += chunk;
+    }
+    return STATUS_SUCCESS;
+}
+
 static NTSTATUS MoCopyProcessMemory(
     _In_ PMO_ATTACHED_PROCESS Slot,
     _In_ UINT64 Address,
@@ -296,10 +424,8 @@ static NTSTATUS MoCopyProcessMemory(
     _In_ BOOLEAN Write,
     _Inout_ PVOID Data)
 {
-    NTSTATUS status = STATUS_SUCCESS;
-    KAPC_STATE apcState;
     SIZE_T copied = 0;
-    PUCHAR guestVa = (PUCHAR)(ULONG_PTR)Address;
+    NTSTATUS status;
 
     PAGED_CODE();
 
@@ -308,22 +434,22 @@ static NTSTATUS MoCopyProcessMemory(
     if (Size == 0)
         return STATUS_SUCCESS;
 
-    KeStackAttachProcess(Slot->Process, &apcState);
-    __try {
-        if (Write) {
-            ProbeForWrite(guestVa, Size, 1);
-            RtlCopyMemory(guestVa, Data, Size);
-            copied = Size;
-        } else {
-            ProbeForRead(guestVa, Size, 1);
-            RtlCopyMemory(Data, guestVa, Size);
-            copied = Size;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        status = GetExceptionCode();
-        copied = 0;
+    // v0.45: caminho primario = CR3-walk fisico (invisivel ao IAT hook do
+    // vgk em MmCopyVirtualMemory). Fallback: MmCopyVirtualMemory (coberto
+    // pelo hook — usar so se o walk falhar por motivo transitório).
+    status = MoCopyProcessMemoryPhys(Slot, Address, Size, Write, Data);
+    if (NT_SUCCESS(status))
+        return status;
+
+    if (Write) {
+        status = MmCopyVirtualMemory(PsGetCurrentProcess(), Data,
+                                     Slot->Process, (PVOID)(ULONG_PTR)Address,
+                                     Size, KernelMode, &copied);
+    } else {
+        status = MmCopyVirtualMemory(Slot->Process, (PVOID)(ULONG_PTR)Address,
+                                     PsGetCurrentProcess(), Data,
+                                     Size, KernelMode, &copied);
     }
-    KeUnstackDetachProcess(&apcState);
 
     if (NT_SUCCESS(status) && copied == 0)
         status = STATUS_UNSUCCESSFUL;

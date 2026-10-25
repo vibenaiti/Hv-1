@@ -5,6 +5,10 @@
 #include <ntddk.h>
 #include "../inc/mo_vanguard.h"
 
+// Dispatch principal do HvCore (driver_phaseC.c) — o canal stealth
+// (mo_vanguard.c) encaminha as ranges HVLAB/tactical/MO para ele.
+NTSTATUS HvPhaseCDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp);
+
 // Submódulos
 NTSTATUS MoKillerInitialize(_In_ PDEVICE_OBJECT HvDeviceObject);
 VOID     MoKillerCleanup(VOID);
@@ -69,3 +73,11 @@ NTSTATUS MoHandleCheatProtect(
     _In_ ULONG InLen,
     _In_ ULONG OutLen,
     _Out_ PULONG_PTR Info);
+
+// v0.46b: drain do ring de conteudo do sniffer vgk (mo_ac_killer.c),
+// chamado pelo watchdog thread do canal (PASSIVE).
+VOID MoSniffDrainPending(VOID);
+
+// v0.49 (T-M4): checagem do slot MajorFunction[14] do \Driver\vgk
+// (RESTORE/SOBRESCRITA + re-arm). Chamado pelo watchdog thread.
+ULONG MoVgkSniffWatchdogCheck(VOID);

@@ -188,8 +188,10 @@ PEPT_STATE NptBuildIdentity(VOID)
     }
     ExFreePool(ranges);
 #if !defined(HV_NPT_HIDE_VMM) || (HV_NPT_HIDE_VMM != 0)
-    // Default ON (Fase 6.5e): tabelas NPT invisiveis p/ o guest — acesso vira
-    // #NPF fail-loud (HVR1 c/ dump) em vez de corrupcao silenciosa.
+    // ATENCAO (Adendo 9, 2026-10-24): build default NAO chega aqui — o bat
+    // injeta /DHV_NPT_HIDE_VMM=0 por padrao. Esconder as tabelas mina paginas
+    // de RAM usavel do guest: sob pressao de memoria (jogo/churn) o Windows
+    // aloca a pagina -> #NPF not-present -> HVR1/freeze. Confirmado A/B.
     ept->HiddenVmmPages = NptHideVmmPages(ept);
 #endif
     KdPrint(("HvCore/NPT: identity 0..%llx tabelas=%lu\n",

@@ -445,8 +445,9 @@ static ULONG_PTR HvMultiCpuWorker(ULONG_PTR Context)
         return code;
     }
 
-#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS)
-    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1): sem estado de shadow por vCPU —
+#if defined(NPT_SHADOW_ENABLE) && !defined(HV_BISECT_NO_NPT_EXTRAS) && !defined(HV_GAME_NOSHADOW)
+    // BISECT (HV_BISECT_NO_NPT_EXTRAS=1) / GAME-NOSHADOW (HV_GAME_NOSHADOW=1):
+    // sem estado de shadow por vCPU —
     // NPT fica 1:1 puro (o handler de NPF em svm_phaseC.c tambem e' gated).
     {
         NTSTATUS nptShadowStatus = NptShadowVcpuInit(g_Hv.Vcpus[cpu]);

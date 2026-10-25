@@ -23,6 +23,106 @@
 
 static VOID Usage(VOID);
 
+// PROBE-PULL: drena o ring de observacao nested (NESTED_PROBE) via IOCTL pull
+// e grava texto em C:\hvstack_v2\logs\probe-dump.txt. Loop ate Count==0.
+static int CmdProbeDump(HANDLE device)
+{
+    static const char* kNames[] = {
+        "?", "VMCB12_HDR", "VMCB12_FIELD", "INSTR",
+        "MSR_READ", "MSR_WRITE", "CPUID", "VMRUN_SUMMARY", "MARKER"
+    };
+    // header (32B) + ring inteiro (256*48B)
+    static unsigned char buf[sizeof(HVLAB_PROBE_DUMP_RESPONSE) + 256 * sizeof(HVLAB_PROBE_ENTRY)];
+    FILE* f = NULL;
+    UINT64 total = 0;
+    int rounds = 0;
+
+    if (fopen_s(&f, "C:\\hvstack_v2\\logs\\probe-dump.txt", "a") != 0 || !f) {
+        fprintf(stderr, "probedump: nao abriu o log de destino\n");
+        return 1;
+    }
+
+    for (;;) {
+        HVLAB_PROBE_DUMP_RESPONSE* res = (HVLAB_PROBE_DUMP_RESPONSE*)buf;
+        DWORD bytes = 0;
+        UINT32 i;
+
+        if (!DeviceIoControl(device, HVLAB_IOCTL_PROBE_DUMP, NULL, 0,
+                             buf, sizeof(buf), &bytes, NULL)) {
+            DWORD err = GetLastError();
+            fprintf(stderr, "probedump: IOCTL falhou err=%lu%s\n", err,
+                    err == 50 ? " (NOT_SUPPORTED: build sem NESTED_PROBE_ENABLE)" : "");
+            fclose(f);
+            return 1;
+        }
+        if (bytes < sizeof(HVLAB_PROBE_DUMP_RESPONSE))
+            break;
+
+        for (i = 0; i < res->Count; ++i) {
+            const HVLAB_PROBE_ENTRY* e =
+                (const HVLAB_PROBE_ENTRY*)(buf + sizeof(HVLAB_PROBE_DUMP_RESPONSE)) + i;
+            const char* name = (e->Code < 9) ? kNames[e->Code] : "?";
+            fprintf(f, "tsc=%llX cpu=%u %-14s A=%016llX B=%016llX C=%016llX D=%016llX\n",
+                    e->Tsc, e->Cpu, name, e->A, e->B, e->C, e->D);
+        }
+        total += res->Count;
+        rounds++;
+        if (res->Overflow)
+            fprintf(f, "; OVERFLOW: produtor passou do consumidor (perda de entradas)\n");
+        if (res->Count == 0 || rounds > 64)
+            break;
+    }
+
+    fclose(f);
+    printf("probedump: %llu entradas drenadas em %d rounds -> C:\\hvstack_v2\\logs\\probe-dump.txt\n",
+           (unsigned long long)total, rounds);
+    return 0;
+}
+
+// PROBE-PULL: leitura fisica tardia (ex.: VMCB12 do vgk) em PASSIVE.
+// Uso: proberead <gpa-hex> <size> -> C:\hvstack_v2\logs\probe-read.bin
+static int CmdProbeRead(HANDLE device, UINT64 gpa, UINT32 size)
+{
+    static unsigned char buf[sizeof(HVLAB_PROBE_READPHYS_REQUEST) + HVLAB_PROBE_READPHYS_MAX];
+    HVLAB_PROBE_READPHYS_REQUEST* req = (HVLAB_PROBE_READPHYS_REQUEST*)buf;
+    HVLAB_PROBE_READPHYS_RESPONSE* res = (HVLAB_PROBE_READPHYS_RESPONSE*)buf;
+    DWORD bytes = 0;
+    FILE* f = NULL;
+    UINT32 i;
+
+    if (size == 0 || size > HVLAB_PROBE_READPHYS_MAX) {
+        fprintf(stderr, "proberead: size 1..%u\n", HVLAB_PROBE_READPHYS_MAX);
+        return 1;
+    }
+    ZeroMemory(buf, sizeof(buf));
+    req->Gpa = gpa;
+    req->Size = size;
+
+    if (!DeviceIoControl(device, HVLAB_IOCTL_PROBE_READPHYS,
+                         buf, sizeof(HVLAB_PROBE_READPHYS_REQUEST),
+                         buf, sizeof(buf), &bytes, NULL)) {
+        fprintf(stderr, "proberead: IOCTL falhou err=%lu\n", GetLastError());
+        return 1;
+    }
+    if (bytes < sizeof(HVLAB_PROBE_READPHYS_RESPONSE) || res->Status != 0) {
+        fprintf(stderr, "proberead: status kernel=%lu\n", res->Status);
+        return 1;
+    }
+    if (fopen_s(&f, "C:\\hvstack_v2\\logs\\probe-read.bin", "wb") != 0 || !f) {
+        fprintf(stderr, "proberead: nao abriu destino\n");
+        return 1;
+    }
+    fwrite(buf + sizeof(HVLAB_PROBE_READPHYS_RESPONSE), 1, res->Size, f);
+    fclose(f);
+
+    printf("proberead: %lu bytes de GPA 0x%llX -> probe-read.bin\n  head:",
+           res->Size, (unsigned long long)gpa);
+    for (i = 0; i < res->Size && i < 32; ++i)
+        printf(" %02X", buf[sizeof(HVLAB_PROBE_READPHYS_RESPONSE) + i]);
+    printf("\n");
+    return 0;
+}
+
 // DiskSpoof CDO interface (kept self-contained; matches diskspoof.c).
 #define DS_WIN32_NAME          L"\\\\.\\DiskSpoofCtl"
 #define DS_IOCTL_SET_SERIAL    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x904, METHOD_BUFFERED, FILE_WRITE_DATA)
@@ -164,9 +264,35 @@ static HANDLE OpenDevice(VOID)
                                 GENERIC_READ | GENERIC_WRITE,
                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 NULL, OPEN_EXISTING, 0, NULL);
-    if (device == INVALID_HANDLE_VALUE)
+    if (device != INVALID_HANDLE_VALUE)
+        return device;
+
+    // Fallback: canal stealth (INTERCEPT_COMM). Driver mapeado via KDU nao
+    // tem \\.\HvCoreR15; o modulo hooka IRP_MJ_DEVICE_CONTROL de \Device\Null.
+    // \\.\NUL abre SEMPRE — validar com IOCTL_STATUS (Version==3 e tamanho
+    // exato; o Null real completaria com Information=0).
+    device = CreateFileW(L"\\\\.\\NUL",
+                         GENERIC_READ | GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, 0, NULL);
+    if (device == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "OpenDevice failed: %lu\n", GetLastError());
-    return device;
+        return device;
+    }
+    {
+        HVLAB_STATUS probe;
+        DWORD bytes = 0;
+        ZeroMemory(&probe, sizeof(probe));
+        if (DeviceIoControl(device, HVLAB_IOCTL_STATUS, NULL, 0,
+                            &probe, sizeof(probe), &bytes, NULL) &&
+            bytes == sizeof(probe) && probe.Version == 3 && probe.DriverLoaded == 1) {
+            fprintf(stderr, "[canal stealth via \\\\.\\NUL]\n");
+            return device;
+        }
+    }
+    CloseHandle(device);
+    fprintf(stderr, "OpenDevice: canal stealth nao respondeu (hook ausente?)\n");
+    return INVALID_HANDLE_VALUE;
 }
 
 static BOOL QueryStatus(HANDLE device, HVLAB_STATUS* status)
@@ -4672,6 +4798,8 @@ static VOID Usage(VOID)
         "  hic-era <0..5|0xFF>\n"
         "  hic-mac\n"
         "  hic-disk\n"
+        "  probedump  (drena o ring NESTED_PROBE para C:\\hvstack_v2\\logs\\probe-dump.txt)\n"
+        "  proberead <gpa-hex> <size>  (leitura fisica tardia -> probe-read.bin)\n"
         "  mac-spoof [apply|status|disable]\n"
         "  disk-spoof [apply|status|disable]\n"
         "  npt <query|reset|validate>\n"
@@ -4756,6 +4884,12 @@ int main(int argc, char* argv[])
     } else if (_stricmp(argv[1], "probe") == 0) {
         if (argc != 3) { Usage(); goto Exit; }
         result = LaunchProbe(device, (UINT32)strtoul(argv[2], NULL, 0), TRUE) ? 0 : 1;
+    } else if (_stricmp(argv[1], "probedump") == 0) {
+        result = CmdProbeDump(device);
+    } else if (_stricmp(argv[1], "proberead") == 0) {
+        if (argc != 4) { Usage(); goto Exit; }
+        result = CmdProbeRead(device, _strtoui64(argv[2], NULL, 0),
+                              (UINT32)strtoul(argv[3], NULL, 0));
     } else if (_stricmp(argv[1], "launch") == 0) {
         HVLAB_STATUS status;
         UINT64 bitmap;

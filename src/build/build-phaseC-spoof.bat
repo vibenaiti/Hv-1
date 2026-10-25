@@ -16,9 +16,18 @@ if not defined MSVC_ROOT set MSVC_ROOT=C:\Program Files (x86)\Microsoft Visual S
 REM NESTED_PROBE (v0.33 Fase 5 etapa 1): sonda de observacao do init do vgk
 REM (shadow VM_CR/VM_HSAVE_PA sem tocar hardware, dump do VMCB12 no VMRUN,
 REM intercepts temporarios VMLOAD/VMSAVE/STGI/CLGI/SKINIT, ring ->
-REM C:\hvstack_v2\logs\svm-probe.log). Default LIGADO nesta fase.
-REM Para compilar SEM a sonda (v0.32 bit-a-bit): set NESTED_PROBE=0
-if not defined NESTED_PROBE set NESTED_PROBE=1
+REM C:\hvstack_v2\logs\svm-probe.log). Default DESLIGADO (ver nota Fase 6.5).
+REM Para compilar COM a sonda (diagnostico puntual): set NESTED_PROBE=1
+REM Fase 6.5 (2026-10-22): default VIRADO para 0 — bissecao em bancada provou
+REM que a sonda e' a fonte dos freezes mudos/0xA KiTimerWaitTest:
+REM SvmProbeRecord roda no fast dispatch (root mode, GIF=0, stack de vmexit) e
+REM chama IoQueueWorkItem ao atingir o flush threshold -> corrupcao das filas
+REM de trabalho/timer do kernel (freeze sem dump; PML4 do System corrompida).
+REM Evidencia: CPUID_ON+probe = freeze ~40s; CPUID_ON+NESTED_PROBE=0 = 12min
+REM limpo com 160423 exits; MINIMAL/TSC_ONLY (probe on, ~22 exits) limpos —
+REM o ring so atinge o threshold sob exits frequentes (CPUID).
+REM NAO re-ligar sem antes mover o flush para contexto PASSIVE (flag + timer).
+if not defined NESTED_PROBE set NESTED_PROBE=0
 REM BISECT (Fase 6.5): gates de bissecao do resident. Default = comportamento
 REM atual. Armar via env var =1 antes de chamar o batch, ex:
 REM   set HV_BISECT_NO_TSC_MSR=1 && build-phaseC-spoof.bat
@@ -28,12 +37,20 @@ REM   HV_BISECT_NO_PROBE_INSTR sem intercept VMLOAD/VMSAVE/STGI/CLGI/SKINIT
 REM   HV_BISECT_NO_NPT_EXTRAS  NPT 1:1 puro (sem NPT shadow per-vCPU)
 REM   HV_BISECT_TSC_ZERO       TscOffset=0 fixo, WRMSR TSC nativo (sem
 REM                            write-intercept), RDMSR TSC = host+0
-for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO) do (
+REM   HV_GAME_NOSHADOW         (Adendo 8/T2) nenhuma NPT shadow registrada —
+REM                            NPT 1:1 puro (SMBIOS/PCI-ECAM/per-vCPU off)
+REM   HV_BISECT_NO_WATCHDOG    (Adendo 8/H4) sem watchdog thread do canal
+REM                            (sem self-heal, sem drain do sniffer)
+for %%V in (HV_BISECT_NO_CPUID HV_BISECT_NO_TSC_MSR HV_BISECT_NO_PROBE_INSTR HV_BISECT_NO_NPT_EXTRAS HV_BISECT_TSC_ZERO HV_GAME_NOSHADOW HV_BISECT_NO_WATCHDOG) do (
     if "!%%V!"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /D%%V=1
 )
-REM HV_NPT_HIDE_VMM (Fase 6.5e): default ON — tabelas NPT not-present p/ guest.
-REM Polaridade invertida: so definir a flag quando o usuario DESLIGA (=0).
-if "%HV_NPT_HIDE_VMM%"=="0" set BISECT_FLAGS=!BISECT_FLAGS! /DHV_NPT_HIDE_VMM=0
+REM HV_NPT_HIDE_VMM: default OFF desde 2026-10-24 (Adendo 9) — esconder as
+REM tabelas NPT minava paginas de RAM do guest (not-present em GPA usavel):
+REM sob pressao de memoria o Windows tocava a pagina minada = #NPF = HVR1
+REM (causa raiz de TODOS os freezes resident+carga, confirmado A/B no churn:
+REM hide=1 morre em 2-8min; hide=0 16min limpos / 22,8TB). Stealth das
+REM tabelas fica como divida (ver Adendo 9). Ligar so p/ diagnostico: =1.
+if not "%HV_NPT_HIDE_VMM%"=="1" set BISECT_FLAGS=!BISECT_FLAGS! /DHV_NPT_HIDE_VMM=0
 if not defined BISECT_FLAGS set BISECT_FLAGS=
 set VER=10.0.28000.0
 

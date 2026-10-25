@@ -188,6 +188,14 @@ NTSTATUS NptShadowRegisterRegion(
     UINT32 allowExec
 )
 {
+#if defined(HV_GAME_NOSHADOW)
+    // GAME MODE (Adendo 8, T2): nenhuma shadow registrada — NPT 1:1 puro.
+    // Retorna SUCCESS para nao quebrar callers (smbios.c, pci_spoof.c).
+    (void)gpaBase; (void)pages; (void)type; (void)maskedData;
+    (void)dataOffset; (void)dataLength; (void)maxHits;
+    (void)allowRead; (void)allowWrite; (void)allowExec;
+    return STATUS_SUCCESS;
+#else
     if (!gpaBase || (gpaBase & (PAGE_SIZE - 1)))
         return STATUS_INVALID_PARAMETER;
     if (!pages || pages > NPT_SHADOW_REGION_MAX_BYTES / PAGE_SIZE)
@@ -322,6 +330,7 @@ NTSTATUS NptShadowRegisterRegion(
     KdPrint(("HvCore/NPT-SHADOW: Region registered gpa=%llx pages=%u type=%u read=%u write=%u exec=%u maxHits=%llu\n",
              gpaBase, pages, type, allowRead, allowWrite, allowExec, maxHits));
     return STATUS_SUCCESS;
+#endif // HV_GAME_NOSHADOW
 }
 
 NTSTATUS NptShadowUnregisterRegion(UINT64 gpaBase)
