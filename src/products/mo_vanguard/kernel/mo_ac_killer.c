@@ -1037,6 +1037,8 @@ static NTSTATUS MoKillerShieldHandles(
 // ---------------------------------------------------------------------------
 static PDRIVER_DISPATCH g_VgkOrigDeviceControl = NULL;
 static volatile LONG g_VgkSniffActive = 0;
+static PVOID g_VgkSlotVa = NULL;          // T-M4: slot MajorFunction[14] do vgk
+static PHYSICAL_ADDRESS g_VgkSlotPa = { 0 };
 
 static VOID MoLogSniff(_In_ ULONG Code, _In_ ULONG InLen, _In_ ULONG OutLen)
 {
@@ -1106,7 +1108,9 @@ static VOID MoLogSniffContent(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR
 
 // v0.46b: ring de conteudo (a completion do IRP pode vir em DISPATCH —
 // sem file I/O la; o watchdog thread drena em PASSIVE).
-#define MO_SNIFF_RING_CAP 64
+// v0.49: ring 64 -> 256 + contador de drops (G-M2S: perda de amostra vira
+// sinal visivel no log em vez de silencio).
+#define MO_SNIFF_RING_CAP 256
 typedef struct _MO_SNIFF_RING_ENTRY {
     ULONG Code;
     ULONG Len;
@@ -1115,6 +1119,17 @@ typedef struct _MO_SNIFF_RING_ENTRY {
 static MO_SNIFF_RING_ENTRY g_SniffRing[MO_SNIFF_RING_CAP];
 static volatile LONG g_SniffRingHead = 0;
 static volatile LONG g_SniffRingTail = 0;
+static volatile LONG g_SniffRingDrops = 0; // push com ring cheio
+
+// v0.49 (G-M2S, preparo M2-shadow): contadores por janela (reset a cada
+// drain/ciclo do watchdog) dos codigos quentes nao-heartbeat + heartbeat.
+// Mudanca de padrao pos-neutralize = risco R3 do review do plano M.
+#define MO_WIN_CODE_COUNT 4
+static const ULONG g_WinCodes[MO_WIN_CODE_COUNT] = {
+    0x22C00C, 0x22C098, 0x22C014, 0x22C034
+};
+static volatile LONG g_WinCounts[MO_WIN_CODE_COUNT] = { 0, 0, 0, 0 };
+static volatile LONG g_WinHeartbeat = 0; // 0x22C038 (tem de seguir > 0)
 
 static VOID MoSniffRingPush(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR* Data,
                             _In_ ULONG Len)
@@ -1122,8 +1137,11 @@ static VOID MoSniffRingPush(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR* 
     LONG head = g_SniffRingHead;
     LONG next = (head + 1) % MO_SNIFF_RING_CAP;
     MO_SNIFF_RING_ENTRY* e;
-    if (next == g_SniffRingTail)
-        return; // cheio: dropa (melhor que travar o dispatch do vgk)
+    if (next == g_SniffRingTail) {
+        // cheio: dropa (melhor que travar o dispatch do vgk), mas conta.
+        InterlockedIncrement(&g_SniffRingDrops);
+        return;
+    }
     e = &g_SniffRing[head];
     e->Code = Code;
     e->Len = Len > 32 ? 32 : Len;
@@ -1132,9 +1150,51 @@ static VOID MoSniffRingPush(_In_ ULONG Code, _In_reads_bytes_(Len) const UCHAR* 
     g_SniffRingHead = next;
 }
 
+// v0.49: logger de texto livre p/ o log de metadata (drops, janela G-M2S).
+static VOID MoSniffLogText(_In_z_ const char* fmt, ...)
+{
+    UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\??\\C:\\hvstack_v2\\logs\\mo-vgk-sniff.log");
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    HANDLE hFile;
+    LARGE_INTEGER offset;
+    char line[200];
+    va_list ap;
+    SIZE_T len;
+
+    va_start(ap, fmt);
+    if (!NT_SUCCESS(RtlStringCchVPrintfA(line, sizeof(line), fmt, ap))) {
+        va_end(ap);
+        return;
+    }
+    va_end(ap);
+    if (!NT_SUCCESS(RtlStringCbLengthA(line, sizeof(line), &len)))
+        return;
+    offset.QuadPart = -1;
+    InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateFile(&hFile, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb,
+                                 NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                 FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        ZwWriteFile(hFile, NULL, NULL, NULL, &iosb, (PVOID)line, (ULONG)len, &offset, NULL);
+        ZwClose(hFile);
+    }
+}
+
 // Chamado pelo watchdog thread (mo_vanguard.c) em PASSIVE a cada ciclo.
 VOID MoSniffDrainPending(VOID)
 {
+    LONG drops = InterlockedExchange(&g_SniffRingDrops, 0);
+    LONG hb = InterlockedExchange(&g_WinHeartbeat, 0);
+    LONG w0 = InterlockedExchange(&g_WinCounts[0], 0);
+    LONG w1 = InterlockedExchange(&g_WinCounts[1], 0);
+    LONG w2 = InterlockedExchange(&g_WinCounts[2], 0);
+    LONG w3 = InterlockedExchange(&g_WinCounts[3], 0);
+
+    if (drops > 0)
+        MoSniffLogText("[SNIFF] ring drops=%ld\n", drops);
+    if (hb > 0 || w0 || w1 || w2 || w3)
+        MoSniffLogText("[WIN] hb=%ld c00C=%ld c098=%ld c014=%ld c034=%ld\n",
+                       hb, w0, w1, w2, w3);
     while (g_SniffRingTail != g_SniffRingHead) {
         MO_SNIFF_RING_ENTRY* e = &g_SniffRing[g_SniffRingTail];
         MO_SNIFF_RING_ENTRY snap;
@@ -1164,8 +1224,18 @@ static NTSTATUS MoVgkSniffCompletion(_In_ PDEVICE_OBJECT DeviceObject,
         ULONG outLen = (ULONG)Irp->IoStatus.Information;
         ULONG code = ctx->Code;
         if (sb && outLen > 0) {
+            // G-M2S (v0.49): contadores por janela ANTES do filtro FNV —
+            // o drain reseta a cada ciclo e loga o padrao (R3 review plano M).
+            ULONG wi;
+            if (code == 0x22C038) InterlockedIncrement(&g_WinHeartbeat);
+            for (wi = 0; wi < MO_WIN_CODE_COUNT; wi++) {
+                if (g_WinCodes[wi] == code) {
+                    InterlockedIncrement(&g_WinCounts[wi]);
+                    break;
+                }
+            }
             // FNV por codigo: so' empurra se o conteudo mudou ou 1/256
-            // (heartbeat a 80/s inundaria o ring de 64).
+            // (heartbeat a 80/s inundaria o ring).
             static UINT64 s_LastHash[8];
             static ULONG s_Ctr[8];
             ULONG slot = (code == 0x22C038) ? 0 : (code == 0x22C00C) ? 1 :
@@ -1272,9 +1342,39 @@ static NTSTATUS MoKillerInterceptDriverComm(_In_ UINT64 DriverBase)
     g_VgkOrigDeviceControl = (PDRIVER_DISPATCH)InterlockedExchangePointer(
         (PVOID*)&vgkDev->DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL],
         (PVOID)MoVgkHookDeviceControl);
+    // T-M4 (v0.49): guardar slot p/ o watchdog (self-heal + classificacao).
+    g_VgkSlotVa = &vgkDev->DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+    g_VgkSlotPa = MmGetPhysicalAddress(g_VgkSlotVa);
     InterlockedExchange(&g_VgkSniffActive, 1);
+    MoSniffLogText("[SNIFF] vgk slot VA=0x%p PA=0x%I64x orig=0x%p\n",
+                   g_VgkSlotVa, g_VgkSlotPa.QuadPart, g_VgkOrigDeviceControl);
     MoLogAuto("INTERCEPT_COMM: sniff armado em \\Driver\\vgk", STATUS_SUCCESS);
     return STATUS_SUCCESS;
+}
+
+// T-M4 (v0.49): chamado pelo watchdog thread (PASSIVE, 5s). Classifica o
+// estado do slot do vgk e re-arma se o hook foi removido. Retorna:
+// 0 = ok/ausente, 1 = RESTORE (voltou ao orig), 2 = SOBRESCRITA (desconhecido).
+ULONG MoVgkSniffWatchdogCheck(VOID)
+{
+    PDRIVER_DISPATCH cur;
+    if (!g_VgkSniffActive || !g_VgkSlotVa)
+        return 0;
+    cur = *(PDRIVER_DISPATCH*)g_VgkSlotVa;
+    if (cur == (PDRIVER_DISPATCH)MoVgkHookDeviceControl)
+        return 0;
+    if (cur == g_VgkOrigDeviceControl) {
+        MoSniffLogText("[SNIFF-WD] RESTORE (slot voltou ao orig) ts=%I64x\n",
+                       (UINT64)__rdtsc());
+        InterlockedExchangePointer(g_VgkSlotVa, (PVOID)MoVgkHookDeviceControl);
+        MoSniffLogText("[SNIFF-WD] re-armado\n");
+        return 1;
+    }
+    MoSniffLogText("[SNIFF-WD] SOBRESCRITA cur=0x%p ts=%I64x\n", cur,
+                   (UINT64)__rdtsc());
+    InterlockedExchangePointer(g_VgkSlotVa, (PVOID)MoVgkHookDeviceControl);
+    MoSniffLogText("[SNIFF-WD] re-armado (apos sobrescrita)\n");
+    return 2;
 }
 
 // ---------------------------------------------------------------------------

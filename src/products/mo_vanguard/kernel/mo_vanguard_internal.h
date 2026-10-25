@@ -77,3 +77,7 @@ NTSTATUS MoHandleCheatProtect(
 // v0.46b: drain do ring de conteudo do sniffer vgk (mo_ac_killer.c),
 // chamado pelo watchdog thread do canal (PASSIVE).
 VOID MoSniffDrainPending(VOID);
+
+// v0.49 (T-M4): checagem do slot MajorFunction[14] do \Driver\vgk
+// (RESTORE/SOBRESCRITA + re-arm). Chamado pelo watchdog thread.
+ULONG MoVgkSniffWatchdogCheck(VOID);

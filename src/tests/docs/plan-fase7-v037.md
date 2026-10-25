@@ -230,3 +230,28 @@ dobrado. Resident+jogo LIBERADO (build v0.48 = game-mode + hide OFF).
 Fecha a saga do freeze: causa raiz (Adendo 9) -> fix -> portao sintetico
 -> validacao real. Proximo: M1 (spoof heartbeat) na proxima sessao; O1
 (write em partida) so em conta burner.
+
+## ADENDO 11 (2026-10-25) — plano modulo M fundido (planner+reviewer), rota RELAY-FIRST
+
+Artefatos: /home/hermes/hv1-plano-moduloM-2026-10-25.md + review
+(hv1-plano-moduloM-review-2026-10-25.md, APROVADO-COM-RESSALVAS) +
+analise do heartbeat (hv1-analise-heartbeat-2026-10-25.md).
+
+- U1 RESOLVIDA offline: variante do 0x22C038 = contador/timestamp monotonico
+  (bytes0-3 fast, byte4 step ~0,13s, bytes6-7=039F const), keystream RC4
+  fixo por sessao. NAO e nonce. 8.812 amostras.
+- ROTA PRIMARIA = relay/passthrough seletivo: vgk intacto responde heartbeat
+  (conteudo+timing nativos, assinatura zero). Spoof v0.50+ = CONDICIONAL
+  (so se M2-shadow mostrar heartbeat morto).
+- Ordem: G0 (soak PG 40min hook armado sem jogo; inclui validar ARM do
+  neutralize sozinho) -> M2-shadow (neutralize callbacks + observar se vgk
+  segue respondendo 0x22C038 — gate G-M2S, 1 sessao burner) -> heartbeat
+  vivo: M2-armado (vgk killer pronto); morto: rota spoof (T-M1.x).
+- Orcamento: 2-3 sessoes burner (era 4-5). Conta burner + cooldown 48-72h.
+- ARM do neutralize auditado: existe (v0.32 manual/v0.34 auto), fail-closed
+  (bounds-check, dry-run sem escrita, registry gate default 0).
+- v0.49 (este commit): ring 256 + drops visiveis no log; [WIN] por ciclo
+  (hb + 0x22C00C/098/014/034) p/ detectar mudanca de padrao pos-neutralize
+  (risco R3); T-M4 watchdog no slot do vgk (RESTORE/SOBRESCRITA + re-arm,
+  log em mo-vgk-sniff.log); VA/PA do slot logados no install.
+- O2 (SVM-efemero) segue BLOQUEADO ate M2 verde-lobby + 1 partida curta.

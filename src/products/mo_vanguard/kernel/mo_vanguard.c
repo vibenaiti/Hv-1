@@ -184,6 +184,7 @@ static VOID MoChannelWatchdogThread(_In_opt_ PVOID Context)
             }
         }
         MoSniffDrainPending();  // v0.46b: flush do ring de conteudo do sniffer
+        (VOID)MoVgkSniffWatchdogCheck();  // v0.49 (T-M4): self-heal slot vgk
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
