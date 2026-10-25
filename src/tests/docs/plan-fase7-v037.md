@@ -255,3 +255,9 @@ analise do heartbeat (hv1-analise-heartbeat-2026-10-25.md).
   (risco R3); T-M4 watchdog no slot do vgk (RESTORE/SOBRESCRITA + re-arm,
   log em mo-vgk-sniff.log); VA/PA do slot logados no install.
 - O2 (SVM-efemero) segue BLOQUEADO ate M2 verde-lobby + 1 partida curta.
+
+### Adendo 11.1 — G0 VERDE (2026-10-25)
+Soak 45min v0.49 mapeado + hook MajorFunction[14] \Driver\vgk armado, SEM
+jogo: zero 0x109/0x1c, zero eventos [SNIFF-WD] (vgk nao auto-verifica a
+propria dispatch table), canal vivo. Hook do vgk liberado p/ sessoes com
+jogo. Proximo: M2-shadow (1 sessao burner).
