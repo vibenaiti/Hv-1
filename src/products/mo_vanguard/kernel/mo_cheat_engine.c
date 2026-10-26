@@ -57,18 +57,10 @@ static BOOLEAN g_CheatEngineInitialized = FALSE;
 static MO_ATTACHED_PROCESS g_Attached[MO_MAX_ATTACHED_PROCESSES];
 static KSPIN_LOCK g_AttachedLock;
 
-// WDK 10.0.28000 nao declara MmCopyVirtualMemory para kernel aqui —
-// prototype manual (existe desde Win10 TH1, nt!MmCopyVirtualMemory).
-NTKERNELAPI
-NTSTATUS
-MmCopyVirtualMemory(
-    _In_ PEPROCESS SourceProcess,
-    _In_ PVOID SourceAddress,
-    _In_ PEPROCESS TargetProcess,
-    _Out_ PVOID TargetAddress,
-    _In_ SIZE_T BufferSize,
-    _In_ KPROCESSOR_MODE PreviousMode,
-    _Out_ PSIZE_T ReturnSize);
+// Forward decls: primitivos fisicos definidos mais abaixo, usados pelo
+// attach (PEB read) antes do ponto de definicao.
+static BOOLEAN MoPhysRead(_In_ UINT64 Pa, _Out_ PVOID Buf, _In_ ULONG Size);
+static BOOLEAN MoTranslateVa(_In_ UINT64 Cr3, _In_ UINT64 Va, _Out_ UINT64* PaOut);
 
 static PMO_ATTACHED_PROCESS MoCheatFindProcess(_In_ ULONG ProcessId)
 {
@@ -102,10 +94,11 @@ static BOOLEAN MoReadProcessPebImageBase(
     _Out_ PUINT64 ImageBase,
     _Out_ PULONG ImageSize)
 {
+    UINT64 cr3, pa;
     UINT64 base = 0;
     ULONG size = 0;
-    BOOLEAN ok = FALSE;
-    SIZE_T copied = 0;
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS nt;
 
     PAGED_CODE();
     *ImageBase = 0;
@@ -113,46 +106,37 @@ static BOOLEAN MoReadProcessPebImageBase(
     if (!Peb)
         return FALSE;
 
-    // v0.42: sem attach/SEH — MmCopyVirtualMemory e' seguro em imagem
-    // mapeada (SEH nao despacha; ver MoCopyProcessMemory).
-    // PEB+0x10 = ImageBaseAddress (user-mode pointer).
-    if (!NT_SUCCESS(MmCopyVirtualMemory(Process, (PVOID)(ULONG_PTR)(Peb + 0x10),
-                                        PsGetCurrentProcess(), &base,
-                                        sizeof(base), KernelMode, &copied)) ||
-        copied != sizeof(base) || base == 0) {
+    cr3 = MoGetProcessCr3(Process);
+    if (!cr3)
         return FALSE;
-    }
-    {
-        // DOS header + NT headers via leitura cruzada (sem tocar VA do alvo
-        // diretamente — excecao nao e' opcao no mapeado).
-        IMAGE_DOS_HEADER dos;
-        IMAGE_NT_HEADERS nt;
-        RtlZeroMemory(&dos, sizeof(dos));
-        RtlZeroMemory(&nt, sizeof(nt));
-        copied = 0;
-        if (!NT_SUCCESS(MmCopyVirtualMemory(Process, (PVOID)(ULONG_PTR)base,
-                                            PsGetCurrentProcess(), &dos,
-                                            sizeof(dos), KernelMode, &copied)) ||
-            copied != sizeof(dos) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
-            return FALSE;
-        }
-        copied = 0;
-        if (!NT_SUCCESS(MmCopyVirtualMemory(Process,
-                                            (PVOID)(ULONG_PTR)(base + dos.e_lfanew),
-                                            PsGetCurrentProcess(), &nt,
-                                            sizeof(nt), KernelMode, &copied)) ||
-            copied != sizeof(nt) || nt.Signature != IMAGE_NT_SIGNATURE) {
-            return FALSE;
-        }
-        size = nt.OptionalHeader.SizeOfImage;
-        ok = TRUE;
-    }
 
-    if (ok) {
-        *ImageBase = base;
-        *ImageSize = size;
-    }
-    return ok;
+    // v0.50 (plano 003 E5): caminho 100% fisico — CR3-walk + leitura de PA.
+    // Nao chama API de copia de memoria de processo do OS (invisivel ao IAT
+    // hook do vgk) e nao dereferencia VA do alvo: falha de traducao e'
+    // fail-closed. PEB+0x10 = ImageBaseAddress (user-mode pointer).
+    if (!MoTranslateVa(cr3, Peb + 0x10, &pa) ||
+        !MoPhysRead(pa, &base, sizeof(base)) || base == 0)
+        return FALSE;
+
+    // DOS header + NT headers pelo mesmo caminho fisico.
+    if (!MoTranslateVa(cr3, base, &pa) ||
+        !MoPhysRead(pa, &dos, sizeof(dos)) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE)
+        return FALSE;
+
+    if (!MoTranslateVa(cr3, base + dos.e_lfanew, &pa) ||
+        !MoPhysRead(pa, &nt, sizeof(nt)) ||
+        nt.Signature != IMAGE_NT_SIGNATURE)
+        return FALSE;
+
+    // IMAGE_NT_HEADERS cabe numa pagina a partir de e_lfanew (real: ~0xE8).
+    size = nt.OptionalHeader.SizeOfImage;
+    if (size == 0)
+        return FALSE;
+
+    *ImageBase = base;
+    *ImageSize = size;
+    return TRUE;
 }
 
 static PMO_ATTACHED_PROCESS MoCheatAttachProcessEx(
@@ -289,6 +273,8 @@ NTSTATUS MoHandleCheatAttach(
     }
 
     req = (PMO_CHEAT_ATTACH_REQUEST)Buffer;
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
     pid = req->ProcessId;
     flags = req->Flags;
 
@@ -315,10 +301,10 @@ NTSTATUS MoHandleCheatAttach(
 }
 
 // v0.45: R/W de processo por CR3-walk + acesso FISICO.
-// Motivo (evidencia LUNE 2026-10-24): vgk hooka MmCopyVirtualMemory por IAT
-// (e so ela). O caminho MmCopyVirtualMemory do v0.42 passa PELO gancho do
-// vgk. Este caminho nao chama API de processo nenhuma: traduz VA->PA andando
-// as tabelas de pagina do alvo via leitura fisica e acessa o PA direto.
+// Motivo (evidencia LUNE 2026-10-24): vgk hooka por IAT a API do kernel que
+// copia memoria virtual entre processos (e so ela). Este caminho nao chama
+// API de processo nenhuma: traduz VA->PA andando as tabelas de pagina do
+// alvo via leitura fisica e acessa o PA direto.
 // Sem attach, sem handle, sem SEH (fisico nao falta apos walk validado).
 #define MO_PAGE_PRESENT  0x1ULL
 #define MO_PAGE_PS       0x80ULL   // large page (2MB/1GB)
@@ -424,9 +410,6 @@ static NTSTATUS MoCopyProcessMemory(
     _In_ BOOLEAN Write,
     _Inout_ PVOID Data)
 {
-    SIZE_T copied = 0;
-    NTSTATUS status;
-
     PAGED_CODE();
 
     if (!Slot || !Slot->Active)
@@ -434,26 +417,10 @@ static NTSTATUS MoCopyProcessMemory(
     if (Size == 0)
         return STATUS_SUCCESS;
 
-    // v0.45: caminho primario = CR3-walk fisico (invisivel ao IAT hook do
-    // vgk em MmCopyVirtualMemory). Fallback: MmCopyVirtualMemory (coberto
-    // pelo hook — usar so se o walk falhar por motivo transitório).
-    status = MoCopyProcessMemoryPhys(Slot, Address, Size, Write, Data);
-    if (NT_SUCCESS(status))
-        return status;
-
-    if (Write) {
-        status = MmCopyVirtualMemory(PsGetCurrentProcess(), Data,
-                                     Slot->Process, (PVOID)(ULONG_PTR)Address,
-                                     Size, KernelMode, &copied);
-    } else {
-        status = MmCopyVirtualMemory(Slot->Process, (PVOID)(ULONG_PTR)Address,
-                                     PsGetCurrentProcess(), Data,
-                                     Size, KernelMode, &copied);
-    }
-
-    if (NT_SUCCESS(status) && copied == 0)
-        status = STATUS_UNSUCCESSFUL;
-    return status;
+    // v0.50 (plano 003 E5): unico caminho = CR3-walk fisico. Zero chamada a
+    // API de memoria de processo do OS — o fallback anterior passava pelo
+    // gancho de IAT do vgk e foi removido. Falha de traducao = fail-closed.
+    return MoCopyProcessMemoryPhys(Slot, Address, Size, Write, Data);
 }
 
 NTSTATUS MoHandleCheatRead(
@@ -479,6 +446,8 @@ NTSTATUS MoHandleCheatRead(
         return STATUS_BUFFER_TOO_SMALL;
 
     req = (PMO_CHEAT_RW_REQUEST)Buffer;
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
     if (InLen < dataOff + req->Size)
         return STATUS_BUFFER_TOO_SMALL;
 
@@ -540,6 +509,8 @@ NTSTATUS MoHandleCheatWrite(
         return STATUS_BUFFER_TOO_SMALL;
 
     req = (PMO_CHEAT_RW_REQUEST)Buffer;
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
     if (InLen < dataOff + req->Size)
         return STATUS_BUFFER_TOO_SMALL;
 
@@ -587,7 +558,7 @@ NTSTATUS MoHandleCheatScan(
     ULONG pid;
     UINT64 startVa, endVa;
     ULONG patLen;
-    PUCHAR pattern;
+    PUCHAR pattern = NULL;
 
     PAGED_CODE();
     *Info = 0;
@@ -597,44 +568,66 @@ NTSTATUS MoHandleCheatScan(
         return STATUS_BUFFER_TOO_SMALL;
 
     req = (PMO_CHEAT_SCAN_REQUEST)Buffer;
-    if (InLen < patOff + req->PatternLength)
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
+
+    // Overflow-safe: InLen >= patOff + 1 garantido acima, logo InLen - patOff >= 1.
+    patLen = req->PatternLength;
+    if (patLen > InLen - patOff)
         return STATUS_BUFFER_TOO_SMALL;
 
     pid = req->ProcessId;
     startVa = req->StartVa;
     endVa = req->EndVa;
-    patLen = req->PatternLength;
-    pattern = req->Pattern;
 
     if (OutLen < sizeof(MO_CHEAT_SCAN_RESULT))
         return STATUS_BUFFER_TOO_SMALL;
 
+    // A4: METHOD_BUFFERED aliasa request e response no mesmo SystemBuffer.
+    // Copiar o pattern p/ buffer kernel proprio ANTES de zerar a response,
+    // senao RtlZeroMemory(res) destroi req->Pattern (scan virava busca por 00).
+    if (patLen > 0) {
+        pattern = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, patLen, 'MOSP');
+        if (pattern)
+            RtlCopyMemory(pattern, req->Pattern, patLen);
+    }
+
     res = (PMO_CHEAT_SCAN_RESULT)Buffer;
     RtlZeroMemory(res, sizeof(*res));
+
+    if (patLen > 0 && !pattern) {
+        res->Status = MoErrorGeneric;
+        *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+        return STATUS_SUCCESS;
+    }
 
     slot = MoCheatFindProcess(pid);
     if (!slot) {
         res->Status = MoErrorNotInitialized;
         *Info = sizeof(MO_CHEAT_SCAN_RESULT);
-        return STATUS_SUCCESS;
+        goto Cleanup;
     }
 
     if (patLen == 0 || startVa >= endVa) {
         res->Status = MoErrorInvalidParameter;
         *Info = sizeof(MO_CHEAT_SCAN_RESULT);
-        return STATUS_SUCCESS;
+        goto Cleanup;
     }
 
     page = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, PAGE_SIZE, 'MOSC');
     if (!page) {
         res->Status = MoErrorGeneric;
         *Info = sizeof(MO_CHEAT_SCAN_RESULT);
-        return STATUS_SUCCESS;
+        goto Cleanup;
     }
 
     maxMatches = RTL_NUMBER_OF(res->Matches);
 
-    for (addr = startVa; addr + patLen <= endVa; addr += PAGE_SIZE) {
+    // Overflow-safe: endVa - addr evita underflow; o limite superior no addr
+    // impede wrap do incremento em VAs proximas de 2^64.
+    for (addr = startVa;
+         addr < endVa && endVa - addr >= patLen && addr <= (~0ULL - PAGE_SIZE);
+         addr += PAGE_SIZE) {
         ULONG chunk = (endVa - addr > PAGE_SIZE) ? PAGE_SIZE : (ULONG)(endVa - addr);
         ULONG i;
         if (chunk < patLen)
@@ -657,12 +650,15 @@ NTSTATUS MoHandleCheatScan(
     }
 
 Done:
-    if (page)
-        ExFreePoolWithTag(page, 'MOSC');
-
     res->Status = MoSuccess;
     res->MatchCount = matchCount;
     *Info = sizeof(MO_CHEAT_SCAN_RESULT);
+
+Cleanup:
+    if (page)
+        ExFreePoolWithTag(page, 'MOSC');
+    if (pattern)
+        ExFreePoolWithTag(pattern, 'MOSP');
     return STATUS_SUCCESS;
 }
 
@@ -682,6 +678,8 @@ NTSTATUS MoHandleCheatProtect(
         return STATUS_BUFFER_TOO_SMALL;
 
     req = (PMO_CHEAT_ATTACH_REQUEST)Buffer;
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
     UNREFERENCED_PARAMETER(req);
 
     // TODO: NPT shadow write-watch na regiao do processo alvo. Requer hypervisor

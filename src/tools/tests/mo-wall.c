@@ -49,6 +49,7 @@ static int mo_read(uint64_t va, void* out, uint32_t size)
     req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(*req) + size);
     res = (MO_CHEAT_RW_RESPONSE*)calloc(1, resSize);
     if (!req || !res) { free(req); free(res); return 0; }
+    req->Magic = MO_REQUEST_MAGIC;
     req->ProcessId = g_pid;
     req->Address = va;
     req->Size = size;
@@ -118,6 +119,7 @@ int main(int argc, char** argv)
     if (!mo_open()) { fprintf(stderr, "canal falhou\n"); return 1; }
 
     memset(&areq, 0, sizeof(areq));
+    areq.Magic = MO_REQUEST_MAGIC;
     areq.ProcessId = g_pid;
     if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &areq, sizeof(areq),
                          &ares, sizeof(ares), &ret, NULL) || ares.Status != 0) {

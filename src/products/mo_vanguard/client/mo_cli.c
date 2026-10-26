@@ -37,7 +37,7 @@ static HANDLE OpenMoDevice(VOID)
         return h;
 
     {
-        MO_PING_REQUEST req = { '1POM', 1 };
+        MO_PING_REQUEST req = { MO_REQUEST_MAGIC, 1 };
         MO_PING_RESPONSE res = { 0 };
         DWORD returned = 0;
         if (DeviceIoControl(h, MO_IOCTL_PING, &req, sizeof(req),
@@ -54,7 +54,7 @@ static HANDLE OpenMoDevice(VOID)
 
 static int CmdPing(HANDLE h)
 {
-    MO_PING_REQUEST req = { '1POM', 1 };
+    MO_PING_REQUEST req = { MO_REQUEST_MAGIC, 1 };
     MO_PING_RESPONSE res = { 0 };
     DWORD returned;
 
@@ -79,6 +79,7 @@ static int CmdStatus(HANDLE h, int argc, char** argv)
         fprintf(stderr, "usage: status <target>\n");
         return 1;
     }
+    req.Magic = MO_REQUEST_MAGIC;
     req.Target = (uint32_t)strtoul(argv[2], NULL, 0);
 
     if (!DeviceIoControl(h, MO_IOCTL_KILLER_STATUS, &req, sizeof(req),
@@ -112,6 +113,7 @@ static int CmdAttach(HANDLE h, int argc, char** argv)
         fprintf(stderr, "usage: attach <pid>\n");
         return 1;
     }
+    req.Magic = MO_REQUEST_MAGIC;
     req.ProcessId = (uint32_t)strtoul(argv[2], NULL, 0);
 
     if (!DeviceIoControl(h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req),
@@ -154,6 +156,7 @@ static int CmdRead(HANDLE h, int argc, char** argv)
         goto Cleanup;
     }
 
+    req->Magic = MO_REQUEST_MAGIC;
     req->ProcessId = pid;
     req->Address = addr;
     req->Size = size;
@@ -213,6 +216,7 @@ static int CmdWrite(HANDLE h, int argc, char** argv)
     for (i = 0; i < (int)size; i++) {
         req->Data[i] = (uint8_t)strtoul(argv[4 + i], NULL, 16);
     }
+    req->Magic = MO_REQUEST_MAGIC;
     req->ProcessId = pid;
     req->Address = addr;
     req->Size = size;
@@ -265,6 +269,7 @@ static int CmdScan(HANDLE h, int argc, char** argv)
     for (i = 0; i < (int)patLen; i++) {
         req->Pattern[i] = (uint8_t)strtoul(argv[5 + i], NULL, 16);
     }
+    req->Magic = MO_REQUEST_MAGIC;
     req->ProcessId = pid;
     req->StartVa = start;
     req->EndVa = end;
@@ -298,6 +303,7 @@ static int CmdNeutralize(HANDLE h, int argc, char** argv)
         fprintf(stderr, "usage: neutralize <target> <flags> [baseHex sizeHex]  (0x1=callbacks 0x2=handles 0x4=comm 0x8=ARM 0x10=alvo-explicito; sem ARM = dry-run)\n");
         return 1;
     }
+    req.Magic = MO_REQUEST_MAGIC;
     req.Target = (uint32_t)strtoul(argv[2], NULL, 0);
     req.Flags = (uint32_t)strtoul(argv[3], NULL, 0);
     if (argc >= 6) {

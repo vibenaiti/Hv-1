@@ -47,7 +47,7 @@ NTSTATUS MoHandlePing(
     req = (PMO_PING_REQUEST)Buffer;
     res = (PMO_PING_RESPONSE)Buffer;
 
-    if (req->Magic != '1POM') {
+    if (req->Magic != MO_REQUEST_MAGIC) {
         return STATUS_INVALID_PARAMETER;
     }
 

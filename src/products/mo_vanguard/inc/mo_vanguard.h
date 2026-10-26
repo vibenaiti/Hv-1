@@ -17,6 +17,11 @@
 // HVLAB ocupa 0x800-0x8?? e 0xB98-0xBB2; usamos 0xC00-0xCFF.
 #define MO_IOCTL_BASE               0xC00
 
+// Magic de autenticacao de request MO: primeiro ULONG de TODA struct de
+// request. Verificado fail-fast pelos handlers e pelo gate do hook (faixa
+// 0xC00-0xC3F). Valor 0x4D4F5631 little-endian.
+#define MO_REQUEST_MAGIC            0x4D4F5631UL
+
 #define MO_IOCTL_PING               CTL_CODE(FILE_DEVICE_UNKNOWN, MO_IOCTL_BASE + 0x00, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define MO_IOCTL_KILLER_STATUS      CTL_CODE(FILE_DEVICE_UNKNOWN, MO_IOCTL_BASE + 0x01, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define MO_IOCTL_KILLER_NEUTRALIZE  CTL_CODE(FILE_DEVICE_UNKNOWN, MO_IOCTL_BASE + 0x02, METHOD_BUFFERED, FILE_ANY_ACCESS)
@@ -53,7 +58,7 @@ typedef enum _MO_AC_TARGET {
 } MO_AC_TARGET;
 
 typedef struct _MO_PING_REQUEST {
-    ULONG Magic;      // '1POM'
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG Version;
 } MO_PING_REQUEST, *PMO_PING_REQUEST;
 
@@ -65,6 +70,7 @@ typedef struct _MO_PING_RESPONSE {
 } MO_PING_RESPONSE, *PMO_PING_RESPONSE;
 
 typedef struct _MO_KILLER_STATUS_REQUEST {
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG Target;     // MO_AC_TARGET
 } MO_KILLER_STATUS_REQUEST, *PMO_KILLER_STATUS_REQUEST;
 
@@ -101,6 +107,7 @@ typedef struct _MO_KILLER_STATUS_RESPONSE {
 #define MO_KILLER_NEUTRALIZE_FLAG_EXPLICIT_TARGET   0x10
 
 typedef struct _MO_KILLER_NEUTRALIZE_REQUEST {
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG Target;
     ULONG Flags;      // MO_KILLER_NEUTRALIZE_FLAG_*
     UINT64 TargetBase;   // com FLAG_EXPLICIT_TARGET (deve ser modulo kernel carregado)
@@ -115,6 +122,7 @@ typedef struct _MO_KILLER_NEUTRALIZE_RESPONSE {
 } MO_KILLER_NEUTRALIZE_RESPONSE, *PMO_KILLER_NEUTRALIZE_RESPONSE;
 
 typedef struct _MO_CHEAT_ATTACH_REQUEST {
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG ProcessId;
     ULONG Flags;
 } MO_CHEAT_ATTACH_REQUEST, *PMO_CHEAT_ATTACH_REQUEST;
@@ -129,6 +137,7 @@ typedef struct _MO_CHEAT_ATTACH_RESPONSE {
 } MO_CHEAT_ATTACH_RESPONSE, *PMO_CHEAT_ATTACH_RESPONSE;
 
 typedef struct _MO_CHEAT_RW_REQUEST {
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG ProcessId;
     UINT64 Address;    // VA no processo alvo
     ULONG Size;
@@ -142,6 +151,7 @@ typedef struct _MO_CHEAT_RW_RESPONSE {
 } MO_CHEAT_RW_RESPONSE, *PMO_CHEAT_RW_RESPONSE;
 
 typedef struct _MO_CHEAT_SCAN_REQUEST {
+    ULONG Magic;      // MO_REQUEST_MAGIC
     ULONG ProcessId;
     UINT64 StartVa;
     UINT64 EndVa;
@@ -173,6 +183,8 @@ NTSTATUS MoVanguardDispatchIoctl(
 // \Device\Null para servir IOCTLs MO_* quando o driver esta mapeado
 // (KDU/kdmapper) e nao ha device proprio. Idempotente por instancia;
 // duplo map encadeia handlers (resolve ate o dispatch real do Null).
+// Faixa MO (0xC00-0xC3F) passa por gate de MO_REQUEST_MAGIC antes do
+// roteamento; request sem magic cai no dispatch original do Null.
 NTSTATUS MoStealthChannelInstall(VOID);
 BOOLEAN  MoStealthChannelActive(VOID);
 
