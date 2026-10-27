@@ -112,7 +112,23 @@ int main(int argc, char** argv)
     int interval = 500;
     int scanMode = (argc > 2 && _stricmp(argv[2], "scanworld") == 0);
 
-    if (argc < 2) { fprintf(stderr, "uso: mo-wall.exe <pid> [interval_ms|scanworld|0x<WORLDVA>]\n"); return 1; }
+    if (argc < 2) {
+        fprintf(stderr,
+            "uso: mo-wall.exe <pid> [modo]\n"
+            "  modos: (sem modo)        wall via gamestate/actors [interval_ms]\n"
+            "         scanworld          varredura estrutural p/ achar UWorld\n"
+            "         0x<WORLDVA>         world fornecido (pula resolucao)\n"
+            "         radar 0x<arrayVA> [maxEntries]   loop 500ms, Ctrl+C sai\n"
+            "         radar @<arquivo>    polla float3 de CADA endereco listado (saida findpos);\n"
+            "                             loop 500ms, SEM arg de duracao — Ctrl+C/timeout sai\n"
+            "         findpos             sweep banda heap observada (atual 0x26100000000..0x26300000000),\n"
+            "                             sem args; grava C:\\hv\\logs\\comps.txt\n"
+            "         findarray           acha array de componentes (legado, v1 falhou)\n"
+            "         tr <va> <size>      teste de leitura por tamanho\n"
+            "         dumpall [full] <out>  dump da banda heap (full = 0x100..0x300)\n"
+            "         graph <va> | graph2 <va>   BFS d3 de objetos -> graph.bin\n");
+        return 1;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     g_pid = (uint32_t)strtoul(argv[1], NULL, 0);
     if (argc > 2 && argv[2][0] != '0' && !scanMode) interval = atoi(argv[2]);
@@ -126,6 +142,33 @@ int main(int argc, char** argv)
         fprintf(stderr, "attach falhou status=%u\n", ares.Status); return 1;
     }
     printf("attach ok base=0x%llX\n", ares.BaseAddress);
+
+    if (argc > 2 && _stricmp(argv[2], "radar") == 0 && argc > 3 && argv[3][0] == '@') {
+        // radar por LISTA DE ENDERECOS (saida do findpos): polla cada float3
+        // diretamente, sem depender do array. Uso: radar @C:\hv\logs\comps.txt
+        static uint64_t addrs[32768];
+        int n = 0;
+        FILE* f = fopen(argv[3] + 1, "r");
+        char line[128];
+        if (!f) { printf("sem arquivo %s\n", argv[3] + 1); return 1; }
+        while (fgets(line, sizeof(line), f) && n < 32768) {
+            uint64_t a = _strtoui64(line, NULL, 16);
+            if (a) addrs[n++] = a;
+        }
+        fclose(f);
+        printf("radarfile: %d enderecos de %s (Ctrl+C sai)\n", n, argv[3] + 1);
+        for (;;) {
+            int i;
+            printf("--- tick ---\n");
+            for (i = 0; i < n; i++) {
+                float v[3];
+                if (!mo_read(addrs[i], v, 12)) continue;
+                if (!(v[0] == v[0]) || !(v[1] == v[1]) || !(v[2] == v[2])) continue;
+                printf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f)\n", i, addrs[i], v[0], v[1], v[2]);
+            }
+            Sleep(500);
+        }
+    }
 
     if (argc > 2 && _stricmp(argv[2], "radar") == 0 && argc > 3) {
         // radar v1: itera o array de componentes (descoberto via calibracao)
@@ -155,12 +198,187 @@ int main(int argc, char** argv)
         }
     }
 
+    if (argc > 2 && _stricmp(argv[2], "findarray") == 0) {
+        // Localiza o array de componentes SEM dump/diff:
+        // pass1: sweep da banda em chunks de 1MB, achando runs de slots
+        //        consecutivos (tolerancia 8 de gap) que apontam p/ a banda.
+        // pass2: p/ cada run, probe float3 em target+0x3D0; run com >=5
+        //        componentes validos = array do radar.
+        uint64_t va, startVa = 0x26100000000ULL, endVa = 0x26300000000ULL;
+        static uint8_t chunk[0x100000];
+        struct { uint64_t slot; uint64_t target; } runs[4096];
+        uint32_t runLen[4096];
+        int nRuns = 0;
+        uint64_t iter = 0;
+        printf("findarray: sweep banda 0x%llX..0x%llX\n", startVa, endVa);
+        for (va = startVa; va < endVa && nRuns < 4000; va += sizeof(chunk)) {
+            uint64_t off;
+            uint64_t runStart = 0, lastSlot = 0; uint32_t runN = 0;
+            iter++;
+            if ((iter & 0x3FF) == 0) printf("  ... 0x%llX runs=%d\n", va, nRuns);
+            if (!mo_read(va, chunk, sizeof(chunk))) continue;
+            for (off = 0; off + 8 <= sizeof(chunk); off += 8) {
+                uint64_t v = *(uint64_t*)(chunk + off);
+                int ok = (v >= 0x1B000000000ULL && v < 0x1C000000000ULL && (v & 7) == 0);
+                if (ok) {
+                    if (runN == 0) { runStart = va + off; runN = 1; }
+                    else if (va + off - lastSlot <= 8 * 8) runN++;   // gap <=8 slots
+                    else {
+                        if (runN >= 8 && nRuns < 4096) { runs[nRuns].slot = runStart; runLen[nRuns] = runN; nRuns++; }
+                        runStart = va + off; runN = 1;
+                    }
+                    lastSlot = va + off;
+                }
+            }
+            if (runN >= 8 && nRuns < 4096) { runs[nRuns].slot = runStart; runLen[nRuns] = runN; nRuns++; }
+        }
+        printf("findarray: %d runs candidatos, probing +0x3D0...\n", nRuns);
+        {
+            int r, best = -1; uint32_t bestN = 0;
+            for (r = 0; r < nRuns; r++) {
+                uint32_t i, valid = 0;
+                uint64_t firstComp = 0;
+                for (i = 0; i < runLen[r] && i < 512; i++) {
+                    uint64_t v = mo_read64(runs[r].slot + (uint64_t)i * 8);
+                    float x, y, z;
+                    if (!(v >= 0x1B000000000ULL && v < 0x1C000000000ULL && (v & 7) == 0)) continue;
+                    x = mo_readf(v + 0x3D0); y = mo_readf(v + 0x3D4); z = mo_readf(v + 0x3D8);
+                    if (!(x == x) || !(y == y) || !(z == z)) continue;
+                    if (fabsf(x) < 50 || fabsf(y) < 50) continue;
+                    if (fabsf(x) > 60000 || fabsf(y) > 60000) continue;
+                    if (z < -2000 || z > 10000) continue;
+                    if (!firstComp) firstComp = v;
+                    valid++;
+                }
+                if (valid >= 5) {
+                    printf("run slot=0x%llX len=%u valid=%u firstComp=0x%llX\n",
+                           runs[r].slot, runLen[r], valid, firstComp);
+                    if (valid > bestN) { bestN = valid; best = r; }
+                }
+            }
+            if (best >= 0)
+                printf("ARRAY=0x%llX n=%u  ->  rode: mo-wall %u radar 0x%llX\n",
+                       runs[best].slot, bestN, g_pid, runs[best].slot);
+            else
+                printf("findarray: nenhum array com >=5 componentes\n");
+        }
+        return 0;
+    }
+
+    if (argc > 2 && _stricmp(argv[2], "findpos") == 0) {
+        // Scan direto por POSICOES: sweep da banda; a cada 16 bytes le um
+        // float3 e aplica a assinatura do Range (|x|,|y| 500..60000,
+        // z 100..6000, finitos). Componentes de cena ficam alocados juntos,
+        // entao o chunk com burst de hits = regiao das posicoes.
+        // Saida: C:\hv\logs\comps.txt (enderecos p/ "radar @comps.txt").
+        // Banda observada neste boot/PID via scandata (heap 0x261..0x262).
+        // Nao e' constante entre entradas; recalibrar quando nao houver paginas.
+        uint64_t va, startVa = 0x26100000000ULL, endVa = 0x26300000000ULL;
+        static uint8_t chunk[0x100000];
+        static uint32_t chunkHits[65536];
+        static struct { uint64_t va; float x, y, z; } hits[32768];
+        uint32_t nHits = 0, ci = 0;
+        uint64_t iter = 0, readErrors = 0, chunkErrors = 0;
+        printf("findpos: sweep banda 0x%llX..0x%llX chunk=0x100000 fallback=0x1000\n", startVa, endVa);
+        for (va = startVa; va < endVa; va += sizeof(chunk), ci++) {
+            uint32_t sub;
+            int whole;
+            iter++;
+            whole = mo_read(va, chunk, sizeof(chunk));
+            if (!whole) chunkErrors++;
+            if ((iter & 0x3FF) == 0)
+                printf("  ... 0x%llX hits=%u pageErrs=%llu chunkErrs=%llu\n",
+                       va, nHits, readErrors, chunkErrors);
+            // O canal fisico falha o chunk inteiro se uma pagina nao existir.
+            // Refazer apenas esses chunks pagina a pagina; nunca tratar falha
+            // como bytes zero nem varrer fora da banda observada.
+            for (sub = 0; sub < sizeof(chunk); sub += 0x1000) {
+                uint64_t off, end = (uint64_t)sub + 0x1000;
+                if (!whole && !mo_read(va + sub, chunk + sub, 0x1000)) {
+                    readErrors++;
+                    continue;
+                }
+                for (off = sub; off + 12 <= end; off += 16) {
+                    float x = *(float*)(chunk + off);
+                    float y = *(float*)(chunk + off + 4);
+                    float z = *(float*)(chunk + off + 8);
+                    float ax = fabsf(x), ay = fabsf(y);
+                    if (!(x == x) || !(y == y) || !(z == z)) continue;
+                    if (ax < 500 || ax > 60000) continue;
+                    if (ay < 500 || ay > 60000) continue;
+                    if (z < 100 || z > 6000) continue;
+                    chunkHits[ci]++;
+                    if (nHits < 32768) {
+                        hits[nHits].va = va + off; hits[nHits].x = x;
+                        hits[nHits].y = y; hits[nHits].z = z; nHits++;
+                    }
+                }
+            }
+        }
+        printf("findpos: %u hits, %llu paginas puladas, %llu chunks de 1MB com fallback\n",
+               nHits, readErrors, chunkErrors);
+        {
+            // top chunks por hits
+            uint32_t best[8] = {0}; uint32_t bestN[8] = {0};
+            uint64_t c2; int k, w;
+            for (c2 = 0; c2 < ci; c2++) {
+                if (!chunkHits[c2]) continue;
+                for (k = 0; k < 8; k++) {
+                    if (chunkHits[c2] > bestN[k]) {
+                        for (w = 7; w > k; w--) { bestN[w] = bestN[w-1]; best[w] = best[w-1]; }
+                        bestN[k] = chunkHits[c2]; best[k] = c2;
+                        break;
+                    }
+                }
+            }
+            for (k = 0; k < 8 && bestN[k]; k++)
+                printf("chunk 0x%llX hits=%u\n",
+                       startVa + (uint64_t)best[k] * 0x100000, bestN[k]);
+        }
+        {
+            FILE* f = fopen("C:\\hv\\logs\\comps.txt", "w");
+            uint32_t i, wr = 0;
+            if (!f) { printf("sem comps.txt\n"); return 1; }
+            for (i = 0; i < nHits; i++) {
+                fprintf(f, "%llX\n", hits[i].va); wr++;
+            }
+            fclose(f);
+            printf("comps.txt: %u enderecos  ->  mo-wall %u radar @C:\\hv\\logs\\comps.txt\n",
+                   wr, g_pid);
+            // amostra p/ validacao visual imediata
+            for (i = 0; i < nHits && i < 40; i++)
+                printf("  pos 0x%llX = (%.0f, %.0f, %.0f)\n",
+                       hits[i].va, hits[i].x, hits[i].y, hits[i].z);
+        }
+        return 0;
+    }
+
+    if (argc > 3 && _stricmp(argv[2], "tr") == 0) {
+        // teste de leitura: tr <va> <size> — imprime status por tamanho
+        uint64_t va = _strtoui64(argv[3], NULL, 16);
+        uint32_t sizes[] = { 16, 256, 512, 768, 1024, 2048, 3072, 4096, 8192, 65536, 1048576 };
+        int i;
+        for (i = 0; i < 11; i++) {
+            uint8_t* buf = (uint8_t*)malloc(sizes[i]);
+            int ok = mo_read(va, buf, sizes[i]);
+            printf("size=%7u -> %s\n", sizes[i], ok ? "OK" : "FAIL");
+            free(buf);
+        }
+        return 0;
+    }
+
     if (argc > 2 && _stricmp(argv[2], "dumpall") == 0) {
         // dump de TODA a memoria comitada no range heap (1MB chunks):
         // arquivo: [u64 va][u32 len][bytes]... so' chunks que leem.
         // Dois dumps (parado / movendo) -> diff offline = posicoes.
         const char* out = (argc > 3) ? argv[3] : "C:\\hv\\logs\\heap1.bin";
-        uint64_t va, startVa = 0x10000000000ULL, endVa = 0x30000000000ULL;
+        // default: so' a banda observada do heap do jogo (64 GiB, ~minutos).
+        // "dumpall full <out>" = varredura completa 0x100-0x300 (legado).
+        uint64_t va, startVa = 0x26100000000ULL, endVa = 0x26300000000ULL;
+        if (argc > 3 && _stricmp(argv[3], "full") == 0) {
+            startVa = 0x10000000000ULL; endVa = 0x30000000000ULL;
+            out = (argc > 4) ? argv[4] : "C:\\hv\\logs\\heap1.bin";
+        }
         static uint8_t chunk[0x100000];
         FILE* f = fopen(out, "wb");
         uint64_t saved = 0, iter = 0;
@@ -170,7 +388,24 @@ int main(int argc, char** argv)
             uint32_t len = sizeof(chunk);
             iter++;
             if ((iter & 0x3FF) == 0) printf("  ... 0x%llX (%llu MB salvos)\n", va, saved >> 20);
-            if (!mo_read(va, chunk, sizeof(chunk))) continue;
+            if (!mo_read(va, chunk, sizeof(chunk))) {
+                // fallback 4KB so' dentro da banda observada do heap do jogo
+                // (0x1B0-0x1C0); fora dela, 1MB-fail = vazio mesmo.
+                uint32_t sub;
+                if (va < 0x1B000000000ULL || va >= 0x1C000000000ULL)
+                    continue;
+                for (sub = 0; sub < sizeof(chunk); sub += 0x1000) {
+                    uint32_t slen = 0x1000;
+                    if (mo_read(va + sub, chunk + sub, 0x1000)) {
+                        uint64_t sva = va + sub;
+                        fwrite(&sva, 8, 1, f);
+                        fwrite(&slen, 4, 1, f);
+                        fwrite(chunk + sub, 1, slen, f);
+                        saved += slen;
+                    }
+                }
+                continue;
+            }
             fwrite(&va, 8, 1, f);
             fwrite(&len, 4, 1, f);
             fwrite(chunk, 1, len, f);
@@ -339,8 +574,10 @@ int main(int argc, char** argv)
         // cujo VALOR aponta p/ um objeto level-like (arr+count sadios) tem o
         // world no endereco do slot - OFF_PERSISTENT_LVL.
         uint64_t va;
-        uint64_t startVa = 0x10000000000ULL;
-        uint64_t endVa = 0x30000000000ULL;
+        // banda observada do heap do jogo (world/persistent level moram aqui);
+        // o sweep completo 0x100-0x300 levava ~20min sem ganho.
+        uint64_t startVa = 0x26100000000ULL;
+        uint64_t endVa = 0x26300000000ULL;
         static uint8_t chunk[0x100000];
         uint64_t found = 0, iter = 0;
         printf("scanworld: varrendo 0x%llX..0x%llX (estrutural)...\n", startVa, endVa);
