@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <math.h>
 #include "mo_vanguard.h"
 
@@ -70,6 +71,158 @@ static float    mo_readf (uint64_t va) { float v = 0;    mo_read(va, &v, 4); ret
 
 static int is_ptr(uint64_t v) { return v > 0x10000 && v < 0x7FFFFFFFFFFF; }
 
+static void usage(void)
+{
+    fprintf(stderr,
+        "uso: mo-wall.exe <pid> [modo]\n"
+        "  modos: (sem modo)        wall via gamestate/actors [interval_ms]\n"
+        "         scanworld          varredura estrutural p/ achar UWorld\n"
+        "         0x<WORLDVA>         world fornecido (pula resolucao)\n"
+        "         radar 0x<arrayVA> [maxEntries]   loop 500ms, Ctrl+C sai\n"
+        "         radar @<arquivo>    PAGINADO 4KiB (default): delta+resumo por tick;\n"
+        "                             parse do arquivo ANTES do canal; Ctrl+C sai\n"
+        "         radar @<arquivo> scalar   modo escalar legado (1 ioctl/12B por endereco)\n"
+        "         radar @<arquivo> full     paginado, amostra completa a cada tick\n"
+        "         findpos             sweep banda heap observada (atual 0x26100000000..0x26300000000),\n"
+        "                             sem args; grava C:\\hv\\logs\\comps.txt\n"
+        "         findarray           acha array de componentes (legado, v1 falhou)\n"
+        "         tr <va> <size>      teste de leitura por tamanho\n"
+        "         dumpall [full] <out>  dump da banda heap (full = 0x100..0x300)\n"
+        "         graph <va> | graph2 <va>   BFS d3 de objetos -> graph.bin\n"
+        "  sem pid: selftest        harness sintetico ST1..ST7 (sem canal/jogo)\n");
+}
+
+// ---- 004: radar @file paginado — agrupamento por pagina 4KiB ----
+// enderecos parseados (global: parse ocorre ANTES de mo_open, uso apos attach)
+static uint64_t g_raddrs[32768];
+static const uint64_t* g_sort_addrs;
+
+// comparador por pagina (addr>>12): subtracao apenas em uint64, ramificacao
+// -1/0/1 — NUNCA (int)(a-b) (overflow de sinal).
+static int cmp_page_idx(const void* pa, const void* pb)
+{
+    uint32_t ia = *(const uint32_t*)pa;
+    uint32_t ib = *(const uint32_t*)pb;
+    uint64_t a = g_sort_addrs[ia] >> 12;
+    uint64_t b = g_sort_addrs[ib] >> 12;
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return 0;
+}
+
+// Constroi idx ordenado por pagina e a tabela de paginas (ordem de primeira
+// ocorrencia apos o sort = paginas crescentes). Retorna uniquePages.
+// Todo acesso guardado por n/cap (contadores reais).
+static uint32_t build_page_table(const uint64_t* addrs, uint32_t n, uint32_t* idx,
+                                 uint64_t* pageBase, uint32_t* pageStart,
+                                 uint32_t* pageCount, uint32_t cap)
+{
+    uint32_t i, p = 0;
+    for (i = 0; i < n; i++) idx[i] = i;
+    g_sort_addrs = addrs;
+    qsort(idx, n, sizeof(uint32_t), cmp_page_idx);
+    for (i = 0; i < n && p < cap; i++) {
+        uint64_t pg = addrs[idx[i]] >> 12;
+        if (p == 0 || pg != (pageBase[p - 1] >> 12)) {
+            pageBase[p] = pg << 12;
+            pageStart[p] = i;
+            pageCount[p] = 1;
+            p++;
+        } else {
+            pageCount[p - 1]++;
+        }
+    }
+    return p;
+}
+
+typedef int (*MO_READFN)(uint64_t va, void* out, uint32_t size);
+
+// Fase de leitura de um tick paginado (mesma funcao do selftest — ST1..ST6
+// exercitam ESTE codigo). Fail-closed: pagina falha/leitura falha/NaN =
+// entrada sem valor (hasCur[i]=0); NUNCA zero-fill nem reuse de tick anterior.
+static void radar_tick_read(MO_READFN rfn, const uint64_t* addrs, uint32_t n,
+                            const uint32_t* idx, const uint64_t* pageBase,
+                            const uint32_t* pageStart, const uint32_t* pageCount,
+                            uint32_t uniquePages,
+                            float (*cur)[3], uint8_t* hasCur,
+                            uint32_t* pageReads, uint32_t* failedPages,
+                            uint32_t* crossPage)
+{
+    static uint8_t page[4096];   // buffer estatico, sem malloc no hot path
+    uint32_t p, k;
+    *pageReads = 0;
+    *failedPages = 0;
+    *crossPage = 0;
+    memset(hasCur, 0, n);
+    for (p = 0; p < uniquePages; p++) {
+        if (!rfn(pageBase[p], page, 4096)) {
+            (*failedPages)++;
+            continue;   // todos os membros da pagina ficam sem valor
+        }
+        (*pageReads)++;
+        for (k = pageStart[p]; k < pageStart[p] + pageCount[p]; k++) {
+            uint32_t i = idx[k];
+            uint64_t a = addrs[i];
+            uint32_t off = (uint32_t)(a & 0xFFF);
+            float v[3];
+            if (off + 12 <= 4096) {
+                memcpy(v, page + off, 12);
+            } else {
+                // cross-page: 2 leituras escalares, nunca fora de [a, a+12)
+                uint32_t b1 = 4096 - off;
+                uint8_t tmp[12];
+                (*crossPage)++;
+                if (!rfn(a, tmp, b1)) continue;
+                if (!rfn(a + b1, tmp + b1, 12 - b1)) continue;
+                memcpy(v, tmp, 12);
+            }
+            if (!(v[0] == v[0]) || !(v[1] == v[1]) || !(v[2] == v[2]))
+                continue;   // NaN = sem valor
+            cur[i][0] = v[0];
+            cur[i][1] = v[1];
+            cur[i][2] = v[2];
+            hasCur[i] = 1;
+        }
+    }
+}
+
+// 004R: stdout global permanece _IONBF para os comandos interativos. Somente o
+// hot path textual do radar paginado agrega linhas em memoria; uma unica escrita
+// por ~1MiB evita milhares de writes no pipe/arquivo sem mudar o formato.
+#define RADAR_LOG_CAP   (1024U * 1024U)
+#define RADAR_LOG_SLACK 512U
+static char g_radarLog[RADAR_LOG_CAP];
+static size_t g_radarLogLen;
+static int g_radarLogError;
+
+static void radar_log_flush(void)
+{
+    if (g_radarLogLen) {
+        if (fwrite(g_radarLog, 1, g_radarLogLen, stdout) != g_radarLogLen)
+            g_radarLogError = 1;
+        g_radarLogLen = 0;
+    }
+}
+
+static void radar_logf(const char* fmt, ...)
+{
+    size_t remaining;
+    int written;
+    va_list ap;
+    if (g_radarLogLen > RADAR_LOG_CAP - RADAR_LOG_SLACK)
+        radar_log_flush();
+    remaining = RADAR_LOG_CAP - g_radarLogLen;
+    va_start(ap, fmt);
+    written = vsnprintf(g_radarLog + g_radarLogLen, remaining, fmt, ap);
+    va_end(ap);
+    if (written < 0 || (size_t)written >= remaining) {
+        // Nunca aceitar linha truncada silenciosamente: o tick emite INVARIANT.
+        g_radarLogError = 1;
+        return;
+    }
+    g_radarLogLen += (size_t)written;
+}
+
 // valida candidato a UWorld — tolerante a 2 layouts (gi 0x1A8|0x1D8,
 // count 0xA8|0xB8): o patch 22/10 diverge das fontes publicas.
 static int valid_world(uint64_t w)
@@ -102,6 +255,169 @@ static uint64_t resolve_world(uint64_t base)
     return 0;
 }
 
+// ---- 004: selftest — harness sintetico deterministico (sem canal/jogo) ----
+// Paginas sinteticas: A=validos, B=NaN num offset, C=falha, D/E=cross-page.
+#define ST_BASE 0x100000000ULL
+static uint8_t st_pgA[4096], st_pgB[4096], st_pgD[4096], st_pgE[4096];
+static uint32_t st_scalar_reads;
+
+static int st_read(uint64_t va, void* out, uint32_t size)
+{
+    if (size < 4096) st_scalar_reads++;
+    if (va >= ST_BASE && va + size <= ST_BASE + 0x1000) {
+        memcpy(out, st_pgA + (va - ST_BASE), size); return 1;
+    }
+    if (va >= ST_BASE + 0x1000 && va + size <= ST_BASE + 0x2000) {
+        memcpy(out, st_pgB + (va - ST_BASE - 0x1000), size); return 1;
+    }
+    if (va >= ST_BASE + 0x2000 && va < ST_BASE + 0x3000) return 0;  // pagina C: falha
+    if (va >= ST_BASE + 0x3000 && va + size <= ST_BASE + 0x4000) {
+        memcpy(out, st_pgD + (va - ST_BASE - 0x3000), size); return 1;
+    }
+    if (va >= ST_BASE + 0x4000 && va + size <= ST_BASE + 0x5000) {
+        memcpy(out, st_pgE + (va - ST_BASE - 0x4000), size); return 1;
+    }
+    return 0;
+}
+
+static void st_put3(uint8_t* pg, uint32_t off, float x, float y, float z)
+{
+    memcpy(pg + off, &x, 4);
+    memcpy(pg + off + 4, &y, 4);
+    memcpy(pg + off + 8, &z, 4);
+}
+
+static int st_eq3(const float* v, float x, float y, float z)
+{
+    return memcmp(&v[0], &x, 4) == 0 && memcmp(&v[1], &y, 4) == 0 &&
+           memcmp(&v[2], &z, 4) == 0;
+}
+
+static int selftest(void)
+{
+    static uint64_t addrs[8];
+    static uint32_t idx[8];
+    static uint64_t pageBase[8];
+    static uint32_t pageStart[8], pageCount[8];
+    static float cur[8][3];
+    static uint8_t hasCur[8];
+    int seen[8] = { 0 };
+    uint32_t n = 6, uniquePages, pageReads, failedPages, crossPage, k;
+    float nanf;
+    uint32_t nanbits = 0x7FC00000;
+    memcpy(&nanf, &nanbits, 4);
+
+    // buffers sinteticos zero-init antes de preencher os offsets usados
+    memset(st_pgA, 0, sizeof(st_pgA));
+    memset(st_pgB, 0, sizeof(st_pgB));
+    memset(st_pgD, 0, sizeof(st_pgD));
+    memset(st_pgE, 0, sizeof(st_pgE));
+    st_scalar_reads = 0;
+
+    st_put3(st_pgA, 0x000, 1000.0f, 2000.5f, 300.25f);    // addr[0]
+    st_put3(st_pgA, 0x020, -5000.0f, 1500.0f, 999.0f);    // addr[2]
+    st_put3(st_pgA, 0x040, 3.0f, -4.0f, 5.0f);            // addr[4]
+    st_put3(st_pgB, 0x000, nanf, 1.0f, 2.0f);             // addr[3]: NaN
+    // addr[5] cross-page em D+0xFF8: 8B em D (x,y), 4B em E (z)
+    st_put3(st_pgD, 0xFF8, 7000.0f, -8000.0f, 0.0f);
+    st_put3(st_pgE, 0x000, 123.5f, 0.0f, 0.0f);
+
+    // ordem propositalmente nao ordenada por pagina (A, C, A, B, A, D)
+    addrs[0] = ST_BASE + 0x000;
+    addrs[1] = ST_BASE + 0x2000 + 0x010;   // pagina C (falha)
+    addrs[2] = ST_BASE + 0x020;
+    addrs[3] = ST_BASE + 0x1000 + 0x000;   // NaN
+    addrs[4] = ST_BASE + 0x040;
+    addrs[5] = ST_BASE + 0x3000 + 0xFF8;   // cross-page D->E
+
+    uniquePages = build_page_table(addrs, n, idx, pageBase, pageStart,
+                                   pageCount, 8);
+
+    // ST1: indice original preservado — idx e' permutacao de 0..n-1 e a
+    // ordenacao por pagina e' nao-decrescente; cobertura A,B,C,D = 4 paginas.
+    for (k = 0; k < n; k++) {
+        if (idx[k] >= n || seen[idx[k]]) {
+            printf("selftest: ST1 FAIL (idx[%u]=%u invalido/duplicado)\n", k, idx[k]);
+            return 1;
+        }
+        seen[idx[k]] = 1;
+        if (k && (addrs[idx[k]] >> 12) < (addrs[idx[k - 1]] >> 12)) {
+            printf("selftest: ST1 FAIL (ordem de pagina)\n");
+            return 1;
+        }
+    }
+    if (uniquePages != 4) {
+        printf("selftest: ST1 FAIL (uniquePages=%u esperado 4)\n", uniquePages);
+        return 1;
+    }
+
+    radar_tick_read(st_read, addrs, n, idx, pageBase, pageStart, pageCount,
+                    uniquePages, cur, hasCur, &pageReads, &failedPages,
+                    &crossPage);
+
+    // ST2: extracao bit-a-bit contra os sinteticos (indices originais)
+    if (!hasCur[0] || !st_eq3(cur[0], 1000.0f, 2000.5f, 300.25f) ||
+        !hasCur[2] || !st_eq3(cur[2], -5000.0f, 1500.0f, 999.0f) ||
+        !hasCur[4] || !st_eq3(cur[4], 3.0f, -4.0f, 5.0f)) {
+        printf("selftest: ST2 FAIL (valor extraido diverge do sintetico)\n");
+        return 1;
+    }
+    // ST3: entrada NaN descartada (sem valor)
+    if (hasCur[3]) {
+        printf("selftest: ST3 FAIL (NaN nao descartado)\n");
+        return 1;
+    }
+    // ST4: pagina falha = nenhum membro com valor; failedPages==1 e o
+    // invariante pageReads+failedPages==uniquePages vale
+    if (hasCur[1] || failedPages != 1 || pageReads + failedPages != uniquePages) {
+        printf("selftest: ST4 FAIL (hasCur[1]=%u failedPages=%u pageReads=%u uniquePages=%u)\n",
+               hasCur[1], failedPages, pageReads, uniquePages);
+        return 1;
+    }
+    // ST5: cross-page extraido corretamente via 2 leituras escalares
+    if (!hasCur[5] || !st_eq3(cur[5], 7000.0f, -8000.0f, 123.5f) ||
+        crossPage != 1 || st_scalar_reads != 2) {
+        printf("selftest: ST5 FAIL (hasCur[5]=%u crossPage=%u scalarReads=%u)\n",
+               hasCur[5], crossPage, st_scalar_reads);
+        return 1;
+    }
+    // ST6: bounds por construcao — todo extraido em pagina tem off+12<=4096;
+    // o cross-page (off+12>4096) NUNCA foi lido do buffer de pagina
+    for (k = 0; k < n; k++) {
+        uint32_t off = (uint32_t)(addrs[k] & 0xFFF);
+        if (k == 5) {
+            if (off + 12 <= 4096) {
+                printf("selftest: ST6 FAIL (cross-page deveria exceder o bound)\n");
+                return 1;
+            }
+        } else if (off + 12 > 4096) {
+            printf("selftest: ST6 FAIL (off+12>4096 em entrada nao-cross)\n");
+            return 1;
+        }
+    }
+    // ST7: o buffer 004R preserva byte a byte o formato textual do radar e
+    // nao escreve nada antes do flush (o teste restaura o estado sem I/O).
+    {
+        static const char expected[] =
+            "[  3] 0x261C3521200 pos=(1000, 2001, 300)\n";
+        size_t savedLen = g_radarLogLen;
+        int savedError = g_radarLogError;
+        g_radarLogLen = 0;
+        g_radarLogError = 0;
+        radar_logf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f)\n",
+                   3, 0x261C3521200ULL, 1000.0f, 2001.0f, 300.0f);
+        if (g_radarLogError || g_radarLogLen != sizeof(expected) - 1 ||
+            memcmp(g_radarLog, expected, sizeof(expected) - 1) != 0) {
+            printf("selftest: ST7 FAIL (formato do buffer divergente)\n");
+            return 1;
+        }
+        g_radarLogLen = savedLen;
+        g_radarLogError = savedError;
+    }
+    printf("selftest: ST1..ST7 PASS\n");
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     MO_CHEAT_ATTACH_REQUEST areq;
@@ -110,28 +426,49 @@ int main(int argc, char** argv)
     uint64_t world = 0, gi, lp, pc, my_pawn;
     int my_team = -1;
     int interval = 500;
-    int scanMode = (argc > 2 && _stricmp(argv[2], "scanworld") == 0);
+    int scanMode;
+    int radarFile = 0, radarScalar = 0, radarFull = 0;
+    const char* radarPath = NULL;
+    int n = 0;
 
     if (argc < 2) {
-        fprintf(stderr,
-            "uso: mo-wall.exe <pid> [modo]\n"
-            "  modos: (sem modo)        wall via gamestate/actors [interval_ms]\n"
-            "         scanworld          varredura estrutural p/ achar UWorld\n"
-            "         0x<WORLDVA>         world fornecido (pula resolucao)\n"
-            "         radar 0x<arrayVA> [maxEntries]   loop 500ms, Ctrl+C sai\n"
-            "         radar @<arquivo>    polla float3 de CADA endereco listado (saida findpos);\n"
-            "                             loop 500ms, SEM arg de duracao — Ctrl+C/timeout sai\n"
-            "         findpos             sweep banda heap observada (atual 0x26100000000..0x26300000000),\n"
-            "                             sem args; grava C:\\hv\\logs\\comps.txt\n"
-            "         findarray           acha array de componentes (legado, v1 falhou)\n"
-            "         tr <va> <size>      teste de leitura por tamanho\n"
-            "         dumpall [full] <out>  dump da banda heap (full = 0x100..0x300)\n"
-            "         graph <va> | graph2 <va>   BFS d3 de objetos -> graph.bin\n");
+        usage();
         return 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (_stricmp(argv[1], "selftest") == 0)
+        return selftest();   // sem pid, sem canal, sem jogo
+    scanMode = (argc > 2 && _stricmp(argv[2], "scanworld") == 0);
     g_pid = (uint32_t)strtoul(argv[1], NULL, 0);
     if (argc > 2 && argv[2][0] != '0' && !scanMode) interval = atoi(argv[2]);
+
+    // 004: radar @file — ORDEM OBRIGATORIA: (0) validar argv[4]; (1) parsear
+    // o arquivo; (2) so' entao abrir canal. Falha em (0)/(1) = exit 1 SEM canal.
+    if (argc > 3 && _stricmp(argv[2], "radar") == 0 && argv[3][0] == '@') {
+        radarFile = 1;
+        radarPath = argv[3] + 1;
+        if (argc > 5) { usage(); return 1; }
+        if (argc == 5) {
+            if (_stricmp(argv[4], "scalar") == 0) radarScalar = 1;
+            else if (_stricmp(argv[4], "full") == 0) radarFull = 1;
+            else { usage(); return 1; }
+        }
+        {
+            FILE* f = fopen(radarPath, "r");
+            char line[128];
+            uint32_t ignored = 0;
+            if (!f) { printf("sem arquivo %s\n", radarPath); return 1; }
+            while (fgets(line, sizeof(line), f) && n < 32768) {
+                uint64_t a = _strtoui64(line, NULL, 16);
+                if (a) g_raddrs[n++] = a;
+                else ignored++;
+            }
+            fclose(f);
+            printf("radarfile: n=%d enderecos (%u linhas invalidas ignoradas) de %s\n",
+                   n, ignored, radarPath);
+        }
+    }
+
     if (!mo_open()) { fprintf(stderr, "canal falhou\n"); return 1; }
 
     memset(&areq, 0, sizeof(areq));
@@ -143,29 +480,105 @@ int main(int argc, char** argv)
     }
     printf("attach ok base=0x%llX\n", ares.BaseAddress);
 
-    if (argc > 2 && _stricmp(argv[2], "radar") == 0 && argc > 3 && argv[3][0] == '@') {
-        // radar por LISTA DE ENDERECOS (saida do findpos): polla cada float3
-        // diretamente, sem depender do array. Uso: radar @C:\hv\logs\comps.txt
-        static uint64_t addrs[32768];
-        int n = 0;
-        FILE* f = fopen(argv[3] + 1, "r");
-        char line[128];
-        if (!f) { printf("sem arquivo %s\n", argv[3] + 1); return 1; }
-        while (fgets(line, sizeof(line), f) && n < 32768) {
-            uint64_t a = _strtoui64(line, NULL, 16);
-            if (a) addrs[n++] = a;
-        }
-        fclose(f);
-        printf("radarfile: %d enderecos de %s (Ctrl+C sai)\n", n, argv[3] + 1);
+    if (radarFile && radarScalar) {
+        // modo escalar (diagnostico): comportamento verbatim do e01ba00 —
+        // 1 leitura de 12B por endereco por tick, amostra completa sempre.
+        printf("radarfile-escalar: n=%d enderecos de %s (Ctrl+C sai)\n", n, radarPath);
         for (;;) {
             int i;
             printf("--- tick ---\n");
             for (i = 0; i < n; i++) {
                 float v[3];
-                if (!mo_read(addrs[i], v, 12)) continue;
+                if (!mo_read(g_raddrs[i], v, 12)) continue;
                 if (!(v[0] == v[0]) || !(v[1] == v[1]) || !(v[2] == v[2])) continue;
-                printf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f)\n", i, addrs[i], v[0], v[1], v[2]);
+                printf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f)\n", i, g_raddrs[i], v[0], v[1], v[2]);
             }
+            Sleep(500);
+        }
+    }
+
+    if (radarFile) {
+        // radar PAGINADO (default; "full" forca amostra completa por tick):
+        // 1 leitura de 4096B por pagina unica; extracao por offset; delta+resumo.
+        static uint32_t idx[32768];
+        static uint64_t pageBase[32768];
+        static uint32_t pageStart[32768], pageCount[32768];
+        static float cur[32768][3], prev[32768][3];   // static = zero-init
+        static uint8_t hasCur[32768], hasPrev[32768];
+        uint32_t uniquePages, tick = 0;
+        LARGE_INTEGER freq, t0, t1, t2;
+        uniquePages = build_page_table(g_raddrs, (uint32_t)n, idx, pageBase,
+                                       pageStart, pageCount, 32768);
+        printf("radarfile-paginas: uniquePages=%u modo=%s (Ctrl+C sai)\n",
+               uniquePages, radarFull ? "full" : "delta");
+        QueryPerformanceFrequency(&freq);
+        for (;;) {
+            uint32_t pageReads, failedPages, crossPage;
+            uint32_t changed = 0, gained = 0, dropped = 0;
+            double readMs, logMs, tickMs;
+            int i;
+            tick++;
+            QueryPerformanceCounter(&t0);
+            radar_tick_read(mo_read, g_raddrs, (uint32_t)n, idx, pageBase,
+                            pageStart, pageCount, uniquePages, cur, hasCur,
+                            &pageReads, &failedPages, &crossPage);
+            QueryPerformanceCounter(&t1);
+            readMs = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                     (double)freq.QuadPart;
+            radar_logf("--- tick ---\n");
+            for (i = 0; i < n; i++) {
+                if (hasCur[i]) {
+                    if (tick == 1 || radarFull) {
+                        // amostra completa: formato identico ao escalar
+                        radar_logf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f)\n",
+                                   i, g_raddrs[i], cur[i][0], cur[i][1], cur[i][2]);
+                        if (tick > 1) {
+                            if (!hasPrev[i]) gained++;
+                            else if (cur[i][0] != prev[i][0] ||
+                                     cur[i][1] != prev[i][1] ||
+                                     cur[i][2] != prev[i][2]) changed++;
+                        }
+                    } else if (!hasPrev[i]) {
+                        radar_logf("[%3d] 0x%llX pos=? -> (%.0f, %.0f, %.0f)\n",
+                                   i, g_raddrs[i], cur[i][0], cur[i][1], cur[i][2]);
+                        gained++;
+                    } else if (cur[i][0] != prev[i][0] ||
+                               cur[i][1] != prev[i][1] ||
+                               cur[i][2] != prev[i][2]) {
+                        radar_logf("[%3d] 0x%llX pos=(%.0f, %.0f, %.0f) -> (%.0f, %.0f, %.0f)\n",
+                                   i, g_raddrs[i], prev[i][0], prev[i][1], prev[i][2],
+                                   cur[i][0], cur[i][1], cur[i][2]);
+                        changed++;
+                    }
+                } else if (hasPrev[i]) {
+                    dropped++;   // fail-closed: pulada, NUNCA impressa como zero
+                }
+                if (hasCur[i]) {
+                    prev[i][0] = cur[i][0];
+                    prev[i][1] = cur[i][1];
+                    prev[i][2] = cur[i][2];
+                }
+                hasPrev[i] = hasCur[i];
+            }
+            radar_log_flush();  // I/O entra em logMs/tickMs; resumo fica fora, como antes.
+            QueryPerformanceCounter(&t2);
+            logMs = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 /
+                    (double)freq.QuadPart;
+            tickMs = (double)(t2.QuadPart - t0.QuadPart) * 1000.0 /
+                     (double)freq.QuadPart;
+            if (g_radarLogError) {
+                printf("INVARIANT: radar log format/I/O failure\n");
+                g_radarLogError = 0;
+            }
+            if (pageReads + failedPages != uniquePages)
+                printf("INVARIANT: pageReads(%u)+failedPages(%u)!=uniquePages(%u)\n",
+                       pageReads, failedPages, uniquePages);
+            if (pageReads > uniquePages)
+                printf("INVARIANT: pageReads(%u)>uniquePages(%u)\n",
+                       pageReads, uniquePages);
+            printf("tick: addresses=%d uniquePages=%u scalarIoctlEquivalent=%d pageReads=%u failedPages=%u crossPage=%u changed=%u gained=%u dropped=%u readMs=%.1f logMs=%.1f tickMs=%.1f\n",
+                   n, uniquePages, n, pageReads, failedPages, crossPage,
+                   changed, gained, dropped, readMs, logMs, tickMs);
             Sleep(500);
         }
     }
@@ -279,13 +692,20 @@ int main(int argc, char** argv)
         static struct { uint64_t va; float x, y, z; } hits[32768];
         uint32_t nHits = 0, ci = 0;
         uint64_t iter = 0, readErrors = 0, chunkErrors = 0;
+        uint64_t ioctls = 0, bytesRead = 0;   // 004: instrumentacao
+        LARGE_INTEGER fq, s0, s1;
+        double sweepMs;
         printf("findpos: sweep banda 0x%llX..0x%llX chunk=0x100000 fallback=0x1000\n", startVa, endVa);
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&s0);
         for (va = startVa; va < endVa; va += sizeof(chunk), ci++) {
             uint32_t sub;
             int whole;
             iter++;
+            ioctls++;   // 1 ioctl por chunk de 1MB (tentativa)
             whole = mo_read(va, chunk, sizeof(chunk));
-            if (!whole) chunkErrors++;
+            if (whole) bytesRead += sizeof(chunk);
+            else chunkErrors++;
             if ((iter & 0x3FF) == 0)
                 printf("  ... 0x%llX hits=%u pageErrs=%llu chunkErrs=%llu\n",
                        va, nHits, readErrors, chunkErrors);
@@ -294,9 +714,13 @@ int main(int argc, char** argv)
             // como bytes zero nem varrer fora da banda observada.
             for (sub = 0; sub < sizeof(chunk); sub += 0x1000) {
                 uint64_t off, end = (uint64_t)sub + 0x1000;
-                if (!whole && !mo_read(va + sub, chunk + sub, 0x1000)) {
-                    readErrors++;
-                    continue;
+                if (!whole) {
+                    ioctls++;   // 1 ioctl por tentativa de pagina do fallback
+                    if (!mo_read(va + sub, chunk + sub, 0x1000)) {
+                        readErrors++;
+                        continue;
+                    }
+                    bytesRead += 0x1000;
                 }
                 for (off = sub; off + 12 <= end; off += 16) {
                     float x = *(float*)(chunk + off);
@@ -315,8 +739,11 @@ int main(int argc, char** argv)
                 }
             }
         }
-        printf("findpos: %u hits, %llu paginas puladas, %llu chunks de 1MB com fallback\n",
-               nHits, readErrors, chunkErrors);
+        QueryPerformanceCounter(&s1);
+        sweepMs = (double)(s1.QuadPart - s0.QuadPart) * 1000.0 /
+                  (double)fq.QuadPart;
+        printf("findpos: %u hits, %llu paginas puladas, %llu chunks de 1MB com fallback sweepMs=%.1f ioctls=%llu bytesRead=%llu\n",
+               nHits, readErrors, chunkErrors, sweepMs, ioctls, bytesRead);
         {
             // top chunks por hits
             uint32_t best[8] = {0}; uint32_t bestN[8] = {0};
