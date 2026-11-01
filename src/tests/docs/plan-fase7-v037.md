@@ -276,3 +276,26 @@ M2-shadow executado (lobby, 2026-10-25 ~00:00 local):
   Spike futuro se necessario: relay+filtro suprimindo telemetria 0x22C098.
 - Foco total: modulo O. Proximo marco = O1 (write fisico em partida real,
   conta burner, cooldown 48-72h se kick/VAN).
+
+## ADENDO 13 (2026-10-25) — O1 VALIDADO: CE write fisico invisivel em partida real
+
+Swiftplay completa com v0.49 mapeado (sem resident — CE e' mapped-only):
+- 00:13 UTC: write same-bytes .text (base+0x1000) -> partida segue.
+- 00:18 UTC: write REAL CC CC CC CC no .text + restore imediato -> ok.
+- Partida inteira sem kick/VAN; vgc Running. Baseline antigo (API hooked)
+  morria <90s. CR3-walk fisico + MmCopyMemory PHYSICAL/MmMapIoSpace =
+  invisivel ao Vanguard em jogo real.
+- OBS: teste foi na conta principal (decisao do dono); cooldown de
+  observacao 48-72h por delayed ban wave segue recomendado antes de
+  repetir testes de escrita.
+- MODULO O FUNCIONALMENTE PRONTO: attach/read/write invisiveis em campo.
+  Restam (nao-bloqueantes): scan de valores, pointer-map, O2 (janela SVM).
+
+## ADENDO 14 (2026-10-25) — cooldown ignorado (decisao do dono); modulo O avanca: WALL
+
+Decisao do Felipe: ignorar a janela de cooldown 48-72h; risco aceito.
+Proxima frente: attach do modulo CE em features — comecando por WALL
+(ESP/radar: posicoes de jogadores lidas via CE read fisico).
+Roteiro: (1) validar mo_cli scan em processo do jogo; (2) localizar a
+cadeia de entidades (UE4: GObjects/GNames/actors) no binario atual;
+(3) extrair posicoes; (4) world-to-screen + overlay (radar primeiro).

@@ -191,10 +191,11 @@ static VOID MoChannelWatchdogThread(_In_opt_ PVOID Context)
 }
 
 // Classificador unico do canal: ranges de IOCTL do HvCore (todas
-// FILE_DEVICE_UNKNOWN): HVLAB 0x800-0x814, tactical/NPT/boot/etc
-// 0xB98-0xBB2, MO 0xC00-0xC3F. Tudo encaminha para HvPhaseCDispatch, que
-// roteia a range MO internamente — um so ponto de entrada, mesma semantica
-// do device SCM (\\Device\\HvCoreR15).
+// FILE_DEVICE_UNKNOWN): HVLAB 0x800-0x816, tactical/NPT/boot/etc
+// 0xB98-0xBB2, MO 0xC00-0xC3F. A faixa MO passa por gate de magic em
+// MoNullHookDeviceControl antes de rotear; as demais encaminham direto para
+// HvPhaseCDispatch, que roteia a range MO internamente — um so ponto de
+// entrada, mesma semantica do device SCM (\\Device\\HvCoreR15).
 static BOOLEAN MoStealthIsHvCoreIoctl(_In_ ULONG Code)
 {
     ULONG deviceType = (Code >> 16) & 0xFFFF;
@@ -219,6 +220,27 @@ static NTSTATUS MoNullHookDeviceControl(
     ULONG code = irpStack->Parameters.DeviceIoControl.IoControlCode;
 
     if (MoStealthIsHvCoreIoctl(code)) {
+        ULONG func = (code >> 2) & 0xFFF;
+
+        if (func >= MO_STEALTH_IOCTL_FUNC_MIN &&
+            func <= MO_STEALTH_IOCTL_FUNC_MAX) {
+            // Gate de magic na faixa MO (plano 003 E4), ANTES do roteamento.
+            // Ordem: METHOD_BUFFERED -> InputBufferLength>=4 -> SystemBuffer
+            // !=NULL -> magic (len>=4 precede o deref — sem OOB). Request
+            // malformado/nao-MO passa ao dispatch ORIGINAL sem tocar no
+            // buffer: indistinguivel do Null stock para um AC varrendo a
+            // faixa; o hook nunca completa esses IRPs com status proprio.
+            // Faixas HVLAB/tactical roteiam sem gate (structs internas sem
+            // campo Magic). Os gates por-handler (E2) seguem ativos no
+            // caminho SCM — defesa em profundidade.
+            if ((code & 0x3) == METHOD_BUFFERED &&
+                irpStack->Parameters.DeviceIoControl.InputBufferLength >= 4 &&
+                Irp->AssociatedIrp.SystemBuffer != NULL &&
+                *(PULONG)Irp->AssociatedIrp.SystemBuffer == MO_REQUEST_MAGIC) {
+                return HvPhaseCDispatch(DeviceObject, Irp);
+            }
+            return g_OrigNullDeviceControl(DeviceObject, Irp);
+        }
         return HvPhaseCDispatch(DeviceObject, Irp);
     }
     return g_OrigNullDeviceControl(DeviceObject, Irp);

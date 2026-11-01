@@ -1506,6 +1506,10 @@ NTSTATUS MoHandleKillerStatus(
 
     req = (PMO_KILLER_STATUS_REQUEST)Buffer;
     res = (PMO_KILLER_STATUS_RESPONSE)Buffer;
+
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
+
     target = req->Target;
     RtlZeroMemory(res, sizeof(*res));
 
@@ -1911,6 +1915,9 @@ NTSTATUS MoHandleKillerNeutralize(
 
     req = (PMO_KILLER_NEUTRALIZE_REQUEST)Buffer;
     res = (PMO_KILLER_NEUTRALIZE_RESPONSE)Buffer;
+
+    if (req->Magic != MO_REQUEST_MAGIC)
+        return STATUS_INVALID_PARAMETER;
 
     // METHOD_BUFFERED: req e res ALIAM o mesmo SystemBuffer. Ler TODOS os
     // campos do request ANTES de zerar a response (16 bytes): TargetBase mora
