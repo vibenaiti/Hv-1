@@ -295,17 +295,17 @@ static int l_jiggle(lua_State* S) {
 }
 static int l_fpsunlock(lua_State* S) {
     double target = luaL_optnumber(S, 1, 1000.0);
-    uint64_t ts = r64(g_base + 0x8c9d698ULL);
+    uint64_t ts = r64(g_base + OFF_TS_PTR);
     if (!is_ptr(ts)) { lua_pushboolean(S, 0); return 1; }
     // jobs: JobStart(0xc8)..JobEnd(0xd0) — cada job tem MaxFPS em +0xb0
-    uint64_t js = r64(ts + 0xc8), je = r64(ts + 0xd0);
+    uint64_t js = r64(ts + OFF_TS_JOBS_START), je = r64(ts + OFF_TS_JOBS_END);
     int n = 0;
     if (is_ptr(js) && is_ptr(je) && je > js) {
         for (uint64_t j = js; j < je; j += 8) {
             uint64_t job = r64(j);
             if (!is_ptr(job)) continue;
             double fps = target;
-            if (mo_write(job + 0xb0, &fps, 8)) n++;
+            if (mo_write(job + OFF_TS_MAXFPS, &fps, 8)) n++;
         }
     }
     lua_pushinteger(S, n);
@@ -568,10 +568,10 @@ static int inst_index(lua_State* S) {
     char cls[64] = {0};
     classname_of(r->va, cls, sizeof(cls));
     if (!_stricmp(cls, "Humanoid")) {
-        if (!strcmp(k, "Health")) { lua_pushnumber(S, rf(r->va + 0x184)); return 1; }
-        if (!strcmp(k, "MaxHealth")) { lua_pushnumber(S, rf(r->va + 0x19c)); return 1; }
-        if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(S, rf(r->va + 0x1c4)); return 1; }
-        if (!strcmp(k, "JumpPower")) { lua_pushnumber(S, rf(r->va + 0x198)); return 1; }
+        if (!strcmp(k, "Health")) { lua_pushnumber(S, rf(r->va + OFF_HUM_HEALTH)); return 1; }
+        if (!strcmp(k, "MaxHealth")) { lua_pushnumber(S, rf(r->va + OFF_HUM_MAXHEALTH)); return 1; }
+        if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(S, rf(r->va + OFF_HUM_WALKSPEED)); return 1; }
+        if (!strcmp(k, "JumpPower")) { lua_pushnumber(S, rf(r->va + OFF_HUM_JUMPPOWER)); return 1; }
     }
     if (!_stricmp(cls, "Player")) {
         if (!strcmp(k, "UserId")) { lua_pushnumber(S, (double)r64(r->va + OFF_PLAYER_USERID)); return 1; }
@@ -584,7 +584,7 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "JobId")) { char j[80]={0}; rstr(r->va + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
         if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WORKSPACE)); }
     }
-    if (!strcmp(k, "Visible")) { uint8_t v = 0; mo_read(r->va + 0x575, &v, 1); lua_pushboolean(S, v); return 1; }
+    if (!strcmp(k, "Visible")) { uint8_t v = 0; mo_read(r->va + OFF_GUI_VISIBLE, &v, 1); lua_pushboolean(S, v); return 1; }
     if (!strcmp(k, "Position")) {
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
         float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_POS, p, 12);
@@ -594,41 +594,41 @@ static int inst_index(lua_State* S) {
     }
     if (!strcmp(k, "Velocity")) {
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + 0xe0, p, 12);
+        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_VEL, p, 12);
         V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
         luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
         return 1;
     }
     if (!strcmp(k, "Size")) {
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + 0x1c4, p, 12);
+        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_SIZE, p, 12);
         V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
         luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
         return 1;
     }
     if (!strcmp(k, "CollisionFlags")) {
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        uint8_t f = 0; if (is_ptr(prim)) mo_read(prim + 0x1be, &f, 1);
+        uint8_t f = 0; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_FLAGS, &f, 1);
         lua_pushinteger(S, f);
         return 1;
     }
-    if (!strcmp(k, "Enabled")) { uint8_t v = 0; mo_read(r->va + 0x48c, &v, 1); lua_pushboolean(S, v); return 1; }
+    if (!strcmp(k, "Enabled")) { uint8_t v = 0; mo_read(r->va + OFF_GUI_ENABLED, &v, 1); lua_pushboolean(S, v); return 1; }
     if (!strcmp(k, "AbsolutePosition")) {
-        float p[2] = {0}; mo_read(r->va + 0xf4, p, 8);
+        float p[2] = {0}; mo_read(r->va + OFF_GUI_ABSPOS, p, 8);
         V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
         luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
         return 1;
     }
     if (!strcmp(k, "AbsoluteSize")) {
-        float p[2] = {0}; mo_read(r->va + 0xfc, p, 8);
+        float p[2] = {0}; mo_read(r->va + OFF_GUI_ABSSIZE, p, 8);
         V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
         luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
         return 1;
     }
     if (!strcmp(k, "Text")) {
         char t[256] = {0};
-        uint64_t tp = r64(r->va + 0xe08);
-        if (is_ptr(tp)) rstr(tp, t, sizeof(t)); else rstr(r->va + 0xe08, t, sizeof(t));
+        uint64_t tp = r64(r->va + OFF_GUI_TEXT);
+        if (is_ptr(tp)) rstr(tp, t, sizeof(t)); else rstr(r->va + OFF_GUI_TEXT, t, sizeof(t));
         lua_pushstring(S, t);
         return 1;
     }
@@ -649,12 +649,12 @@ static int inst_index(lua_State* S) {
     }
     if (!strcmp(k, "ViewportSize")) {
         float vs[2] = {0};
-        mo_read(r->va + 0x2c4, vs, 8);
+        mo_read(r->va + OFF_CAM_VIEWPORT, vs, 8);
         V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = vs[0]; v->y = vs[1];
         luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
         return 1;
     }
-    if (!strcmp(k, "FieldOfView")) { lua_pushnumber(S, rf(r->va + 0x128)); return 1; }
+    if (!strcmp(k, "FieldOfView")) { lua_pushnumber(S, rf(r->va + OFF_CAM_FOV)); return 1; }
     lua_pushnil(S);
     return 1;
 }
@@ -664,9 +664,9 @@ static int inst_newindex(lua_State* S) {
     char cls[64] = {0};
     classname_of(r->va, cls, sizeof(cls));
     if (!_stricmp(cls, "Humanoid")) {
-        if (!strcmp(k, "WalkSpeed")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + 0x1c4, &v, 4); mo_write(r->va + 0x39c, &v, 4); return 0; }
-        if (!strcmp(k, "JumpPower")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + 0x198, &v, 4); return 0; }
-        if (!strcmp(k, "Health")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + 0x184, &v, 4); return 0; }
+        if (!strcmp(k, "WalkSpeed")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_WALKSPEED, &v, 4); mo_write(r->va + OFF_HUM_WSCHECK, &v, 4); return 0; }
+        if (!strcmp(k, "JumpPower")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_JUMPPOWER, &v, 4); return 0; }
+        if (!strcmp(k, "Health")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_HEALTH, &v, 4); return 0; }
     }
     if (!strcmp(k, "Position")) {
         V3* v = tov3(S, 3);
@@ -1159,13 +1159,13 @@ static char* maybe_bundle(const char* code) {
     if (!strstr(code, "require(\"./") && !strstr(code, "require('./") &&
         !strstr(code, "require(\"../") && !strstr(code, "require('../")) return NULL;
 
-    char dir[MAX_PATH];
-    GetTempPathA(sizeof(dir), dir);
-    char in[MAX_PATH], out[MAX_PATH];
-    _snprintf(in, sizeof(in), "%srbxui_script.luau", dir);
-    _snprintf(out, sizeof(out), "%srbxui_script.bundle.lua", dir);
+    // roda DENTRO da pasta de scripts: require("./x") e' resolvido relativo ao arquivo
+        char in[MAX_PATH], out[MAX_PATH];
+        _snprintf(in, sizeof(in), "%s\\_ui_exec.luau", RBX_SCRIPTS_ROOT);
+        _snprintf(out, sizeof(out), "%s\\_ui_exec.bundle.lua", RBX_SCRIPTS_ROOT);
 
-    HANDLE f = CreateFileA(in, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
+        HANDLE f = CreateFileA(in, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return NULL;
     DWORD wr = 0;
     WriteFile(f, code, (DWORD)strlen(code), &wr, NULL);
