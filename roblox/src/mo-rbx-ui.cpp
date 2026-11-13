@@ -802,6 +802,7 @@ typedef struct {
 } DrawObj;
 static DrawObj g_draw[MAX_DRAW];
 static HWND g_esp = NULL;
+static int  g_espEnabled = 1;   // F3: 0 = overlay escondido (nao reexibir no track)
 static HWND g_rbxwnd = NULL;
 
 // Color3: r,g,b floats 0..1
@@ -909,6 +910,7 @@ static void esp_render(void) {
     esp_track();
     esp_debug();
     if (!g_esp) { static int warned = 0; if (!warned) { logline("[esp] janela NULA"); warned = 1; } return; }
+    if (!g_espEnabled) return;   // F3 desligado: nada de pintar por cima
     HDC dc = GetDC(g_esp);
     RECT rc; GetClientRect(g_esp, &rc);
     HBRUSH bg = CreateSolidBrush(RGB(1, 1, 1));
@@ -971,7 +973,7 @@ static void esp_render(void) {
         HFONT f2 = CreateFontA(17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, "Consolas");
         SelectObject(dc, f2);
-        SetTextColor(dc, RGB(120, 200, 255)); TextOutA(dc, 16, 14, "HV-1 RBX 1.0", 11);
+        SetTextColor(dc, RGB(120, 200, 255)); TextOutA(dc, 16, 14, "HV-2 M/O 2.0.1", 14);
         SetTextColor(dc, g_c1); TextOutA(dc, 16, 38, g_l1, (int)strlen(g_l1));
         SetTextColor(dc, g_c2); TextOutA(dc, 16, 60, g_l2, (int)strlen(g_l2));
         SetTextColor(dc, RGB(200, 200, 200)); TextOutA(dc, 16, 82, g_l3, (int)strlen(g_l3));
@@ -1303,13 +1305,41 @@ static void panel_toggle(HINSTANCE hi) {
 }
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
+    // 1. canal: sem HV mapeado nao ha o que fazer, e' falha explicita com instrucao
+    if (!mo_open()) {
+        MessageBoxA(NULL,
+            "Canal Null indisponivel (driver nao mapeado).\n\n"
+            "Rode como admin:  C:\\hvstack_v2\\hv-up.bat\n"
+            "Depois abra o executor de novo.",
+            "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    // 2. cliente: se o Roblox ainda nao esta aberto, espera (ate 10 min) em vez de sair mudo
     g_pid = find_rbx_pid();
-    if (!g_pid || !mo_open()) return 1;
+    if (!g_pid) {
+        MessageBoxA(NULL,
+            "RobloxPlayerBeta.exe nao encontrado.\n\n"
+            "Abra o Roblox e entre num jogo; o executor anexa sozinho quando o cliente aparecer.",
+            "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONINFORMATION);
+        for (int i = 0; i < 600 && !g_pid; i++) { g_pid = find_rbx_pid(); if (!g_pid) Sleep(1000); }
+        if (!g_pid) {
+            MessageBoxA(NULL, "Roblox nao apareceu em 10 min. Abra o jogo e execute o executor de novo.",
+                        "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    // 3. attach no processo
     { MO_CHEAT_ATTACH_REQUEST req; MO_CHEAT_ATTACH_RESPONSE res; DWORD ret = 0;
       memset(&req,0,sizeof(req)); memset(&res,0,sizeof(res));
       req.Magic = MO_REQUEST_MAGIC; req.ProcessId = g_pid;
-      if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req), &res, sizeof(res), &ret, NULL) || res.Status)
+      if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req), &res, sizeof(res), &ret, NULL) || res.Status) {
+          char m[256];
+          _snprintf(m, sizeof(m), "attach falhou (status=%lu, pid=%u).\n\nO canal respondeu mas nao aceitou o PID; rode hv-up.bat e reabra o cliente.", res.Status, g_pid);
+          MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
           return 1;
+      }
       g_base = res.BaseAddress; }
     lua_setup();
     InitializeCriticalSection(&g_luaLock);
@@ -1327,7 +1357,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
         if (now - last >= 50) {
             last = now;
             if (GetAsyncKeyState(VK_F9) & 1) break;
-            if (GetAsyncKeyState(VK_F3) & 1) { static int esphide = 0; esphide = !esphide; if (g_esp) ShowWindow(g_esp, esphide ? SW_HIDE : SW_SHOW); }
+            if (GetAsyncKeyState(VK_F3) & 1) { g_espEnabled = !g_espEnabled; if (g_esp) ShowWindow(g_esp, g_espEnabled ? SW_SHOW : SW_HIDE); }
             if ((GetAsyncKeyState(VK_INSERT) & 1) || (GetAsyncKeyState(VK_F4) & 1) || (GetAsyncKeyState(VK_HOME) & 1)) panel_toggle(hi);
             if (GetAsyncKeyState(VK_F6) & 1) g_lockOn = !g_lockOn;
             if (GetAsyncKeyState(VK_F7) & 1) g_wsTarget += (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 1.0f : 5.0f;
