@@ -1,0 +1,216 @@
+// rbx_core.cpp — canal fisico (HV) / canal nulo (selftest), primitivas de leitura,
+// log, scheduler task.* e serializacao de acesso a VM.
+#include "rbx_core.h"
+#include "rbx_offsets.h"
+
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "mo_vanguard.h"
+
+#include "lua.h"
+#include "lualib.h"
+
+namespace rbx {
+
+// ---------------- estado ----------------
+static ChanKind      g_kind = CHAN_NULL;
+static HANDLE        g_h = INVALID_HANDLE_VALUE;
+static uint32_t      g_pid = 0;
+static uint64_t      g_base = 0;
+static char          g_err[256] = {0};
+static LogFn         g_log = NULL;
+static CRITICAL_SECTION g_vm_lock;
+static bool          g_lock_init = false;
+
+const char* last_error() { return g_err; }
+
+static void set_error(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(g_err, sizeof(g_err), _TRUNCATE, fmt, ap);
+    va_end(ap);
+}
+
+void lock() {
+    if (!g_lock_init) { InitializeCriticalSection(&g_vm_lock); g_lock_init = true; }
+    EnterCriticalSection(&g_vm_lock);
+}
+void unlock() {
+    if (g_lock_init) LeaveCriticalSection(&g_vm_lock);
+}
+
+void set_log(LogFn fn) { g_log = fn; }
+
+void log(const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(line, sizeof(line), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (g_log) g_log(line);
+    else       fprintf(stderr, "%s\n", line);
+}
+
+bool     attached() { return g_kind == CHAN_HV && g_h != INVALID_HANDLE_VALUE && g_base != 0; }
+uint32_t pid()      { return g_pid; }
+uint64_t base()     { return g_base; }
+
+// ---------------- canal ----------------
+bool chan_open(ChanKind kind, uint32_t pid) {
+    g_kind = kind;
+    g_pid  = pid;
+    g_base = 0;
+    g_err[0] = 0;
+    if (kind == CHAN_NULL) return true;   // modo offline: toda leitura falha por desenho
+
+    g_h = CreateFileA("\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (g_h == INVALID_HANDLE_VALUE) { set_error("canal Null indisponivel (%lu)", GetLastError()); return false; }
+
+    MO_CHEAT_ATTACH_REQUEST  req;
+    MO_CHEAT_ATTACH_RESPONSE res;
+    DWORD ret = 0;
+    memset(&req, 0, sizeof(req));
+    memset(&res, 0, sizeof(res));
+    req.Magic = MO_REQUEST_MAGIC;
+    req.ProcessId = pid;
+    if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req), &res, sizeof(res), &ret, NULL) || res.Status != 0) {
+        set_error("attach falhou (status=%lu, err=%lu)", res.Status, GetLastError());
+        CloseHandle(g_h);
+        g_h = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    g_base = res.BaseAddress;
+    if (!g_base) { set_error("attach devolveu base=0"); return false; }
+    log("attach pid=%u cr3=0x%llX peb=0x%llX base=0x%llX size=0x%llX",
+        g_pid, (unsigned long long)res.Cr3, (unsigned long long)res.Peb,
+        (unsigned long long)res.BaseAddress, (unsigned long long)res.BaseSize);
+    return true;
+}
+
+void chan_close() {
+    if (g_h != INVALID_HANDLE_VALUE) { CloseHandle(g_h); g_h = INVALID_HANDLE_VALUE; }
+    g_base = 0;
+    g_kind = CHAN_NULL;
+}
+
+bool mem_read(uint64_t va, void* out, uint32_t n) {
+    if (g_kind != CHAN_HV || g_h == INVALID_HANDLE_VALUE) return false;
+    if (!out || n == 0 || n > 0x1000) return false;
+
+    MO_CHEAT_RW_REQUEST*  req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(MO_CHEAT_RW_REQUEST) + n);
+    MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(MO_CHEAT_RW_RESPONSE) + n);
+    if (!req || !res) { free(req); free(res); return false; }
+
+    req->Magic = MO_REQUEST_MAGIC;
+    req->ProcessId = g_pid;
+    req->Address = va;
+    req->Size = n;
+
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(g_h, MO_IOCTL_CHEAT_READ, req, sizeof(MO_CHEAT_RW_REQUEST) + n,
+                              res, (DWORD)(sizeof(MO_CHEAT_RW_RESPONSE) + n), &ret, NULL);
+    bool good = ok && res->Status == 0 && res->Transferred == n;
+    if (good) memcpy(out, res->Data, n);
+    free(req);
+    free(res);
+    return good;
+}
+
+bool mem_write(uint64_t va, const void* in, uint32_t n) {
+    if (g_kind != CHAN_HV || g_h == INVALID_HANDLE_VALUE) return false;
+    if (!in || n == 0 || n > 0x1000) return false;
+
+    MO_CHEAT_RW_REQUEST*  req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(MO_CHEAT_RW_REQUEST) + n);
+    MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(MO_CHEAT_RW_RESPONSE));
+    if (!req || !res) { free(req); free(res); return false; }
+
+    req->Magic = MO_REQUEST_MAGIC;
+    req->ProcessId = g_pid;
+    req->Address = va;
+    req->Size = n;
+    memcpy(req->Data, in, n);
+
+    DWORD ret = 0;
+    BOOL ok = DeviceIoControl(g_h, MO_IOCTL_CHEAT_WRITE, req, sizeof(MO_CHEAT_RW_REQUEST) + n,
+                              res, sizeof(MO_CHEAT_RW_RESPONSE), &ret, NULL);
+    bool good = ok && res->Status == 0;
+    free(req);
+    free(res);
+    return good;
+}
+
+uint64_t r64(uint64_t va) { uint64_t v = 0; mem_read(va, &v, 8); return v; }
+uint32_t r32(uint64_t va) { uint32_t v = 0; mem_read(va, &v, 4); return v; }
+float    rf(uint64_t va)  { float v = 0;    mem_read(va, &v, 4); return v; }
+
+bool is_ptr(uint64_t v) { return v > 0x10000 && v < 0x00007FFFFFFFFFFFULL; }
+
+// std::string do MSVC (SSO): +0x00 ptr | +0x10 len | +0x18 cap
+bool read_str(uint64_t addr, char* out, int maxn) {
+    if (!out || maxn < 2) return false;
+    char buf[32] = {0};
+    if (!mem_read(addr, buf, 32)) return false;
+    uint64_t ptr = *(uint64_t*)buf;
+    uint64_t len = *(uint64_t*)(buf + 16);
+    uint64_t cap = *(uint64_t*)(buf + 24);
+    if (len == 0 || len > 512) return false;
+    int want = (int)((len < (uint64_t)(maxn - 1)) ? len : (uint64_t)(maxn - 1));
+    if (cap >= 16) {
+        if (!is_ptr(ptr) || !mem_read(ptr, out, (uint32_t)want)) return false;
+    } else {
+        memcpy(out, buf, (size_t)((len < 31) ? len : 31));
+    }
+    out[want] = 0;
+    return true;
+}
+
+bool read_classname(uint64_t inst, char* out, int maxn) {
+    uint64_t cd = r64(inst + OFF_INST_CLASSDESC);
+    if (!is_ptr(cd)) return false;
+    uint64_t cn = r64(cd + OFF_CLASSDESC_NAME);
+    if (!is_ptr(cn)) return false;
+    return read_str(cn, out, maxn);
+}
+
+uint64_t datamodel() {
+    if (!g_base) return 0;
+    uint64_t fdm = r64(g_base + OFF_FDM_PTR);
+    if (!is_ptr(fdm)) return 0;
+    return r64(fdm + OFF_FDM_REALDM);
+}
+
+// ---------------- execucao ----------------
+int check_source(lua_State* L, const char* src, size_t len, const char* chunkname) {
+    char* blob = NULL;
+    size_t blen = 0;
+    int c = compile_source(src, len, &blob, &blen);
+    if (c != 0) {
+        lua_pushstring(L, "falha ao compilar (Luau::compile)");
+        return LUA_ERRSYNTAX;
+    }
+    int r = luau_load(L, chunkname ? chunkname : "=chunk", blob, blen, 0);
+    free(blob);
+    if (r == 0) lua_pop(L, 1);   // descarta a funcao compilada
+    return r;
+}
+
+int exec_source(lua_State* L, const char* src, size_t len, const char* chunkname) {
+    char* blob = NULL;
+    size_t blen = 0;
+    int c = compile_source(src, len, &blob, &blen);
+    if (c != 0) {
+        lua_pushstring(L, "falha ao compilar (Luau::compile)");
+        return LUA_ERRSYNTAX;
+    }
+    int r = luau_load(L, chunkname ? chunkname : "=chunk", blob, blen, 0);
+    free(blob);
+    if (r != 0) return r;
+    return lua_pcall(L, 0, 0, 0);
+}
+
+} // namespace rbx

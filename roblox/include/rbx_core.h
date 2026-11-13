@@ -1,0 +1,96 @@
+// rbx_core.h — HV-2 / MO 2.0 core: canal, memoria, log, scheduler, registro de modulos.
+// Sem dependencia de UI: o mesmo core serve a mo-rbx-ui (overlay) e a mo-rbx-host (CLI/selftest).
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "lua.h"
+#include "lualib.h"
+
+#define RBX_VERSION      "2.0.0"
+#define RBX_EXECUTOR     "HV-2"
+#define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
+#define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"
+
+// estado de cada modulo no manifesto. ABSENT e' declarado explicitamente:
+// release sem lista de limites e' proibida pelo esquema de versionamento.
+enum RbxModState {
+    RBX_MOD_FULL    = 1,   // implementado e exercitado no selftest
+    RBX_MOD_PARTIAL = 2,   // implementado com limite conhecido (ver note)
+    RBX_MOD_ABSENT  = 3    // impossivel neste desenho (fora de processo)
+};
+
+typedef struct RbxModule {
+    const char*        name;
+    const char*        category;
+    const char* const* funcs;   // lista terminada em NULL
+    void             (*reg)(lua_State* L);
+    int                state;
+    const char*        note;
+} RbxModule;
+
+namespace rbx {
+
+enum ChanKind { CHAN_NULL = 0, CHAN_HV = 1 };
+
+// ---- canal ----
+bool     chan_open(ChanKind kind, uint32_t pid);
+void     chan_close();
+bool     attached();
+uint32_t pid();
+uint64_t base();
+const char* last_error();
+
+// ---- memoria (fail-closed: leitura que falha retorna false, nunca zero falso) ----
+bool     mem_read(uint64_t va, void* out, uint32_t n);
+bool     mem_write(uint64_t va, const void* in, uint32_t n);
+uint64_t r64(uint64_t va);
+uint32_t r32(uint64_t va);
+float    rf(uint64_t va);
+bool     is_ptr(uint64_t v);
+bool     read_str(uint64_t addr, char* out, int maxn);
+bool     read_classname(uint64_t inst, char* out, int maxn);
+uint64_t datamodel();
+
+// ---- log ----
+typedef void (*LogFn)(const char* line);
+void set_log(LogFn fn);
+void log(const char* fmt, ...);
+
+// ---- execucao de script (Luau: texto -> bytecode -> load) ----
+// compila texto em bytecode; devolve 0 e preenche blob (malloc) ou erro negativo
+int  compile_source(const char* src, size_t len, char** blob, size_t* bloblen);
+// retorna 0 em sucesso; em erro, a mensagem fica no topo da pilha.
+int  exec_source(lua_State* L, const char* src, size_t len, const char* chunkname);
+// apenas compila (nao executa): 0 = sintaxe ok. Usado por `--check`.
+int  check_source(lua_State* L, const char* src, size_t len, const char* chunkname);
+
+// ---- scheduler (task.*) ----
+void task_init(lua_State* L);
+int  task_step(double now_s);   // threads retomadas neste passo
+int  task_pending();
+
+// ---- thread safety: uma unica VM, acesso serializado entre UI e worker ----
+void lock();
+void unlock();
+
+// ---- registro ----
+void register_all(lua_State* L);   // registra todos os modulos
+void push_status(lua_State* L);    // tabela {modulo = {state, note, funcs}}
+int  module_count();
+int  func_count();
+
+} // namespace rbx
+
+// helper: Luau exige debugname em lua_pushcclosurek
+#define RBX_CFN(L, f) lua_pushcclosurek((L), (f), #f, 0, NULL)
+#define RBX_REG(L, n, f) (lua_pushcclosurek((L), (f), (n), 0, NULL), lua_setfield((L), -2, (n)))
+#define RBX_GLOBAL(L, n, f) (lua_pushcclosurek((L), (f), (n), 0, NULL), lua_setglobal((L), (n)))
+
+// Luau: luaL_error e' `l_noret void`; RBX_ERR mantem o tipo int das funcoes C.
+#define RBX_ERR(L, ...) (luaL_error((L), __VA_ARGS__), 0)
+
+#ifndef lua_pushglobaltable
+#define lua_pushglobaltable(L) lua_pushvalue((L), LUA_GLOBALSINDEX)
+#endif

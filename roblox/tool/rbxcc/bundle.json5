@@ -1,0 +1,16 @@
+// Empacota projeto multi-arquivo num script unico (require("./mod") inline).
+// Schema validado contra darklua v0.19.0: bundle.require_mode, sem wrapper "requires".
+{
+  bundle: {
+    require_mode: "path",
+  },
+  rules: [
+    "remove_types",
+    "remove_continue",
+    "remove_compound_assignment",
+    "remove_interpolated_string",
+    "remove_if_expression",
+    "remove_floor_division",
+    "convert_luau_number",
+  ],
+}

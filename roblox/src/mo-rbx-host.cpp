@@ -1,0 +1,214 @@
+// mo-rbx-host.cpp — host CLI HV-2 (Luau nativo). Substitui o host Lua 5.4 do 1.0:
+// uma unica VM para CLI, UI e selftest, com os mesmos modulos registrados.
+//
+// Uso:
+//   mo-rbx-host.exe --selftest [tests/selftest.luau]   roda a suite offline (canal nulo)
+//   mo-rbx-host.exe --status                           imprime o manifesto de modulos
+//   mo-rbx-host.exe --check <arquivo>                  compila sem executar
+//   mo-rbx-host.exe --run <arquivo> [--attach [pid]]   executa (com ou sem canal HV)
+//   mo-rbx-host.exe --exec "<codigo>"                  executa codigo inline
+//   mo-rbx-host.exe <arquivo>                          atalho de --run
+#include "rbx_core.h"
+#include "rbx_modules.h"
+
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <tlhelp32.h>
+
+#include "lua.h"
+#include "lualib.h"
+
+static lua_State* L = NULL;
+
+static void host_log(const char* line) { printf("[log] %s\n", line); fflush(stdout); }
+
+static uint32_t find_rbx_pid() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32 pe;
+    pe.dwSize = sizeof(pe);
+    uint32_t pid = 0;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (!_stricmp(pe.szExeFile, "RobloxPlayerBeta.exe")) { pid = pe.th32ProcessID; break; }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
+
+static int read_file_all(const char* path, char** out, size_t* outlen) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > 32u * 1024u * 1024u) { CloseHandle(f); return 0; }
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { CloseHandle(f); return 0; }
+    DWORD rd = 0;
+    BOOL ok = ReadFile(f, buf, sz, &rd, NULL);
+    CloseHandle(f);
+    if (!ok) { free(buf); return 0; }
+    buf[rd] = 0;
+    *out = buf;
+    *outlen = rd;
+    return 1;
+}
+
+static int run_file(const char* path, int with_ontick) {
+    char* src = NULL;
+    size_t len = 0;
+    if (!read_file_all(path, &src, &len)) {
+        printf("FAIL: nao foi possível ler %s (err=%lu)\n", path, GetLastError());
+        return 2;
+    }
+    int r = rbx::exec_source(L, src, len, path);
+    free(src);
+    if (r != 0) {
+        const char* e = lua_tostring(L, -1);
+        printf("FAIL: %s\n", e ? e : "erro desconhecido");
+        lua_pop(L, 1);
+        return 1;
+    }
+    if (!with_ontick) return 0;
+
+    lua_getglobal(L, "ontick");
+    int has_tick = lua_isfunction(L, -1);
+    lua_pop(L, 1);
+    if (!has_tick) return 0;
+
+    double t0 = (double)GetTickCount64() / 1000.0;
+    double last = t0;
+    for (;;) {
+        double now = (double)GetTickCount64() / 1000.0;
+        if ((GetAsyncKeyState(VK_F9) & 1)) { printf("F9: saindo\n"); break; }
+
+        lua_getglobal(L, "ontick");
+        lua_pushnumber(L, now - last);
+        if (lua_pcall(L, 1, 0, 0)) {
+            const char* e = lua_tostring(L, -1);
+            printf("FAIL ontick: %s\n", e ? e : "?");
+            lua_pop(L, 1);
+            break;
+        }
+        last = now;
+        rbx::task_step(now - t0);
+        Sleep(50);
+    }
+    return 0;
+}
+
+static void print_status() {
+    printf("%s %s — %d modulos, %d funcoes\n\n", RBX_EXECUTOR, RBX_VERSION, rbx::module_count(), rbx::func_count());
+    rbx::push_status(L);
+    lua_pushnil(L);
+    while (lua_next(L, -2)) {
+        const char* name = lua_tostring(L, -2);
+        lua_getfield(L, -1, "state");
+        const char* st = lua_tostring(L, -1);
+        lua_getfield(L, -2, "note");
+        const char* note = lua_tostring(L, -1);
+        lua_getfield(L, -3, "funcs");
+        int nf = lua_istable(L, -1) ? (int)lua_objlen(L, -1) : 0;
+        printf("%-12s %-8s %2d funcs  %s\n", name ? name : "?", st ? st : "?", nf, note ? note : "");
+        lua_pop(L, 3);
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+}
+
+static int selftest(const char* path) {
+    char* src = NULL;
+    size_t len = 0;
+    if (!read_file_all(path, &src, &len)) {
+        printf("FAIL: nao foi possível ler %s\n", path);
+        return 2;
+    }
+    printf("== selftest HV-2 (%s) ==\n", path);
+    int r = rbx::exec_source(L, src, len, "@selftest");
+    free(src);
+    if (r != 0) {
+        const char* e = lua_tostring(L, -1);
+        printf("FAIL: erro fatal no selftest: %s\n", e ? e : "?");
+        return 1;
+    }
+    lua_getglobal(L, "__SELFTEST");
+    if (!lua_istable(L, -1)) { printf("FAIL: suite nao publicou __SELFTEST\n"); return 1; }
+    lua_getfield(L, -1, "pass"); int pass = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+    lua_getfield(L, -1, "fail"); int fail = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+    lua_getfield(L, -1, "ms");   double ms = lua_tonumber(L, -1);      lua_pop(L, 1);
+    printf("\nRESULT: %d pass / %d fail  (%.1f ms)\n", pass, fail, ms);
+    return fail == 0 ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    rbx::set_log(host_log);
+
+    const char* mode     = NULL;
+    const char* file     = NULL;
+    const char* inline_  = NULL;
+    int         attach   = 0;
+    uint32_t    want_pid = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--selftest"))  { mode = "selftest"; if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
+        else if (!strcmp(argv[i], "--status")) { mode = "status"; }
+        else if (!strcmp(argv[i], "--check"))  { mode = "check";  if (i + 1 < argc) file = argv[++i]; }
+        else if (!strcmp(argv[i], "--run"))    { mode = "run";    if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
+        else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
+        else if (!strcmp(argv[i], "--attach")) { attach = 1; if (i + 1 < argc && argv[i+1][0] != '-') want_pid = (uint32_t)strtoul(argv[++i], NULL, 10); }
+        else if (!strcmp(argv[i], "--no-tick")) { /* ignora ontick loop */ }
+        else if (argv[i][0] != '-') { if (!mode) { mode = "run"; file = argv[i]; } }
+    }
+    if (!mode) {
+        printf("HV-2 host\n  --selftest [arquivo]\n  --status\n  --check <arquivo>\n  --run <arquivo> [--attach [pid]]\n  --exec \"<codigo>\"\n");
+        return 2;
+    }
+
+    L = luaL_newstate();
+    if (!L) { printf("FAIL: luaL_newstate\n"); return 2; }
+    luaL_openlibs(L);
+    rbx::register_all(L);
+
+    if (strcmp(mode, "selftest") == 0) {
+        rbx::chan_open(rbx::CHAN_NULL, 0);       // offline: leitura de jogo falha por desenho
+        // tempo da suite: sem rede externa, timeout curto evita 12 s de espera por teste
+        SetEnvironmentVariableA("RBX_HTTP_TIMEOUT_MS", "400");
+        return selftest(file ? file : "tests/selftest.luau");
+    }
+    if (strcmp(mode, "status") == 0) { print_status(); return 0; }
+
+    if (strcmp(mode, "check") == 0) {
+        if (!file) { printf("FAIL: --check exige arquivo\n"); return 2; }
+        char* src = NULL; size_t len = 0;
+        if (!read_file_all(file, &src, &len)) { printf("FAIL: nao foi possível ler %s\n", file); return 2; }
+        int r = rbx::check_source(L, src, len, file);
+        free(src);
+        if (r != 0) { printf("SYNTAX-FAIL: %s\n", lua_tostring(L, -1)); return 1; }
+        printf("SYNTAX-OK %s\n", file);
+        return 0;
+    }
+
+    if (attach) {
+        uint32_t pid = want_pid ? want_pid : find_rbx_pid();
+        if (!pid) { printf("FAIL: RobloxPlayerBeta.exe nao encontrado\n"); return 1; }
+        if (!rbx::chan_open(rbx::CHAN_HV, pid)) {
+            printf("FAIL: canal HV indisponivel: %s\n", rbx::last_error());
+            return 1;
+        }
+    } else {
+        rbx::chan_open(rbx::CHAN_NULL, 0);
+    }
+
+    if (strcmp(mode, "exec") == 0) {
+        if (!inline_) { printf("FAIL: --exec sem codigo\n"); return 2; }
+        int r = rbx::exec_source(L, inline_, strlen(inline_), "=exec");
+        if (r != 0) { printf("FAIL: %s\n", lua_tostring(L, -1)); return 1; }
+        printf("OK\n");
+        return 0;
+    }
+    if (!file) { printf("FAIL: modo %s sem arquivo\n", mode); return 2; }
+    return run_file(file, 1);
+}

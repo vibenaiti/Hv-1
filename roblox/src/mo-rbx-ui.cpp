@@ -11,21 +11,26 @@
 #include <wininet.h>
 #include "mo_vanguard.h"
 #include "lua.h"
-#include "lauxlib.h"
 #include "lualib.h"
+#include "rbx_core.h"
+#include "rbx_modules.h"
+#include "rbx_offsets.h"
+// Luau: lua_pushcfunction exige nome; adapta
+#ifdef lua_pushcfunction
+#undef lua_pushcfunction
+#endif
+#define lua_pushcfunction(L, f) lua_pushcclosurek(L, f, #f, 0, NULL)
+#ifndef lua_register
+#define lua_register(L, n, f) (lua_pushcfunction(L, f), lua_setglobal(L, n))
+#endif
+#ifndef lua_pushglobaltable
+#define lua_pushglobaltable(L) lua_pushvalue(L, LUA_GLOBALSINDEX)
+#endif
+static int classname_of(uint64_t inst, char* out, int maxn);
+static int l_debug_getupvalues(lua_State* S);
+static int l_debug_setupvalue(lua_State* S);
 
-#define OFF_FDM_PTR        0x8d06600
-#define OFF_FDM_REALDM     0x1f8
-#define OFF_INST_NAME      0x68
-#define OFF_INST_CHILDREN  0x70
-#define OFF_PLAYERS_LOCAL  0x118
-#define OFF_PLAYER_CHAR    0x2a0
-#define OFF_PART_PRIM      0x178
-#define OFF_PRIM_POS       0xd4
-#define OFF_HUM_HEALTH     0x184
-#define OFF_HUM_WALKSPEED  0x1c4
-#define OFF_HUM_WSCHECK    0x39c
-#define OFF_HUM_JUMPPOWER  0x198
+// offsets: ver include/rbx_offsets.h (fonte unica)
 
 // ---------- hv layer ----------
 static HANDLE g_h = INVALID_HANDLE_VALUE;
@@ -226,13 +231,176 @@ static int l_teleport(lua_State* S) {
     lua_pushboolean(S, ok);
     return 1;
 }
-static int l_hvversion(lua_State* S) { lua_pushstring(S, "hv-1 rbx 1.0.0"); return 1; }
 
+// ---------- W2S / input extra ----------
+static uint64_t find_camera(void) {
+    uint64_t dm = datamodel();
+    uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
+    uint64_t arr = is_ptr(ws) ? r64(ws + OFF_INST_CHILDREN) : 0;
+    if (!is_ptr(arr)) return 0;
+    uint64_t s = r64(arr), e = r64(arr + 8);
+    if (!is_ptr(s) || !is_ptr(e) || e <= s) return 0;
+    uint64_t n = (e - s) / 8; if (n > 200) n = 200;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t c = r64(s + i * 8);
+        if (!is_ptr(c)) continue;
+        char cls[40] = {0}; classname_of(c, cls, sizeof(cls));
+        if (!strcmp(cls, "Camera")) return c;
+    }
+    return 0;
+}
+static BOOL CALLBACK enum_rbx_hwnd(HWND w, LPARAM lp) {
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    if (pid == g_pid && IsWindowVisible(w)) {
+        RECT r2; GetClientRect(w, &r2);
+        if (r2.right - r2.left > ((RECT*)lp)->right - ((RECT*)lp)->left) *(RECT*)lp = r2;
+    }
+    return TRUE;
+}
+// W2S via ViewMatrix do VisualEngine (metodo externo — game-updated a cada frame)
+static int w2s_project(float wx, float wy, float wz, float* sx, float* sy) {
+    uint64_t ve = r64(g_base + OFF_VE_PTR);
+    if (!is_ptr(ve)) return 0;
+    float m[16];
+    if (!mo_read(ve + OFF_VE_VIEWMATRIX, m, sizeof(m))) return 0;
+    // NDC eh resolucao-independente: projeta no tamanho REAL da tela (overlay)
+    float sw = (float)GetSystemMetrics(SM_CXSCREEN);
+    float sh = (float)GetSystemMetrics(SM_CYSCREEN);
+    float qx = wx * m[0] + wy * m[1] + wz * m[2] + m[3];
+    float qy = wx * m[4] + wy * m[5] + wz * m[6] + m[7];
+    float qw = wx * m[12] + wy * m[13] + wz * m[14] + m[15];
+    if (qw < 0.1f) return 0;
+    float ndx = qx / qw, ndy = qy / qw;
+    *sx = (ndx + 1.0f) * 0.5f * sw;
+    *sy = (1.0f - ndy) * 0.5f * sh;
+    return 1;
+}
+static int l_w2s(lua_State* S) {
+    float x = (float)luaL_checknumber(S, 1), y = (float)luaL_checknumber(S, 2), z = (float)luaL_checknumber(S, 3);
+    float sx = 0, sy = 0;
+    int ok = w2s_project(x, y, z, &sx, &sy);
+    lua_pushnumber(S, sx); lua_pushnumber(S, sy); lua_pushboolean(S, ok);
+    return 3;
+}
+static int l_jiggle(lua_State* S) {
+    INPUT in = {0};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    in.mi.dx = 1; in.mi.dy = 0;
+    SendInput(1, &in, sizeof(in));
+    in.mi.dx = -1;
+    SendInput(1, &in, sizeof(in));
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int l_fpsunlock(lua_State* S) {
+    double target = luaL_optnumber(S, 1, 1000.0);
+    uint64_t ts = r64(g_base + 0x8c9d698ULL);
+    if (!is_ptr(ts)) { lua_pushboolean(S, 0); return 1; }
+    // jobs: JobStart(0xc8)..JobEnd(0xd0) — cada job tem MaxFPS em +0xb0
+    uint64_t js = r64(ts + 0xc8), je = r64(ts + 0xd0);
+    int n = 0;
+    if (is_ptr(js) && is_ptr(je) && je > js) {
+        for (uint64_t j = js; j < je; j += 8) {
+            uint64_t job = r64(j);
+            if (!is_ptr(job)) continue;
+            double fps = target;
+            if (mo_write(job + 0xb0, &fps, 8)) n++;
+        }
+    }
+    lua_pushinteger(S, n);
+    return 1;
+}
+static int l_fullbright(lua_State* S) {
+    uint64_t dm = datamodel();
+    uint64_t lt = is_ptr(dm) ? find_child(dm, "Lighting") : 0;
+    if (!is_ptr(lt)) { lua_pushboolean(S, 0); return 1; }
+    float noon = 12.0f; mo_write(lt + 0xb0, &noon, 4);
+    float br = 2.0f; mo_write(lt + 0x100, &br, 4);
+    float white[3] = {1.0f, 1.0f, 1.0f};
+    mo_write(lt + 0xb8, white, 12);
+    mo_write(lt + 0xe8, white, 12);
+    uint8_t zero = 0; mo_write(lt + 0x12c, &zero, 1);
+    float fogend = 100000.0f; mo_write(lt + 0x114, &fogend, 4);
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int l_iskey(lua_State* S) {
+    int vk = (int)luaL_checkinteger(S, 1);
+    lua_pushboolean(S, (GetAsyncKeyState(vk) & 0x8000) != 0);
+    return 1;
+}
+static int l_getlookvec(lua_State* S) {
+    uint64_t cam = find_camera();
+    float cf[12] = {0};
+    if (is_ptr(cam)) mo_read(cam + 0xc0, cf, sizeof(cf));
+    lua_pushnumber(S, -cf[2]); lua_pushnumber(S, -cf[5]); lua_pushnumber(S, -cf[8]);
+    return 3;
+}
+
+static int l_facepart(lua_State* S);
+static int l_getcameracframe(lua_State* S) {
+    uint64_t dm = datamodel();
+    uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
+    uint64_t cam = is_ptr(ws) ? r64(ws + 0x4a0) : 0;
+    if (!is_ptr(cam)) { lua_pushnil(S); return 1; }
+    float cf[12];
+    if (!mo_read(cam + 0xc0, cf, sizeof(cf))) { lua_pushnil(S); return 1; }
+    for (int i = 0; i < 12; i++) lua_pushnumber(S, cf[i]);
+    return 12;
+}
+static int l_getcamerafov(lua_State* S) {
+    uint64_t dm = datamodel();
+    uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
+    uint64_t cam = is_ptr(ws) ? r64(ws + 0x4a0) : 0;
+    float fov = 70.0f;
+    if (is_ptr(cam)) mo_read(cam + 0x128, &fov, 4);
+    lua_pushnumber(S, fov);
+    return 1;
+}
+static int l_facecam(lua_State* S) {
+    float tx = (float)luaL_checknumber(S, 1), ty = (float)luaL_checknumber(S, 2), tz = (float)luaL_checknumber(S, 3);
+    uint64_t dm = datamodel();
+    uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
+    uint64_t cam = is_ptr(ws) ? r64(ws + 0x4a0) : 0;
+    if (!is_ptr(cam)) { lua_pushboolean(S, 0); return 1; }
+    float pos[3]; if (!mo_read(cam + 0xe4, pos, 12)) { lua_pushboolean(S, 0); return 1; }
+    float lx = tx - pos[0], ly = ty - pos[1], lz = tz - pos[2];
+    float m = sqrtf(lx*lx + ly*ly + lz*lz);
+    if (m < 0.001f) { lua_pushboolean(S, 0); return 1; }
+    lx /= m; ly /= m; lz /= m;
+    float rx = lz, ry = 0, rz = -lx;
+    float rm = sqrtf(rx*rx + rz*rz);
+    if (rm < 0.001f) { rx = 1; rz = 0; rm = 1; }
+    rx /= rm; rz /= rm;
+    float ux = ry * lz - rz * ly, uy = rz * lx - rx * lz, uz = rx * ly - ry * lx;
+    float rot[9] = { rx, ux, -lx, ry, uy, -ly, rz, uz, -lz };
+    mo_write(cam + 0xc0, rot, sizeof(rot));
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int l_ghostclick(lua_State* S) {
+    int x = (int)luaL_checkinteger(S, 1), y = (int)luaL_checkinteger(S, 2);
+    POINT cur; GetCursorPos(&cur);
+    SetCursorPos(x, y);
+    INPUT in = {0};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    SendInput(1, &in, sizeof(in));
+    Sleep(10);
+    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof(in));
+    SetCursorPos(cur.x, cur.y);
+    lua_pushboolean(S, 1);
+    return 1;
+}
 static void executor_api(lua_State* S);
 static void lua_setup(void) {
     L = luaL_newstate();
     luaL_openlibs(L);
     lua_pushcfunction(L, l_print); lua_setglobal(L, "print");
+
+    // camada de jogo: depende dos offsets do Roblox, fica na UI
     lua_register(L, "getlocalplayer", l_getlocalplayer);
     lua_register(L, "getplayers", l_getplayers);
     lua_register(L, "getposition", l_getposition);
@@ -241,28 +409,36 @@ static void lua_setup(void) {
     lua_register(L, "setjumppower", l_setjumppower);
     lua_register(L, "getwalkspeed", l_getwalkspeed);
     lua_register(L, "teleport", l_teleport);
-    lua_register(L, "hv_version", l_hvversion);
+    lua_register(L, "worldtoscreen", l_w2s);
+    lua_register(L, "iskey", l_iskey);
+    lua_register(L, "getlookvec", l_getlookvec);
+    lua_register(L, "fullbright", l_fullbright);
+    lua_register(L, "fpsunlock", l_fpsunlock);
+    lua_register(L, "jiggle", l_jiggle);
+    lua_register(L, "facepart", l_facepart);
+    lua_register(L, "getcameracframe", l_getcameracframe);
+    lua_register(L, "getcamerafov", l_getcamerafov);
+    lua_register(L, "facecam", l_facecam);
+    lua_register(L, "ghostclick", l_ghostclick);
+    lua_getglobal(L, "debug");
+    if (lua_istable(L, -1)) {
+        lua_pushcfunction(L, l_debug_getupvalues); lua_setfield(L, -2, "getupvalues");
+        lua_pushcfunction(L, l_debug_setupvalue); lua_setfield(L, -2, "setupvalue");
+    }
+    lua_pop(L, 1);
+
+    // modulos do executor (fs, crypt, http, env, task, console, input, misc, debug)
+    rbx::register_all(L);
     executor_api(L);
 }
 
 
 // ---------- executor API (game/Instance/Vector3/loadstring/HttpGet) ----------
-#define OFF_CLASSDESC2   0x18
-#define OFF_CLASSNAME2   0x8
-#define OFF_PLAYER_USERID 0xb8
-#define OFF_PLAYER_DISPNAME 0x120
-#define OFF_PLAYER_TEAM  0x2e0
-#define OFF_DM_PLACEID   0x180
-#define OFF_DM_JOBID     0x108
-#define OFF_DM_WS        0x148
-#define OFF_WS_CAMERA    0x4a0
-#define OFF_CAM_POS      0xe4
-#define OFF_CAM_ROT      0xc0
 
 static int classname_of(uint64_t inst, char* out, int maxn) {
-    uint64_t cd = r64(inst + OFF_CLASSDESC2);
+    uint64_t cd = r64(inst + OFF_INST_CLASSDESC);
     if (!is_ptr(cd)) return 0;
-    uint64_t cn = r64(cd + OFF_CLASSNAME2);
+    uint64_t cn = r64(cd + OFF_CLASSDESC_NAME);
     if (!is_ptr(cn)) return 0;
     return rstr(cn, out, maxn);
 }
@@ -324,6 +500,25 @@ static int inst_children_impl(lua_State* S, uint64_t inst) {
     }
     return 1;
 }
+static int inst_findfirstchildofclass(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    const char* want = luaL_checkstring(S, 2);
+    uint64_t arr = r64(r->va + OFF_INST_CHILDREN);
+    if (is_ptr(arr)) {
+        uint64_t s = r64(arr), e = r64(arr + 8);
+        if (is_ptr(s) && is_ptr(e) && e > s) {
+            uint64_t n = (e - s) / 8; if (n > 500) n = 500;
+            for (uint64_t i = 0; i < n; i++) {
+                uint64_t c = r64(s + i * 8);
+                if (!is_ptr(c)) continue;
+                char cls[64] = {0}; classname_of(c, cls, sizeof(cls));
+                if (!strcmp(cls, want)) return pushinst(S, c);
+            }
+        }
+    }
+    lua_pushnil(S);
+    return 1;
+}
 static int inst_findfirstchild(lua_State* S) {
     RInst* r = toinst(S, 1);
     const char* name = luaL_checkstring(S, 2);
@@ -362,6 +557,7 @@ static int inst_index(lua_State* S) {
     RInst* r = toinst(S, 1);
     const char* k = luaL_checkstring(S, 2);
     if (!strcmp(k, "FindFirstChild")) { lua_pushcfunction(S, inst_findfirstchild); return 1; }
+    if (!strcmp(k, "FindFirstChildOfClass")) { lua_pushcfunction(S, inst_findfirstchildofclass); return 1; }
     if (!strcmp(k, "WaitForChild")) { lua_pushcfunction(S, inst_waitforchild); return 1; }
     if (!strcmp(k, "GetChildren")) { lua_pushcfunction(S, inst_getchildren); return 1; }
     if (!strcmp(k, "IsA")) { lua_pushcfunction(S, inst_isa); return 1; }
@@ -386,7 +582,55 @@ static int inst_index(lua_State* S) {
     if (!_stricmp(cls, "DataModel")) {
         if (!strcmp(k, "PlaceId")) { lua_pushnumber(S, (double)r64(r->va + OFF_DM_PLACEID)); return 1; }
         if (!strcmp(k, "JobId")) { char j[80]={0}; rstr(r->va + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
-        if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WS)); }
+        if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WORKSPACE)); }
+    }
+    if (!strcmp(k, "Visible")) { uint8_t v = 0; mo_read(r->va + 0x575, &v, 1); lua_pushboolean(S, v); return 1; }
+    if (!strcmp(k, "Position")) {
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_POS, p, 12);
+        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
+        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    if (!strcmp(k, "Velocity")) {
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + 0xe0, p, 12);
+        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
+        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    if (!strcmp(k, "Size")) {
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + 0x1c4, p, 12);
+        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
+        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    if (!strcmp(k, "CollisionFlags")) {
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        uint8_t f = 0; if (is_ptr(prim)) mo_read(prim + 0x1be, &f, 1);
+        lua_pushinteger(S, f);
+        return 1;
+    }
+    if (!strcmp(k, "Enabled")) { uint8_t v = 0; mo_read(r->va + 0x48c, &v, 1); lua_pushboolean(S, v); return 1; }
+    if (!strcmp(k, "AbsolutePosition")) {
+        float p[2] = {0}; mo_read(r->va + 0xf4, p, 8);
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    if (!strcmp(k, "AbsoluteSize")) {
+        float p[2] = {0}; mo_read(r->va + 0xfc, p, 8);
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    if (!strcmp(k, "Text")) {
+        char t[256] = {0};
+        uint64_t tp = r64(r->va + 0xe08);
+        if (is_ptr(tp)) rstr(tp, t, sizeof(t)); else rstr(r->va + 0xe08, t, sizeof(t));
+        lua_pushstring(S, t);
+        return 1;
     }
     if (!strcmp(k, "Position")) {
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
@@ -430,6 +674,23 @@ static int inst_newindex(lua_State* S) {
         if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + OFF_PRIM_POS, p, 12); }
         return 0;
     }
+    if (!strcmp(k, "Velocity") || !strcmp(k, "AssemblyLinearVelocity")) {
+        V3* v = tov3(S, 3);
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + 0xe0, p, 12); }
+        return 0;
+    }
+    if (!strcmp(k, "Size")) {
+        V3* v = tov3(S, 3);
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + 0x1c4, p, 12); }
+        return 0;
+    }
+    if (!strcmp(k, "CollisionFlags")) {
+        uint64_t prim = r64(r->va + OFF_PART_PRIM);
+        if (is_ptr(prim)) { uint8_t f = (uint8_t)luaL_checkinteger(S, 3); mo_write(prim + 0x1be, &f, 1); }
+        return 0;
+    }
     return 0;
 }
 
@@ -440,7 +701,7 @@ static int game_getservice(lua_State* S) {
     uint64_t dm = g_dm();
     if (!is_ptr(dm)) { lua_pushnil(S); return 1; }
     uint64_t svc = find_child(dm, name);
-    if (!is_ptr(svc) && !_stricmp(name, "Workspace")) svc = r64(dm + OFF_DM_WS);
+    if (!is_ptr(svc) && !_stricmp(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
     return pushinst(S, svc);
 }
 static int game_index(lua_State* S);
@@ -471,20 +732,52 @@ static int game_index(lua_State* S) {
     if (!strcmp(k, "GetService")) { lua_pushcfunction(S, game_getservice); return 1; }
     if (!strcmp(k, "PlaceId")) { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_PLACEID) : 0); return 1; }
     if (!strcmp(k, "JobId")) { uint64_t dm = g_dm(); char j[80]={0}; if (is_ptr(dm)) rstr(dm + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
-    if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { uint64_t dm = g_dm(); return pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WS) : 0); }
+    if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { uint64_t dm = g_dm(); return pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0); }
     lua_pushnil(S);
     return 1;
 }
 
-static int l_loadstring(lua_State* S) {
-    const char* code = luaL_checkstring(S, 1);
-    if (luaL_loadstring(S, code)) {
-        lua_pushnil(S);
-        lua_insert(S, -2);
-        return 2;
+// ---- wrappers Luau: texto -> bytecode -> luau_load (compilador do core) ----
+static int x_luaL_loadstring(lua_State* S, const char* code) {
+    char* blob = NULL;
+    size_t blen = 0;
+    if (rbx::compile_source(code, strlen(code), &blob, &blen) != 0) {
+        lua_pushstring(S, "falha ao compilar");
+        return LUA_ERRSYNTAX;
+    }
+    int r = luau_load(S, "=chunk", blob, blen, 0);
+    free(blob);
+    return r;
+}
+static int x_luaL_dostring(lua_State* S, const char* code) {
+    int st = x_luaL_loadstring(S, code);
+    if (st != 0) return st;
+    return lua_pcall(S, 0, LUA_MULTRET, 0);
+}
+#define luaL_loadstring x_luaL_loadstring
+#define luaL_dostring x_luaL_dostring
+
+static int l_debug_getupvalues(lua_State* S) {
+    luaL_checktype(S, 1, LUA_TFUNCTION);
+    lua_newtable(S);
+    for (int i = 1; i <= 60; i++) {
+        const char* name = lua_getupvalue(S, 1, i);
+        if (!name) break;
+        lua_pushstring(S, name);
+        lua_pushvalue(S, -2);
+        lua_settable(S, -3);
+        lua_pop(S, 1);
     }
     return 1;
 }
+static int l_debug_setupvalue(lua_State* S) {
+    luaL_checktype(S, 1, LUA_TFUNCTION);
+    int idx = (int)luaL_checkinteger(S, 2);
+    lua_pushvalue(S, 3);
+    lua_setupvalue(S, 1, idx);
+    return 0;
+}
+
 static int l_wait(lua_State* S) {
     double s = luaL_optnumber(S, 1, 0.03);
     Sleep((DWORD)(s * 1000));
@@ -715,7 +1008,7 @@ static void esp_init(HINSTANCE hi) {
     wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = "hvrbxesp";
     RegisterClassA(&wc);
     g_esp = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        "hvrbxesp", "hvrbxesp", WS_POPUP, 0, 0, 640, 480, NULL, NULL, hi, NULL);
+        "hvrbxesp", "hvrbxesp", WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, hi, NULL);
     SetLayeredWindowAttributes(g_esp, RGB(1, 1, 1), 0, LWA_COLORKEY);
     ShowWindow(g_esp, SW_SHOW);
 }
@@ -745,6 +1038,28 @@ static void drawing_api(lua_State* S) {
     memset(g_draw, 0, sizeof(g_draw));
 }
 
+static int l_facepart(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    float tx = (float)luaL_checknumber(S, 2), ty = (float)luaL_checknumber(S, 3), tz = (float)luaL_checknumber(S, 4);
+    uint64_t prim = r64(r->va + OFF_PART_PRIM);
+    if (!is_ptr(prim)) { lua_pushboolean(S, 0); return 1; }
+    float pos[3]; if (!mo_read(prim + OFF_PRIM_POS, pos, 12)) { lua_pushboolean(S, 0); return 1; }
+    float lx = tx - pos[0], ly = ty - pos[1], lz = tz - pos[2];
+    float m = sqrtf(lx*lx + ly*ly + lz*lz);
+    if (m < 0.001f) { lua_pushboolean(S, 0); return 1; }
+    lx /= m; ly /= m; lz /= m;
+    // base ortonormal: look = (lx,ly,lz); up aproximado (0,1,0)
+    float rx = lz, ry = 0, rz = -lx; // right = look x (0,1,0)?? cross(up,look)
+    float rm = sqrtf(rx*rx + rz*rz);
+    if (rm < 0.001f) { rx = 1; rz = 0; rm = 1; }
+    rx /= rm; rz /= rm;
+    float ux = ry * lz - rz * ly, uy = rz * lx - rx * lz, uz = rx * ly - ry * lx;
+    float rot[9] = { rx, ux, -lx, ry, uy, -ly, rz, uz, -lz };
+    mo_write(prim + 0xb0, rot, sizeof(rot));
+    lua_pushboolean(S, 1);
+    return 1;
+}
+
 static void executor_api(lua_State* S) {
     // Vector3
     luaL_newmetatable(S, "RBX.Vector3");
@@ -762,6 +1077,7 @@ static void executor_api(lua_State* S) {
     lua_pushcfunction(S, inst_index); lua_setfield(S, -2, "__index");
     lua_pushcfunction(S, inst_newindex); lua_setfield(S, -2, "__newindex");
     lua_pushcfunction(S, inst_tostring); lua_setfield(S, -2, "__tostring");
+    lua_pushstring(S, "Instance"); lua_setfield(S, -2, "__type");
     lua_pop(S, 1);
     // game
     lua_newtable(S);
@@ -771,10 +1087,9 @@ static void executor_api(lua_State* S) {
     lua_setglobal(S, "game");
     // workspace global
     uint64_t dm = g_dm();
-    pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WS) : 0);
+    pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0);
     lua_setglobal(S, "workspace");
     // funcs
-    lua_pushcfunction(S, l_loadstring); lua_setglobal(S, "loadstring");
     lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait");
     lua_pushcfunction(S, l_tick); lua_setglobal(S, "tick");
     // task lib
@@ -787,13 +1102,112 @@ static void executor_api(lua_State* S) {
     drawing_api(S);
 }
 
+// ---------- exec assincrono (script roda em worker thread; UI nao congela) ----------
+static int   g_hasTick = 0;
+static CRITICAL_SECTION g_luaLock;
+static volatile char* g_execCode = NULL;
+static volatile int g_execReq = 0;
+static char* maybe_bundle(const char* code);
+
+static DWORD WINAPI exec_worker(LPVOID p) {
+    for (;;) {
+        while (!g_execReq) Sleep(50);
+        g_execReq = 0;
+        char* code = (char*)g_execCode;
+        g_execCode = NULL;
+        if (!code) continue;
+        EnterCriticalSection(&g_luaLock);
+        // compat primeiro
+        HANDLE cf = CreateFileA("C:\\hv\\rbx-scripts\\compat.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        logline(cf != INVALID_HANDLE_VALUE ? "[compat] arquivo ok" : "[compat] arquivo FALHOU");
+        if (cf != INVALID_HANDLE_VALUE) {
+            DWORD csz = GetFileSize(cf, NULL);
+            if (csz > 0 && csz < 100000) {
+                static char cbuf[100001];
+                DWORD cr = 0; ReadFile(cf, cbuf, csz, &cr, NULL); cbuf[cr] = 0;
+                int rc = luaL_dostring(L, cbuf);
+                char m2[32]; _snprintf(m2, sizeof(m2), "[compat] rc=%d", rc); logline(m2);
+                if (rc) { const char* e2 = lua_tostring(L, -1); logline("[compat erro]"); logline(e2 ? e2 : "?"); lua_pop(L, 1); }
+            } else logline("[compat] tamanho ruim");
+            CloseHandle(cf);
+        }
+        char* bundled = maybe_bundle(code);
+        const char* toexec = bundled ? bundled : code;
+        if (luaL_dostring(L, toexec)) {
+            const char* e = lua_tostring(L, -1);
+            logline("[erro]"); logline(e ? e : "?");
+            lua_pop(L, 1);
+        } else {
+            logline("[exec] ok");
+            lua_getglobal(L, "ontick");
+            g_hasTick = lua_isfunction(L, -1);
+            lua_pop(L, 1);
+        }
+        free(bundled);
+        free(code);
+        g_logdirty = 1;
+        LeaveCriticalSection(&g_luaLock);
+    }
+    return 0;
+}
+
+
+// ---------- compilador: bundle de require("./x") via rbxcc ----------
+// Só dispara quando o script realmente usa require de caminho; caso contrario
+// o custo do subprocesso nao existe.
+static char* maybe_bundle(const char* code) {
+    if (!strstr(code, "require(\"./") && !strstr(code, "require('./") &&
+        !strstr(code, "require(\"../") && !strstr(code, "require('../")) return NULL;
+
+    char dir[MAX_PATH];
+    GetTempPathA(sizeof(dir), dir);
+    char in[MAX_PATH], out[MAX_PATH];
+    _snprintf(in, sizeof(in), "%srbxui_script.luau", dir);
+    _snprintf(out, sizeof(out), "%srbxui_script.bundle.lua", dir);
+
+    HANDLE f = CreateFileA(in, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD wr = 0;
+    WriteFile(f, code, (DWORD)strlen(code), &wr, NULL);
+    CloseHandle(f);
+
+    char rbxcc[MAX_PATH];
+    _snprintf(rbxcc, sizeof(rbxcc), "C:\\hv\\rbxcc.exe bundle \"%s\" \"%s\"", in, out);
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, rbxcc, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        logline("[build] rbxcc nao iniciou");
+        return NULL;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD rc = 1;
+    GetExitCodeProcess(pi.hProcess, &rc);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (rc != 0) { logline("[build] bundle falhou (rbxcc rc!=0)"); return NULL; }
+
+    HANDLE g = CreateFileA(out, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (g == INVALID_HANDLE_VALUE) return NULL;
+    DWORD sz = GetFileSize(g, NULL);
+    char* buf = (char*)malloc(sz + 1);
+    if (!buf) { CloseHandle(g); return NULL; }
+    DWORD rd = 0;
+    ReadFile(g, buf, sz, &rd, NULL);
+    CloseHandle(g);
+    buf[rd] = 0;
+    char msg[96];
+    _snprintf(msg, sizeof(msg), "[build] bundle ok (%lu bytes)", (unsigned long)rd);
+    logline(msg);
+    return buf;
+}
+
 // ---------- estado mod ----------
 static int   g_lockOn = 1;
 static float g_wsTarget = 55.0f;
 static float g_jpTargets[] = {40.0f, 60.0f, 80.0f, 120.0f};
 static int   g_jpIdx = 0;
 static int   g_jpOn = 0;
-static int   g_hasTick = 0;
 
 // ---------- janelas ----------
 #pragma comment(lib, "user32.lib")
@@ -813,6 +1227,18 @@ static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
 static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_COMMAND) {
         if ((HWND)lp == g_btnExec && HIWORD(wp) == BN_CLICKED) {
+            // RE-LE main.lua do disco a cada EXECUTE (deploy externo vive aqui)
+            HANDLE fr = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (fr != INVALID_HANDLE_VALUE) {
+                DWORD fsz = GetFileSize(fr, NULL);
+                if (fsz > 0 && fsz < 200000) {
+                    char* buf = (char*)malloc(fsz + 2);
+                    DWORD rd = 0; ReadFile(fr, buf, fsz, &rd, NULL); buf[rd] = 0;
+                    SetWindowTextA(g_edit, buf);
+                    free(buf);
+                }
+                CloseHandle(fr);
+            }
             int len = GetWindowTextLengthA(g_edit);
             char* code = (char*)malloc(len + 2);
             GetWindowTextA(g_edit, code, len + 1);
@@ -820,19 +1246,14 @@ static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             HANDLE f = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
             DWORD wr; WriteFile(f, code, len, &wr, NULL); CloseHandle(f);
             g_logbuf[0] = 0;
+            memset(g_draw, 0, sizeof(g_draw));
+            g_hasTick = 0;
             char msg[64];
-            _snprintf(msg, sizeof(msg), "[exec] %d bytes", len); logline(msg);
-            if (luaL_dostring(L, code)) {
-                const char* e = lua_tostring(L, -1);
-                logline("[erro]"); logline(e ? e : "?");
-                lua_pop(L, 1);
-            } else {
-                logline("[exec] ok");
-                lua_getglobal(L, "ontick");
-                g_hasTick = lua_isfunction(L, -1);
-                lua_pop(L, 1);
-            }
-            free(code);
+            _snprintf(msg, sizeof(msg), "[exec] %d bytes (async)", len); logline(msg);
+            // enfileira pro worker thread
+            while (g_execCode) Sleep(20);
+            g_execCode = code;
+            g_execReq = 1;
             g_logdirty = 1;
             return 0;
         }
@@ -891,6 +1312,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
           return 1;
       g_base = res.BaseAddress; }
     lua_setup();
+    InitializeCriticalSection(&g_luaLock);
+    CreateThread(NULL, 0, exec_worker, NULL, 0, NULL);
     esp_init(hi);
     MSG msg; DWORD last = 0;
     panel_toggle(hi); // abre por padrao
@@ -950,6 +1373,15 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
             _snprintf(g_l2, sizeof(g_l2), "JP %.1f >> %.0f %s  HP %.0f", jp, g_jpTargets[g_jpIdx], g_jpOn ? "[LOCK]" : "[off]", hp);
             _snprintf(g_l3, sizeof(g_l3), "players %d  pos %.0f %.0f %.0f", pcount, px, py, pz);
             esp_render();
+            // um unico estado Lua: compatPump, scheduler e ontick sob o mesmo lock
+            EnterCriticalSection(&g_luaLock);
+            lua_getglobal(L, "__compatPump");
+            if (lua_isfunction(L, -1)) { lua_pushnumber(L, 0.05); if (lua_pcall(L, 1, 0, 0)) lua_pop(L, 1); }
+            else lua_pop(L, 1);
+
+            // scheduler (task.spawn/delay/defer/wait) no tick da UI
+            rbx::task_step((double)GetTickCount64() / 1000.0);
+
             if (g_hasTick) {
                 static DWORD t0 = 0;
                 DWORD dt = t0 ? now - t0 : 50; t0 = now;
@@ -962,6 +1394,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
                     g_hasTick = 0;
                 }
             }
+            LeaveCriticalSection(&g_luaLock);
             if (g_logdirty && g_out) {
                 SetWindowTextA(g_out, g_logbuf);
                 SendMessageA(g_out, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);

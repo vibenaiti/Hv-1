@@ -8,6 +8,9 @@
 !/post_reboot_validate_h5.ps1
 !/src/
 !/src/**
+!/roblox/
+!/roblox/**
+!/release-notes-*.md
 
 # Generated outputs and caches inside the canonical tree.
 /src/**/out/

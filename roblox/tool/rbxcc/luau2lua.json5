@@ -1,0 +1,19 @@
+// Converte Luau (sintaxe do Roblox) em Lua 5.1/5.4 para o runtime legado.
+// Nao otimiza: apenas remove sintaxe que o Lua puro nao aceita.
+// Schema validado contra darklua v0.19.0 (campo desconhecido = erro duro).
+{
+  rules: [
+    "remove_types",
+    "remove_attribute",
+    "make_assignment_local",
+    "remove_continue",
+    "remove_compound_assignment",
+    "remove_interpolated_string",
+    "remove_if_expression",
+    "remove_floor_division",
+    "convert_luau_number",
+    "remove_debug_profiling",
+    "convert_local_function_to_assign",
+    "remove_nil_declaration",
+  ],
+}

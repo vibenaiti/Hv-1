@@ -1,87 +1,107 @@
-# HV-1 — Roblox M/O (release 1.0)
+# HV-2 / M/O 2.0 — executor modular + compilador Luau acoplado
 
-Executor estilo Wave para Roblox rodando **sobre o hypervisor HV-1** (leitura/escrita de
-memória física via canal `\\.\NUL` + CR3-walk no driver). **Zero injeção, zero módulo no
-processo alvo** — Hyperion/Byfron (user-mode) é estruturalmente cego para acesso físico.
+Executor estilo Wave para Roblox rodando **sobre o hypervisor HV-1**: leitura/escrita de
+memória física pelo canal `\\.\NUL` com CR3-walk no driver. **Zero injeção, zero módulo no
+processo alvo** — Hyperion/Byfron (user-mode) não vê acesso físico.
+
+Esta é a geração **2.0**: o 1.0 era um binário monolítico; aqui existe um core, 13 módulos
+com manifesto auditável e o compilador `darklua` acoplado.
 
 ## Componentes
 
 | Binário | Papel |
 |---|---|
-| `mo-rbx-ui.exe` | Executor GUI: overlay in-game + painel de scripts (INSERT/F4/HOME) + host Lua 5.4 + Drawing |
-| `mo-rbx.exe` | CLI: probe, radar, walkspeed/ws2/jump/wslock, scripts, cdump |
-| `mo-rbx-host.exe` | Host Lua console (linha de comando, mesma API base) |
+| `mo-rbx-ui.exe` | Painel + overlay in-game (INSERT/F4/HOME), host Luau, Drawing, módulos |
+| `mo-rbx-host.exe` | CLI: `--selftest`, `--status`, `--check`, `--run`, `--exec`, `--attach` |
+| `mo-rbx.exe` | CLI de memória: probe, radar, walkspeed/ws2/jump/wslock, scripts, cdump |
+| `rbxcc.exe` | Compilador: `downlevel` (Luau→Lua 5.1), `bundle` (`require("./x")`), `minify` |
 
-## Leis calibradas (Hyperion, build 0.745.x)
-
-- **READ físico: invisível** (estrutural; igual à Lei 1 do Vanguard).
-- **WRITE físico em heap: invisível para o AC** — o limite é a validação do servidor do jogo.
-- **WalkSpeed e WalkspeedCheck devem ser escritos juntos** (sync) — divergência = kick 268.
-  Com sync: testado até WS 250 / JP 120 sem kick (Grand Blue).
-- Mods morrem com o Humanoid (respawn/kick); rejoin limpa tudo.
+Números da release: **17 módulos / 99 nomes** no manifesto, **68 funções registradas**
+pelos módulos do core, **51 asserções offline, 0 falhas** (`docs/MODULES.md`).
 
 ## Uso rápido
 
-1. HV ativo (`C:\hvstack_v2\hv-up.bat`) + Roblox aberto.
-2. `mo-launch.exe --svc --nowin @rbxui-cmd.txt` (ou execute `mo-rbx-ui.exe` na sessão 1).
-3. **INSERT** abre o painel executor → cole o script → EXECUTE.
-4. Status/lock embutidos: F5/F7 speed ∓/±5 (Shift=±1), F6 lock ws, F8 jump, F3 toggle overlay, F9 sair.
-
-## API de script (v1.0)
-
-```lua
--- info/controle
-getlocalplayer() -> string
-getplayers() -> {1=name,...}
-getposition([name]) -> x,y,z      gethealth([name]) -> hp
-setwalkspeed(n)  setjumppower(n)  getwalkspeed()
-teleport(x,y,z)  hv_version()
-function ontick(dt) end           -- chamado a cada 50ms
-
--- camada executor
-game:HttpGet(url)                 game:GetService("Players"/"Workspace"/...)
-game.PlaceId  game.JobId          workspace
-loadstring(code)  getgenv  wait(s)  task.wait(s)  tick()
-
--- instances (userdata)
-inst.Name/.ClassName/.Parent      inst:FindFirstChild(n) / :WaitForChild(n[,t]) / :GetChildren() / :IsA(cls)
-players.LocalPlayer  player.UserId/.DisplayName/.Team/.Character
-humanoid.WalkSpeed/.JumpPower/.Health (get+set)
-part.Position <-> Vector3         workspace.CurrentCamera.ViewportSize/.FieldOfView
-
--- drawing (overlay in-game)
-Drawing.new("Text"/"Square"/"Line") -> obj
-  .Visible .Text .Position .Size .From .To .Color .Thickness .Filled .Center .Outline .Transparency
-  obj:Remove()
-Vector2.new(x,y)  Vector3.new(x,y,z)  Color3.new(r,g,b) / Color3.fromRGB(r,g,b)
+```
+hv-up.bat                                   :: HV ativo + Roblox aberto
+mo-rbx-host.exe --status                    :: cobertura declarada
+mo-rbx-host.exe --selftest tests\selftest.luau
+mo-rbx-host.exe --run script.luau --attach   :: sem canal, leituras falham (fail-closed)
 ```
 
-## Exemplo (ESP mínimo)
+No painel: INSERT abre o executor, cole o script, EXECUTE. Se o script usar
+`require("./mod")`, o painel chama `rbxcc bundle` antes de executar (`[build] bundle ok`).
+
+## API de script
+
+Camada de jogo (offsets do client):
 
 ```lua
-local players = game:GetService("Players")
-local cam = workspace.CurrentCamera
-function ontick()
-    local me = players.LocalPlayer
-    local hum = me.Character and me.Character:FindFirstChild("Humanoid")
-    if hum and hum.WalkSpeed ~= 60 then hum.WalkSpeed = 60 end
-    -- desenho: ver results/ para ESP completo com W2S
-end
+getlocalplayer() getplayers() getposition([nome]) gethealth([nome])
+setwalkspeed(n) setjumppower(n) getwalkspeed() teleport(x,y,z)
+worldtoscreen(x,y,z) -> sx, sy, ok        iskey(vk)  getlookvec()
+fullbright()  fpsunlock([fps])  facecam()  getcameracframe()  getcamerafov()
+game:GetService("Players"|"Workspace"|...)  game.PlaceId  game.JobId  workspace
+inst.Name/.ClassName/.Parent  :FindFirstChild/:WaitForChild/:GetChildren/:IsA/:FindFirstChildOfClass
+humanoid.WalkSpeed/.JumpPower/.Health (get+set)   part.Position/Size/Velocity
+Drawing.new("Text"|"Square"|"Line")  Vector2/Vector3/Color3
 ```
+
+Módulos do executor (novos em 2.0):
+
+```lua
+-- filesystem (sandbox C:\hv\rbx-fs)
+readfile writefile appendfile isfile isfolder makefolder delfile delfolder
+listfiles loadfile dofile
+-- crypt
+crypt.base64encode/decode  crypt.sha256  crypt.md5  crypt.generatebytes(n)
+-- http (WinHTTP)
+request{Url=,Method=,Body=,Headers=} -> {Success,StatusCode,StatusMessage,Headers,Body,Error}
+-- ambiente
+getgenv getrenv getreg identifyexecutor() getexecutorname typeof checkcaller
+islclosure iscclosure loadstring load warn
+-- scheduler
+task.spawn task.delay task.defer task.wait task.cancel
+-- console
+rconsoleprint/info/warn/err/clear consolecreate/show/hide/clear/destroy
+-- input (SendInput direto)
+keypress keyrelease keydown keyup iskeydown mouse1click mouse1press mouse1release
+mouse2click mousemoveabs mousemoverel mousescroll
+-- misc
+setclipboard getclipboard messagebox hv_version queue_on_teleport setfpscap executor_status
+-- debug (subset)
+debug.getupvalue/getupvalues/setupvalue
+```
+
+`executor_status()` devolve o manifesto em runtime: estado (`full`/`partial`/`absent`),
+motivo e lista de funções por módulo.
+
+## O que NÃO existe (declarado, não escondido)
+
+`hookfunction`, `newcclosure`, `getrawmetatable`, `setreadonly`, `hookmetamethod`,
+`getconnections`, `firesignal`, `getreg` do cliente, `decompile`, `WebSocket`.
+Todas exigem rodar **dentro** da VM do cliente. Scripts que dependem de hook não rodam —
+esta é a fronteira do desenho externo, não um bug pendente (`docs/MODULES.md`).
 
 ## Build
 
-Requer HV-1 mapeado + MSVC + SDK (ver `build/`). Fontes em `src/`.
-Offsets: `offsets.imtheo.lol/version-<build>/` (pin por versão do client).
+Luau release/745 + MSVC + SDK + darklua 0.19.0 (pins e ordem em `docs/BUILD.md`):
 
-## Limites honestos (v1.0)
+```bat
+build\build-luau.bat && build\build-host.bat && build\build-ui.bat
+build\build-rbx.bat && build\build-rbxcc.bat
+```
 
-- Scripts comerciais ofuscados (Luraph + GUI lib tipo Rayfield) ainda não rodam — exigem
-  `Instance.new` (criação de objetos no jogo), `hookfunction`, `getrawmetatable`, `crypt`,
-  `RenderStepped`. Expansão da API é caso-a-caso.
-- Drawing v1: Text/Square/Line, GDI ~20fps, sem anti-alias.
-- Sem W2S helper ainda (ViewMatrix já mapeada nos offsets — próximo incremento).
+## Documentação
 
-## Créditos da base
+- `docs/GAPS.md` — auditoria do 1.0 (o que estava quebrado, com evidência)
+- `docs/MODULES.md` — cobertura módulo por módulo e limites
+- `docs/COMPILER.md` — darklua: regras, schema validado, integração
+- `docs/BUILD.md` — dependências pinadas e variáveis
+- `docs/OFFSETS.md` — offsets por build do client (fonte única em `include/rbx_offsets.h`)
 
-HV Stack v0.39 (canal Null stealth), mo-* toolchain, Fishstrap (loader do jogo na bancada).
+## Limites honestos da 2.0
+
+- Overlay/painel não têm teste headless (só compilação). O host e os módulos têm.
+- `partial` significa exatamente o que a nota do módulo diz: leia antes de usar.
+- `http` sem proxy/SOCKS; `debug` sem constantes/protos; `scripts` sem decompiler.
+- Offsets continuam pinados por build do client: update do Roblox quebra até recalibrar.

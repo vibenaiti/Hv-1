@@ -1,0 +1,172 @@
+// rbx_modules.cpp — manifesto de modulos + registro + tabela de status.
+// O manifesto e' a fonte unica de verdade sobre o que existe, o que e' parcial
+// e o que e' impossivel neste desenho (fora de processo). docs/MODULES.md espelha isto.
+#include "rbx_modules.h"
+
+#include <string.h>
+#include <stdio.h>
+
+#include "lua.h"
+#include "lualib.h"
+
+namespace rbx {
+
+// ---------------- listas de funcoes ----------------
+static const char* F_FS[] = {
+    "readfile", "writefile", "appendfile", "isfile", "isfolder", "makefolder",
+    "delfile", "delfolder", "listfiles", "loadfile", "dofile", NULL
+};
+static const char* F_CRYPT[] = {
+    "crypt.base64encode", "crypt.base64decode", "crypt.hash", "crypt.sha256",
+    "crypt.md5", "crypt.generatebytes", "base64encode", "base64decode", NULL
+};
+static const char* F_HTTP[] = { "request", "http_request", NULL };
+static const char* F_ENV[] = {
+    "getgenv", "getrenv", "getreg", "identifyexecutor", "getexecutorname",
+    "typeof", "checkcaller", "islclosure", "iscclosure", NULL
+};
+static const char* F_TASK[] = { "task.spawn", "task.delay", "task.defer", "task.wait", "task.cancel", NULL };
+static const char* F_CONSOLE[] = {
+    "rconsoleprint", "rconsoleinfo", "rconsolewarn", "rconsoleerr", "rconsoleclear",
+    "consolecreate", "consoleshow", "consolehide", "consoleclear", "consoledestroy", "warn", NULL
+};
+static const char* F_INPUT[] = {
+    "keypress", "keyrelease", "keydown", "keyup", "iskeydown", "mouse1click",
+    "mouse1press", "mouse1release", "mouse2click", "mousemoveabs", "mousemoverel", "mousescroll", NULL
+};
+static const char* F_MISC[] = {
+    "setclipboard", "getclipboard", "messagebox", "hv_version", "queue_on_teleport",
+    "setfpscap", "executor_status", NULL
+};
+static const char* F_DEBUG[] = { "debug.getupvalue", "debug.getupvalues", "debug.setupvalue", NULL };
+static const char* F_INST[] = {
+    "game", "workspace", "Instance", "Vector2", "Vector3", "Color3",
+    "FindFirstChild", "WaitForChild", "GetChildren", "IsA", "FindFirstChildOfClass", NULL
+};
+static const char* F_DRAWING[] = { "Drawing.new", "Drawing.Text", "Drawing.Square", "Drawing.Line", NULL };
+static const char* F_SCRIPTS[] = { "getscripts", "getscriptbytecode", NULL };
+static const char* F_CLOSURE[] = { "hookfunction", "newcclosure", "hookmetamethod", "getnamecallmethod", NULL };
+static const char* F_META[] = { "getrawmetatable", "setreadonly", "hookmetamethod", NULL };
+static const char* F_CONN[] = { "getconnections", "firesignal", "fireclickdetector", NULL };
+static const char* F_WS[] = { "WebSocket.connect", NULL };
+static const char* F_COMPILER[] = { "rbxcc downlevel", "rbxcc bundle", "rbxcc minify", NULL };
+
+// ---------------- manifesto ----------------
+static RbxModule g_modules[] = {
+    { "filesystem", "UNC/filesystem", F_FS,      register_fs,      RBX_MOD_FULL,
+      "sandbox em C:\\hv\\rbx-fs; 8 MiB por arquivo; '..'/drive/UNC recusados" },
+    { "crypt",      "UNC/crypt",      F_CRYPT,   register_crypt,   RBX_MOD_FULL,
+      "base64 proprio (vetor testado) + sha256/md5 via BCrypt; hmac nao exposto" },
+    { "http",       "UNC/http",       F_HTTP,    register_http,    RBX_MOD_FULL,
+      "WinHTTP; corpo max 8 MiB; sem proxy/SOCKS configuravel" },
+    { "environment","UNC/env",        F_ENV,     register_env,     RBX_MOD_PARTIAL,
+      "getreg devolve a VM do executor, nao o registro do cliente (exigiria in-process)" },
+    { "task",       "scheduler",      F_TASK,    register_task,    RBX_MOD_FULL,
+      "cooperativo; passo do scheduler roda no loop do host/UI (50 ms)" },
+    { "console",    "UNC/console",    F_CONSOLE, register_console, RBX_MOD_FULL,
+      "saida vai para o log do executor; nao abre console Win32 dedicado" },
+    { "input",      "UNC/input",      F_INPUT,   register_input,   RBX_MOD_FULL,
+      "SendInput por tecla (sem CreateProcess); exige janela do jogo em foco" },
+    { "misc",       "UNC/misc",       F_MISC,    register_misc,    RBX_MOD_PARTIAL,
+      "queue_on_teleport e setfpscap retornam false com motivo (sem gancho no cliente)" },
+    { "debug",      "UNC/debug",      F_DEBUG,   register_debug,   RBX_MOD_PARTIAL,
+      "upvalues da VM do executor; getconstants/getprotos ausentes na API C do Luau" },
+    { "instances",  "game",           F_INST,    NULL,             RBX_MOD_PARTIAL,
+      "leitura/escrita por offset (UI/CLI); Instance.new nao existe (sem heap do cliente)" },
+    { "drawing",    "UNC/drawing",    F_DRAWING, NULL,             RBX_MOD_PARTIAL,
+      "overlay GDI; Text/Square/Line; Image/Circle/Quad/Triangle em v2.1" },
+    { "scripts",    "UNC/scripts",    F_SCRIPTS, NULL,             RBX_MOD_PARTIAL,
+      "getscripts/getscriptbytecode por walk; decompile ausente" },
+    { "closure",    "UNC/closures",   F_CLOSURE, NULL,             RBX_MOD_ABSENT,
+      "hookfunction/newcclosure exigem VM dentro do processo alvo" },
+    { "metatable",  "UNC/metatable",  F_META,    NULL,             RBX_MOD_ABSENT,
+      "getrawmetatable/setreadonly exigem manipulacao de TValue in-process" },
+    { "connections","UNC/connections",F_CONN,    NULL,             RBX_MOD_ABSENT,
+      "getconnections/firesignal exigem o heap de sinais do cliente" },
+    { "websocket",  "UNC/websocket",  F_WS,      NULL,             RBX_MOD_ABSENT,
+      "WebSocket nao implementado; http.request cobre o caso comum" },
+    { "compiler",   "tool",           F_COMPILER, NULL,            RBX_MOD_FULL,
+      "darklua 0.19.0 pinado: downlevel Luau -> Lua 5.1 e bundle de require('./x')" },
+};
+
+static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));
+
+// ---------------- API ----------------
+int module_count() { return N_MODULES; }
+
+int func_count() {
+    int n = 0;
+    for (int i = 0; i < N_MODULES; i++)
+        for (int j = 0; g_modules[i].funcs[j]; j++) n++;
+    return n;
+}
+
+static const char* state_name(int s) {
+    switch (s) {
+        case RBX_MOD_FULL:    return "full";
+        case RBX_MOD_PARTIAL: return "partial";
+        default:              return "absent";
+    }
+}
+
+static const char* PRELUDE =
+    "-- prelude HV-2: extensoes de biblioteca que o Roblox adiciona ao Luau padrao\n"
+    "if not string.split then\n"
+    "  function string.split(s, sep)\n"
+    "    local out, start = {}, 1\n"
+    "    sep = sep or ','\n"
+    "    while true do\n"
+    "      local a, b = string.find(s, sep, start, true)\n"
+    "      if not a then out[#out+1] = string.sub(s, start); break end\n"
+    "      out[#out+1] = string.sub(s, start, a - 1)\n"
+    "      start = b + 1\n"
+    "    end\n"
+    "    return out\n"
+    "  end\n"
+    "end\n"
+    "if not string.trim then\n"
+    "  function string.trim(s) return (string.gsub(s, '^%s*(.-)%s*$', '%1')) end\n"
+    "end\n"
+    "if not getgenv then getgenv = function() return _G end end\n";
+
+void register_all(lua_State* L) {
+    for (int i = 0; i < N_MODULES; i++) {
+        if (g_modules[i].reg) g_modules[i].reg(L);
+    }
+    // prelude roda por ultimo para nao sobrescrever nada dos modulos
+    int r = check_source(L, PRELUDE, strlen(PRELUDE), "=prelude");
+    if (r != 0) {
+        const char* e = lua_tostring(L, -1);
+        log("[mod] prelude falhou: %s", e ? e : "?");
+        lua_pop(L, 1);
+        return;
+    }
+    int rc = exec_source(L, PRELUDE, strlen(PRELUDE), "=prelude");
+    if (rc != 0) {
+        const char* e = lua_tostring(L, -1);
+        log("[mod] prelude erro: %s", e ? e : "?");
+        lua_pop(L, 1);
+    }
+}
+
+void push_status(lua_State* L) {
+    lua_newtable(L);
+    for (int i = 0; i < N_MODULES; i++) {
+        const RbxModule* m = &g_modules[i];
+        lua_newtable(L);
+        lua_pushstring(L, "category"); lua_pushstring(L, m->category);  lua_settable(L, -3);
+        lua_pushstring(L, "state");    lua_pushstring(L, state_name(m->state)); lua_settable(L, -3);
+        lua_pushstring(L, "note");     lua_pushstring(L, m->note);      lua_settable(L, -3);
+        lua_pushstring(L, "funcs");
+        lua_newtable(L);
+        for (int j = 0; m->funcs[j]; j++) {
+            lua_pushinteger(L, j + 1);
+            lua_pushstring(L, m->funcs[j]);
+            lua_settable(L, -3);
+        }
+        lua_settable(L, -3);
+        lua_setfield(L, -2, m->name);
+    }
+}
+
+} // namespace rbx
