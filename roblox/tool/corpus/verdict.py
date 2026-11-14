@@ -135,14 +135,14 @@ def cmd_record(a):
 
     # --- travas de evidencia (fail closed) ---
     ev = None
-    if a.ran == "yes":
-        if not a.evidence:
-            die("ran=yes exige --evidence <arquivo de log da execucao>")
+    if a.evidence:  # a evidencia e' registrada tambem quando ran=no: o log do erro e' prova
         ev = os.path.abspath(a.evidence)
         if not os.path.isfile(ev):
             die("evidencia nao existe: %s" % ev, 3)
         if os.path.getsize(ev) == 0:
             die("evidencia com 0 byte: %s" % ev, 3)
+    if a.ran == "yes" and not ev:
+        die("ran=yes exige --evidence <arquivo de log da execucao>")
     if a.ui == "yes" and a.ran != "yes":
         die("ui=yes sem ran=yes: UI nao aparece de script que nao executou")
     if a.feature == "yes" and a.ran != "yes":
