@@ -19,6 +19,18 @@ int main(int argc, char** argv) {
         printf("victim(spinw) pid=%lu\n", GetCurrentProcessId());
         for (;;) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
     }
+    // modo spinw-crash: spinw que provoca uma AV nao tratada depois de 2.5 s.
+    // Existe para exercitar a captura de crash do payload (exc-<pid>-<tick>.json), que ate 2026-11-14
+    // estava implementada e nunca tinha sido disparada.
+    if (argc > 1 && !strcmp(argv[1], "spinw-crash")) {
+        printf("victim(spinw-crash) pid=%lu\n", GetCurrentProcessId());
+        fflush(stdout);
+        ULONGLONG t0 = GetTickCount64();
+        while (GetTickCount64() - t0 < 2500) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
+        printf("victim: provocando AV agora\n");
+        fflush(stdout);
+        *(volatile int*)0 = 1;
+    }
     // modo spin: chama PeekMessageA em laco apertado — prova se o hot-patch dispara
     if (argc > 1 && !strcmp(argv[1], "spin")) {
         printf("victim(spin) pid=%lu\n", GetCurrentProcessId());

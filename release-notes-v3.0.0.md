@@ -1,0 +1,102 @@
+# HV-2 3.0.0 — in-process provado IN-GAME: place, job, 59k instancias e 38,5k scripts lidos de dentro do cliente
+
+Data: 2026-11-14 · bancada `C:\hv` · base: `1e17e17` (regime de jmp absoluto, provado na tela inicial)
+· cliente vivo `RobloxPlayerBeta.exe` 0.747.0.7471481 (Fishstrap `version-4ea8e85481e34f46`).
+
+Esta release fecha a **pendencia 1** do handoff v3: o regime absoluto de 14 bytes nao estava provado
+dentro de um jogo. Agora esta. Nao move o numero do UNC (segue **33 % — 27 de 83**): a metrica so
+muda quando existir VM Luau propria no processo.
+
+## Numero medido (nao inferido)
+
+```
+alvo          pid=8432  RobloxPlayerBeta.exe  base=0x7FF6A8AE0000
+inproc_dll    0x1A08EDB0000    hook_engine=abs-jmp
+place_id      137629355240872
+job_id        362f8810-25c6-4621-b290-e780da6fe5f3
+dm            0x1989CEA5CC0
+instancias    59237 visitadas · classname_fail=0 · skipped=59236 (nos de ligacao)
+scripts       38555   (Script + LocalScript + ModuleScript)  <- antes era 0, contador morto
+players       5      workspace_children=24
+custo         9 ciclos · tick_last=1.1 ms · tick_total=13.2 ms · queue_max=20027
+prova         C:\hv\inject-proof.log escrito de dentro do processo
+```
+
+**Validacao cruzada por fora** (processo independente, `hv_mem read` + `roblox/tool/probes/dmchain.py`
+— cadeia `base+0x8f8e968 -> +0x1f8`), nos dois clientes medidos:
+
+| campo | dentro do cliente | por fora (API / leitura independente) |
+|---|---|---|
+| place_id | 137629355240872 | `games.roblox.com/v1/games?universeIds=10768652372` -> `rootPlaceId` = 137629355240872 |
+| game_id | 10768652372 | nome `[RANKED] GloryBound`, creator 133371363 (SphereX Studio) |
+| job_id | 362f8810-25c6-4621-b290-e780da6fe5f3 | mesma string lida antes da injecao |
+| dm | 0x1989CEA5CC0 | mesmo ponteiro antes da injecao |
+
+Primeira injecao in-game (pid=20300, binario anterior desta serie): `visited=60149`, `scripts=38561`,
+`players=8`, `tick_last=1.3 ms`, `place_id=137629355240872`. Baseline 2.8.0 (outra sessao, mesmo jogo):
+63.504 instancias e `ModuleScript=38532` — o mesmo bucket hoje da 38532, o que fecha a duvida sobre a
+distribuicao de classes (nao e erro de leitura, e o conteudo do jogo).
+
+## O que esta release conserta
+
+1. **`scripts=0` era contador morto** (pendencia 2). `walk_step` agora classifica por comparacao exata
+   sem libc (`eqz`) e conta `Script`/`LocalScript`/`ModuleScript`: **0 -> 38.555** no cliente vivo.
+2. **`job_id=?` no payload** (pendencia nova, medida nesta sessao). O JobId do DataModel **nao** e
+   `std::string` da MSVC: o ponteiro em `dm+0x108` aponta para 36 chars ASCII + NUL, sem campo de
+   tamanho em `+0x10` (dump literal: `7f3c7739-dde8-...` seguido de `00 02 00 00 00 01 00 00 00`).
+   `msstr` lia o campo errado e desistia. Novo `read_inline_ascii` le o prefixo imprimivel com tamanho
+   minimo. Resultado no cliente vivo: `job_id=362f8810-25c6-4621-b290-e780da6fe5f3`, identico a leitura
+   externa.
+3. **Captura de crash exercitada pela primeira vez** (pendencia 3) e a falha silenciosa do minidump
+   virou erro medido. Ver abaixo.
+
+## Captura de crash — validada no alvo de controle
+
+Modo novo `victim.exe spinw-crash` (spinw que provoca AV depois de 2,5 s). Injecao `--stage 3`, dois
+runs independentes:
+
+```
+crash/exc-22960-53076984   {"event":"crash","pid":22960,"ticks":86,"code":"0xC0000005",
+                            "module":"C:\\hv\\victim.exe","module_offset":"0x119A",
+                            "rip":"0x7FF60C13119A","rax":"0x0","place_id":0,
+                            "readable":true,"dump_ok":0,"dump_err":2147943398}
+crash/exc-19936-52993593   mesmo formato, ticks=83 (run anterior, sem os campos dump_*)
+```
+
+`dump_err=2147943398` = `0x800703E6` (`ERROR_NOACCESS`): `MiniDumpWriteDump` chamado de dentro do
+processo que esta morrendo devolve 0 e o `.dmp` fica com 0 byte. Antes esse retorno era ignorado — o
+arquivo vazio parecia dump. Agora o codigo do erro esta no proprio registro de crash.
+
+## Known issues (explicitos)
+
+1. **Minidump sempre 0 byte** em crash in-process (`0x800703E6`). O registro JSON e completo; o dump
+   nao. Caminho de correcao: dumpar de fora (`hv_watch.exe`), nao no filtro de excecao.
+2. Nome do arquivo de crash e `exc-<pid>-<tick>` **sem extensao** `.json` (a doc diz `exc-*.json`).
+   Cosmetico, nao corrigido aqui.
+3. **O cliente pid=20300 morreu 119 s apos a injecao com `0xC0000409`** (fail-fast, que ignora o
+   `SetUnhandledExceptionFilter` — por isso nao ha `exc-*.json` desse pid). O log do proprio cliente
+   termina sem excecao; 80 s antes dele havia `Websocket closed` e um `CreatorWarning` de script
+   rodando 19,9 s. **Causa nao isolada**: pode ser o payload ou o proprio jogo. A injecao seguinte
+   (pid=8432) sobreviveu o periodo medido nesta release — dado insuficiente para atribuir culpa em
+   qualquer direcao. Registrado, nao maquiado.
+4. `PeekMessageW` deixa de disparar com a janela do cliente em 16x16 invisivel (medido nesta sessao:
+   `hwnd=919668 vis=False rect=0,0,16,16`), e entao `ticks` congela sem que o hook tenha morrido. O
+   `hv_watch --stall-sec 20` acusa "stall" nesse estado — e a janela, nao o hook.
+5. UNC/sUNC segue **33 % (27 de 83)**. Esta release nao mede nem move essa metrica.
+
+## Hashes (SHA-256)
+
+```
+42823a77edffd299f37f8a1b448fa43f2dd3002e49eafba2a4400ce64729a317  mo-client.dll
+a3003976d934708b3272d457c2349698c7de52650a82b366c097ac790887819d  hv_load.exe
+a2f5438c516f47cdd81460b57047930f42c93d563ab10e9f7a03ea396c60b68f  hv_mem.exe
+09f1872e33d73620953ec11798e6dc92aa8826dc672541ef97f84c3c9ab99cd5  hv_watch.exe
+e3917a2bf363562ce9a346b8bc061a1711d50771e9a2f37549b5b2860241ac99  victim.exe
+9cfee0138521294ceffe2cc59cf0023024f513a3fbb27a86aea37954dccdb69d  hv_probe.exe
+```
+
+## Ferramenta nova
+
+`roblox/tool/probes/dmchain.py` — le a cadeia do DataModel por fora (`hv_mem read`), imprime
+place/game/job/dm. Foi o instrumento da validacao cruzada e e o jeito barato de checar em qual jogo o
+cliente esta antes de injetar.

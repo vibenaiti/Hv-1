@@ -67,6 +67,24 @@ static int msstr(unsigned long long base, char* out, int cap) {
     if (read_chars(base, out, cap, (int)sz)) return 1;
     out[0] = 0; return 0;
 }
+// String com buffer inline cujo tamanho nao esta em +0x10 (JobId do DataModel, medido 2026-11-14:
+// 36 chars ASCII + NUL direto no endereco apontado por dm+0x108, sem campo de tamanho MSVC).
+// Le o prefixo imprimivel e exige tamanho minimo, para nao devolver lixo como se fosse id.
+static int read_inline_ascii(unsigned long long src, char* out, int cap, int minlen) {
+    if (!is_ptr(src) || cap < 8) return 0;
+    __try {
+        volatile char* p = (volatile char*)src;
+        int i = 0;
+        for (; i < cap - 1 && i < 63; i++) {
+            char c = p[i];
+            unsigned char u = (unsigned char)c;
+            if (u < 0x20 || u > 0x7E) break;
+            out[i] = c;
+        }
+        out[i] = 0;
+        return i >= minlen;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; return 0; }
+}
 static int class_of(unsigned long long inst, char* out, int cap) {
     out[0] = 0;
     unsigned long long cd = r8(inst + OFF_INST_CLASSDESC);
@@ -126,6 +144,16 @@ static void sb_kv(SB* s, const char* k, long long v) { sb_s(s, k); sb_s(s, "=");
 static void sb_kvu(SB* s, const char* k, unsigned long long v) { sb_s(s, k); sb_s(s, "="); sb_u(s, v); sb_s(s, "\r\n"); }
 
 // ---------------- walk ----------------
+// comparacao exata sem libc (o payload e CRT-free)
+static int eqz(const char* a, const char* b) {
+    for (int i = 0;; i++) {
+        if (a[i] != b[i]) return 0;
+        if (!a[i]) return 1;
+    }
+}
+static int is_exec_class(const char* cls) {
+    return eqz(cls, "Script") || eqz(cls, "LocalScript") || eqz(cls, "ModuleScript");
+}
 static int budget_over(LONGLONG deadline) {
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
     return n.QuadPart > deadline;
@@ -177,6 +205,7 @@ static void walk_step(void) {
         char cls[48];
         if (!class_of(inst, cls, sizeof(cls))) { g_classfail++; continue; }
         if (cls[0] == 'P' && cls[1] == 'l' && cls[2] == 'a' && cls[3] == 'y' && cls[4] == 'e' && cls[5] == 'r' && !cls[6]) g_players++;
+        if (is_exec_class(cls)) g_scripts++;
         hist_add(r8(inst + OFF_INST_CLASSDESC));
         unsigned long long arr = r8(inst + OFF_INST_CHILDREN);
         if (!is_ptr(arr)) continue;
@@ -233,7 +262,10 @@ static void write_proof(void) {
     sb_s(&s, "thread="); sb_u(&s, (unsigned long long)GetCurrentThreadId()); sb_s(&s, "\r\n");
     sb_kv(&s, "place_id", (long long)r8(g_dm + OFF_DM_PLACEID));
     sb_s(&s, "job_id=");
-    { unsigned long long jp = r8(g_dm + OFF_DM_JOBID); if (is_ptr(jp) && msstr(jp, g_job, sizeof(g_job))) sb_s(&s, g_job); else sb_s(&s, "?"); }
+    { unsigned long long jp = r8(g_dm + OFF_DM_JOBID);
+      if (is_ptr(jp) && read_inline_ascii(jp, g_job, sizeof(g_job), 8)) sb_s(&s, g_job);
+      else if (is_ptr(jp) && msstr(jp, g_job, sizeof(g_job))) sb_s(&s, g_job);
+      else sb_s(&s, "?"); }
     sb_s(&s, "\r\n");
     sb_s(&s, "dm="); sb_h(&s, g_dm); sb_s(&s, "\r\n");
     sb_kv(&s, "visited", g_visited);
@@ -302,6 +334,31 @@ static void crash_record(EXCEPTION_POINTERS* ep) {
         GetModuleFileNameA(hm, mod, sizeof(mod));
     }
 
+    // minidump ANTES do JSON: o resultado do MiniDumpWriteDump entra no registro. Sem isso a
+    // falha do dump era silenciosa (medido 2026-11-14: arquivo .dmp de 0 byte, retorno ignorado).
+    int dump_ok = 0; unsigned long dump_err = 0;
+    {
+        HMODULE dbg = LoadLibraryA("dbghelp.dll");
+        if (!dbg) dump_err = GetLastError();
+        else {
+            pMiniDumpWriteDump mdp = (pMiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
+            if (!mdp) dump_err = GetLastError();
+            else {
+                char dpath[160]; int dn = 0;
+                const char* pre = "C:\\hv\\crash\\exc-"; while (*pre) dpath[dn++] = *pre++;
+                for (const char* q = num; *q; q++) dpath[dn++] = *q;
+                const char* ext = ".dmp"; for (int k = 0; ext[k]; k++) dpath[dn++] = ext[k];
+                dpath[dn] = 0;
+                HANDLE df = CreateFileA(dpath, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (df == INVALID_HANDLE_VALUE) dump_err = GetLastError();
+                else {
+                    if (mdp(GetCurrentProcess(), GetCurrentProcessId(), df, 0 /*MiniDumpNormal*/, ep, NULL, NULL)) dump_ok = 1;
+                    else dump_err = GetLastError();
+                    CloseHandle(df);
+                }
+            }
+        }
+    }
     char pay[1600]; SB s = { pay, 0, (int)sizeof(pay) }; pay[0] = 0;
     sb_s(&s, "{\"event\":\"crash\",\"pid\":"); sb_u(&s, (unsigned long long)GetCurrentProcessId());
     sb_s(&s, ",\"tid\":"); sb_u(&s, (unsigned long long)GetCurrentThreadId());
@@ -323,28 +380,13 @@ static void crash_record(EXCEPTION_POINTERS* ep) {
     {   const char* str = (const char*)er->ExceptionAddress; int ok = 0;
         __try { volatile char v = str[0]; (void)v; ok = 1; } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
         sb_s(&s, ok ? "true" : "false"); }
+    sb_s(&s, ",\"dump_ok\":"); sb_i(&s, dump_ok);
+    sb_s(&s, ",\"dump_err\":"); sb_u(&s, dump_err);
     sb_s(&s, "}\r\n");
 
     HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, pay, (DWORD)s.n, &w, NULL); CloseHandle(f); }
 
-    // minidump (se dbghelp existir no processo)
-    HMODULE dbg = LoadLibraryA("dbghelp.dll");
-    if (dbg) {
-        pMiniDumpWriteDump mdp = (pMiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
-        if (mdp) {
-            char dpath[160]; int dn = 0;
-            const char* pre = "C:\\hv\\crash\\exc-"; while (*pre) dpath[dn++] = *pre++;
-            for (const char* q = num; *q; q++) dpath[dn++] = *q;
-            const char* ext = ".dmp"; for (int i = 0; ext[i]; i++) dpath[dn++] = ext[i];
-            dpath[dn] = 0;
-            HANDLE df = CreateFileA(dpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (df != INVALID_HANDLE_VALUE) {
-                mdp(GetCurrentProcess(), GetCurrentProcessId(), df, 0 /*MiniDumpNormal*/, ep, NULL, NULL);
-                CloseHandle(df);
-            }
-        }
-    }
 }
 
 static LONG WINAPI g_uef(EXCEPTION_POINTERS* ep) {
