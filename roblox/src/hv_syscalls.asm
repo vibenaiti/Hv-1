@@ -4,105 +4,105 @@
 
 HvNtAllocateVirtualMemory proc
     mov r10, rcx
-    mov eax, 18h
+    mov eax, 018h
     syscall
     ret
 HvNtAllocateVirtualMemory endp
 
 HvNtWriteVirtualMemory proc
     mov r10, rcx
-    mov eax, 3Ah
+    mov eax, 03Ah
     syscall
     ret
 HvNtWriteVirtualMemory endp
 
 HvNtProtectVirtualMemory proc
     mov r10, rcx
-    mov eax, 50h
+    mov eax, 050h
     syscall
     ret
 HvNtProtectVirtualMemory endp
 
 HvNtCreateThreadEx proc
     mov r10, rcx
-    mov eax, C2h
+    mov eax, 0C2h
     syscall
     ret
 HvNtCreateThreadEx endp
 
 HvNtCreateSection proc
     mov r10, rcx
-    mov eax, 4Ah
+    mov eax, 04Ah
     syscall
     ret
 HvNtCreateSection endp
 
 HvNtMapViewOfSection proc
     mov r10, rcx
-    mov eax, 28h
+    mov eax, 028h
     syscall
     ret
 HvNtMapViewOfSection endp
 
 HvNtUnmapViewOfSection proc
     mov r10, rcx
-    mov eax, 2Ah
+    mov eax, 02Ah
     syscall
     ret
 HvNtUnmapViewOfSection endp
 
 HvNtQueueApcThread proc
     mov r10, rcx
-    mov eax, 45h
+    mov eax, 045h
     syscall
     ret
 HvNtQueueApcThread endp
 
 HvNtSuspendThread proc
     mov r10, rcx
-    mov eax, 1BEh
+    mov eax, 01BEh
     syscall
     ret
 HvNtSuspendThread endp
 
 HvNtResumeThread proc
     mov r10, rcx
-    mov eax, 52h
+    mov eax, 052h
     syscall
     ret
 HvNtResumeThread endp
 
 HvNtGetContextThread proc
     mov r10, rcx
-    mov eax, F3h
+    mov eax, 0F3h
     syscall
     ret
 HvNtGetContextThread endp
 
 HvNtSetContextThread proc
     mov r10, rcx
-    mov eax, 18Dh
+    mov eax, 018Dh
     syscall
     ret
 HvNtSetContextThread endp
 
 HvNtClose proc
     mov r10, rcx
-    mov eax, Fh
+    mov eax, 0Fh
     syscall
     ret
 HvNtClose endp
 
 HvNtOpenProcess proc
     mov r10, rcx
-    mov eax, 26h
+    mov eax, 026h
     syscall
     ret
 HvNtOpenProcess endp
 
 HvNtOpenThread proc
     mov r10, rcx
-    mov eax, 12Fh
+    mov eax, 012Fh
     syscall
     ret
 HvNtOpenThread endp

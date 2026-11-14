@@ -68,7 +68,7 @@ for proc, nt in want:
         continue
     lines.append("%s proc" % proc)
     lines.append("    mov r10, rcx")
-    lines.append("    mov eax, %Xh" % ssn[nt])
+    lines.append("    mov eax, 0%Xh" % ssn[nt])
     lines.append("    syscall")
     lines.append("    ret")
     lines.append("%s endp" % proc)
