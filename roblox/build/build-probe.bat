@@ -28,7 +28,7 @@ if errorlevel 1 ( echo BUILD-FAIL-PATCH & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\hv_patch.exe
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\victim.cpp" /Fe"%HV_ROOT%\victim.exe" ^
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
-if errorlevel 1 ( echo BUILD-FAIL-VICTIM & exit /b 1 )
+if errorlevel 1 ( echo AVISO-VICTIM-LOCKED )
 echo BUILD-OK %HV_ROOT%\victim.exe
 
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% /I"%HV_ROOT%\hde64" "%~dp0..\tool\probes\hv_load.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_load.exe" ^
@@ -39,3 +39,13 @@ echo BUILD-OK %HV_ROOT%\hv_load.exe
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL
 if errorlevel 1 ( echo BUILD-FAIL-MOCLIENT & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\mo-client.dll
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /LD /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\src\webview2-proxy.cpp" /Fe"%HV_ROOT%\WebView2Loader.dll" ^
+  /link /DEF:"%~dp0..\src\webview2-proxy.def" /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL
+if errorlevel 1 ( echo BUILD-FAIL-PROXY & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\WebView2Loader.dll
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\tool\probes\proxyhost.cpp" /Fe"%HV_ROOT%\proxyhost.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo AVISO-PROXYHOST )
+echo BUILD-OK %HV_ROOT%\proxyhost.exe

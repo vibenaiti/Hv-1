@@ -1,0 +1,7 @@
+LIBRARY WebView2Loader
+EXPORTS
+  CompareBrowserVersions                        = WebView2Loader_orig.CompareBrowserVersions
+  CreateCoreWebView2Environment                 = WebView2Loader_orig.CreateCoreWebView2Environment
+  CreateCoreWebView2EnvironmentWithOptions      = WebView2Loader_orig.CreateCoreWebView2EnvironmentWithOptions
+  GetAvailableCoreWebView2BrowserVersionString  = WebView2Loader_orig.GetAvailableCoreWebView2BrowserVersionString
+  GetAvailableCoreWebView2BrowserVersionStringWithOptions = WebView2Loader_orig.GetAvailableCoreWebView2BrowserVersionStringWithOptions
