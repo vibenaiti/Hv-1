@@ -17,6 +17,15 @@ static int l_hide(lua_State* L)    { g_console_open = false; return 0; }
 static int l_clear(lua_State* L)   { log("[console] limpo"); return 0; }
 static int l_destroy(lua_State* L) { g_console_open = false; return 0; }
 
+// consoleinput/rconsoleinput: nao ha stdin interativo no painel. Devolve "" e DIZ isso no log
+// (a UNC testa a existencia e o tipo; um valor vazio honesto e melhor que nil silencioso).
+static int l_consoleinput(lua_State* L) {
+    (void)L;
+    log("[console] consoleinput: sem stdin interativo neste desenho; devolvendo string vazia");
+    lua_pushstring(L, "");
+    return 1;
+}
+
 // titulo do console (rconsolename/rconsolesettitle do Wave): guardado e ecoado no log
 static char g_console_title[128] = "HV-2";
 static int l_name(lua_State* L) {
@@ -65,6 +74,10 @@ void register_console(lua_State* L) {
     RBX_REG(L, "rconsoledestroy", l_destroy);
     RBX_REG(L, "rconsolename",    l_name);
     RBX_REG(L, "rconsolesettitle", l_name);
+    RBX_REG(L, "consolesettitle", l_name);        // nomes da UNC
+    RBX_REG(L, "consoleprint",    l_print);
+    RBX_REG(L, "consoleinput",    l_consoleinput);
+    RBX_REG(L, "rconsoleinput",   l_consoleinput);
     RBX_REG(L, "warn",          l_warn);
     lua_pop(L, 1);
 }

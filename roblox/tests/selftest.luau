@@ -47,8 +47,12 @@ eq(crypt.sha256("abc"),
    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
    "sha256('abc') veto FIPS 180-4")
 eq(crypt.md5("abc"), "900150983cd24fb0d6963f7d28e17f72", "md5('abc') veto RFC 1321")
-eq(#crypt.generatebytes(32), 32, "generatebytes devolve 32 bytes")
+-- Contrato UNC: generatebytes devolve os bytes em BASE64 (44 chars para 32 bytes; decodifica de volta 32)
+local gb = crypt.generatebytes(32)
+eq(#gb, 44, "generatebytes devolve base64 (44 chars para 32 bytes)")
+eq(#crypt.base64decode(gb), 32, "generatebytes decodifica de volta em 32 bytes")
 ok(crypt.generatebytes(16) ~= crypt.generatebytes(16), "generatebytes nao repete")
+eq(#crypt.generatekey(), 44, "generatekey devolve chave base64 de 32 bytes")
 
 -- ---------- environment ----------
 -- getgenv e' funcao (UNC/Wave) que devolve a tabela global
@@ -91,7 +95,7 @@ ok(r.Error ~= nil, "request reporta Error em falha")
 ok(r.Headers ~= nil, "request devolve tabela Headers mesmo em falha")
 
 -- ---------- misc / console ----------
-ok(hv_version() == "HV-2 2.7.0", "hv_version")
+ok(hv_version() == "HV-2 2.8.0", "hv_version")
 rconsoleinfo("linha de teste do console")
 warn("aviso de teste")
 setclipboard("hv2-selftest")

@@ -8,7 +8,7 @@
 #include "lua.h"
 #include "lualib.h"
 
-#define RBX_VERSION      "2.7.0"
+#define RBX_VERSION      "2.8.0"
 #define RBX_EXECUTOR     "HV-2"
 #define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
 #define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"

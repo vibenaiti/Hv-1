@@ -65,6 +65,19 @@ static int l_typeof(lua_State* L) {
 }
 
 static int l_checkcaller(lua_State* L) { lua_pushboolean(L, 1); return 1; }
+
+// isexecutorclosure/checkclosure/isourclosure: as funcoes que registramos sao closures C da
+// NOSSA VM. Devolvemos isso com honestidade (nao confundir com closures do cliente).
+static int l_isexecutorclosure(lua_State* L) {
+    lua_pushboolean(L, (lua_isfunction(L, 1) && lua_iscfunction(L, 1)) ? 1 : 0);
+    return 1;
+}
+// cloneref: as Instances aqui sao proxies; o clone e' o proprio objeto.
+// (declarado na UNC; a semantica de cache do cliente nao existe neste desenho)
+static int l_cloneref(lua_State* L) {
+    lua_pushvalue(L, 1);
+    return 1;
+}
 static int l_islclosure(lua_State* L)  { lua_pushboolean(L, lua_iscfunction(L, 1) ? 0 : 1); return 1; }
 static int l_iscclosure(lua_State* L)  { lua_pushboolean(L, lua_iscfunction(L, 1) ? 1 : 0); return 1; }
 
@@ -120,6 +133,11 @@ void register_env(lua_State* L) {
     RBX_REG(L, "getexecutorname",  l_execname);
     RBX_REG(L, "typeof",           l_typeof);
     RBX_REG(L, "checkcaller",      l_checkcaller);
+    RBX_REG(L, "isexecutorclosure", l_isexecutorclosure);
+    RBX_REG(L, "checkclosure",     l_isexecutorclosure);
+    RBX_REG(L, "isourclosure",     l_isexecutorclosure);
+    RBX_REG(L, "isscriptclosure",  l_isexecutorclosure);
+    RBX_REG(L, "cloneref",         l_cloneref);
     RBX_REG(L, "islclosure",       l_islclosure);
     RBX_REG(L, "iscclosure",       l_iscclosure);
     RBX_REG(L, "loadstring",       l_loadstring);

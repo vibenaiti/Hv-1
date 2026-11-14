@@ -139,6 +139,7 @@ static int l_md5(lua_State* L) {
     return 1;
 }
 
+// UNC: generatebytes devolve os bytes em BASE64 (o checker decodifica o retorno)
 static int l_generatebytes(lua_State* L) {
     int n = (int)luaL_checkinteger(L, 1);
     if (n <= 0 || n > 4096) return RBX_ERR(L, "tamanho invalido (1..4096)");
@@ -148,8 +149,23 @@ static int l_generatebytes(lua_State* L) {
         free(buf);
         return RBX_ERR(L, "BCryptGenRandom falhou");
     }
-    lua_pushlstring(L, (const char*)buf, (size_t)n);
+    char* out = (char*)malloc((size_t)((n / 3 + 1) * 4 + 4));
+    if (!out) { free(buf); return RBX_ERR(L, "sem memoria"); }
+    size_t o = b64_enc(buf, (size_t)n, out);
+    lua_pushlstring(L, out, o);
+    free(out);
     free(buf);
+    return 1;
+}
+
+// crypt.generatekey() -> chave aleatoria de 32 bytes em base64 (UNC)
+static int l_generatekey(lua_State* L) {
+    unsigned char buf[32];
+    if (BCryptGenRandom(NULL, buf, sizeof(buf), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+        return RBX_ERR(L, "BCryptGenRandom falhou");
+    char out[64];
+    size_t o = b64_enc(buf, sizeof(buf), out);
+    lua_pushlstring(L, out, o);
     return 1;
 }
 
@@ -157,10 +173,13 @@ void register_crypt(lua_State* L) {
     lua_newtable(L);
     RBX_REG(L, "base64encode", l_b64encode);
     RBX_REG(L, "base64decode", l_b64decode);
+    RBX_REG(L, "base64_encode", l_b64encode);
+    RBX_REG(L, "base64_decode", l_b64decode);
     RBX_REG(L, "hash",         l_sha256);
     RBX_REG(L, "sha256",       l_sha256);
     RBX_REG(L, "md5",          l_md5);
     RBX_REG(L, "generatebytes", l_generatebytes);
+    RBX_REG(L, "generatekey",   l_generatekey);
     lua_newtable(L);                       // crypt.base64.{encode,decode} (forma do Wave)
     RBX_REG(L, "encode", l_b64encode);
     RBX_REG(L, "decode", l_b64decode);
@@ -170,6 +189,8 @@ void register_crypt(lua_State* L) {
     lua_pushglobaltable(L);
     RBX_REG(L, "base64encode", l_b64encode);
     RBX_REG(L, "base64decode", l_b64decode);
+    RBX_REG(L, "base64_encode", l_b64encode);   // nome da UNC
+    RBX_REG(L, "base64_decode", l_b64decode);
     lua_pop(L, 1);
 
     lua_newtable(L);                       // base64.{encode,decode} (forma do Wave)

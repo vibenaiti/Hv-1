@@ -122,8 +122,16 @@ static int l_delfolder(lua_State* L) {
 }
 
 static int l_listfiles(lua_State* L) {
+    const char* in = luaL_checkstring(L, 1);
     char dir[MAX_PATH];
-    if (!safe_path(luaL_checkstring(L, 1), dir, sizeof(dir))) return RBX_ERR(L, "caminho invalido");
+    if (!safe_path(in, dir, sizeof(dir))) return RBX_ERR(L, "caminho invalido");
+    // A UNC exige que o retorno sirva em isfile/readfile: o sandbox RECUSA caminho absoluto,
+    // entao devolvemos o caminho na forma logica do chamador ("pasta/arquivo").
+    char logical[MAX_PATH];
+    _snprintf_s(logical, sizeof(logical), _TRUNCATE, "%s", in);
+    size_t ll = strlen(logical);
+    while (ll > 0 && (logical[ll - 1] == '/' || logical[ll - 1] == '\\')) logical[--ll] = 0;
+    for (char* p = logical; *p; p++) if (*p == '\\') *p = '/';
     lua_newtable(L);
     char pattern[MAX_PATH];
     _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*", dir);
@@ -133,8 +141,10 @@ static int l_listfiles(lua_State* L) {
     int i = 1;
     do {
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        char full[MAX_PATH];
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "%s/%s", logical, fd.cFileName);
         lua_pushinteger(L, i++);
-        lua_pushstring(L, fd.cFileName);
+        lua_pushstring(L, full);
         lua_settable(L, -3);
     } while (FindNextFileA(h, &fd));
     FindClose(h);

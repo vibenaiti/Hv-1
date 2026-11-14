@@ -1588,9 +1588,11 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
               return 1;
           }
           g_h = ph; g_base = img; g_um = 1;
+          rbx::chan_open(rbx::CHAN_UM, g_pid);   // sincroniza o canal do CORE com o do painel
           _snprintf(g_chan_msg, sizeof(g_chan_msg), "[chan] user-mode ativo (sem driver): pid=%u base=0x%llX", g_pid, (unsigned long long)g_base);
       } else {
           g_base = res.BaseAddress;
+          rbx::chan_open(rbx::CHAN_HV, g_pid);   // idem: modulos do core passam a ler o cliente
       } }
     { const char* sl = getenv("HV2_SCHED_LOG"); g_schedLog = sl && sl[0] == '1'; }
     rbx::set_log(ui_log_sink);

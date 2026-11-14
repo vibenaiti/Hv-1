@@ -18,8 +18,10 @@ static const char* F_FS[] = {
 };
 static const char* F_CRYPT[] = {
     "crypt.base64encode", "crypt.base64decode", "crypt.hash", "crypt.sha256",
-    "crypt.md5", "crypt.generatebytes", "crypt.base64.encode", "crypt.base64.decode",
-    "base64encode", "base64decode", "base64.encode", "base64.decode", NULL
+    "crypt.md5", "crypt.generatebytes", "crypt.generatekey", "crypt.base64.encode",
+    "crypt.base64.decode", "crypt.base64_encode", "crypt.base64_decode",
+    "base64encode", "base64decode", "base64.encode", "base64.decode",
+    "base64_encode", "base64_decode", NULL
 };
 static const char* F_HTTP[] = {
     "request", "http_request", "httpget", "httppost", "http.Request", "http.request", "http.Get", NULL
@@ -27,6 +29,7 @@ static const char* F_HTTP[] = {
 static const char* F_ENV[] = {
     "getgenv", "getrenv", "getreg", "identifyexecutor", "getexecutorname",
     "typeof", "checkcaller", "islclosure", "iscclosure",
+    "isexecutorclosure", "checkclosure", "isourclosure", "isscriptclosure", "cloneref",
     "loadstring", "load", "executescript", NULL
 };
 static const char* F_TASK[] = { "task.spawn", "task.delay", "task.defer", "task.wait", "task.cancel", NULL };
@@ -34,7 +37,8 @@ static const char* F_CONSOLE[] = {
     "rconsoleprint", "rconsoleinfo", "rconsolewarn", "rconsoleerr", "rconsoleclear",
     "consolecreate", "consoleshow", "consolehide", "rconsolehide", "rconsoledebug",
     "consoleclear", "consoledestroy", "rconsolecreate", "rconsoledestroy",
-    "rconsolename", "rconsolesettitle", "warn", NULL
+    "rconsolename", "rconsolesettitle", "consolesettitle", "consoleprint",
+    "consoleinput", "rconsoleinput", "warn", NULL
 };
 static const char* F_INPUT[] = {
     "keypress", "keyrelease", "keyclick", "keydown", "keyup", "iskeydown", "mouse1click",
@@ -42,12 +46,17 @@ static const char* F_INPUT[] = {
     "mousemoveabs", "mousemoverel", "mousescroll", NULL
 };
 static const char* F_MISC[] = {
-    "setclipboard", "getclipboard", "writeclipboard", "write_clipboard", "messagebox",
-    "hv_version", "queue_on_teleport", "queueonteleport", "printconsole",
-    "get_thread_identity", "set_thread_identity", "setfpscap", "isrbxactive",
-    "iswindowactive", "executor_status", NULL
+    "setclipboard", "getclipboard", "toclipboard", "writeclipboard", "write_clipboard",
+    "messagebox", "hv_version", "queue_on_teleport", "queueonteleport", "printconsole",
+    "get_thread_identity", "set_thread_identity", "getidentity", "setidentity",
+    "getthreadcontext", "setthreadcontext", "setfpscap", "getfpscap", "isrbxactive",
+    "isgameactive", "iswindowactive", "executor_status", NULL
 };
-static const char* F_DEBUG[] = { "debug.getupvalue", "debug.getupvalues", "debug.setupvalue", NULL };
+static const char* F_DEBUG[] = {
+    "debug.getupvalue", "debug.getupvalues", "debug.setupvalue", "debug.getinfo",
+    "debug.getconstant", "debug.setconstant", "debug.getproto", "debug.getprotos",
+    "debug.getstack", "debug.setstack", NULL
+};
 static const char* F_BIT[] = {
     "bit.tobit", "bit.bnot", "bit.band", "bit.bor", "bit.bxor", "bit.lshift",
     "bit.rshift", "bit.arshift", "bit.rol", "bit.ror", "bit.bswap", "bit.tohex", NULL
@@ -89,7 +98,7 @@ static RbxModule g_modules[] = {
     { "drawing",    "UNC/drawing",    F_DRAWING, NULL,             RBX_MOD_PARTIAL,
       "overlay GDI; Text/Square/Line; Image/Circle/Quad/Triangle em v2.1" },
     { "scripts",    "UNC/scripts",    F_SCRIPTS, NULL,             RBX_MOD_PARTIAL,
-      "getscripts/getscriptbytecode por walk; decompile ausente" },
+      "DECLARADAS mas ainda nao registradas no runtime (pendente o walk de scripts); decompile ausente" },
     { "closure",    "UNC/closures",   F_CLOSURE, NULL,             RBX_MOD_ABSENT,
       "hookfunction/newcclosure exigem VM dentro do processo alvo" },
     { "metatable",  "UNC/metatable",  F_META,    NULL,             RBX_MOD_ABSENT,
