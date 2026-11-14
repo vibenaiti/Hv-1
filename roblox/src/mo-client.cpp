@@ -1,19 +1,26 @@
-// mo-client.cpp — payload in-process do HV-2 (TICK, sem thread, SEM CRT).
+// mo-client.cpp — payload in-process do HV-2 (v4): bootstrap proprio + regime via MinHook.
 //
-// HISTORICO MEDIDO (2026-11-14):
-//  * thread remota morre (0xC000071C); SetContextThread cross-process trunca RIP; import de DLL nao
-//    assinada e recusado (0xC0000005) -> o vetor e hot-patch de funcao quente + mapa manual.
-//  * chamar o entry point (DllMainCRTStartup) da imagem mapeada a mao TRAVA o thread do alvo no 1o
-//    disparo (medido: dllmain_rodou=1 e nenhum tick depois). Por isso este arquivo nao usa CRT:
-//    nenhuma funcao de libc, sem static initializers, sem initializers de TLS.
-//    Toda formatacao e feita a mao. O detour chama apenas HvTick().
+// ARQUITETURA (medida, 2026-11-14):
+//  1. hv_load mapeia esta DLL a mao e instala um detour de 14 bytes em user32!PeekMessageW
+//     (unico vetor que passou: thread remota morre com 0xC000071C, SetContextThread trunca RIP,
+//     import de DLL nao assinada da 0xC0000005).
+//  2. No PRIMEIRO disparo, este payload:
+//       - devolve os bytes ORIGINAIS ao prologo (copia recebida do injetor na pagina de estado),
+//       - instala um hook permanente via MinHook (MIT) no mesmo endereco,
+//     e o disparo corrente termina normalmente pelo trampolim do injetor (salta para entry+stolen).
+//  3. Do segundo disparo em diante quem chama o payload e o MinHook, com trampolim alocado DENTRO do
+//     alvo — nada mais depende de emissao de codigo a mao (fonte dos bugs de alinhamento, REX e rbx).
+//
+// Sem CRT: nenhuma funcao de libc; formatacao a mao. MinHook so usa memcpy/memset (folha, sem init).
 #include <windows.h>
+#include "MinHook.h"
 
 #define OFF_FDM_PTR        0x8f8e968
 #define OFF_FDM_REALDM     0x1f8
 #define OFF_DM_PLACEID     0x1a0
 #define OFF_DM_WORKSPACE   0x168
 #define OFF_DM_JOBID       0x108
+#define OFF_INST_PARENT    0x60
 #define OFF_INST_CLASSDESC 0x18
 #define OFF_CLASSDESC_NAME 0x8
 #define OFF_INST_CHILDREN  0x70
@@ -32,6 +39,10 @@ static int s8(unsigned long long a, unsigned long long* o) {
 }
 static unsigned long long r8(unsigned long long a) { unsigned long long v = 0; s8(a, &v); return v; }
 static int is_ptr(unsigned long long p) { return p > 0x10000 && p < 0x7FFFFFFFFFFFULL; }
+static void cpy(void* d, const void* s, unsigned long long n) {
+    unsigned char* dd = (unsigned char*)d; const unsigned char* ss = (const unsigned char*)s;
+    for (unsigned long long i = 0; i < n; i++) dd[i] = ss[i];
+}
 
 static int read_chars(unsigned long long src, char* out, int cap, int n) {
     if (!is_ptr(src) || n <= 0 || n >= cap) return 0;
@@ -45,8 +56,6 @@ static int read_chars(unsigned long long src, char* out, int cap, int n) {
         out[n] = 0; return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) { out[0] = 0; return 0; }
 }
-
-// std::string MSVC x64: SSO inline (<=15) ou buffer em ponteiro; valida ASCII imprimivel
 static int msstr(unsigned long long base, char* out, int cap) {
     if (!is_ptr(base) || cap < 4) return 0;
     unsigned long long sz = 0;
@@ -58,7 +67,6 @@ static int msstr(unsigned long long base, char* out, int cap) {
     if (read_chars(base, out, cap, (int)sz)) return 1;
     out[0] = 0; return 0;
 }
-
 static int class_of(unsigned long long inst, char* out, int cap) {
     out[0] = 0;
     unsigned long long cd = r8(inst + OFF_INST_CLASSDESC);
@@ -68,7 +76,7 @@ static int class_of(unsigned long long inst, char* out, int cap) {
     return msstr(cn, out, cap);
 }
 
-// ---------------- estado ----------------
+// ---------------- estado do walk ----------------
 static unsigned long long g_q[QCAP];
 static LONG g_qh, g_qt;
 static LONG g_visited, g_players, g_scripts, g_ws_children, g_classfail, g_skipped;
@@ -80,10 +88,10 @@ static unsigned long long g_dm;
 static LONGLONG g_tick_us_total, g_tick_us_last;
 static LARGE_INTEGER g_freq;
 static char g_job[96];
-static char g_place[24];
+static LONG g_hook_state;          // 0 = bootstrap pendente, 1 = MinHook ativo
 
 // ---------------- formatacao sem libc ----------------
-static int fmt_u64(char* b, unsigned long long v) {   // devolve n chars
+static int fmt_u64(char* b, unsigned long long v) {
     char t[24]; int n = 0;
     if (!v) { b[0] = '0'; b[1] = 0; return 1; }
     while (v) { t[n++] = (char)('0' + (int)(v % 10)); v /= 10; }
@@ -102,16 +110,12 @@ static int fmt_hex(char* b, unsigned long long v) {
     for (int i = 0; i < n; i++) b[i] = t[n - 1 - i];
     b[n] = 0; return n;
 }
-// decimos de ms sem float: us = microssegundos
 static int fmt_ms(char* b, long long us) {
     int n = fmt_u64(b, (unsigned long long)(us / 1000));
     b[n++] = '.';
-    unsigned long long frac = (unsigned long long)((us % 1000) / 100);
-    b[n++] = (char)('0' + (int)frac);
+    b[n++] = (char)('0' + (int)((us % 1000) / 100));
     b[n] = 0; return n;
 }
-
-// saida: nome=Nome\n (append)
 struct SB { char* p; int n; int cap; };
 static void sb_s(SB* s, const char* t) { while (*t && s->n < s->cap - 1) s->p[s->n++] = *t++; s->p[s->n] = 0; }
 static void sb_u(SB* s, unsigned long long v) { char t[24]; fmt_u64(t, v); sb_s(s, t); }
@@ -120,7 +124,7 @@ static void sb_h(SB* s, unsigned long long v) { char t[24]; sb_s(s, "0x"); fmt_h
 static void sb_kv(SB* s, const char* k, long long v) { sb_s(s, k); sb_s(s, "="); sb_i(s, v); sb_s(s, "\r\n"); }
 static void sb_kvu(SB* s, const char* k, unsigned long long v) { sb_s(s, k); sb_s(s, "="); sb_u(s, v); sb_s(s, "\r\n"); }
 
-// ---------------- walk (BFS retomavel, orcamento por tick) ----------------
+// ---------------- walk ----------------
 static int budget_over(LONGLONG deadline) {
     LARGE_INTEGER n; QueryPerformanceCounter(&n);
     return n.QuadPart > deadline;
@@ -134,7 +138,6 @@ static void hist_add(unsigned long long cd) {
     for (LONG i = 0; i < g_hist_used; i++) if (g_hist_cd[i] == cd) { g_hist_cnt[i]++; return; }
     if (g_hist_used < HIST_N) { g_hist_cd[g_hist_used] = cd; g_hist_cnt[g_hist_used] = 1; g_hist_used++; }
 }
-
 static void read_dm(void) {
     unsigned char* host = (unsigned char*)GetModuleHandleA(NULL);
     if (!host) return;
@@ -143,7 +146,6 @@ static void read_dm(void) {
     unsigned long long dm = r8(fake + OFF_FDM_REALDM);
     if (is_ptr(dm)) g_dm = dm;
 }
-
 static void read_ws_children(void) {
     g_ws_children = 0;
     if (!is_ptr(g_dm)) return;
@@ -154,37 +156,27 @@ static void read_ws_children(void) {
     unsigned long long s = r8(arr), e = r8(arr + 8);
     if (is_ptr(s) && is_ptr(e) && e > s) g_ws_children = (LONG)((e - s) >> 3);
 }
-
 static void start_scan(void) {
     g_qh = g_qt = 0; g_visited = g_players = g_scripts = g_classfail = 0;
     g_queue_max = 0; g_hist_used = 0; g_skipped = 0; g_cycles = 0;
     g_tick_us_total = 0; g_tick_us_last = 0;
     for (int i = 0; i < HIST_N; i++) g_hist_cnt[i] = 0;
-    if (!is_ptr(g_dm)) return;
-    push(g_dm);
+    if (is_ptr(g_dm)) push(g_dm);
 }
-
 static void walk_step(void) {
     LARGE_INTEGER a, b;
     QueryPerformanceFrequency(&g_freq);
     QueryPerformanceCounter(&a);
     LONGLONG deadline = a.QuadPart + (LONGLONG)(TICK_BUDGET_MS * (double)g_freq.QuadPart / 1000.0);
-
     while (g_qh < g_qt) {
         if ((g_visited & 0x3F) == 0 && budget_over(deadline)) break;
         unsigned long long inst = g_q[g_qh++];
         if (!is_ptr(inst)) continue;
         g_visited++;
         char cls[48];
-        if (!class_of(inst, cls, sizeof(cls))) { g_classfail++; continue; }   // poda
+        if (!class_of(inst, cls, sizeof(cls))) { g_classfail++; continue; }
         if (cls[0] == 'P' && cls[1] == 'l' && cls[2] == 'a' && cls[3] == 'y' && cls[4] == 'e' && cls[5] == 'r' && !cls[6]) g_players++;
-        if ((cls[0] == 'M' && cls[1] == 'o' && cls[2] == 'd' && cls[3] == 'u' && cls[4] == 'l' && cls[5] == 'e' &&
-             cls[6] == 'S' && cls[7] == 'c' && cls[8] == 'r' && cls[9] == 'i' && cls[10] == 'p' && cls[11] == 't' && !cls[12]) ||
-            (cls[0] == 'L' && cls[1] == 'o' && cls[2] == 'c' && cls[3] == 'a' && cls[4] == 'l' &&
-             cls[5] == 'S' && cls[6] == 'c' && cls[7] == 'r' && cls[8] == 'i' && cls[9] == 'p' && cls[10] == 't' && !cls[11]))
-            g_scripts++;
         hist_add(r8(inst + OFF_INST_CLASSDESC));
-
         unsigned long long arr = r8(inst + OFF_INST_CHILDREN);
         if (!is_ptr(arr)) continue;
         unsigned long long s = r8(arr), e = r8(arr + 8);
@@ -194,8 +186,7 @@ static void walk_step(void) {
         for (unsigned long long i = 0; i < n; i++) {
             unsigned long long c = r8(s + (i << 3));
             if (!is_ptr(c)) { g_skipped++; continue; }
-            // validacao forte: o filho tem de apontar de volta para este no em Parent (+0x60)
-            if (r8(c + 0x60) != inst) { g_skipped++; continue; }
+            if (r8(c + OFF_INST_PARENT) != inst) { g_skipped++; continue; }
             if (is_ptr(r8(c + OFF_INST_CLASSDESC))) push(c); else g_skipped++;
         }
     }
@@ -207,11 +198,9 @@ static void walk_step(void) {
 
 // ---------------- prova ----------------
 static void write_proof(void) {
-    char hostpath[MAX_PATH];
-    hostpath[0] = 0;
+    char hostpath[MAX_PATH]; hostpath[0] = 0;
     GetModuleFileNameA(NULL, hostpath, MAX_PATH);
 
-    // nomes do top por ClassDescriptor
     char top[600]; int tn = 0;
     LONG used[HIST_N]; LONG nu = g_hist_used;
     for (LONG i = 0; i < nu; i++) used[i] = i;
@@ -230,12 +219,13 @@ static void write_proof(void) {
     }
     top[tn] = 0;
 
-    char pay[2200]; SB s = { pay, 0, (int)sizeof(pay) }; pay[0] = 0;
+    char pay[2400]; SB s = { pay, 0, (int)sizeof(pay) }; pay[0] = 0;
     sb_s(&s, "INJECT-OK\r\n");
     sb_kvu(&s, "pid", (unsigned long long)GetCurrentProcessId());
     sb_s(&s, "host="); sb_s(&s, hostpath); sb_s(&s, "\r\n");
     sb_s(&s, "host_base="); sb_h(&s, (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL)); sb_s(&s, "\r\n");
     sb_s(&s, "inproc_dll="); sb_h(&s, (unsigned long long)(ULONG_PTR)g_self); sb_s(&s, "\r\n");
+    sb_s(&s, "hook_engine="); sb_s(&s, g_hook_state ? "minhook" : "bootstrap-pendente"); sb_s(&s, "\r\n");
     sb_kv(&s, "ticks", (long long)g_ticks);
     sb_s(&s, "thread="); sb_u(&s, (unsigned long long)GetCurrentThreadId()); sb_s(&s, "\r\n");
     sb_kv(&s, "place_id", (long long)r8(g_dm + OFF_DM_PLACEID));
@@ -247,12 +237,9 @@ static void write_proof(void) {
     sb_kv(&s, "queue_pending", g_qt - g_qh);
     sb_kv(&s, "queue_max", g_queue_max);
     sb_kv(&s, "cycles", g_cycles);
-    sb_s(&s, "tick_last_ms=");
-    { char t[24]; fmt_ms(t, g_tick_us_last); sb_s(&s, t); }
-    sb_s(&s, "\r\ntick_total_ms=");
-    { char t[24]; fmt_ms(t, g_tick_us_total); sb_s(&s, t); }
+    sb_s(&s, "tick_last_ms="); { char t[24]; fmt_ms(t, g_tick_us_last); sb_s(&s, t); }
+    sb_s(&s, "\r\ntick_total_ms="); { char t[24]; fmt_ms(t, g_tick_us_total); sb_s(&s, t); }
     sb_s(&s, "\r\n");
-    sb_kv(&s, "budget_ms_x10", (long long)(TICK_BUDGET_MS * 10));
     sb_kv(&s, "players", g_players);
     sb_kv(&s, "scripts", g_scripts);
     sb_kv(&s, "classname_fail", g_classfail);
@@ -262,32 +249,78 @@ static void write_proof(void) {
 
     HANDLE f = CreateFileA("C:\\hv\\inject-proof.log", GENERIC_WRITE, FILE_SHARE_READ, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-        DWORD w = 0;
-        WriteFile(f, pay, (DWORD)s.n, &w, NULL);
-        CloseHandle(f);
-    }
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, pay, (DWORD)s.n, &w, NULL); CloseHandle(f); }
 }
 
-// ---------------- tick ----------------
-extern "C" __declspec(dllexport) void __cdecl HvInit(HMODULE self) {
-    g_self = self;
-    read_dm();
-    read_ws_children();
-    start_scan();
-}
-
-extern "C" __declspec(dllexport) void __cdecl HvTick(void) {
+// ---------------- trabalho por disparo ----------------
+static void tick_work(void) {
     g_ticks++;
     if (g_ticks == 1) { read_dm(); read_ws_children(); start_scan(); }
     if (g_qh < g_qt) {
         walk_step();
         if ((g_cycles & 7) == 0 || g_qh >= g_qt) { read_ws_children(); write_proof(); }
-    } else if (g_ticks == 60) {
+    } else if ((g_ticks % 120) == 0) {
         read_dm(); read_ws_children(); write_proof();
     }
 }
 
+// ---------------- bootstrap -> MinHook ----------------
+typedef BOOL(WINAPI* pPeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
+typedef BOOL(WINAPI* pPeekMessageW)(LPMSG, HWND, UINT, UINT, UINT);
+
+static pPeekMessageW g_origPm = 0;
+
+static BOOL WINAPI HvPmDetour(LPMSG msg, HWND hwnd, UINT mn, UINT mx, UINT rm) {
+    tick_work();
+    return g_origPm(msg, hwnd, mn, mx, rm);
+}
+
+// st = pagina de estado do injetor: [0]=contador, [8]=flag, [16]=bytes originais, [24]=qtd
+extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
+    g_self = (HMODULE)(ULONG_PTR)r8(st + 48);      // base da imagem, gravada pelo injetor
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 5;   // trace: entrou
+    if (g_hook_state) return 1;
+
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (!u32) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 11; return -1; }
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 6;
+    unsigned char* entry = (unsigned char*)(ULONG_PTR)GetProcAddress(u32, "PeekMessageW");
+    if (!entry) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 12; return -2; }
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 7;
+
+    // 1) devolve o prologo ORIGINAL (o injetor deixou os bytes na pagina de estado)
+    unsigned long long nbytes = r8(st + 40);
+    if (nbytes < 5 || nbytes > 24) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 13; return -3; }
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 8;
+    DWORD oldp = 0;
+    if (!VirtualProtect(entry, 32, PAGE_EXECUTE_READWRITE, &oldp)) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 14; return -4; }
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 9;
+    cpy(entry, (const void*)(ULONG_PTR)(st + 16), nbytes);
+    VirtualProtect(entry, 32, oldp, &oldp);
+
+    // 2) instala o hook permanente
+    long rc = 0;
+    MH_STATUS st1 = MH_Initialize();
+    if (st1 != MH_OK) { rc = -100 - (long)st1; }
+    else {
+        MH_STATUS st2 = MH_CreateHook(entry, (LPVOID)&HvPmDetour, (LPVOID*)&g_origPm);
+        if (st2 != MH_OK) { rc = -200 - (long)st2; }
+        else {
+            MH_STATUS st3 = MH_EnableHook(entry);
+            if (st3 != MH_OK) { rc = -300 - (long)st3; }
+        }
+    }
+    // grava o codigo real de retorno na pagina de estado (diagnostico medivel, nao adjetivo)
+    {   unsigned long long out = (unsigned long long)(rc ? -rc : 999);
+        // usa o proprio injetor para ler: st+40 recebe 999 (ok) ou o codigo positivo
+        unsigned long long* p = (unsigned long long*)(ULONG_PTR)(st + 56);
+        DWORD op = 0;
+        if (VirtualProtect(p, 8, PAGE_READWRITE, &op)) { *p = out; VirtualProtect(p, 8, op, &op); }
+    }
+    if (rc) return rc;
+    g_hook_state = 1;
+    return 1;
+}
+
 extern "C" __declspec(dllexport) long __cdecl HvTicks(void) { return g_ticks; }
-extern "C" __declspec(dllexport) long __cdecl HvVisited(void) { return g_visited; }
-extern "C" __declspec(dllexport) long __cdecl HvPending(void) { return g_qt - g_qh; }
+extern "C" __declspec(dllexport) long __cdecl HvTickedNow(void) { return g_hook_state; }

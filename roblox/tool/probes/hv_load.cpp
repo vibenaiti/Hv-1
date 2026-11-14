@@ -69,9 +69,12 @@ int main(int argc, char** argv) {
     const char* dllpath = argv[2];
     const char* spec = (argc > 3 && argv[3][0] != '-') ? argv[3] : "user32.dll!PeekMessageW";
     int keep = (argc > 3 && !strcmp(argv[argc - 1], "--keep"));
+    // arquitetura de 2 estagios: o payload devolve o prologo e instala MinHook -> NAO podemos
+    // restaurar os 14 bytes no fim (apagaria o hook do MinHook). Restaurar so com --restore.
+    int restore = (argc > 3 && !strcmp(argv[argc - 1], "--restore"));
     char hdll[64] = {0}, hfunc[64] = {0};
     sscanf(spec, "%63[^!]!%63s", hdll, hfunc);
-    const char* tickexport = "HvTick";
+    const char* tickexport = "HvBoot";
     printf("ALVO pid=%lu dll=%s hook=%s!%s tick=%s\n", pid, dllpath, hdll, hfunc, tickexport);
 
     // ---------- 1. carrega o PE local e prepara a imagem ----------
@@ -229,6 +232,16 @@ int main(int argc, char** argv) {
     memcpy(T.b, theirs, stolen); T.n = stolen;
     T.u8(0xFF); T.u8(0x25); T.u32(0); T.u64(target + stolen);
 
+    // entrega ao payload o prologo ORIGINAL + a base da imagem: ele devolve os bytes e instala o
+    // hook permanente via MinHook (arquitetura de 2 estagios: bootstrap aqui, regime no MinHook)
+    {   char* st2 = (char*)state;
+        unsigned long long nb = (unsigned long long)stolen;
+        WriteProcessMemory(hp, st2 + 16, theirs, stolen, NULL);
+        WriteProcessMemory(hp, st2 + 40, &nb, 8, NULL);
+        WriteProcessMemory(hp, st2 + 48, &base, 8, NULL);
+        printf("estado: prologo original em st+16 (%d bytes), base em st+32\n", stolen);
+    }
+
     // detour: preserva TODOS os volateis que usa, incrementa contador, inicializa DllMain uma vez e
     // chama HvTick. REGRA: nunca tocar em rbx/rbp/rsi/rdi/r12-r15 (callee-saved) — clobar um deles
     // faz o prologo de PeekMessageW salvar/devolver lixo ao chamador (foi o que degradou o cliente).
@@ -269,6 +282,12 @@ int main(int argc, char** argv) {
         K.call_rax();
         K.add_rsp(0x28);
     }
+    // HvBoot(st): devolve o prologo original e instala o hook via MinHook (regime)
+    K.sub_rsp(0x28);
+    K.movabs(1, st);
+    K.movabs(0, tick_addr);
+    K.call_rax();
+    K.add_rsp(0x28);
     if (K.n > 0x7F) { printf("FAIL bloco init (%d)\n", K.n); return 1; }
 
     D.u8(0x49); D.u8(0x8B); D.u8(0x43); D.u8(0x08); // mov rax,[r11+8]   (flag)
@@ -336,6 +355,11 @@ int main(int argc, char** argv) {
     Sleep(1200);
     ReadProcessMemory(hp, state, &c1, 8, &rd);
     printf("TICKS 400ms=%llu 1600ms=%llu (delta=%llu) dllmain_rodou=%llu\n", c0, c1, c1 - c0, ini);
+    {   // codigo de retorno do MinHook gravado pelo payload (999 = ok)
+        unsigned long long rc = 0; SIZE_T rr = 0;
+        ReadProcessMemory(hp, (char*)state + 56, &rc, 8, &rr);
+        printf("minhook_rc=%llu %s\n", rc, rc == 999 ? "(instalou)" : "(FALHOU)");
+    }
 
     // prova material: o log escrito pela DLL mapeada, de dentro do alvo
     {   HANDLE lf = CreateFileA("C:\\hv\\inject-proof.log", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -346,7 +370,7 @@ int main(int argc, char** argv) {
             printf("--- inject-proof.log (%lu bytes) ---\n%s\n", got, buf);
         } else printf("AVISO: inject-proof.log nao existe (dll mapeada nao rodou HvTick)\n"); }
 
-    if (!keep) {
+    if (!keep && restore) {
         DWORD o2 = 0;
         VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &o2);
         WriteProcessMemory(hp, (void*)(ULONG_PTR)target, theirs, stolen, &bw);
