@@ -147,6 +147,27 @@ def main():
     check("alvo vivo depois do desarme", alive3 == "1")
     sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
 
+    # ---- 9. dump por fora: hv_watch --dump escreve MDMP valido (in-process da 0 byte)
+    import glob as _g
+    for p in _g.glob(os.path.join(HV, "crash", "dm-*.dmp")):
+        os.remove(p)
+    subprocess.Popen([os.path.join(HV, "victim.exe"), "spinw-crash"], cwd=HV,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    pid4 = int(sh('powershell -NoProfile -Command "(Get-Process victim).Id"', cwd=HV).stdout.strip())
+    w = subprocess.Popen([os.path.join(HV, "hv_watch.exe"), str(pid4), "--stall-sec", "0",
+                          "--dump", "--max-sec", "30"], cwd=HV, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    time.sleep(2)
+    sh(f'"C:/hv/hv_load.exe" {pid4} C:/hv/mo-client.dll "user32.dll!PeekMessageW" --stage 3', cwd=HV)
+    wout, _ = w.communicate(timeout=45)
+    dmps = _g.glob(os.path.join(HV, "crash", "dm-*.dmp"))
+    size = os.path.getsize(dmps[0]) if dmps else 0
+    magic = open(dmps[0], "rb").read(4) if dmps else b""
+    check("hv_watch --dump gera MDMP", magic == b"MDMP" and size > 4096, f"{size} bytes")
+    check("evento de dump registrado", '"event":"dump"' in open(os.path.join(HV, "crash", "events.jsonl"), encoding="utf-8").read())
+    sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
+
     print("\nRESULTADO:", "OK" if not FAIL else "FALHAS: " + ", ".join(FAIL))
     return 0 if not FAIL else 1
 

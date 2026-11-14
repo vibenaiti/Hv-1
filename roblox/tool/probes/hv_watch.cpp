@@ -14,9 +14,12 @@
 // Uso: hv_watch.exe <pid|nome.exe> [--stall-sec N] [--max-sec N] [--quiet]
 #include <windows.h>
 #include <tlhelp32.h>
+#include <dbghelp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#pragma comment(lib, "dbghelp.lib")
 
 static const char* EVENTS = "C:\\hv\\crash\\events.jsonl";
 static const char* PROOF = "C:\\hv\\inject-proof.log";
@@ -49,6 +52,42 @@ static void append_event(const char* body) {
     CloseHandle(f);
 }
 
+// Dump POR FORA. Medido 2026-11-14: MiniDumpWriteDump chamado do filtro de excecao DENTRO do
+// processo que morre devolve 0 (0x800703E6, ERROR_NOACCESS) e o .dmp fica com 0 byte. Como
+// depurador externo a mesma API funciona: os threads do alvo estao congelados no debug event.
+static long long write_dump_outside(HANDLE hp, DWORD pid, DWORD code, DWORD tid,
+                                    EXCEPTION_RECORD* er) {
+    CreateDirectoryA("C:\\hv\\crash", NULL);
+    char path[200];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "C:\\hv\\crash\\dm-%lu-%08lX.dmp", pid, code);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+
+    CONTEXT ctx; memset(&ctx, 0, sizeof(ctx));
+    EXCEPTION_POINTERS ep; EXCEPTION_POINTERS* pep = NULL;
+    HANDLE ht = OpenThread(THREAD_ALL_ACCESS, FALSE, tid);
+    if (ht) {
+        ctx.ContextFlags = CONTEXT_FULL;
+        if (GetThreadContext(ht, &ctx)) {
+            ep.ExceptionRecord = er;
+            ep.ContextRecord = &ctx;
+            pep = &ep;
+        }
+        CloseHandle(ht);
+    }
+    MINIDUMP_EXCEPTION_INFORMATION mei;
+    mei.ThreadId = tid;
+    mei.ExceptionPointers = pep;
+    mei.ClientPointers = FALSE;
+    BOOL ok = MiniDumpWriteDump(hp, pid, f, MiniDumpNormal, pep ? &mei : NULL, NULL, NULL);
+    LARGE_INTEGER sz; sz.QuadPart = 0;
+    GetFileSizeEx(f, &sz);
+    CloseHandle(f);
+    if (!ok) { DeleteFileA(path); return -1; }
+    return sz.QuadPart;
+}
+
 // idade do heartbeat do payload (segundos); -1 se nao existe
 static double proof_age_s(void) {
     HANDLE f = CreateFileA(PROOF, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -67,10 +106,11 @@ int main(int argc, char** argv) {
     DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
     if (!pid) pid = find_pid(argv[1]);
     if (!pid) { printf("{\"ok\":false,\"error\":\"alvo nao encontrado\"}\n"); return 1; }
-    int stall_sec = 20, max_sec = 0;
+    int stall_sec = 20, max_sec = 0, dump = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--stall-sec") && i + 1 < argc) stall_sec = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-sec") && i + 1 < argc) max_sec = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dump")) dump = 1;
     }
 
     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -81,6 +121,57 @@ int main(int argc, char** argv) {
         "\"event\":\"watch_start\",\"pid\":%lu,\"stall_sec\":%d,\"proof_age_s\":%.1f", pid, stall_sec, proof_age_s());
     append_event(body);
     printf("{\"ok\":true,\"watching\":%lu,\"events\":\"C:/hv/crash/events.jsonl\",\"stall_sec\":%d}\n", pid, stall_sec);
+
+    if (dump) {
+        if (!DebugActiveProcess(pid)) {
+            printf("{\"ok\":false,\"error\":\"DebugActiveProcess err=%lu\"}\n", GetLastError());
+            CloseHandle(h);
+            return 1;
+        }
+        DEBUG_EVENT de;
+        DWORD dstart = GetTickCount();
+        int dump_reported = 0;
+        for (;;) {
+            if (!WaitForDebugEvent(&de, 300)) {
+                if (max_sec > 0 && (GetTickCount() - dstart) > (DWORD)max_sec * 1000) break;
+                continue;
+            }
+            if (de.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+                DWORD code = de.u.Exception.ExceptionRecord.ExceptionCode;
+                if (code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP &&
+                    code != 0x40010006 /* DBG_PRINTEXCEPTION_C */ && !dump_reported) {
+                    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+                    long long bytes = hp ? write_dump_outside(hp, pid, code, de.dwThreadId,
+                                                              &de.u.Exception.ExceptionRecord) : -1;
+                    if (hp) CloseHandle(hp);
+                    _snprintf_s(body, sizeof(body), _TRUNCATE,
+                        "\"event\":\"dump\",\"pid\":%lu,\"code\":%lu,\"hex\":\"0x%08lX\",\"bytes\":%lld,\"thread\":%lu",
+                        pid, (unsigned long)code, (unsigned long)code, bytes,
+                        (unsigned long)de.dwThreadId);
+                    append_event(body);
+                    printf("DUMP pid=%lu code=0x%08lX bytes=%lld\n", pid, (unsigned long)code, bytes);
+                    dump_reported = 1;
+                }
+                ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_EXCEPTION_NOT_HANDLED);
+                continue;
+            }
+            if (de.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+                _snprintf_s(body, sizeof(body), _TRUNCATE,
+                    "\"event\":\"exit\",\"pid\":%lu,\"code\":%lu,\"hex\":\"0x%08lX\",\"alive_ms\":%lu",
+                    pid, (unsigned long)de.u.ExitProcess.dwExitCode,
+                    (unsigned long)de.u.ExitProcess.dwExitCode, (unsigned long)(GetTickCount() - dstart));
+                append_event(body);
+                printf("EXIT pid=%lu code=0x%08lX (%lu ms)\n", pid,
+                       (unsigned long)de.u.ExitProcess.dwExitCode,
+                       (unsigned long)(GetTickCount() - dstart));
+                ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE);
+                CloseHandle(h);
+                return 0;
+            }
+            ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE);
+        }
+        DebugActiveProcessStop(pid);
+    }
 
     DWORD start = GetTickCount();
     double last_proof_age = -1.0;

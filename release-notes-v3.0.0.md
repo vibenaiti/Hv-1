@@ -190,3 +190,25 @@ reproduzivel com `/Brepro`).
 **O que ainda NAO esta provado**: que o desarme evita a morte no cliente Roblox. Testar exige um
 cliente em jogo (auth ticket), que este host nao tem. O teste e injetar com desarme e sobreviver
 > 5 min; se ainda morrer, o gatilho nao e a duracao do patch.
+
+## Addendum 4 (2026-11-14 15:39) — minidump funcionando, de fora do processo
+
+O known issue 1 (`.dmp` sempre com 0 byte) foi fechado do jeito que a medicao mandava: dump **fora** do
+processo que morre. `hv_watch.exe --dump` agora entra como depurador (`DebugActiveProcess`), pega o
+`EXCEPTION_DEBUG_EVENT`, congela os threads e escreve o dump com `MiniDumpWriteDump` a partir de um
+handle externo.
+
+Medido em `victim.exe spinw-crash` com o payload injetado:
+
+```
+{\"ok\":true,\"watching\":17624,...}
+DUMP pid=17624 code=0xC0000005 bytes=29350
+EXIT pid=17624 code=0xC0000005 (1500 ms)
+crash/dm-17624-C0000005.dmp  -> 29350 bytes, magic MDMP
+event: {"event":"dump","pid":17624,"code":3221225477,"hex":"0xC0000005","bytes":29350,"thread":20072}
+```
+
+Contraste que fecha a causa: mesmo crash, `MiniDumpWriteDump` chamado do filtro de excecao **dentro**
+do alvo devolve `0x800703E6` (`ERROR_NOACCESS`) e grava 0 byte; como depurador externo grava 29.350
+bytes com o exception stream correto. O registro JSON in-process continua existindo (rapido, sem
+depurador); o dump completo e o caminho externo.
