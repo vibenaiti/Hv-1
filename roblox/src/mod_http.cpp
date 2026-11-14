@@ -243,6 +243,13 @@ void register_http(lua_State* L) {
     RBX_REG(L, "httpget",      l_httpget);
     RBX_REG(L, "httppost",     l_httppost);
     lua_pop(L, 1);
+
+    // tabela http.* — o Wave expoe http.Request (mesmo backend, nome qualificado)
+    lua_newtable(L);
+    RBX_REG(L, "Request", l_request);
+    RBX_REG(L, "request", l_request);
+    RBX_REG(L, "Get",     l_httpget);
+    lua_setglobal(L, "http");
 }
 
 } // namespace rbx

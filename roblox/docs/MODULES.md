@@ -4,16 +4,18 @@ Fonte de verdade: `src/rbx_modules.cpp` (manifesto). A tabela abaixo é gerada a
 de `mo-rbx-host.exe --status`, não escrita à mão.
 
 ```
-HV-2 2.4.0 — 18 modulos, 120 funcoes
+HV-2 2.6.0 — 18 modulos, 140 funcoes
 ```
 
-Somatório verificado: 68 nomes registrados pelos módulos do core + 3 entradas da
-ferramenta (`compiler`) + 17 nomes da camada de jogo na UI + 11 nomes declarados
-`absent` = 99.
+A tabela abaixo é gerada de `mo-rbx-host.exe --status` (fonte: `src/rbx_modules.cpp`).
+A contagem de `--status` soma os nomes do core + a camada de jogo da UI + os `absent`.
+A versão 2.6.0 fechou a lacuna entre o runtime e o manifesto (`loadstring`, `load`,
+`writeclipboard`, `write_clipboard` já existiam mas não eram declarados) e adicionou a
+superfície do Wave que é implementável fora de processo (120 → 140 nomes).
 
 ## Estados
 
-- `full` — implementado e exercitado no selftest offline (51 asserções, 0 falhas).
+- `full` — implementado e exercitado no selftest offline (81 asserções, 0 falhas).
 - `partial` — funciona com limite conhecido, declarado na coluna "limite".
 - `absent` — impossível neste desenho (fora de processo). Não é stub silencioso: o nome
   existe no manifesto e a ausência é reportada por `executor_status()`.
@@ -21,13 +23,13 @@ ferramenta (`compiler`) + 17 nomes da camada de jogo na UI + 11 nomes declarados
 | Módulo | Estado | Funcs | Limite / motivo |
 |---|---|---:|---|
 | filesystem | full | 11 | sandbox em `C:\hv\rbx-fs`, 8 MiB/arquivo, `..`/drive/UNC recusados |
-| crypt | full | 8 | base64 próprio (vetor RFC 4648 no selftest) + sha256/md5 via BCrypt; sem HMAC |
-| http | full | 2 | WinHTTP, corpo ≤ 8 MiB, sem proxy/SOCKS configurável |
-| environment | partial | 9 | `getreg` devolve a VM do executor, não o registro do cliente |
+| crypt | full | 12 | base64 próprio (vetor RFC 4648 no selftest) + sha256/md5 via BCrypt; sem HMAC; `base64.encode/decode` e `crypt.base64.*` |
+| http | full | 7 | WinHTTP, corpo ≤ 8 MiB, sem proxy/SOCKS configurável; `request` + `http.Request/Get` |
+| environment | partial | 12 | `getreg` devolve a VM do executor, não o registro do cliente; `loadstring/load/executescript` completos |
 | task | full | 5 | cooperativo, passo no loop do host/UI (50 ms) |
-| console | full | 11 | saída no log do executor; não abre console Win32 |
-| input | full | 12 | `SendInput` direto (sem `CreateProcess`); exige jogo em foco |
-| misc | partial | 7 | `queue_on_teleport`/`setfpscap` devolvem `false` com motivo |
+| console | full | 17 | saída no log do executor; não abre console Win32; aliases `rconsole*` do Wave |
+| input | full | 15 | `SendInput` direto (sem `CreateProcess`); exige jogo em foco; `mouse2press/release` |
+| misc | partial | 15 | `queue_on_teleport`/`setfpscap` devolvem `false` com motivo; `isrbxactive`/`iswindowactive` com janela real |
 | debug | partial | 3 | só upvalues da VM do executor; sem `getconstants`/`getprotos` |
 | compiler | full | 3 | `rbxcc downlevel/bundle/minify` (darklua 0.19.0 pinado) |
 | instances | partial | 11 | leitura/escrita por offset; `Instance.new` não existe |

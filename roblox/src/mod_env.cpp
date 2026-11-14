@@ -89,6 +89,26 @@ static int l_loadstring(lua_State* L) {
     return 1;
 }
 
+// executescript(src): compila e executa na hora (loadstring + pcall). Devolve (ok, resultado|erro).
+static int l_executescript(lua_State* L) {
+    size_t n = 0;
+    const char* src = luaL_checklstring(L, 1, &n);
+    char* blob = NULL;
+    size_t blen = 0;
+    if (compile_source(src, n, &blob, &blen) != 0) {
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, "falha ao compilar");
+        return 2;
+    }
+    int r = luau_load(L, "=executescript", blob, blen, 0);
+    free(blob);
+    if (r != 0) { lua_pushboolean(L, 0); lua_insert(L, -2); return 2; }   // false, msg
+    if (lua_pcall(L, 0, 1, 0) != 0) { lua_pushboolean(L, 0); lua_insert(L, -2); return 2; }
+    lua_pushboolean(L, 1);
+    lua_insert(L, -2);   // ok, resultado
+    return 2;
+}
+
 void register_env(lua_State* L) {
     lua_pushglobaltable(L);
     RBX_REG(L, "getgenv",          l_getgenv);
@@ -104,6 +124,7 @@ void register_env(lua_State* L) {
     RBX_REG(L, "iscclosure",       l_iscclosure);
     RBX_REG(L, "loadstring",       l_loadstring);
     RBX_REG(L, "load",             l_loadstring);
+    RBX_REG(L, "executescript",    l_executescript);
     lua_pop(L, 1);
 }
 

@@ -97,6 +97,8 @@ static int l_mouse2click(lua_State* L) {
     lua_pushboolean(L, 1);
     return 1;
 }
+static int l_mouse2press(lua_State* L)   { mouse_flags(MOUSEEVENTF_RIGHTDOWN); lua_pushboolean(L, 1); return 1; }
+static int l_mouse2release(lua_State* L) { mouse_flags(MOUSEEVENTF_RIGHTUP);   lua_pushboolean(L, 1); return 1; }
 
 static int l_mousemoveabs(lua_State* L) {
     int x = (int)luaL_checkinteger(L, 1), y = (int)luaL_checkinteger(L, 2);
@@ -140,6 +142,8 @@ void register_input(lua_State* L) {
     RBX_REG(L, "mouse1press",    l_mouse1press);
     RBX_REG(L, "mouse1release",  l_mouse1release);
     RBX_REG(L, "mouse2click",    l_mouse2click);
+    RBX_REG(L, "mouse2press",    l_mouse2press);
+    RBX_REG(L, "mouse2release",  l_mouse2release);
     RBX_REG(L, "mousemoveabs",   l_mousemoveabs);
     RBX_REG(L, "mousemoverel",   l_mousemoverel);
     RBX_REG(L, "mousescroll",    l_mousescroll);

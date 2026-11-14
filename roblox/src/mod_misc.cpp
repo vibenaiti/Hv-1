@@ -84,6 +84,24 @@ static int l_executor_status(lua_State* L) {
     return 1;
 }
 
+// janela em foco pertence a um processo cujo caminho de imagem contem `needle`
+static bool foreground_image_is(const wchar_t* needle) {
+    HWND h = GetForegroundWindow();
+    if (!h) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid) return false;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    wchar_t path[MAX_PATH] = {0};
+    DWORD n = MAX_PATH;
+    bool hit = QueryFullProcessImageNameW(p, 0, path, &n) && wcsstr(path, needle) != NULL;
+    CloseHandle(p);
+    return hit;
+}
+static int l_isrbxactive(lua_State* L)    { lua_pushboolean(L, foreground_image_is(L"Roblox") ? 1 : 0); return 1; }
+static int l_iswindowactive(lua_State* L) { lua_pushboolean(L, GetForegroundWindow() != NULL ? 1 : 0); return 1; }
+
 void register_misc(lua_State* L) {
     lua_pushglobaltable(L);
     RBX_REG(L, "setclipboard",       l_setclipboard);
@@ -98,6 +116,8 @@ void register_misc(lua_State* L) {
     RBX_REG(L, "get_thread_identity", l_get_identity);
     RBX_REG(L, "set_thread_identity", l_set_identity);
     RBX_REG(L, "setfpscap",          l_setfpscap);
+    RBX_REG(L, "isrbxactive",        l_isrbxactive);
+    RBX_REG(L, "iswindowactive",     l_iswindowactive);
     RBX_REG(L, "executor_status",    l_executor_status);
     lua_pop(L, 1);
 }

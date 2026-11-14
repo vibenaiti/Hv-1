@@ -161,12 +161,21 @@ void register_crypt(lua_State* L) {
     RBX_REG(L, "sha256",       l_sha256);
     RBX_REG(L, "md5",          l_md5);
     RBX_REG(L, "generatebytes", l_generatebytes);
+    lua_newtable(L);                       // crypt.base64.{encode,decode} (forma do Wave)
+    RBX_REG(L, "encode", l_b64encode);
+    RBX_REG(L, "decode", l_b64decode);
+    lua_setfield(L, -2, "base64");
     lua_setglobal(L, "crypt");
 
     lua_pushglobaltable(L);
     RBX_REG(L, "base64encode", l_b64encode);
     RBX_REG(L, "base64decode", l_b64decode);
     lua_pop(L, 1);
+
+    lua_newtable(L);                       // base64.{encode,decode} (forma do Wave)
+    RBX_REG(L, "encode", l_b64encode);
+    RBX_REG(L, "decode", l_b64decode);
+    lua_setglobal(L, "base64");
 }
 
 } // namespace rbx

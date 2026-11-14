@@ -1,0 +1,30 @@
+{
+  "relatorio": "C:\\hv\\gap2\\VERDICT-2.5.0.md",
+  "corpus": {"total": 19, "runs": 11, "instance": 4, "missing": 2, "other": 1, "timeout": 1},
+  "artefatos_novos": [
+    "C:\\hv\\gap2\\decoder.py",
+    "C:\\hv\\gap2\\grow_decoded.bin",
+    "C:\\hv\\gap2\\storage_decoded.bin",
+    "C:\\hv\\gap2\\dec_test.lua.bin",
+    "C:\\hv\\gap2\\dec_77084002576266.lua.bin",
+    "C:\\hv\\gap2\\dec_anime-dice.lua.bin",
+    "C:\\hv\\gap2\\dec_Blow-up-Lucky-Blocks-For-Cars.lua.bin",
+    "C:\\hv\\gap2\\dec_grow.py",
+    "C:\\hv\\gap2\\struct.py",
+    "C:\\hv\\gap2\\dec_extract.py"
+  ],
+  "decoder_validacao": "porte do decodificador do payload validado: reproduz o decode do gap2 (storage_decoded.bin == decodificado/I_decoded.bin: 122214 B, 46.9%, mesmos offsets) e decodifica um dos 11 RUNS (109123260298300.lua) a 95.5% imprimivel",
+  "veredito_por_script": [
+    {"script": "77084002576266.lua", "veredito": "INSTANCE", "classe": "fronteira de desenho", "mecanismo": "script reconstruido linha 756 chama game:GetObjects('rbxassetid://10804731440') = Rayfield Interface Suite; exige instanciacao in-process", "fix": "nenhum (decisao de arquitetura)"},
+    {"script": "Blow-up-Lucky-Blocks-For-Cars.lua", "veredito": "INSTANCE", "classe": "fronteira de desenho", "mecanismo": "idem linha 756 / GetObjects", "fix": "nenhum"},
+    {"script": "anime-dice.lua", "veredito": "INSTANCE", "classe": "fronteira de desenho", "mecanismo": "idem linha 756 / GetObjects", "fix": "nenhum"},
+    {"script": "roll-a-gnome.lua", "veredito": "INSTANCE", "classe": "fronteira de desenho", "mecanismo": "idem linha 756 / GetObjects", "fix": "nenhum"},
+    {"script": "test.lua", "veredito": "TIMEOUT/LOOP", "classe": "artefato de teste", "mecanismo": "VM/laco proposital do ofuscador (pool 337 B, 99.4% imprimivel, so primitivos; sem game/GetService)", "fix": "nenhum"},
+    {"script": "test2.lua", "veredito": "MISSING", "classe": "fragmento de teste (nao ofuscado, 15 linhas)", "mecanismo": "linha 15 acessa akkiwiCfg.AIMBOT onde akkiwiCfg = getgenv().AKKIWI_CONFIG e nil (config global nao setada)", "fix": "nenhum (nao e script autonomo)"},
+    {"script": "storage-hunters-open-world.lua", "veredito": "OTHER", "classe": "lacuna nossa (a confirmar)", "mecanismo": "loadstring:1 missing argument #1 (forma crua)", "evidencia": ["laux.cpp:170-173 luaL_checkany emite 'missing argument #%d' sem nome", "ap_out.json: unicos produtos da forma crua = rawequal, getmetatable, tonumber, assert", "storage_decoded.bin referencia tonumber@101896, tostring@91072, pcall@3814, type@30481/61967, unpack@82324; ausentes assert/getmetatable/rawequal (getmetatable/select/newproxy vem por parametro do shell)", "tc_out.json: ultimas chamadas 16..44 newproxy, 45 isfile, depois erro", "release-notes-v2.4.0.md:61 perfil tonumber=197"], "capacidade_candidata": "tonumber (pool + 197 chamadas); alternativa getmetatable (parametro)", "menor_teste": "rodar C:\\hv\\rbx-fs\\gap2_wrap7.lua ou gap2_ton1.lua (imprime [[W]] ZEROARG <nome> + debug.traceback na chamada de 0 args)", "o_que_medir": "nome do ZEROARG e o frame do traceback do call-site; se tonumber/getmetatable com 0 args, achar o retorno de 0 valores a montante (sintoma). Reconfirmar em painel recem-iniciado.", "fix_produto_sugerido": "tornar tonumber tolerante a 0 args (nil, semantica Lua 5.1) e re-rodar corpus"},
+    {"script": "grow-a-chicken-fighter.lua", "veredito": "MISSING", "classe": "lacuna nossa (a confirmar)", "mecanismo": "loadstring:1 attempt to index nil with 'WaitForChild' -> X:WaitForChild com X nil (devolvemos nil onde o cliente devolve instancia)", "evidencia": ["results-2.5.0.json", "Hv-2-Corpus-Compatibilidade.md Aberto(1)", "grow_decoded.bin contem game@10892, GetService@8283, WaitForChild@13944, workspace@7992 (familia RayVoid CreateWindow/CreateToggle...); NAO contem Players/LocalPlayer/PlayerGui/ReplicatedStorage (alvo montado em runtime)", "probe_tree.txt: ReplicatedStorage 110 filhos, 55 com Name vazio"], "capacidade_candidata": "Players.LocalPlayer / game:GetService(<servico>) devolvendo nil", "menor_teste": "rodar C:\\hv\\gap1\\trace_grow2.lua (imprime 'NIL pai=<path> campo=<k>' e '-> RETORNOU NIL' no acesso a game)", "o_que_medir": "ultima linha 'NIL pai=... campo=WaitForChild' e a linha '-> RETORNOU NIL: game:GetService(\"...\")' precedente; expor a instancia real (nunca stub)"}
+  ],
+  "fato_vs_inferencia": "fato: mecanismo dos 4 INSTANCE, do test.lua e do test2.lua, e o mapa 'missing argument #1 cru -> luaL_checkany' + lista dos 4 builtins; inferencia: o builtin exato do storage-hunters e a instancia nil do grow-a-chicken (indicados por sondagem, nao por linha provada)",
+  "regras_seguranca_seguidas": "somente leitura de arquivos e analise estatica offline; nada de KDU/BYOVD/driver/hypervisor; Wave e Roblox nao executados",
+  "limitacoes": ["ofuscador nao identificado (proibido inventar)", "script reconstruido (fonte) nao recuperado por completo; call-site de C1/C2 indicado por probes existentes", "dados dinamicos de C1 vem de rodada anterior (tc_out.json/ap_out.json), nao reexecutados"]
+}

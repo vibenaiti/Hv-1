@@ -18,27 +18,34 @@ static const char* F_FS[] = {
 };
 static const char* F_CRYPT[] = {
     "crypt.base64encode", "crypt.base64decode", "crypt.hash", "crypt.sha256",
-    "crypt.md5", "crypt.generatebytes", "base64encode", "base64decode", NULL
+    "crypt.md5", "crypt.generatebytes", "crypt.base64.encode", "crypt.base64.decode",
+    "base64encode", "base64decode", "base64.encode", "base64.decode", NULL
 };
-static const char* F_HTTP[] = { "request", "http_request", "httpget", "httppost", NULL };
+static const char* F_HTTP[] = {
+    "request", "http_request", "httpget", "httppost", "http.Request", "http.request", "http.Get", NULL
+};
 static const char* F_ENV[] = {
     "getgenv", "getrenv", "getreg", "identifyexecutor", "getexecutorname",
-    "typeof", "checkcaller", "islclosure", "iscclosure", NULL
+    "typeof", "checkcaller", "islclosure", "iscclosure",
+    "loadstring", "load", "executescript", NULL
 };
 static const char* F_TASK[] = { "task.spawn", "task.delay", "task.defer", "task.wait", "task.cancel", NULL };
 static const char* F_CONSOLE[] = {
     "rconsoleprint", "rconsoleinfo", "rconsolewarn", "rconsoleerr", "rconsoleclear",
     "consolecreate", "consoleshow", "consolehide", "rconsolehide", "rconsoledebug",
-    "consoleclear", "consoledestroy", "warn", NULL
+    "consoleclear", "consoledestroy", "rconsolecreate", "rconsoledestroy",
+    "rconsolename", "rconsolesettitle", "warn", NULL
 };
 static const char* F_INPUT[] = {
     "keypress", "keyrelease", "keyclick", "keydown", "keyup", "iskeydown", "mouse1click",
-    "mouse1press", "mouse1release", "mouse2click", "mousemoveabs", "mousemoverel", "mousescroll", NULL
+    "mouse1press", "mouse1release", "mouse2click", "mouse2press", "mouse2release",
+    "mousemoveabs", "mousemoverel", "mousescroll", NULL
 };
 static const char* F_MISC[] = {
-    "setclipboard", "getclipboard", "messagebox", "hv_version", "queue_on_teleport",
-    "queueonteleport", "printconsole", "get_thread_identity", "set_thread_identity",
-    "setfpscap", "executor_status", NULL
+    "setclipboard", "getclipboard", "writeclipboard", "write_clipboard", "messagebox",
+    "hv_version", "queue_on_teleport", "queueonteleport", "printconsole",
+    "get_thread_identity", "set_thread_identity", "setfpscap", "isrbxactive",
+    "iswindowactive", "executor_status", NULL
 };
 static const char* F_DEBUG[] = { "debug.getupvalue", "debug.getupvalues", "debug.setupvalue", NULL };
 static const char* F_BIT[] = {

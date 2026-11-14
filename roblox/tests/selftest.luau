@@ -91,7 +91,7 @@ ok(r.Error ~= nil, "request reporta Error em falha")
 ok(r.Headers ~= nil, "request devolve tabela Headers mesmo em falha")
 
 -- ---------- misc / console ----------
-ok(hv_version() == "HV-2 2.5.0", "hv_version")
+ok(hv_version() == "HV-2 2.6.0", "hv_version")
 rconsoleinfo("linha de teste do console")
 warn("aviso de teste")
 setclipboard("hv2-selftest")
@@ -134,6 +134,27 @@ ok(fn ~= nil, "loadstring compila")
 if fn then eq(fn(), 42, "loadstring executa") end
 local bad = loadstring("return )")
 ok(bad == nil, "loadstring recusa sintaxe invalida")
+
+-- ---------- superficie Wave (v2.6.0) ----------
+eq(typeof(base64), "table", "base64 e' tabela")
+eq(base64.encode("Man"), "TWFu", "base64.encode (RFC 4648)")
+eq(base64.decode("TWFu"), "Man", "base64.decode")
+eq(crypt.base64.encode("Man"), "TWFu", "crypt.base64.encode")
+eq(crypt.base64.decode("TWFu"), "Man", "crypt.base64.decode")
+eq(typeof(http), "table", "http e' tabela")
+ok(http.Request ~= nil and http.Get ~= nil, "http.Request/http.Get existem")
+local okc, v = executescript("return 3 + 4")
+ok(okc == true and v == 7, "executescript devolve (true, resultado)")
+local okb = executescript("return )")
+eq(okb, false, "executescript sinaliza sintaxe invalida")
+eq(type(isrbxactive), "function", "isrbxactive existe")
+eq(type(iswindowactive), "function", "iswindowactive existe")
+eq(type(mouse2press), "function", "mouse2press existe")
+eq(type(mouse2release), "function", "mouse2release existe")
+eq(type(rconsolecreate), "function", "rconsolecreate existe")
+eq(type(rconsolename), "function", "rconsolename existe")
+eq(type(rconsolesettitle), "function", "rconsolesettitle existe")
+eq(type(write_clipboard), "function", "write_clipboard existe")
 
 -- ---------- canal nulo: falha explicita, sem dado falso ----------
 ok(game == nil or game.PlaceId == nil or game.PlaceId == 0,

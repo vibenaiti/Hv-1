@@ -2,6 +2,7 @@
 #include "rbx_core.h"
 
 #include <windows.h>
+#include <string.h>
 
 #include "lua.h"
 #include "lualib.h"
@@ -15,6 +16,15 @@ static int l_show(lua_State* L)    { g_console_open = true;  log("[console] visi
 static int l_hide(lua_State* L)    { g_console_open = false; return 0; }
 static int l_clear(lua_State* L)   { log("[console] limpo"); return 0; }
 static int l_destroy(lua_State* L) { g_console_open = false; return 0; }
+
+// titulo do console (rconsolename/rconsolesettitle do Wave): guardado e ecoado no log
+static char g_console_title[128] = "HV-2";
+static int l_name(lua_State* L) {
+    const char* s = luaL_optstring(L, 1, "");
+    if (s && *s) strncpy_s(g_console_title, sizeof(g_console_title), s, _TRUNCATE);
+    log("[console] titulo: %s", g_console_title);
+    return 0;
+}
 
 static int l_print(lua_State* L) {
     const char* s = luaL_optstring(L, 1, "");
@@ -51,6 +61,10 @@ void register_console(lua_State* L) {
     RBX_REG(L, "rconsoledebug", l_info);
     RBX_REG(L, "consoleclear",  l_clear);
     RBX_REG(L, "consoledestroy", l_destroy);
+    RBX_REG(L, "rconsolecreate",  l_create);      // aliases diretos do Wave
+    RBX_REG(L, "rconsoledestroy", l_destroy);
+    RBX_REG(L, "rconsolename",    l_name);
+    RBX_REG(L, "rconsolesettitle", l_name);
     RBX_REG(L, "warn",          l_warn);
     lua_pop(L, 1);
 }
