@@ -212,3 +212,34 @@ Contraste que fecha a causa: mesmo crash, `MiniDumpWriteDump` chamado do filtro 
 do alvo devolve `0x800703E6` (`ERROR_NOACCESS`) e grava 0 byte; como depurador externo grava 29.350
 bytes com o exception stream correto. O registro JSON in-process continua existindo (rapido, sem
 depurador); o dump completo e o caminho externo.
+
+## Addendum 5 (2026-11-14 15:51) — duracao do patch nao e o gatilho; o protocolo `--restore` sobrevive
+
+Quatro injecoes in-game no mesmo dia, com o entry de `user32!PeekMessageW` auditado por `hv_mem peek`
+(`patch14-nosso` x `prologo-original`) e o processo vigiado por `hv_watch`:
+
+| # | pid | patch instalado | patch removido em | morte | veredito |
+|---|---|---|---|---|---|
+| 1 | 20300 | 18:09:25Z | nunca | 18:11:24Z (+119 s) | `0xC0000409` |
+| 2 | 8432 | 18:13:30Z | nunca | 18:15:27Z (+117 s) | `0xC0000409` |
+| 3 | 18248 | 18:43:16Z | 18:44:21Z (t+65 s, via `hv_mem write` confirmado) | 18:45:08Z (+112 s) | `0xC0000409` — **remover o patch 47 s antes nao salvou** |
+| 4 | 21980 | 18:48:30Z | 18:48:33Z (t+3 s, `--restore` do proprio injetor) | — | **vivo** |
+
+Teste de controle no mesmo pid=21980, antes do #4:
+
+```
+hv_load --stage 0 --restore   -> TICKS delta=5760, PATCH removido, imagem em 0x21E1B120000
+                                vivo a t+141 s (passou a janela de ~113 s)  => imagem mapeada sozinha nao mata
+hv_load --stage 3 --restore   -> dllmain_rodou=1, place=137629355240872, visited=59623, scripts=38559,
+                                PATCH removido em t+3 s
+                                vivo a t+166 s
+```
+
+Leitura honesta: **a hipotese "patch permanente mata" esta refutada como causa unica** (o caso 3 removeu
+o patch e morreu igual), e **o caso 4 mostra que o mesmo payload, com o patch vivo por ~3 s, atravessa a
+janela onde os outros morreram**. O que ainda nao esta isolado e o que existe entre 3 s e 65 s de
+exposicao — pode ser tempo de patch ou o instante de uma varredura periodica do anti-tamper.
+
+Protocolo a partir de agora: **`hv_load <pid> C:/hv/mo-client.dll "user32.dll!PeekMessageW" --stage 3
+--restore`** e, para medicao longa, `hv_watch <pid> --stall-sec 25`. O `--restore` e' o que mantem a
+janela de modificacao em ~3 s.
