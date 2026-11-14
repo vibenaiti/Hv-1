@@ -66,8 +66,9 @@ k32.CloseHandle.argtypes = [w.HANDLE]
 def open_proc(pid):
     h = k32.OpenProcess(PROCESS_ALL, False, pid)
     if not h:
-        raise SystemExit(json.dumps({"ok": False, "error": "OpenProcess falhou",
-                                     "err": ctypes.get_last_error()}))
+        print(json.dumps({"ok": False, "error": "OpenProcess falhou",
+                          "err": ctypes.get_last_error()}))
+        sys.exit(1)
     return h
 
 
@@ -214,6 +215,10 @@ def main(argv):
     mods = modules(h, args.pid)
     mod = pick_module(mods, args.module)
     if args.cmd == "info":
+        if not mod:  # fail closed: processo sem o modulo pedido = processo errado
+            print(json.dumps({"ok": False, "error": "modulo nao encontrado",
+                              "wanted": args.module, "modules": len(mods)}))
+            return 1
         out = {"ok": True, "pid": args.pid, "modules": len(mods),
                "module": mod, "names": [m["name"] for m in mods[:8]]}
         print(json.dumps(out))
@@ -244,8 +249,8 @@ def main(argv):
         if not args.pattern:
             raise SystemExit("--pattern obrigatorio")
         pat = compile_pattern(args.pattern)
-        print(json.dumps({"ok": True, "count": len(scan(h, regs, pat, args.limit, base)),
-                          "hits": scan(h, regs, pat, args.limit, base)}))
+        hits = scan(h, regs, pat, args.limit, base)
+        print(json.dumps({"ok": True, "count": len(hits), "hits": hits}))
         return 0
 
     if args.cmd == "strings":
