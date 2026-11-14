@@ -171,9 +171,10 @@ bitmask) por varredura da struct, não por offset herdado de build de Studio (o 
 `luau_load` + `task_defer`; aceite = a string aparece no `LogService` do próprio cliente e o processo
 sobrevive 5 min com `--restore`.
 
-### P5 — sUNC como métrica única
-Loader oficial `script.sunc.io` (2.290.215 B, ofuscado — não auditável fora do cliente), rodar
-in-process, publicar `N/79`. Gate de não-regressão por hash de corpus.
+### P5 — corpus + veredito do dono (métrica única; sUNC rebaixado a diagnóstico)
+`verdict.py` congela o corpus por sha256 e registra, por script: `ran` (com evidência obrigatória
+de log), `ui` e `feature` (veredito do dono). "Funciona" = os três. sUNC continua útil como
+diagnóstico de superfície, mas **não** é fonte de verdade — ver §8.
 
 ### P6 — só então a cauda (getgc/hookfunction/getconnections completos)
 
@@ -233,3 +234,70 @@ os números de cada rota, sem inventar caminho.
 Observação de bancada: o job `LuaGc` (0x2174B0B6818 na sessão anterior) e o `ScriptContextTaskQueue`
 são os dois pontos onde um ponteiro de VM tem de existir em qualquer arquitetura que a Roblox use —
 é por eles que R2/R1 devem começar, não pela varredura cega do heap.
+
+---
+
+## 8. Métrica de verdade — decisão do dono (2026-11-14)
+
+**Fonte de verdade = execução de script externo com veredito do dono.** Número de nomes de API
+(UNC/sUNC) e benchmark de mercado deixam de valer como resultado: medem *presença de função*, não
+*script funcionando*. Fica valendo a regra:
+
+```
+funciona  ==  ran AND ui AND feature
+  ran      script carregou e executou            (evidência: arquivo de log, não vazio)
+  ui       a GUI do script apareceu na tela      (veredito do dono)
+  feature  uma feature declarada do script fez o que devia   (veredito do dono)
+```
+
+Qualquer coisa abaixo disso é estado nomeado (`nao_roda`, `roda_sem_ui`, `roda_sem_feature`), não
+sucesso. Em particular, o antigo "11/19 carregaram e iniciaram" do `tool/corpus/README.md` **não**
+conta como funcionar: 11 é só `ran` medido pela máquina, sem `ui` nem `feature`.
+
+### Instrumento
+
+`roblox/tool/corpus/verdict.py` (sem dependência; roda no python do Blender):
+
+```bash
+python verdict.py freeze                      # congela o corpus por sha256
+python verdict.py pending                     # o que ainda não tem veredito
+python verdict.py record --name 2.lua --ran yes --ui yes --feature yes \
+       --evidence C:/hv/logs/2.lua.txt --note "menu abriu, teleport ok"
+python verdict.py report [--json]             # N de 24 FUNCIONA + tabela por script
+```
+
+Travas medidas (todas recusam, com exit 2 ou 3):
+
+| tentativa | resultado |
+|---|---|
+| nome fora do corpus congelado | exit 2 |
+| `ran=yes` sem `--evidence` | exit 2 |
+| `--evidence` inexistente | exit 3 |
+| `--evidence` com 0 byte | exit 3 |
+| `ui=yes` com `ran=no` | exit 2 |
+| `feature=yes` com `ui=no` | exit 2 |
+
+Ou seja: não existe "acho que rodou". O ledger é append-only (`C:\hv\verdicts\verdicts.jsonl`), a
+última linha de cada script vence, e o manifesto é `C:\hv\verdicts\corpus.json`.
+
+### Estado medido do corpus (freeze de 2026-11-14)
+
+```
+24 scripts .lua | 6.383.334 B | menor 6.554 B | maior 2.899.496 B
+FUNCIONA 0 de 24 (0,0 %)  | sem_veredito 24
+```
+
+Origem: 19 scripts da família `RayVoid_Scripts` + 5 alvos de biblioteca (Rayfield, WindUI,
+RayVoid, moonhook-arsenal) — a mesma classe que usuário de Wave roda.
+
+### Como o veredito entra no ciclo
+
+1. Eu executo, capturo o log e registro `ran` (nunca sem evidência).
+2. Eu digo a você **qual script, qual feature** e peço o veredito: *a UI apareceu? a feature X fez
+   o que devia?* — uma linha por script.
+3. Só depois disso o script muda de estado no `report`. Sem o seu veredito ele fica `roda_sem_ui` /
+   `roda_sem_feature`, nunca `FUNCIONA`.
+
+Consequência para o cronograma: o gate deixa de ser "passar em N nomes de API" e passa a ser
+"aumentar `FUNCIONA` de N em 24 com veredito seu". Um script que roda com a UI mas quebra a feature
+conta como `roda_sem_feature` e vale menos que um script menor que funciona inteiro.

@@ -1,5 +1,10 @@
 # Corpus de compatibilidade (HV-2)
 
+> **Fonte de verdade mudou (2026-11-14):** número aqui é `ran` (script carregou), não "funciona".
+> A métrica de aceitação é `verdict.py`: **funciona = ran + ui apareceu + feature funcionou**, com
+> veredito do dono. Ver `docs/PLANO-V4-ROTA-EXECUCAO.md` §8. O "11/19 carregaram" abaixo continua
+> válido como medição de `ran` e **não** conta como compatibilidade.
+
 Objetivo: transformar "compatibilidade" em número. Sem corpus, toda afirmação sobre rodar
 script de terceiro é opinião.
 
