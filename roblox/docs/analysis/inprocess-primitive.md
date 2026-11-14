@@ -157,3 +157,49 @@ code_scan KERNELBASE.dll       : patches = 2
    de criar thread nova — implementacoes publicas existem (ex.: projetos de "threadless inject").
 
 Nada disto exige driver de kernel; tudo continua user-mode.
+
+
+---
+
+## 6. Lista nominal dos hooks (PE-sieve tag file) — 2026-11-14 11:15
+
+O PE-sieve grava um `.tag` por modulo com a lista nominal. Fonte:
+`C:\hv\petools\process_5952\7ffdb9bf0000.ntdll.dll.tag` (formato `rva;Nome->destino;bytes`).
+
+**ntdll.dll — 28 funcoes redirecionadas** (todas para a mesma faixa de stub `7ffdb9be0xxx`):
+
+```
+RtlExitUserProcess          LdrInitializeThunk          NtAllocateVirtualMemory
+NtFreeVirtualMemory         NtQueryVirtualMemory        NtMapViewOfSection
+NtUnmapViewOfSection        NtTerminateProcess          NtQuerySystemInformation
+NtContinue                  NtCreateSection             NtCreateThread
+NtProtectVirtualMemory      NtTerminateThread           NtAllocateVirtualMemoryEx
+NtContinueEx                NtCreateSectionEx           NtCreateThreadEx
+NtMapViewOfSectionEx        NtRaiseException            NtRaiseHardError
+NtSetContextThread          NtSuspendThread             NtUnmapViewOfSectionEx
+KiUserApcDispatcher         KiUserCallbackDispatcher    KiUserExceptionDispatcher
+KiRaiseUserExceptionDispatcher
+```
+
+**KERNELBASE.dll**: `GetCurrentProcessId`, `SetUnhandledExceptionFilter`.
+
+### Consequencia direta
+
+- `NtCreateThreadEx`, `NtSetContextThread` e `NtSuspendThread` estao hookados -> **criacao de
+  thread remota E thread hijacking estao vigiados**.
+- `NtAllocateVirtualMemory`, `NtProtectVirtualMemory`, `NtMapViewOfSection`, `NtCreateSection`
+  estao hookados -> mapeamento/remap tambem passa pelo protetor.
+- Logo: **nenhuma injecao via ntdll passa**. O caminho correto e **syscall direta** (instrucao
+  `syscall` a partir de stub proprio), que nao executa o prologo da ntdll e portanto nao cai no
+  hook. Implementacao publica pronta: **SysWhispers2/3** (jthuraisamy / klezvirus), que gera os
+  stubs em C/ASM para `NtAllocateVirtualMemory`, `NtWriteVirtualMemory`,
+  `NtProtectVirtualMemory` e `NtCreateThreadEx`.
+- Isso tambem explica o `0xC000071C` identico nas duas rotas: o protetor responde no hook de
+  `NtCreateThreadEx`/`NtProtectVirtualMemory`, nao o loader.
+
+### Ordem de execucao aprovada
+
+1. Gerar stubs com SysWhispers (ferramenta publica) e trocar as 4 chamadas do `mo-inject`.
+2. Validar no `cmd.exe` (deve continuar OK) e depois no cliente.
+3. Com execucao in-process provada: mover a VM/modules para dentro (o que destrava
+   `Instance.new`, closures, metatable, getconnections, getgc -> os ~46 testes da UNC que faltam).
