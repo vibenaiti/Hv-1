@@ -226,7 +226,9 @@ static void write_proof(void) {
     sb_s(&s, "host="); sb_s(&s, hostpath); sb_s(&s, "\r\n");
     sb_s(&s, "host_base="); sb_h(&s, (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL)); sb_s(&s, "\r\n");
     sb_s(&s, "inproc_dll="); sb_h(&s, (unsigned long long)(ULONG_PTR)g_self); sb_s(&s, "\r\n");
-    sb_s(&s, "hook_engine="); sb_s(&s, g_hook_state ? "minhook" : "bootstrap-pendente"); sb_s(&s, "\r\n");
+    sb_s(&s, "hook_engine=");
+    sb_s(&s, g_hook_state == 2 ? "abs-jmp" : (g_hook_state ? "minhook" : "bootstrap-pendente"));
+    sb_s(&s, "\r\n");
     sb_kv(&s, "ticks", (long long)g_ticks);
     sb_s(&s, "thread="); sb_u(&s, (unsigned long long)GetCurrentThreadId()); sb_s(&s, "\r\n");
     sb_kv(&s, "place_id", (long long)r8(g_dm + OFF_DM_PLACEID));
@@ -384,13 +386,64 @@ static void trace(const char* tag, unsigned long long v) {
 typedef BOOL(WINAPI* pPeekMessageW)(LPMSG, HWND, UINT, UINT, UINT);
 
 static pPeekMessageW g_origPm = 0;
+static pPeekMessageW g_tramp = 0;      // trampolim do injetor (prologo roubado + jmp de volta)
+static int g_regime = 0;               // 1 = MinHook, 2 = jmp absoluto de 14 bytes
 
 static BOOL WINAPI HvPmDetour(LPMSG msg, HWND hwnd, UINT mn, UINT mx, UINT rm) {
     tick_work();
     return g_origPm(msg, hwnd, mn, mx, rm);
 }
 
+// Regime absoluto: o injetor aponta o entry para ESTA funcao com `FF 25 <imm64>` (14 bytes, sem
+// limite de distancia). A ABI e a mesma da funcao original (rcx,rdx,r8,r9) e o `ret` volta para o
+// chamador original. O "original" e o trampolim do injetor: bytes roubados + jmp de volta para
+// entry+stolen. Nenhuma instrucao emitida a mao aqui - quem emite o prologo e o compilador.
+extern "C" __declspec(dllexport) BOOL WINAPI HvPmHook(LPMSG msg, HWND hwnd, UINT mn, UINT mx, UINT rm) {
+    tick_work();
+    if (!g_tramp) return FALSE;
+    return g_tramp(msg, hwnd, mn, mx, rm);
+}
+
 // st = pagina de estado do injetor: [0]=contador, [8]=flag, [16]=bytes originais, [24]=qtd
+// pagina de estado do injetor:
+//   [0]=contador  [8]=flag  [16..48]=prologo original  [40]=qtd  [48]=base
+//   [56]=rc do MinHook  [64]=1 -> injetor deixou a pagina de codigo GRAVAVEL (RWX)
+static unsigned long long g_entry_writable;
+
+// escreve no prologo de uma funcao de user32. Com anti-tamper, VirtualProtect DENTRO do processo
+// e negado (medido: boot:vprotect=0 no cliente) -> quando o injetor ja deixou a pagina gravavel,
+// escreve direto e valida por leitura, sem confiar no status de API nenhuma.
+static int put_bytes(void* dst, const void* src, unsigned long long n) {
+    __try { cpy(dst, src, n); return 1; } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+// sonda de alocacao: no cliente o MH_CreateHook devolveu MH_ERROR_MEMORY_ALLOC (9). O MinHook
+// aloca o trampolim com VirtualAlloc RWX perto do alvo e varre a vizinhanca com VirtualQuery.
+// Se qualquer uma das duas for negada DENTRO do processo, a causa e essa - medida, nao suposta.
+static void probe_alloc(unsigned long long near_addr) {
+    SetLastError(0);
+    void* a = VirtualAlloc(0, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    trace("alloc:any_rwx", (unsigned long long)(ULONG_PTR)a);
+    trace("alloc:any_err", (unsigned long long)GetLastError());
+
+    MEMORY_BASIC_INFORMATION mbi;
+    unsigned long long probe = (near_addr & ~0xFFFFFULL) - 0x1000000ULL;
+    SIZE_T q = VirtualQuery((void*)(ULONG_PTR)probe, &mbi, sizeof(mbi));
+    trace("vq:ret", (unsigned long long)q);
+    trace("vq:state", q ? (unsigned long long)mbi.State : 0xFFFFULL);
+    trace("vq:protect", q ? (unsigned long long)mbi.Protect : 0xFFFFULL);
+
+    SetLastError(0);
+    void* b = VirtualAlloc((void*)(ULONG_PTR)probe, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    trace("alloc:near_rwx", (unsigned long long)(ULONG_PTR)b);
+    trace("alloc:near_err", (unsigned long long)GetLastError());
+
+    SetLastError(0);
+    void* c = VirtualAlloc((void*)(ULONG_PTR)probe, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    trace("alloc:near_rw", (unsigned long long)(ULONG_PTR)c);
+    trace("alloc:near_rw_err", (unsigned long long)GetLastError());
+}
+
 extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     trace_open();
     trace("boot:enter", st);
@@ -398,8 +451,10 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     trace("boot:g_self", (unsigned long long)(ULONG_PTR)g_self);
     install_crash_capture();
     trace("boot:uef_ok", 0);
-    *(unsigned long long*)(ULONG_PTR)(st + 56) = 5;   // trace: entrou
+    // idempotente: a 2a chamada (tail call do detour) sai SEM tocar em st+56, senao apagava o
+    // codigo de retorno do MinHook gravado no fim da 1a (sintoma: minhook_rc=5 lido como falha).
     if (g_hook_state) { trace("boot:ja_armado", (unsigned long long)g_hook_state); return 1; }
+    *(unsigned long long*)(ULONG_PTR)(st + 56) = 5;   // trace: entrou
 
     HMODULE u32 = GetModuleHandleA("user32.dll");
     trace("boot:user32", (unsigned long long)(ULONG_PTR)u32);
@@ -412,17 +467,55 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
 
     // 1) devolve o prologo ORIGINAL (o injetor deixou os bytes na pagina de estado)
     unsigned long long nbytes = r8(st + 40);
+    g_entry_writable = r8(st + 64);
     trace("boot:nbytes", nbytes);
+    trace("boot:page_writable", g_entry_writable);
     if (nbytes < 5 || nbytes > 24) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 13; return -3; }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 8;
-    DWORD oldp = 0;
-    BOOL vp = VirtualProtect(entry, 32, PAGE_EXECUTE_READWRITE, &oldp);
-    trace("boot:vprotect", vp ? 1 : 0);
-    if (!vp) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 14; return -4; }
+    if (g_entry_writable) {
+        // injetor ja deixou a pagina gravavel: nao chama VirtualProtect (negado no alvo)
+        trace("boot:vprotect", 2);
+    } else {
+        DWORD oldp = 0;
+        BOOL vp = VirtualProtect(entry, 32, PAGE_EXECUTE_READWRITE, &oldp);
+        trace("boot:vprotect", vp ? 1 : 0);
+        if (!vp) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 14; return -4; }
+    }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 9;
-    cpy(entry, (const void*)(ULONG_PTR)(st + 16), nbytes);
+    if (!put_bytes(entry, (const void*)(ULONG_PTR)(st + 16), nbytes)) {
+        trace("boot:escrita_negada", nbytes);
+        *(unsigned long long*)(ULONG_PTR)(st + 56) = 15;
+        return -5;
+    }
     trace("boot:prologo_restaurado", nbytes);
-    VirtualProtect(entry, 32, oldp, &oldp);
+
+    // ---- REGIME ABSOLUTO (stage >= 3) ----
+    // MinHook nao serve neste alvo: ele aloca o trampolim com VirtualAlloc RWX DENTRO do processo
+    // (medido: alloc RWX devolve 0, RW devolve ok) e usa `E9 rel32`, que exige trampolim a +/-2GB
+    // do alvo. Nosso injetor ja tem as duas coisas resolvidas: pagina RWX alocada de fora e jmp
+    // absoluto de 14 bytes. Aqui so trocamos o destino do jmp para o nosso export.
+    unsigned long long stage = r8(st + 80);
+    if (stage >= 3) {
+        unsigned long long tv = r8(st + 72);
+        trace("boot:tramp_raw", tv);
+        g_tramp = (pPeekMessageW)(ULONG_PTR)tv;
+        trace("boot:tramp", (unsigned long long)(ULONG_PTR)g_tramp);
+        if (!is_ptr(tv)) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 16; return -6; }
+        unsigned char ap[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+        unsigned long long fn = (unsigned long long)(ULONG_PTR)&HvPmHook;
+        for (int i = 0; i < 8; i++) ap[6 + i] = (unsigned char)((fn >> (8 * i)) & 0xFF);
+        if (!put_bytes(entry, ap, 14)) {
+            trace("boot:abs_patch_negado", fn);
+            *(unsigned long long*)(ULONG_PTR)(st + 56) = 17;
+            return -7;
+        }
+        trace("boot:abs_patch", fn);
+        g_regime = 2;
+        g_hook_state = 2;
+        *(unsigned long long*)(ULONG_PTR)(st + 56) = 999;
+        write_proof();
+        return 1;
+    }
 
     // 2) instala o hook permanente
     long rc = 0;
@@ -432,7 +525,7 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     else {
         MH_STATUS st2 = MH_CreateHook(entry, (LPVOID)&HvPmDetour, (LPVOID*)&g_origPm);
         trace("boot:mh_create", (unsigned long long)st2);
-        if (st2 != MH_OK) { rc = -200 - (long)st2; }
+        if (st2 != MH_OK) { probe_alloc((unsigned long long)(ULONG_PTR)entry); rc = -200 - (long)st2; }
         else {
             MH_STATUS st3 = MH_EnableHook(entry);
             trace("boot:mh_enable", (unsigned long long)st3);

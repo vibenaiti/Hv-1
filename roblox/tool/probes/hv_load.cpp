@@ -72,6 +72,9 @@ int main(int argc, char** argv) {
     // arquitetura de 2 estagios: o payload devolve o prologo e instala MinHook -> NAO podemos
     // restaurar os 14 bytes no fim (apagaria o hook do MinHook). Restaurar so com --restore.
     int restore = (argc > 3 && !strcmp(argv[argc - 1], "--restore"));
+    // estagio do blob: 0=counter puro, 1=+pdata, 2=+HvBoot/MinHook, 3=+HvBoot/regime absoluto
+    int stage = 2;
+    for (int i = 1; i < argc - 1; i++) if (!strcmp(argv[i], "--stage")) stage = atoi(argv[i + 1]);
     char hdll[64] = {0}, hfunc[64] = {0};
     sscanf(spec, "%63[^!]!%63s", hdll, hfunc);
     const char* tickexport = "HvBoot";
@@ -239,7 +242,34 @@ int main(int argc, char** argv) {
         WriteProcessMemory(hp, st2 + 16, theirs, stolen, NULL);
         WriteProcessMemory(hp, st2 + 40, &nb, 8, NULL);
         WriteProcessMemory(hp, st2 + 48, &base, 8, NULL);
-        printf("estado: prologo original em st+16 (%d bytes), base em st+32\n", stolen);
+        // st+72 = trampolim (8 bytes, ocupa 72..79), st+80 = estagio — NAO usar 76: sobrepoe 4 bytes: o payload precisa dos dois para instalar o regime
+        // absoluto (jmp de 14 bytes apontando para o proprio export dele)
+        WriteProcessMemory(hp, st2 + 72, &tramp, 8, NULL);
+        unsigned long long stg = (unsigned long long)stage;
+        WriteProcessMemory(hp, st2 + 80, &stg, 8, NULL);
+        printf("estado: prologo original em st+16 (%d bytes), base em st+48, tramp=%llX stage=%d\n",
+               stolen, tramp, stage);
+        {   // readback: separa "escrita errada" de "leitura errada" no payload
+            unsigned long long rb72 = 0, rb76 = 0, rb48 = 0;
+            ReadProcessMemory(hp, st2 + 72, &rb72, 8, NULL);
+            ReadProcessMemory(hp, st2 + 80, &rb76, 8, NULL);
+            ReadProcessMemory(hp, st2 + 48, &rb48, 8, NULL);
+            printf("readback st+48=%llX st+72=%llX st+76=%llX (esperado %llX / %llX / %d)\n",
+                   rb48, rb72, rb76, base, tramp, stage);
+            // teste de padrao: separa "valor errado" de "escrita que perde bytes"
+            unsigned long long pat = 0xCAFEBABEDEADBEEFULL, rp = 0;
+            SIZE_T wb = 0;
+            BOOL okw = WriteProcessMemory(hp, st2 + 72, &pat, 8, &wb);
+            ReadProcessMemory(hp, st2 + 72, &rp, 8, NULL);
+            printf("padrao st+72: ok=%d written=%llu lido=%llX (esperado CAFEBABEDEADBEEF)\n",
+                   (int)okw, (unsigned long long)wb, rp);
+            // reescreve os valores reais depois do teste
+            WriteProcessMemory(hp, st2 + 72, &tramp, 8, NULL);
+            WriteProcessMemory(hp, st2 + 80, &stg, 8, NULL);
+            unsigned long long rb72b = 0;
+            ReadProcessMemory(hp, st2 + 72, &rb72b, 8, NULL);
+            printf("releitura st+72=%llX (esperado %llX)\n", rb72b, tramp);
+        }
     }
 
     // detour: preserva TODOS os volateis que usa, incrementa contador, inicializa DllMain uma vez e
@@ -273,8 +303,7 @@ int main(int argc, char** argv) {
     // So registra .pdata (SEH) e marca a flag.
     // --stage N permite bisectar o blob: 0=counter puro, 1=+RtlAddFunctionTable, 2=+HvBoot (completo).
     // Sem isso, "morre" nao diz QUAL instrucao matou.
-    int stage = 2;
-    for (int i = 1; i < argc - 1; i++) if (!strcmp(argv[i], "--stage")) stage = atoi(argv[i + 1]);
+    int stage_b = 2;   // (declarado no topo; aqui so imprime)
     printf("stage=%d\n", stage);
     Emit K; memset(&K, 0, sizeof(K));
     if (stage >= 1) {
@@ -337,7 +366,21 @@ int main(int argc, char** argv) {
     DWORD oldp = 0;
     if (!VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &oldp)) { printf("FAIL vprotect\n"); return 1; }
     if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)target, patch, 14, &bw)) { printf("FAIL wpm patch\n"); return 1; }
-    VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oldp, &oldp);
+    // A pagina fica GRAVAVEL de proposito: no cliente o anti-tamper nega NtProtectVirtualMemory
+    // DENTRO do processo (medido: boot:vprotect=0), e tanto o payload quanto o MinHook precisam
+    // escrever ali depois. Deixamos como o injetor achou - o payload e o MinHook leem st+64.
+    int restore_prot = 0;
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--restore-prot")) restore_prot = 1;
+    if (restore_prot) {
+        VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oldp, &oldp);
+        unsigned long long zero64 = 0;
+        WriteProcessMemory(hp, (char*)state + 64, &zero64, 8, NULL);
+        printf("protecao restaurada (--restore-prot) old=0x%lX\n", oldp);
+    } else {
+        unsigned long long one64 = 1;
+        WriteProcessMemory(hp, (char*)state + 64, &one64, 8, NULL);
+        printf("pagina do hook deixada GRAVAVEL (old=0x%lX) st+64=1\n", oldp);
+    }
     printf("PATCH instalado em 0x%llX -> 0x%llX\n", target, detour);
     {   // confere o patch E o detour (medir, nao supor)
         unsigned char rb[16] = {0};
@@ -358,7 +401,11 @@ int main(int argc, char** argv) {
     }
 
     // ---------- 6. bombeia mensagens e mede ----------
-    {   struct P { DWORD pid; } pp = { pid };
+    // Sem foco, o alvo nao chama PeekMessageW (medido: 2167/s em foco, 0/s fora). Bombear
+    // WM_NULL/WM_PAINT faz o laco de mensagens rodar e o hook disparar mesmo em segundo plano.
+    struct P { DWORD pid; };
+    auto pump = [](DWORD pid_) {
+        P pp = { pid_ };
         EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
             P* c = (P*)lp; DWORD op = 0;
             GetWindowThreadProcessId(hw, &op);
@@ -369,13 +416,16 @@ int main(int argc, char** argv) {
                 }
             }
             return TRUE;
-        }, (LPARAM)&pp); }
+        }, (LPARAM)&pp);
+    };
+    pump(pid);
     unsigned long long c0 = 0, c1 = 0, ini = 0;
     // MEDICAO INSTRUMENTADA: o delta=0 do handoff era ambiguo (nunca disparou x morreu no 1o disparo).
     // Amostra a cada 100 ms com (a) RPM ok/falhou, (b) contador, (c) flag, (d) rc do MinHook,
     // (e) vivo/morto e exit code. So assim "0 ticks" vira fato, nao inferencia.
     for (int i = 0; i < 30; i++) {
         Sleep(100);
+        pump(pid);
         unsigned long long ctr = 0, flg = 0, rc = 0;
         SIZE_T r1 = ReadProcessMemory(hp, state, &ctr, 8, NULL);
         SIZE_T r2 = ReadProcessMemory(hp, (char*)state + 8, &flg, 8, NULL);
