@@ -108,3 +108,52 @@ thread remoto nao executou nosso codigo (nao e o loader recusando a imagem).
 2. Ler o contexto do thread remoto (`GetThreadContext`) para ver se ele chegou a executar.
 3. Detectar hooks in-process: comparar os prologos de `NtCreateThreadEx`/`LdrLoadDll` da ntdll
    **do processo** com a ntdll em disco. Diferenca = hook (anti-tamper de thread/carga).
+
+
+---
+
+## 5. Diagnostico com ferramenta publica: o cliente E protegido (hook em ntdll)
+
+Diretriz aplicada: em vez de escrever um detector de hooks, usei **PE-sieve** (hasherezade,
+github.com/hasherezade/pe-sieve), ferramenta publica e mantida para exatamente isto.
+
+```
+pe-sieve64.exe /pid 5952
+```
+
+Resultado (JSON + resumo):
+```
+Total scanned:      113
+Hooked:             3
+Replaced:           0
+Hdrs Modified:      1
+IAT Hooks:          0
+Total suspicious:   4
+
+code_scan RobloxPlayerBeta.exe : patches = 416455   <-- imagem empacotada/protegida
+code_scan ntdll.dll            : patches = 28       (3 funcoes patchadas)
+code_scan KERNELBASE.dll       : patches = 2
+```
+
+### Leitura
+
+- O cliente **tem protecao in-process**: 416.455 bytes diferentes do arquivo em disco (binario
+  empacotado que se desempacota em memoria) e **3 funcoes da ntdll patchadas** + 1 header
+  modificado. Isso explica as DUAS rotas devolverem `0xC000071C` (codigo sintetico do protetor) e
+  nenhum log: o **thread remoto e interceptado**, nao e o loader recusando a imagem.
+- Portanto a hipotese "sem Hyperion" estava **parcialmente errada**: o acesso ao processo
+  (OpenProcess/ReadProcessMemory) e livre, mas execucao de codigo estrangeiro e vigiada.
+
+### Proximo passo, usando o que ja existe (nao reescrever)
+
+1. **Nomear os 3 hooks**: PE-sieve ja dumpou a ntdll modificada
+   (`C:\hv\petools\process_5952\7ffdb9bf0000.ntdll.dll`); comparar com a ntdll em disco identifica
+   as funcoes. Alternativa pronta: **HollowsHunter** (mesmo autor), que lista hooks por nome.
+2. **Contornar sem driver**: usar **SysWhispers** (github.com/jthuraisamy/SysWhispers /
+   SysWhispers2/3) para gerar stubs de **syscall direta** de
+   `NtAllocateVirtualMemory`/`NtWriteVirtualMemory`/`NtProtectVirtualMemory`/`NtCreateThreadEx`,
+   pulando a ntdll hookada. Tecnica publica, documentada e usada por injectors de mercado.
+3. Alternativa complementar ja pronta: **thread hijacking** (sequestrar thread existente) em vez
+   de criar thread nova — implementacoes publicas existem (ex.: projetos de "threadless inject").
+
+Nada disto exige driver de kernel; tudo continua user-mode.
