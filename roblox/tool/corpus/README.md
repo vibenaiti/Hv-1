@@ -6,8 +6,16 @@ script de terceiro é opinião.
 ## O que é
 
 `corpus_run.py` roda cada script do corpus **no executor vivo** (painel + Roblox) e classifica
-o primeiro bloqueio. Corpus de referência: 19 scripts do repositório público
-`femmehomme90-web/RayVoid_Scripts` — é o tipo de coisa que usuário de Wave roda.
+o primeiro bloqueio. Corpus de referência:
+
+- 19 scripts do repositório público `femmehomme90-web/RayVoid_Scripts` — é o tipo de coisa que
+  usuário de Wave roda (família que baixa o modelo *Rayfield Interface Suite* e monta GUI).
+- 5 alvos de **biblioteca**: `lib/RayVoid.lua` (a UI própria dessa família),
+  `lib/windui.lua` (WindUI dist), `lib/rayfield-source.lua` + `lib/rayfield-library.lua` e
+  `moonhook-arsenal.lua` (hub que carrega lib externa via `loadstring(game:HttpGet(...))`).
+
+Subdiretório é suportado: o nome relativo (ex.: `lib/windui.lua`) é passado ao harness e o
+arquivo é copiado para o sandbox mantendo a árvore.
 
 ## Como roda
 

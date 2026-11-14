@@ -126,7 +126,13 @@ def run(name):
 
 
 def main():
-    names = sorted(n for n in os.listdir(SRC) if n.endswith(".lua"))
+    names = []
+    for root, _dirs, files in os.walk(SRC):
+        for fn in files:
+            if fn.endswith(".lua") or fn.endswith(".luau"):
+                rel = os.path.relpath(os.path.join(root, fn), SRC).replace(os.sep, "/")
+                names.append(rel)
+    names.sort()
     results = []
     for n in names:
         r = run(n)
