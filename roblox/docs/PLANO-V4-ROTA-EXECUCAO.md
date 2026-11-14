@@ -197,3 +197,36 @@ in-process, publicar `N/79`. Gate de não-regressão por hash de corpus.
 - O encoder `*227` foi lido no código de dois projetos de terceiros; **não** foi verificado contra o
   bytecode desta build (0.747) — a tabela pode ter mudado.
 - Benchmarks de mercado (Wave 99/100) são auto-relato de terceiro, não auditoria que eu tenha rodado.
+
+---
+
+## 7. Adendo medido — 2026-11-14, segunda rodada (pid 13944)
+
+O cliente **reiniciou** entre as duas rodadas (21980 → 13944). Duas conclusões que economizam uma sessão:
+
+1. **Âncoras são estáveis por build, não por processo.** Com o pid novo, `luaD_throw` caiu no
+   **mesmo RVA 0x266A470** e a string em **0x7419604**; `module_base` idêntico (`0x7FF6A8AE0000`).
+   Logo o RVA de símbolo pode ser pinado por build no header, e a varredura só precisa refazer os
+   ponteiros (DataModel e derivados), que mudam a cada processo.
+2. **Duas rotas morreram na medição (não repetir):**
+   - AOB de `lua_newthread` do RbxStu-V2 (77 bytes): **0 hits** — o padrão é de Studio/outra build.
+   - Xref da string `0x7419604`: **0** instruções `lea reg,[rip+disp32]` apontando para ela **e 0**
+     qwords iguais ao endereço dela nos **75.771.904 B efetivamente lidos** (1.780 chunks de 1 MiB,
+     113 chunks ilegíveis; legível por região = 77.639.680 B; 46.465 âncoras `48 89 5C 24`), então a
+     string é referenciada de uma página que não lemos ou por tabela não resolvível por byte-scan →
+     R3 exige **desmontagem real** (rizin sobre dump), não scan.
+
+Consequência para o plano: P1 passa a ter 4 rotas, na ordem abaixo, e a regra de parada é
+**2 sessões em P1**; se nenhuma rota entregar `state_va` validado, a decisão volta para você com
+os números de cada rota, sem inventar caminho.
+
+| rota | o que faz | custo | risco |
+|---|---|---|---|
+| **R0** | portar a técnica `KiGetLuaState` do RobloxExecutor (brute-force do campo cifrado no `ScriptContext`, sem signature; alvo dele é Luau 0.741, uma build atrás) | 1 sessão | licença restritiva → **técnica, não código**; campo pode ter mudado |
+| **R1** | decodificar `globalState` dentro de `ScriptContext` 0x2173673D8D0, varrendo 0x0..0x2000 e validando com **3 testes** (`tt==LUA_TTHREAD`, `global->mainthread==p`, `gt` contém `TString "game"`) | 1 sessão | já falhou 1× com 1 teste só |
+| **R2** | hook na função de GC do Luau (`luaC_step`, chamada ~60 Hz pelo job `LuaGc` já localizado): o `rcx` do call é um `lua_State*` real; dispensa offset e signature | 1 sessão | precisa achar `luaC_step` (mesmo problema do R3) |
+| **R3** | dump das 1.801 regiões legíveis → `rizin -b 64 -m <base>` + `axt` na string 0x7419604 → `luau_load`, `task_defer`, `luaC_step` | 1 sessão | `aaa` em ~28 MB é caro; dá para limitar com `af` por função |
+
+Observação de bancada: o job `LuaGc` (0x2174B0B6818 na sessão anterior) e o `ScriptContextTaskQueue`
+são os dois pontos onde um ponteiro de VM tem de existir em qualquer arquitetura que a Roblox use —
+é por eles que R2/R1 devem começar, não pela varredura cega do heap.
