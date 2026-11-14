@@ -83,7 +83,7 @@ ReadProcessMemory de 1 MiB -> ok=0, n=114.688, err=299 (ERROR_PARTIAL_COPY)
 | `"bytecode version mismatch"` | **0x7419604** | busca de string em .rdata vivo |
 | `"attempt to %s a %s value"` | 0x7419958 | idem |
 | `"stack overflow"` | 0x7418E80 | idem |
-| `"RSB1"` (container de bytecode do engine) | 0x42C66BF, 0x42C7D18, 0x68CD6B4 | idem |
+| `"RSB1"` (container de bytecode do engine) | **0x68CD6B4** (estável: 3 leituras idênticas) | busca de string em memória viva |
 | `getGlobalState` (AOB do RbxStu V3/V4) | **0 hits** | padrão é de Studio, não do cliente |
 
 **Cadeia de jobs funciona e o offset do RbxStu V4 está morto:**
@@ -210,11 +210,14 @@ O cliente **reiniciou** entre as duas rodadas (21980 → 13944). Duas conclusõe
    ponteiros (DataModel e derivados), que mudam a cada processo.
 2. **Duas rotas morreram na medição (não repetir):**
    - AOB de `lua_newthread` do RbxStu-V2 (77 bytes): **0 hits** — o padrão é de Studio/outra build.
+   - **Contagem de string em memória viva não é hash de build.** Do `RSB1` só `0x68CD6B4` é estável
+     (3 leituras idênticas); os outros dois RVAs vistos no processo anterior (0x42C66BF, 0x42C7D18)
+     **não reproduziram**. Regra: usar *existência* da string como âncora, nunca a contagem.
    - Xref da string `0x7419604`: **0** instruções `lea reg,[rip+disp32]` apontando para ela **e 0**
-     qwords iguais ao endereço dela nos **75.771.904 B efetivamente lidos** (1.780 chunks de 1 MiB,
-     113 chunks ilegíveis; legível por região = 77.639.680 B; 46.465 âncoras `48 89 5C 24`), então a
-     string é referenciada de uma página que não lemos ou por tabela não resolvível por byte-scan →
-     R3 exige **desmontagem real** (rizin sobre dump), não scan.
+     qwords iguais ao endereço dela nas três rodadas (76-79 MB lidos por rodada, ~1.780 chunks de
+     1 MiB, 46-52 mil âncoras `48 89 5C 24`), então a string é referenciada de uma página que não
+     lemos ou por tabela não resolvível por byte-scan → R3 exige **desmontagem real** (rizin sobre
+     dump), não scan.
 
 Consequência para o plano: P1 passa a ter 4 rotas, na ordem abaixo, e a regra de parada é
 **2 sessões em P1**; se nenhuma rota entregar `state_va` validado, a decisão volta para você com
