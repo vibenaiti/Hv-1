@@ -4,7 +4,7 @@ Fonte de verdade: `src/rbx_modules.cpp` (manifesto). A tabela abaixo é gerada a
 de `mo-rbx-host.exe --status`, não escrita à mão.
 
 ```
-HV-2 2.0.0 — 17 modulos, 99 funcoes
+HV-2 2.4.0 — 18 modulos, 120 funcoes
 ```
 
 Somatório verificado: 68 nomes registrados pelos módulos do core + 3 entradas da
@@ -43,7 +43,9 @@ em runtime, com `state`, `note` e a lista de funções por módulo.
 
 ## Contraste com Wave (referência de mercado)
 
-Wave declara 184 funções / 15 categorias e 100% sUNC. Comparação honesta:
+Wave **declara** 184 funções / 15 categorias e 100% sUNC nos sites de mercado. Medição da
+instalação local (`docs/WAVE-SURFACE.md`): o `lsp.d.luau` embutido lista **221 identificadores
+= 203 funções + 18 classes**. Uso o número medido, não o do site. Comparação honesta:
 
 - Categorias que o desenho externo permite (fs, http, crypt, console, input, task,
   drawing, misc, env): cobertas aqui em 2.0, com os limites da tabela.

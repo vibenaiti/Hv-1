@@ -414,6 +414,11 @@ int main(int argc, char** argv) {
     uint32_t pid = 0;
     for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (uint32_t)strtoul(argv[i + 1], NULL, 10);
 
+    if (!strcmp(cmd, "caps")) {         // manifesto de capacidades em JSON (via pipe)
+        int rc = pipe_call("{\"cmd\":\"modules\"}", 0);
+        if (g_outlen) fputs(g_out, stdout);
+        return rc;
+    }
     if (!strcmp(cmd, "uis")) {          // JSON direto na linha de comando (uso do MCP)
         if (argc < 3) { printf("{\"ok\":false,\"error\":\"uso: hv2ctl uis <json>\"}\n"); return 2; }
         int rc = pipe_call(argv[2], 0);

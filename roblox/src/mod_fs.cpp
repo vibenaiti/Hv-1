@@ -153,7 +153,17 @@ static int l_loadfile(lua_State* L) {
     ReadFile(f, buf, sz, &rd, NULL);
     buf[rd] = 0;
     CloseHandle(f);
-    int r = luau_load(L, path, buf, rd, 0);
+    // luau_load consome BYTECODE: fonte crua dava "bytecode version mismatch" em todo arquivo
+    char* blob = NULL;
+    size_t blen = 0;
+    if (compile_source(buf, rd, &blob, &blen) != 0) {
+        free(buf);
+        lua_pushnil(L);
+        lua_pushstring(L, "falha ao compilar");
+        return 2;
+    }
+    int r = luau_load(L, path, blob, blen, 0);
+    free(blob);
     free(buf);
     if (r != 0) { lua_pushnil(L); lua_insert(L, -2); return 2; }
     return 1;

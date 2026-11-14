@@ -22,10 +22,11 @@ shell come as barras e o servidor não sobe ("Connection closed").
 
 Ferramentas aparecem como `mcp_hv2_<nome>`. Requer nova sessão ou `/reload-mcp`.
 
-## Ferramentas (18)
+## Ferramentas (19)
 
 | Ferramenta | Argumentos | O que faz |
 |---|---|---|
+| `hv2ctl caps` (CLI) | — | manifesto de capacidades em JSON, mesma fonte do `--status` |
 | `hv_status` | — | pid/base, place/job, jogadores, WS alvo, lock, overlay/painel |
 | `hv_probe` | — | DataModel, servidor, local player (nome/UserId/char), posição, Humanoid, câmera |
 | `hv_read` | `va`, `n=32`, `as_text=false` | leitura física por VA (falha explícita) |
@@ -43,6 +44,7 @@ Ferramentas aparecem como `mcp_hv2_<nome>`. Requer nova sessão ou `/reload-mcp`
 | `hv_fs` | `op`(read/write/list/delete), `path`, `data?` | sandbox `C:\hv\rbx-fs` + leitura sob `C:\hv` |
 | `hv_build` | `op`(downlevel/bundle/minify/check), `input`, `output?` | compilador darklua + check de sintaxe |
 | `hv_library` | `op`(list/fetch/run/autoload/remove), `name?`, `url?` | biblioteca de scripts externos: baixa, executa e marca para autoload |
+| `hv_compat_probe` | `target`, `runner?`(live/host), `strict?`, `budget_s?` | audita QUALQUER script e devolve veredito A/B/C + evidência (bytes/hash/blobs/VM, capacidades chamadas, misses, falhas silenciosas) |
 | `hv_test_run` | `code`\|`path`, `wait_ms=4000` | roda um teste e devolve só o log dele |
 
 ## Camada de baixo: `hv2ctl.exe`
@@ -82,6 +84,20 @@ Uma linha JSON por requisição, uma por resposta:
 | `{"cmd":"modules"}` | manifesto serializado |
 | `{"cmd":"hotkey","vk":45}` | pressiona tecla virtual |
 | `{"cmd":"quit"}` | encerra o executor |
+
+## Auditoria de compatibilidade (`hv_compat_probe`)
+
+Harness completo em `roblox/tool/compat` (deploy em `C:\hv\compat`), documentação em
+`docs/COMPAT-HARNESS.md`. Roda no executor vivo (ou no host offline) e mede:
+
+- estático: bytes, sha256, sintaxe, blobs (base85/base64 + magics), sinais de VM-em-Lua, tokens;
+- dinâmico: compilou? rodou? erro+traceback, tempo, **capacidades chamadas** (contagem por nome),
+  **misses** de global, **falhas silenciosas** (nativo devolvendo nil), escritas em _G;
+- veredito: **A** roda · **B** roda com limitação nomeada · **C** bloqueado (por capacidade
+  in-process nomeada, ou por container opaco sem decodificação).
+
+O proxy é do **ambiente real** (`getfenv(0)`), não de `_G` — foi o erro da primeira auditoria:
+payload ofuscado resolve símbolos no ambiente do próprio chunk.
 
 ## Scripts externos (estilo Wave)
 

@@ -129,6 +129,7 @@ void register_input(lua_State* L) {
     lua_pushglobaltable(L);
     RBX_REG(L, "keypress",   l_keypress);
     RBX_REG(L, "keyrelease", l_keyup);
+    RBX_REG(L, "keyclick",   l_keypress);
     RBX_REG(L, "keydown",    l_keydown);
     RBX_REG(L, "keyup",      l_keyup);
     RBX_REG(L, "iskeydown",  l_iskeydown);

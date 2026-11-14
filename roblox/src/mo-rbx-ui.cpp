@@ -150,14 +150,29 @@ static void logline(const char* s) {
     g_logdirty = 1;
 }
 static int l_print(lua_State* S) {
+    // lua_tostring devolve NULL para booleano/tabela -> antes saia "nil" no lugar de true/false.
+    // luaL_tolstring respeita __tostring e cobre todos os tipos; buffer cresce sob demanda.
     int n = lua_gettop(S);
-    char line[1024] = {0};
+    size_t cap = 256, len = 0;
+    char* line = (char*)malloc(cap);
+    if (!line) return 0;
+    line[0] = 0;
     for (int i = 1; i <= n; i++) {
-        const char* s = lua_tostring(S, i);
-        strcat(line, s ? s : "nil");
-        if (i < n) strcat(line, "\t");
+        size_t l = 0;
+        const char* s = luaL_tolstring(S, i, &l);
+        if (!s) { s = "nil"; l = 3; }
+        while (len + l + 2 > cap) cap *= 2;
+        char* nb = (char*)realloc(line, cap);
+        if (!nb) { free(line); lua_pop(S, 1); return 0; }
+        line = nb;
+        memcpy(line + len, s, l);
+        len += l;
+        line[len] = 0;
+        lua_pop(S, 1);              // remove a string que luaL_tolstring empilhou
+        if (i < n) { line[len++] = '\t'; line[len] = 0; }
     }
     logline(line);
+    free(line);
     return 0;
 }
 static int l_getlocalplayer(lua_State* S) { char nm[64]={0}; uint64_t lp=localplayer(); if(is_ptr(lp)) rname(lp,nm,sizeof(nm)); lua_pushstring(S,nm); return 1; }

@@ -61,6 +61,23 @@ static int l_setfpscap(lua_State* L) {
     return 1;
 }
 
+// printconsole(msg, r, g, b): o Wave tem console com cor; aqui vai para o log do executor
+static int l_printconsole(lua_State* L) {
+    const char* s = luaL_optstring(L, 1, "");
+    log("[console] %s", s ? s : "");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+// identidade da thread: nossa VM roda com identidade unica (8). Mudar exigiria in-process.
+static int l_get_identity(lua_State* L) { lua_pushinteger(L, 8); return 1; }
+static int l_set_identity(lua_State* L) {
+    (void)L;
+    log("[env] set_thread_identity indisponivel: VM externa com identidade unica (8)");
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 // executor_status(): tabela honesta de cobertura (mesma fonte do docs/MODULES.md)
 static int l_executor_status(lua_State* L) {
     push_status(L);
@@ -76,6 +93,10 @@ void register_misc(lua_State* L) {
     RBX_REG(L, "messagebox",         l_messagebox);
     RBX_REG(L, "hv_version",         l_hvversion);
     RBX_REG(L, "queue_on_teleport",  l_queue_on_teleport);
+    RBX_REG(L, "queueonteleport",    l_queue_on_teleport);   // alias Wave/outros executores
+    RBX_REG(L, "printconsole",       l_printconsole);
+    RBX_REG(L, "get_thread_identity", l_get_identity);
+    RBX_REG(L, "set_thread_identity", l_set_identity);
     RBX_REG(L, "setfpscap",          l_setfpscap);
     RBX_REG(L, "executor_status",    l_executor_status);
     lua_pop(L, 1);

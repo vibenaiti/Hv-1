@@ -47,6 +47,8 @@ void register_console(lua_State* L) {
     RBX_REG(L, "consolecreate", l_create);
     RBX_REG(L, "consoleshow",   l_show);
     RBX_REG(L, "consolehide",   l_hide);
+    RBX_REG(L, "rconsolehide",  l_hide);      // alias direto do Wave
+    RBX_REG(L, "rconsoledebug", l_info);
     RBX_REG(L, "consoleclear",  l_clear);
     RBX_REG(L, "consoledestroy", l_destroy);
     RBX_REG(L, "warn",          l_warn);

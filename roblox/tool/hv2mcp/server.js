@@ -148,6 +148,21 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'hv_compat_probe',
+    description: 'Audita QUALQUER script externo (URL ou arquivo) e classifica a compatibilidade: A roda, B roda com limitacao nomeada, C bloqueado. Mede bytes/hash/blobs/VM, instrumenta o ambiente real (getfenv(0)), lista capacidades chamadas, misses e falhas silenciosas.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'URL ou caminho de arquivo' },
+        runner: { type: 'string', enum: ['live', 'host'], description: 'live = executor no painel; host = CLI offline (sem game)' },
+        strict: { type: 'boolean', description: 'instrumenta subchaves e nomeia ausencias' },
+        budget_s: { type: 'integer', description: 'teto de tempo da execucao (default 20)' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+  },
 ];
 
 // ---------------------------------------------------------------- execucao
@@ -305,6 +320,39 @@ async function callTool(name, a) {
       }
     }
     case 'hv_library': return library(a);
+    case 'hv_compat_probe': {
+      const compatDir = path.join(HV_ROOT, 'compat');
+      const cmdPath = process.env.HVCOMPAT || path.join(compatDir, 'hvcompat.cmd');
+      if (!fs.existsSync(cmdPath)) return { ok: false, error: 'harness ausente: ' + cmdPath };
+      const args = [cmdPath, a.target, a.runner || 'live', '--json'];
+      if (a.strict) args.push('--strict');
+      if (a.budget_s) args.push('--budget', String(a.budget_s));
+      try {
+        const out = execFileSync('cmd.exe', ['/c', ...args], {
+          encoding: 'utf8', windowsHide: true, timeout: 240000, maxBuffer: 1 << 24, cwd: path.dirname(cmdPath),
+        });
+        const start = out.indexOf('{');
+        const report = start >= 0 ? JSON.parse(out.slice(start)) : null;
+        if (!report) return { ok: false, error: 'sem JSON do harness', raw: out.slice(0, 2000) };
+        return {
+          ok: true,
+          verdict: report.verdict,
+          runner: report.runner && report.runner.runner,
+          static: report.static && {
+            bytes: report.static.bytes, sha256: report.static.sha256, lines: report.static.lines,
+            syntax: report.static.syntax, blobs: report.static.blobs, vm_signals: report.static.vm_signals,
+          },
+          dynamic: report.dynamic && {
+            compiled: report.dynamic.compiled, ran: report.dynamic.ran, err: report.dynamic.err,
+            calls: report.dynamic.call, miss: report.dynamic.miss, silent: report.dynamic.silent,
+            seconds: report.dynamic.total_seconds,
+          },
+          runid: report.runid,
+        };
+      } catch (err) {
+        return { ok: false, error: String((err && err.message) || err), stdout: err.stdout ? String(err.stdout).slice(0, 1500) : '' };
+      }
+    }
     case 'hv_test_run': {
       const before = ui({ cmd: 'log', n: 200 }).log ?? '';
       let q;
