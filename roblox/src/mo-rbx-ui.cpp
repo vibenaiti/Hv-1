@@ -1308,6 +1308,9 @@ static void panel_toggle(HINSTANCE hi) {
     if (g_panelOpen) SetForegroundWindow(g_panel);
 }
 
+// canal de controle (MCP/agente): definido em ui_pipe.inc
+#include "ui_pipe.inc"
+
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
     // 1. canal: sem HV mapeado nao ha o que fazer, e' falha explicita com instrucao
     if (!mo_open()) {
@@ -1348,6 +1351,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
     lua_setup();
     InitializeCriticalSection(&g_luaLock);
     CreateThread(NULL, 0, exec_worker, NULL, 0, NULL);
+    ctl_pipe_start();   // canal de controle do agente (named pipe hv2-ctl)
     esp_init(hi);
     MSG msg; DWORD last = 0;
     panel_toggle(hi); // abre por padrao

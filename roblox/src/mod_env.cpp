@@ -11,8 +11,30 @@
 
 namespace rbx {
 
+// getgenv/getrenv: a MESMA tabela global, mas chamavel. Os dois estilos que aparecem
+// em script comercial funcionam: `getgenv().x = 1` (tabela) e `getgenv()` (funcao).
+// Defeito real do 1.0: no painel getgenv era so' a tabela e `getgenv()` estourava
+// "attempt to call a table value".
+static int l_genv_call(lua_State* L) { lua_pushglobaltable(L); return 1; }
+
 static int l_getgenv(lua_State* L) { lua_pushglobaltable(L); return 1; }
 static int l_getrenv(lua_State* L) { lua_pushglobaltable(L); return 1; }
+
+// instala __call na tabela global (idempotente)
+static void install_global_call(lua_State* L) {
+    lua_pushglobaltable(L);
+    if (!lua_getmetatable(L, -1)) {
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setmetatable(L, -3);
+    }
+    lua_pushstring(L, "__call");
+    lua_rawget(L, -2);
+    int has = lua_isfunction(L, -1);
+    lua_pop(L, 1);
+    if (!has) RBX_REG(L, "__call", l_genv_call);
+    lua_pop(L, 2);
+}
 
 static int l_getreg(lua_State* L) {
     // registro da VM do host: exposto como tabela somente-leitura de contagem
@@ -77,9 +99,10 @@ static int l_unavailable(lua_State* L) {
 }
 
 void register_env(lua_State* L) {
+    install_global_call(L);
     lua_pushglobaltable(L);
-    RBX_REG(L, "getgenv",         l_getgenv);
-    RBX_REG(L, "getrenv",         l_getrenv);
+    lua_pushglobaltable(L); lua_setglobal(L, "getgenv");   // tabela global + __call
+    lua_pushglobaltable(L); lua_setglobal(L, "getrenv");
     RBX_REG(L, "getreg",          l_getreg);
     RBX_REG(L, "getfenv",         l_getgenv);
     RBX_REG(L, "identifyexecutor", l_identify);
