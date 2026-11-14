@@ -72,7 +72,10 @@ static int l_iscclosure(lua_State* L)  { lua_pushboolean(L, lua_iscfunction(L, 1
 static int l_loadstring(lua_State* L) {
     size_t n = 0;
     const char* src = luaL_checklstring(L, 1, &n);
-    const char* chunk = luaL_optstring(L, 2, "=loadstring");
+    // 2o argumento e' chunkname em Lua 5.1, mas script comercial chama loadstring(src, true),
+    // loadstring(src, env) e loadstring(src, name, mode, env): aceitar e ignorar o que nao for string
+    const char* chunk = "=loadstring";
+    if (lua_type(L, 2) == LUA_TSTRING) chunk = lua_tostring(L, 2);
     char* blob = NULL;
     size_t blen = 0;
     if (compile_source(src, n, &blob, &blen) != 0) {

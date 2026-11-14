@@ -84,6 +84,38 @@ static int rname(uint64_t inst, char* out, int maxn) {
     uint64_t nc = r64(inst + OFF_INST_NAME);
     return is_ptr(nc) ? rstr(nc, out, maxn) : 0;
 }
+// compara nomes ignorando espacos e caixa ("Run Service" == "RunService")
+static int name_loose_eq(const char* a, const char* b) {
+    while (*a || *b) {
+        while (*a == ' ' || *a == '_') a++;
+        while (*b == ' ' || *b == '_') b++;
+        if (!*a && !*b) return 1;
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        if (!*a || !*b) return 0;
+        a++; b++;
+    }
+    return 1;
+}
+
+// procura filho por CLASSE (GetService recebe nome de classe, nao nome de instancia)
+static uint64_t find_child_by_class(uint64_t parent, const char* cls) {
+    uint64_t arr = r64(parent + OFF_INST_CHILDREN);
+    if (!is_ptr(arr)) return 0;
+    uint64_t s = r64(arr), e = r64(arr + OFF_INST_CHILD_END);
+    if (!is_ptr(s) || !is_ptr(e) || e <= s) return 0;
+    uint64_t n = (e - s) / 8;
+    if (n > 4000) n = 4000;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t c = r64(s + i * 8);
+        if (!is_ptr(c)) continue;
+        char cn[80] = {0};
+        if (classname_of(c, cn, sizeof(cn)) && name_loose_eq(cn, cls)) return c;
+    }
+    return 0;
+}
+
 static uint64_t find_child(uint64_t parent, const char* name) {
     uint64_t arr = r64(parent + OFF_INST_CHILDREN);
     if (!is_ptr(arr)) return 0;
@@ -588,6 +620,87 @@ static int inst_trace_call(lua_State* S) {
     return 1;
 }
 
+// Capacidade ausente por desenho: criar instancia exige o heap do cliente (in-process).
+// Falha com o nome no log E no erro, em vez de "missing method" sem causa.
+// primeiro argumento string da pilha (metodo passa self como 1)
+static const char* first_string_arg(lua_State* S) {
+    for (int i = 1; i <= lua_gettop(S); i++)
+        if (lua_type(S, i) == LUA_TSTRING) return lua_tostring(S, i);
+    return "?";
+}
+
+static int l_instance_new(lua_State* S) {
+    const char* cls = first_string_arg(S);
+        char msg[192];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[gap] Instance.new(%s) indisponivel: requer o heap do cliente (in-process)", cls);
+        logline(msg);
+        g_logdirty = 1;
+        return (luaL_error(S, "Instance.new indisponivel neste desenho (in-process): %s", cls), 0);
+    }
+
+    static int l_getobjects(lua_State* S) {
+        const char* asset = first_string_arg(S);
+        char msg[192];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[gap] game:GetObjects(%s) indisponivel: requer instanciacao de asset no cliente", asset);
+        logline(msg);
+        g_logdirty = 1;
+        return (luaL_error(S, "game:GetObjects indisponivel neste desenho (in-process)"), 0);
+    }
+
+static int inst_ret_true(lua_State* S)  { (void)S; lua_pushboolean(S, 1); return 1; }
+static int inst_ret_false(lua_State* S) { (void)S; lua_pushboolean(S, 0); return 1; }
+
+// coleta recursiva de descendentes (limite de profundidade/quantidade para nao travar)
+static void collect_desc(uint64_t inst, int depth, int maxdepth, lua_State* S, int* idx) {
+    if (depth > maxdepth || *idx > 4000) return;
+    uint64_t arr = r64(inst + OFF_INST_CHILDREN);
+    if (!is_ptr(arr)) return;
+    uint64_t st = r64(arr), en = r64(arr + OFF_INST_CHILD_END);
+    if (!is_ptr(st) || !is_ptr(en) || en <= st) return;
+    uint64_t n = (en - st) / 8;
+    if (n > 2000) n = 2000;
+    for (uint64_t i = 0; i < n && *idx < 4000; i++) {
+        uint64_t c = r64(st + i * 8);
+        if (!is_ptr(c)) continue;
+        lua_pushinteger(S, ++(*idx));
+        pushinst(S, c);
+        lua_settable(S, -3);
+        collect_desc(c, depth + 1, maxdepth, S, idx);
+    }
+}
+
+static int inst_getdescendants(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    lua_newtable(S);
+    int idx = 0;
+    collect_desc(r->va, 0, 6, S, &idx);
+    return 1;
+}
+
+static int inst_getfullname(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    char parts[24][64];
+    int n = 0;
+    uint64_t cur = r->va;
+    for (int d = 0; d < 24 && is_ptr(cur); d++) {
+        char nm[64] = {0};
+        rname(cur, nm, sizeof(nm));
+        if (!nm[0]) break;
+        _snprintf_s(parts[n], 64, _TRUNCATE, "%s", nm);
+        n++;
+        cur = r64(cur + OFF_INST_PARENT);
+    }
+    char out[1600] = {0};
+    for (int i = n - 1; i >= 0; i--) {
+        if (out[0]) strncat_s(out, sizeof(out), ".", _TRUNCATE);
+        strncat_s(out, sizeof(out), parts[i], _TRUNCATE);
+    }
+    lua_pushstring(S, out);
+    return 1;
+}
+
 // __index: metodos primeiro, depois propriedades
 static int inst_index(lua_State* S) {
     RInst* r = toinst(S, 1);
@@ -597,6 +710,8 @@ static int inst_index(lua_State* S) {
     if (!strcmp(k, "WaitForChild")) { lua_pushcfunction(S, inst_waitforchild); return 1; }
     if (!strcmp(k, "GetChildren")) { lua_pushcfunction(S, inst_getchildren); return 1; }
     if (!strcmp(k, "IsA")) { lua_pushcfunction(S, inst_isa); return 1; }
+    if (!strcmp(k, "GetDescendants")) { lua_pushcfunction(S, inst_getdescendants); return 1; }
+    if (!strcmp(k, "GetFullName")) { lua_pushcfunction(S, inst_getfullname); return 1; }
     if (!strcmp(k, "Name")) { char nm[64]={0}; rname(r->va, nm, sizeof(nm)); lua_pushstring(S, nm); return 1; }
     if (!strcmp(k, "ClassName")) { char c[64]={0}; classname_of(r->va, c, sizeof(c)); lua_pushstring(S, c); return 1; }
     if (!strcmp(k, "Parent")) { return pushinst(S, r64(r->va + 0x60)); }
@@ -608,6 +723,12 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "MaxHealth")) { lua_pushnumber(S, rf(r->va + OFF_HUM_MAXHEALTH)); return 1; }
         if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(S, rf(r->va + OFF_HUM_WALKSPEED)); return 1; }
         if (!strcmp(k, "JumpPower")) { lua_pushnumber(S, rf(r->va + OFF_HUM_JUMPPOWER)); return 1; }
+    }
+    if (!_stricmp(cls, "RunService")) {
+        if (!strcmp(k, "IsStudio"))  { lua_pushcfunction(S, inst_ret_false); return 1; }  // cliente vivo
+        if (!strcmp(k, "IsClient"))  { lua_pushcfunction(S, inst_ret_true);  return 1; }
+        if (!strcmp(k, "IsServer"))  { lua_pushcfunction(S, inst_ret_false); return 1; }
+        if (!strcmp(k, "IsRunning")) { lua_pushcfunction(S, inst_ret_true);  return 1; }
     }
     if (!_stricmp(cls, "Player")) {
         if (!strcmp(k, "UserId")) { lua_pushnumber(S, (double)r64(r->va + OFF_PLAYER_USERID)); return 1; }
@@ -746,7 +867,14 @@ static int game_getservice(lua_State* S) {
     uint64_t dm = g_dm();
     if (!is_ptr(dm)) { lua_pushnil(S); return 1; }
     uint64_t svc = find_child(dm, name);
-    if (!is_ptr(svc) && !_stricmp(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
+    if (!is_ptr(svc)) svc = find_child_by_class(dm, name);   // "Run Service" atende "RunService"
+    if (!is_ptr(svc) && name_loose_eq(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
+    if (!is_ptr(svc)) {
+        char msg[128];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[svc] GetService(%s) nao encontrado na arvore", name);
+        logline(msg);
+        g_logdirty = 1;
+    }
     return pushinst(S, svc);
 }
 static int game_index(lua_State* S);
@@ -781,6 +909,7 @@ static int game_index(lua_State* S) {
     const char* k = luaL_checkstring(S, 2);
     if (!strcmp(k, "HttpGet") || !strcmp(k, "HttpGetAsync")) { lua_pushcfunction(S, game_httpget); return 1; }
     if (!strcmp(k, "GetService")) { lua_pushcfunction(S, game_getservice); return 1; }
+    if (!strcmp(k, "GetObjects")) { lua_pushcfunction(S, l_getobjects); return 1; }
     if (!strcmp(k, "PlaceId")) { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_PLACEID) : 0); return 1; }
     if (!strcmp(k, "JobId")) { uint64_t dm = g_dm(); char j[80]={0}; if (is_ptr(dm)) rstr(dm + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
     if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { uint64_t dm = g_dm(); return pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0); }
@@ -1153,13 +1282,15 @@ static void executor_api(lua_State* S) {
     uint64_t dm = g_dm();
     pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0);
     lua_setglobal(S, "workspace");
+    // Instance.new: existe como porta de falha explicita (nao como fake)
+    lua_newtable(S);
+    lua_pushcfunction(S, l_instance_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "Instance");
     // funcs
     lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait");
     lua_pushcfunction(S, l_tick); lua_setglobal(S, "tick");
-    // task lib
-    lua_newtable(S);
-    lua_pushcfunction(S, l_wait); lua_setfield(S, -2, "wait");
-    lua_setglobal(S, "task");
+    // task: o modulo rbx_task registra spawn/delay/defer/wait/cancel. NAO sobrescrever aqui
+    // (era o defeito: a UI criava task = {wait} e matava spawn/delay/defer).
     drawing_api(S);
 }
 
