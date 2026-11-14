@@ -73,3 +73,22 @@ expor `HvTick()` / `HvTicks()`, chamado pelo detour.
 3. Re-medir UNC com execucao in-process; meta 75%+.
 
 SHA-256 dos binarios desta release: ver `release-notes-v2.9.0.sha256`.
+---
+
+## Adendo 2026-11-14 — rota de carga por proxy: TESTADA e REJEITADA (medicao)
+
+Hipotese: carregar a DLL pelo loader do Windows (proxy de uma DLL que o cliente ja importa), em vez
+de patch em tempo de execucao.
+
+- Proxy `WebView2Loader.dll` com os 5 exports, forward para `WebView2Loader_orig.dll`.
+  Sandbox (`C:\hv\testproxy`): DllMain roda no attach, 5/5 exports, `CompareBrowserVersions(120,121)`
+  devolve `-1` pela original.
+- Cliente real: **exit `0xC0000005` no start, e o log do proxy nem e criado** -> `DllMain` nunca roda.
+  Com a DLL original restaurada o cliente sobe normal (pid 21104, 1,45 GB).
+- Causa coerente: o anti-tamper intercepta `NtMapViewOfSection`/`NtProtectVirtualMemory` dentro do
+  processo e recusa imagem nao assinada. E a mesma raiz do `SetWindowsHookEx` falhar na 2.8.0. O
+  mapa manual nao sofre disso porque escreve as paginas e nunca chama `NtMapViewOfSection`.
+- Estado: mods do Fishstrap removidos, pasta do cliente com a DLL original (sha `a8a6cd8d...`),
+  artefatos guardados em `C:\hv\WebView2Loader.proxy.dll` e `C:\hv\backup\`.
+- Revalidacao apos o teste: hot-patch no cliente novo (pid 21104) -> `INJECT-OK`, `dllmain_rodou=1`,
+  `thread=20340` (20 ticks/s com o cliente ocioso na tela inicial).
