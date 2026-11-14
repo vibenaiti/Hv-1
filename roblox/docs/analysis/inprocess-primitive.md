@@ -58,3 +58,53 @@ OK pid=5952 dll=C:\hv\mo-client.dll remote=000002096E710000 LoadLibrary=0xC00007
 A primitiva existe e esta provada. O bloqueio atual e no **carregamento da imagem** pelo loader do
 cliente, nao no acesso ao processo. O proximo passo tecnico e o manual mapping — e ele tambem e o
 que um executor de mercado usa, por nao depender de assinatura.
+
+---
+
+## 4. Manual mapping por biblioteca publica (sRDI) — 2026-11-14 11:1x
+
+Em vez de escrever um reflective loader a mao, usei a implementacao publica e documentada:
+**sRDI** (github.com/monoxgas/sRDI) — converte a DLL em shellcode que se auto-mapeia (remap de
+secoes, relocacoes, imports, TLS callbacks), sem passar pelo loader do Windows.
+Alternativa avaliada: **libpeconv** (github.com/hasherezade/libpeconv, BSD-2).
+
+Procedimento usado (reproduzivel):
+```
+git clone --depth 1 https://github.com/monoxgas/sRDI.git C:/hv/sRDI
+cd C:/hv/sRDI/Python && python ConvertToShellcode.py C:/hv/mo-client.dll   # -> mo-client.bin
+mo-inject.exe <pid> C:/hv/mo-client.bin        # nosso injetor, modo shellcode
+```
+
+### Prova em cmd.exe: PASSOU
+```
+OK-SHELLCODE pid=21192 base=0x2A70C1F0000 exit=0x80000000
+INJECT-OK / host=C:\Windows\system32\cmd.exe / host_base=00007FF6519D0000   (dll= vazio: modulo mapeado a mao)
+```
+
+### Cliente Roblox: MESMO codigo pelas duas rotas
+```
+LoadLibrary : exit=0xC000071C
+shellcode   : exit=0xC000071C
+```
+Sem log escrito; cliente intacto. O codigo **identico** em caminhos tao diferentes indica que o
+thread remoto nao executou nosso codigo (nao e o loader recusando a imagem).
+
+### Mitigacoes medidas (nenhuma bloqueia)
+| politica | valor |
+|---|---|
+| `ProcessSignaturePolicy` | 0 = NoSignatureCheck |
+| `ProcessDynamicCodePolicy` | 0 |
+| `ProcessControlFlowGuardPolicy` | 0 |
+| `ProcessImageLoadPolicy` | 0 |
+| `ProcessExtensionPointDisablePolicy` | 0 |
+| AppContainer | 0 |
+| integridade do token | **0x3000 (High)** -> escrita em C:\hv seria permitida |
+`0xC000071C` nao e NTSTATUS reconhecido (`RtlNtStatusToDosError` devolve 87).
+
+### Proximo teste decisivo (nao adivinhar)
+1. Provar execucao por canal independente do filesystem: o payload sinaliza um **evento nomeado**
+   (`Global\HV2PROOF`) e o injetor faz `WaitForSingleObject`. Se o evento disparar, a injecao
+   funciona e o problema era so a escrita do log.
+2. Ler o contexto do thread remoto (`GetThreadContext`) para ver se ele chegou a executar.
+3. Detectar hooks in-process: comparar os prologos de `NtCreateThreadEx`/`LdrLoadDll` da ntdll
+   **do processo** com a ntdll em disco. Diferenca = hook (anti-tamper de thread/carga).
