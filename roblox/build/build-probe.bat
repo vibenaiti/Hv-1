@@ -1,0 +1,41 @@
+@echo off
+rem build-probe.bat - compila sondas de injecao (nao depende de Luau nem de SysWhispers).
+setlocal
+if "%HV_ROOT%"==""   set "HV_ROOT=C:\hv"
+if "%VER%"==""       set "VER=10.0.28000.0"
+if "%SDK%"==""       set "SDK=%HV_ROOT%\wdk\Microsoft.Windows.SDK.CPP.10.0.28000.1721\c"
+if "%SDKX64%"==""    set "SDKX64=%HV_ROOT%\wdk\Microsoft.Windows.SDK.CPP.x64.10.0.28000.1721\c"
+if "%MSVC_ROOT%"=="" set "MSVC_ROOT=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
+for /d %%i in ("%MSVC_ROOT%\*") do set "MSVC=%%i"
+if not exist "%MSVC%\bin\Hostx64\x64\cl.exe" ( echo MSVC-NAO-ENCONTRADO & exit /b 1 )
+set "SRC=%~dp0..\tool\probes"
+set "INC=/I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include""
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\hv_probe.cpp" /Fe"%HV_ROOT%\hv_probe.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo BUILD-FAIL & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_probe.exe
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\hv_hijack.cpp" /Fe"%HV_ROOT%\hv_hijack.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo BUILD-FAIL-HIJACK & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_hijack.exe
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\hv_ctxtest.cpp" /Fe"%HV_ROOT%\hv_ctxtest.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo BUILD-FAIL-CTXTEST & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_ctxtest.exe
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% /I"%HV_ROOT%\hde64" "%SRC%\hv_patch.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_patch.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
+if errorlevel 1 ( echo BUILD-FAIL-PATCH & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_patch.exe
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\victim.cpp" /Fe"%HV_ROOT%\victim.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
+if errorlevel 1 ( echo BUILD-FAIL-VICTIM & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\victim.exe
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% /I"%HV_ROOT%\hde64" "%~dp0..\tool\probes\hv_load.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_load.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
+if errorlevel 1 ( echo BUILD-FAIL-LOAD & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_load.exe
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /LD /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\src\mo-client.cpp" /Fe"%HV_ROOT%\mo-client.dll" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL
+if errorlevel 1 ( echo BUILD-FAIL-MOCLIENT & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\mo-client.dll
