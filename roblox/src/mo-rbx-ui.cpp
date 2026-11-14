@@ -15,6 +15,7 @@
 #include "rbx_core.h"
 #include "rbx_modules.h"
 #include "rbx_offsets.h"
+#include "ui_theme.h"
 // Luau: lua_pushcfunction exige nome; adapta
 #ifdef lua_pushcfunction
 #undef lua_pushcfunction
@@ -910,6 +911,34 @@ static int draw_remove(lua_State* S) { DrawObj* d = todraw(S, 1); d->used = 0; r
 
 static void esp_track(void);
 static void esp_debug(void) { }
+// cartao de status desenhado no overlay, com a mesma linguagem do painel
+static void hud_paint(HDC dc, int x, int y) {
+    const int W = 306, H = 110;
+    RECT card = { x, y, x + W, y + H };
+    theme::fill(dc, card, theme::PanelBack);
+    theme::frame(dc, card, theme::Sep);
+    theme::accent_bar(dc, x, y + 10, H - 20, theme::Accent);
+
+    static HFONT fT = NULL, fL = NULL;
+    if (!fT) fT = CreateFontA(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, "Segoe UI");
+    if (!fL) fL = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_MODERN, "Consolas");
+    HGDIOBJ of = SelectObject(dc, fT);
+    SetBkMode(dc, TRANSPARENT);
+    theme::text(dc, x + 14, y + 9, "HV-2  M/O", theme::Accent);
+    SelectObject(dc, fL);
+    theme::text(dc, 0, y + 11, RBX_VERSION, theme::Muted, true, x + W - 12);
+    theme::fill(dc, RECT{ x + 14, y + 32, x + W - 12, y + 33 }, theme::Sep);
+
+    int yy = y + 38;
+    theme::text(dc, x + 14, yy, g_l1, g_c1); yy += 18;
+    theme::text(dc, x + 14, yy, g_l2, g_c2); yy += 18;
+    theme::text(dc, x + 14, yy, g_l3, theme::TextDim); yy += 18;
+    theme::text(dc, x + 14, yy, g_l4, theme::Copyright);
+    SelectObject(dc, of);
+}
+
 static void esp_render(void) {
     esp_track();
     esp_debug();
@@ -967,23 +996,8 @@ static void esp_render(void) {
             DeleteObject(p);
         }
     }
-    // status block (ex-painel HV-1 RBX) no canto do jogo
-    {
-        HBRUSH bg2 = CreateSolidBrush(RGB(10, 10, 14));
-        RECT sr = { 8, 8, 308, 140 };
-        FillRect(dc, &sr, bg2);
-        DeleteObject(bg2);
-        SetBkMode(dc, TRANSPARENT);
-        HFONT f2 = CreateFontA(17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, "Consolas");
-        SelectObject(dc, f2);
-        SetTextColor(dc, RGB(120, 200, 255)); TextOutA(dc, 16, 14, "HV-2 M/O 2.0.1", 14);
-        SetTextColor(dc, g_c1); TextOutA(dc, 16, 38, g_l1, (int)strlen(g_l1));
-        SetTextColor(dc, g_c2); TextOutA(dc, 16, 60, g_l2, (int)strlen(g_l2));
-        SetTextColor(dc, RGB(200, 200, 200)); TextOutA(dc, 16, 82, g_l3, (int)strlen(g_l3));
-        SetTextColor(dc, RGB(140, 140, 140)); TextOutA(dc, 16, 104, g_l4, (int)strlen(g_l4));
-        DeleteObject(f2);
-    }
+    // HUD in-game no padrao NULL/VISION
+    hud_paint(dc, 12, 12);
     ReleaseDC(g_esp, dc);
 }
 static BOOL CALLBACK enum_wnd(HWND w, LPARAM l) {
@@ -1215,101 +1229,20 @@ static float g_jpTargets[] = {40.0f, 60.0f, 80.0f, 120.0f};
 static int   g_jpIdx = 0;
 static int   g_jpOn = 0;
 
-// ---------- janelas ----------
+// ---------- painel (globais exigidos por ui_pipe.inc e ui_panel.inc) ----------
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "wininet.lib")
-#define UI_W 300
-#define UI_H 132
 static HWND g_panel = NULL;
-static HWND g_edit = NULL, g_out = NULL, g_btnExec = NULL, g_btnClear = NULL;
+static HWND g_edit = NULL, g_out = NULL, g_list = NULL, g_url = NULL;
+static HWND g_btnExec = NULL, g_btnClear = NULL, g_btnLoad = NULL, g_btnSave = NULL;
+static HWND g_btnRun = NULL, g_btnRefresh = NULL, g_btnRunUrl = NULL;
 static int  g_panelOpen = 0;
-
-
-static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    return DefWindowProcA(w, m, wp, lp);
-}
-static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_COMMAND) {
-        if ((HWND)lp == g_btnExec && HIWORD(wp) == BN_CLICKED) {
-            // RE-LE main.lua do disco a cada EXECUTE (deploy externo vive aqui)
-            HANDLE fr = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-            if (fr != INVALID_HANDLE_VALUE) {
-                DWORD fsz = GetFileSize(fr, NULL);
-                if (fsz > 0 && fsz < 200000) {
-                    char* buf = (char*)malloc(fsz + 2);
-                    DWORD rd = 0; ReadFile(fr, buf, fsz, &rd, NULL); buf[rd] = 0;
-                    SetWindowTextA(g_edit, buf);
-                    free(buf);
-                }
-                CloseHandle(fr);
-            }
-            int len = GetWindowTextLengthA(g_edit);
-            char* code = (char*)malloc(len + 2);
-            GetWindowTextA(g_edit, code, len + 1);
-            CreateDirectoryA("C:\\hv\\rbx-scripts", NULL);
-            HANDLE f = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            DWORD wr; WriteFile(f, code, len, &wr, NULL); CloseHandle(f);
-            g_logbuf[0] = 0;
-            memset(g_draw, 0, sizeof(g_draw));
-            g_hasTick = 0;
-            char msg[64];
-            _snprintf(msg, sizeof(msg), "[exec] %d bytes (async)", len); logline(msg);
-            // enfileira pro worker thread
-            while (g_execCode) Sleep(20);
-            g_execCode = code;
-            g_execReq = 1;
-            g_logdirty = 1;
-            return 0;
-        }
-        if ((HWND)lp == g_btnClear && HIWORD(wp) == BN_CLICKED) {
-            SetWindowTextA(g_edit, "");
-            return 0;
-        }
-    }
-    if (m == WM_CLOSE) { ShowWindow(w, SW_HIDE); g_panelOpen = 0; return 0; }
-    return DefWindowProcA(w, m, wp, lp);
-}
-static void panel_toggle(HINSTANCE hi) {
-    if (!g_panel) {
-        WNDCLASSA wc = {0};
-        wc.lpfnWndProc = PanelProc; wc.hInstance = hi; wc.lpszClassName = "hvrbxpanel";
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        RegisterClassA(&wc);
-        g_panel = CreateWindowExA(WS_EX_TOPMOST, "hvrbxpanel", "HV-1 Executor",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            340, 24, 720, 500, NULL, NULL, hi, NULL);
-        HFONT mono = CreateFontA(15, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_MODERN, "Consolas");
-        g_edit = CreateWindowExA(0, "EDIT", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-            8, 8, 696, 300, g_panel, NULL, hi, NULL);
-        SendMessageA(g_edit, WM_SETFONT, (WPARAM)mono, 1);
-        g_btnExec = CreateWindowExA(0, "BUTTON", "EXECUTE",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 8, 316, 120, 28, g_panel, NULL, hi, NULL);
-        g_btnClear = CreateWindowExA(0, "BUTTON", "CLEAR",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 136, 316, 90, 28, g_panel, NULL, hi, NULL);
-        g_out = CreateWindowExA(0, "EDIT", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-            8, 352, 696, 108, g_panel, NULL, hi, NULL);
-        SendMessageA(g_out, WM_SETFONT, (WPARAM)mono, 1);
-        HANDLE f = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD sz = GetFileSize(f, NULL);
-            char* buf = (char*)malloc(sz + 1);
-            DWORD rd; ReadFile(f, buf, sz, &rd, NULL); buf[rd] = 0;
-            SetWindowTextA(g_edit, buf);
-            free(buf); CloseHandle(f);
-        }
-    }
-    g_panelOpen = !g_panelOpen;
-    ShowWindow(g_panel, g_panelOpen ? SW_SHOW : SW_HIDE);
-    if (g_panelOpen) SetForegroundWindow(g_panel);
-}
+static int  g_tab = 0;      // 0 = EXECUTOR, 1 = SCRIPTS, 2 = INFO
 
 // canal de controle (MCP/agente): definido em ui_pipe.inc
 #include "ui_pipe.inc"
+#include "ui_panel.inc"
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
     // 1. canal: sem HV mapeado nao ha o que fazer, e' falha explicita com instrucao
@@ -1434,11 +1367,17 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
             }
             LeaveCriticalSection(&g_luaLock);
             if (g_logdirty && g_out) {
-                SetWindowTextA(g_out, g_logbuf);
+                // log e' UTF-8; o controle e' Unicode
+                { static wchar_t wlog[16384];
+                  MultiByteToWideChar(CP_UTF8, 0, g_logbuf, -1, wlog, 16384);
+                  SetWindowTextW(g_out, wlog); }
                 SendMessageA(g_out, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-                SendMessageA(g_out, EM_SCROLLCARET, 0, 0);
+                                { int n = GetWindowTextLengthW(g_out);
+                                  SendMessageW(g_out, EM_SETSEL, (WPARAM)n, (LPARAM)n);
+                                  SendMessageW(g_out, EM_SCROLLCARET, 0, 0); }
                 g_logdirty = 0;
             }
+            if (g_panel) panel_refresh();   // footer ao vivo + aba INFO
         }
         Sleep(10);
     }
