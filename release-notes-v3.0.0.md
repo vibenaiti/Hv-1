@@ -232,7 +232,7 @@ hv_load --stage 0 --restore   -> TICKS delta=5760, PATCH removido, imagem em 0x2
                                 vivo a t+141 s (passou a janela de ~113 s)  => imagem mapeada sozinha nao mata
 hv_load --stage 3 --restore   -> dllmain_rodou=1, place=137629355240872, visited=59623, scripts=38559,
                                 PATCH removido em t+3 s
-                                vivo a t+166 s
+                                vivo a t+344 s (5min44), em jogo, probe ok, sem crash
 ```
 
 Leitura honesta: **a hipotese "patch permanente mata" esta refutada como causa unica** (o caso 3 removeu
