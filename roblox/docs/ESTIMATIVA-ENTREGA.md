@@ -85,7 +85,7 @@ da minha estimativa (10-20 sessoes) decompoe em **primitivas 4-6** + **wrappers 
 | fork | o que e' | UNC alcancavel | custo |
 |---|---|---|---|
 | **1. usar o `lua_State` do proprio cliente** | injetar, achar o estado, andar o GC, trocar closures | **99 % e 100 % sUNC** | 6-12 sessoes (B) + risco de anti-tamper |
-| **2. VM propria com objetos proxy** | nosso Luau in-process, objetos que imitam o DataModel | **~50-55 %** (os 41 nomes de introspecao — `getgc`, `debug.*`, hooks — nao tem como devolver objeto real) | mais barato, mas nao chega a 75 % pelo PROPRIO criterio da metrica |
+| **2. VM propria com objetos proxy** | nosso Luau in-process, objetos que imitam o DataModel | **~50-55 % (inferencia)** (os 41 nomes de introspecao — `getgc`, `debug.*`, hooks — nao tem como devolver objeto real) | mais barato, mas nao chega a 75 % pelo PROPRIO criterio da metrica |
 
 Consequencia: o fork 2 nao e' atalho para o piso; e' um teto menor. 75 % exige o fork 1.
 
