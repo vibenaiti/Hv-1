@@ -937,6 +937,8 @@ static int game_index(lua_State* S) {
     if (!strcmp(k, "GetService")) { lua_pushcfunction(S, game_getservice); return 1; }
     if (!strcmp(k, "GetObjects")) { lua_pushcfunction(S, l_getobjects); return 1; }
     if (!strcmp(k, "PlaceId")) { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_PLACEID) : 0); return 1; }
+    if (!strcmp(k, "GameId"))  { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_GAMEID) : 0); return 1; }
+    if (!strcmp(k, "CreatorId")) { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_CREATORID) : 0); return 1; }
     if (!strcmp(k, "JobId")) { uint64_t dm = g_dm(); char j[80]={0}; if (is_ptr(dm)) rstr(dm + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
     if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { uint64_t dm = g_dm(); return pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0); }
     lua_pushnil(S);
