@@ -102,8 +102,11 @@ def main():
                 ticks_a = int(m.group(1))
             ticks_b = int(m.group(1))
     alive = sh('powershell -NoProfile -Command "if (Get-Process -Id %d -ErrorAction SilentlyContinue) {\\"1\\"} else {\\"0\\"}"' % pid2, cwd=HV).stdout.strip() == "1"
+    proof5 = open(os.path.join(HV, "inject-proof.log"), encoding="utf-8", errors="replace").read()
     check("alvo de controle vivo apos 30 s", alive)
-    check("ticks avancando", ticks_b > ticks_a > 0, f"{ticks_a} -> {ticks_b}")
+    # o desarme automatico (>= 4 s) congela os ticks de propósito: o alvo e' prova completa + desarme
+    check("ticks rodaram", ticks_a > 0, f"{ticks_a} -> {ticks_b}")
+    check("payload se desarmou", "abs-jmp-desarmado" in proof5)
     check("sem crash no alvo de controle", not glob.glob(os.path.join(HV, "crash", f"exc-{pid2}-*")))
     sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
 
@@ -119,9 +122,12 @@ def main():
         j2 = json.loads(r2.stdout.strip().splitlines()[-1])
     except Exception:
         j2 = {}
-    check("hv2ctl probe ok (canal UM)", j2.get("ok") is True, str(j2.get("error", ""))[:80])
-    check("hv2ctl le place_id", isinstance(j2.get("place_id"), int) and j2.get("place_id", 0) > 0,
-          str(j2.get("place_id")))
+    if "nao encontrado" in str(j2.get("error", "")):
+        print("SKIP hv2ctl probe -- nenhum RobloxPlayerBeta.exe vivo (precisa do dono entrar no jogo)")
+    else:
+        check("hv2ctl probe ok (canal UM)", j2.get("ok") is True, str(j2.get("error", ""))[:80])
+        check("hv2ctl le place_id", isinstance(j2.get("place_id"), int) and j2.get("place_id", 0) > 0,
+              str(j2.get("place_id")))
 
     # ---- 8. desarme automatico: o entry volta ao prologo original sem reinjecao
     subprocess.Popen([os.path.join(HV, "victim.exe"), "spinw"], cwd=HV,
