@@ -229,37 +229,66 @@ int main(int argc, char** argv) {
     memcpy(T.b, theirs, stolen); T.n = stolen;
     T.u8(0xFF); T.u8(0x25); T.u32(0); T.u64(target + stolen);
 
-    // detour: preserva volatiles, incrementa contador, inicializa DllMain uma vez, chama HvTick
+    // detour: preserva TODOS os volateis que usa, incrementa contador, inicializa DllMain uma vez e
+    // chama HvTick. REGRA: nunca tocar em rbx/rbp/rsi/rdi/r12-r15 (callee-saved) — clobar um deles
+    // faz o prologo de PeekMessageW salvar/devolver lixo ao chamador (foi o que degradou o cliente).
     Emit D; memset(&D, 0, sizeof(D));
     D.u8(0x9C);                                   // pushfq
-    int vols[6] = {0, 1, 2, 8, 9, 10};            // rax rcx rdx r8 r9 r10
-    for (int i = 0; i < 6; i++) D.push_reg(vols[i]);
-    D.movabs(0, st);                              // rax = state
-    D.u8(0x48); D.u8(0x8B); D.u8(0x18);           // mov rbx,[rax]
-    D.u8(0x48); D.u8(0xFF); D.u8(0xC3);           // inc rbx
-    D.u8(0x48); D.u8(0x89); D.u8(0x18);           // mov [rax],rbx
-    // bloco de init (emitido a parte para o desvio ser calculado, nao chutado)
-    Emit I; memset(&I, 0, sizeof(I));
-    I.u8(0x48); I.u8(0xC7); I.u8(0x00); I.u32(1); // mov qword [rax],1
-    I.sub_rsp(0x20);
-    I.movabs(1, base);                            // rcx = base (HINSTANCE)
-    I.movabs(2, 1);                               // rdx = DLL_PROCESS_ATTACH
-    I.movabs(8, 0);                               // r8  = 0
-    I.movabs(0, entry_addr);
-    I.call_rax();
-    I.add_rsp(0x20);
-    if (I.n > 0x70) { printf("FAIL bloco init\n"); return 1; }
-    D.movabs(0, st + 8);
-    D.u8(0x48); D.u8(0x8B); D.u8(0x18);           // mov rbx,[rax]
-    D.u8(0x48); D.u8(0x85); D.u8(0xDB);           // test rbx,rbx
-    D.u8(0x75); D.u8((unsigned char)I.n);         // jnz <depois do bloco init>
-    for (int i = 0; i < I.n; i++) D.u8(I.b[i]);
+    int vols[7] = {0, 1, 2, 8, 9, 10, 11};        // rax rcx rdx r8 r9 r10 r11
+    for (int i = 0; i < 7; i++) D.push_reg(vols[i]);
+    D.movabs(11, st);                             // r11 = state
+    D.u8(0x4D); D.u8(0x8B); D.u8(0x03);           // mov r8,[r11]  (REX.W+W: 0x4D, 0x4C leria [rbx])
+    D.u8(0x49); D.u8(0xFF); D.u8(0xC0);           // inc r8
+    D.u8(0x4D); D.u8(0x89); D.u8(0x03);           // mov [r11],r8
+
+    // tabela de excecao (.pdata) da imagem: sem registrar, __try/__except dentro do codigo mapeado
+    // a mao NAO funciona (o unwinder nao acha a funcao) e o primeiro acesso protegido mata o processo.
+    unsigned long long pdata_addr = 0; unsigned int pdata_count = 0;
+    {   IMAGE_DATA_DIRECTORY* d = &nt->OptionalHeader.DataDirectory[3];
+        if (d->Size) { pdata_addr = base + d->VirtualAddress; pdata_count = d->Size / 12; } }
+    unsigned long long raf_addr = 0;
+    {   unsigned long long nl = 0, nh = 0;
+        HMODULE hnt = GetModuleHandleA("ntdll.dll");
+        if (module_range(pid, "ntdll.dll", &nl, &nh) && hnt) {
+            FARPROC p = GetProcAddress(hnt, "RtlAddFunctionTable");
+            if (p) raf_addr = nl + (unsigned long long)((ULONG_PTR)p - (ULONG_PTR)hnt);
+        } }
+    printf("pdata=0x%llX entradas=%u RtlAddFunctionTable=0x%llX\n", pdata_addr, pdata_count, raf_addr);
+    if (!raf_addr) { printf("AVISO: RtlAddFunctionTable nao resolvido (SEH no alvo vai falhar)\n"); }
+
+    // bloco "init uma vez" (emitido a parte para o desvio ser CALCULADO, nao chutado)
+    Emit K; memset(&K, 0, sizeof(K));
+    K.u8(0x49); K.u8(0xC7); K.u8(0x43); K.u8(0x08); K.u32(1); // mov qword [r11+8],1
+    // RtlAddFunctionTable(pdata, count, base)
+    if (raf_addr) {
+        K.sub_rsp(0x28);
+        K.movabs(1, pdata_addr);
+        K.movabs(2, pdata_count);
+        K.movabs(8, base);
+        K.movabs(0, raf_addr);
+        K.call_rax();
+        K.add_rsp(0x28);
+    }
+    K.sub_rsp(0x28);
+    K.movabs(1, base);                            // rcx = HINSTANCE
+    K.movabs(2, 1);                               // rdx = DLL_PROCESS_ATTACH
+    K.movabs(8, 0);                               // r8  = 0
+    K.movabs(0, entry_addr);
+    K.call_rax();
+    K.add_rsp(0x28);
+    if (K.n > 0x7F) { printf("FAIL bloco init (%d)\n", K.n); return 1; }
+
+    D.u8(0x49); D.u8(0x8B); D.u8(0x43); D.u8(0x08); // mov rax,[r11+8]   (flag)
+    D.u8(0x48); D.u8(0x85); D.u8(0xC0);           // test rax,rax
+    D.u8(0x75); D.u8((unsigned char)K.n);         // jnz <fim do bloco init>
+    for (int i = 0; i < K.n; i++) D.u8(K.b[i]);
+
     // HvTick()
-    D.sub_rsp(0x20);
+    D.sub_rsp(0x28);   // 0x20 shadow + 8 pad: no call o RSP precisa ser 0 mod 16
     D.movabs(0, tick_addr);
     D.call_rax();
-    D.add_rsp(0x20);
-    for (int i = 5; i >= 0; i--) D.pop_reg(vols[i]);
+    D.add_rsp(0x28);
+    for (int i = 6; i >= 0; i--) D.pop_reg(vols[i]);
     D.u8(0x9D);                                   // popfq
     D.movabs(0, tramp);
     D.u8(0xFF); D.u8(0xE0);                       // jmp rax
@@ -276,6 +305,23 @@ int main(int argc, char** argv) {
     if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)target, patch, 14, &bw)) { printf("FAIL wpm patch\n"); return 1; }
     VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oldp, &oldp);
     printf("PATCH instalado em 0x%llX -> 0x%llX\n", target, detour);
+    {   // confere o patch E o detour (medir, nao supor)
+        unsigned char rb[16] = {0};
+        SIZE_T rr = 0;
+        ReadProcessMemory(hp, (void*)(ULONG_PTR)target, rb, 16, &rr);
+        printf("readback patch: "); for (int i = 0; i < 8; i++) printf("%02X ", rb[i]);
+        printf("%s\n", memcmp(rb, patch, 14) ? "-> PATCH AUSENTE" : "-> confirmado");
+        unsigned char db[16] = {0};
+        ReadProcessMemory(hp, (void*)(ULONG_PTR)detour, db, 16, &rr);
+        printf("readback detour 0x%llX: ", detour);
+        for (int i = 0; i < 16; i++) printf("%02X ", db[i]);
+        printf("\n");
+        unsigned char tb[8] = {0};
+        ReadProcessMemory(hp, (void*)(ULONG_PTR)tramp, tb, 8, &rr);
+        printf("readback tramp 0x%llX: ", tramp);
+        for (int i = 0; i < 8; i++) printf("%02X ", tb[i]);
+        printf("\n");
+    }
 
     // ---------- 6. bombeia mensagens e mede ----------
     {   struct P { DWORD pid; } pp = { pid };

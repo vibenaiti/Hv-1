@@ -147,6 +147,15 @@ int main(int argc, char** argv) {
     }
 
     // ---- 7. mede ----
+    // MEDE REVERSAO: le os bytes do patch a cada segundo (anti-tamper pode restaurar a pagina)
+    for (int i = 0; i < 5; i++) {
+        unsigned char rb[16] = {0};
+        SIZE_T rr = 0;
+        ReadProcessMemory(hp, (void*)(ULONG_PTR)target, rb, 16, &rr);
+        printf("recheck t=%ds bytes0-3=%02X%02X%02X%02X %s\n", i, rb[0], rb[1], rb[2], rb[3],
+               memcmp(rb, patch, 14) ? "PATCH REVERTIDO" : "patch presente");
+        Sleep(1000);
+    }
     // O alvo pode estar bloqueado DENTRO da funcao hookada: sem nova chamada, o detour nao roda.
     // Bombeia mensagens para as janelas do alvo (faz o loop chamar a API de novo).
     {   struct P { DWORD pid; int n; } pp = { pid, 0 };
