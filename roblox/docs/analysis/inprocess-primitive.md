@@ -203,3 +203,44 @@ KiRaiseUserExceptionDispatcher
 2. Validar no `cmd.exe` (deve continuar OK) e depois no cliente.
 3. Com execucao in-process provada: mover a VM/modules para dentro (o que destrava
    `Instance.new`, closures, metatable, getconnections, getgc -> os ~46 testes da UNC que faltam).
+
+
+---
+
+## 7. Syscall direta integrada (SysWhispers3) — resultado: o bloqueio e MAIS FUNDO que a ntdll
+
+Integracao (ferramenta publica, conforme diretriz):
+```
+git clone --depth 1 https://github.com/klezvirus/SysWhispers3 C:/hv/SysWhispers3
+python syswhispers.py -f NtAllocateVirtualMemory,NtWriteVirtualMemory,NtProtectVirtualMemory,NtCreateThreadEx \
+       -a x64 -c msvc -o syscalls        # gera syscalls.c/.h/-asm.x64.asm
+```
+`mo-inject` passou a usar `Sw3NtAllocateVirtualMemory`, `Sw3NtWriteVirtualMemory` e
+`Sw3NtCreateThreadEx` (stubs com instrucao `syscall` propria); `build-inject.bat` monta o .asm com
+`ml64` e linka `syscalls.obj`.
+
+### Medicao
+
+| alvo | rota | resultado |
+|---|---|---|
+| `cmd.exe` | syscall direta | `OK-SHELLCODE exit=0x80000000` + prova escrita (funciona) |
+| Roblox 5952 | syscall direta | `exit=0xC000071C`, **sem prova** |
+
+**O codigo e EXATAMENTE o mesmo das rotas anteriores.** Contornar os 28 hooks da ntdll nao mudou
+nada -> o bloqueio **nao esta no user-mode hookado** que o PE-sieve listou.
+
+### O que isso implica
+
+1. Ou o protetor intercepta no **kernel** (callback de criacao de thread / protecao de processo), ou
+2. o thread chega a rodar e **morre no tratamento de excecao**: `KiUserExceptionDispatcher` esta na
+   lista de hooks — qualquer excecao do nosso shellcode cai no protetor, que encerra o thread com
+   codigo sintetico.
+
+### Proximos testes (decisivos, baratos)
+
+1. **Payload minimo sem excecao**: uma shellcode que so chama `CreateFileW` e retorna 0. Se rodar,
+   o problema e excecao/exception-dispatcher; se nao rodar, e bloqueio de execucao no kernel.
+2. **Isolar a etapa**: chamar `Sw3NtAllocateVirtualMemory` e conferir (via `ReadProcessMemory`) se a
+   memoria foi realmente alocada no alvo — separa "alocacao bloqueada" de "thread bloqueada".
+3. Se for kernel: o caminho deixa de ser user-mode puro e volta a exigir driver — exatamente o que
+   a diretriz proibe sem kdnet. Nesse caso a decisao volta para o Felipe.
