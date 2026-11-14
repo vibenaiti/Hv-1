@@ -914,10 +914,8 @@ static void esp_debug(void) { }
 // cartao de status desenhado no overlay, com a mesma linguagem do painel
 static void hud_paint(HDC dc, int x, int y) {
     const int W = 306, H = 110;
-    RECT card = { x, y, x + W, y + H };
-    theme::fill(dc, card, theme::PanelBack);
-    theme::frame(dc, card, theme::Sep);
-    theme::accent_bar(dc, x, y + 10, H - 20, theme::Accent);
+    theme::card(dc, RECT{ x, y, x + W, y + H }, theme::PanelBack, theme::Border, 10);
+    theme::dot(dc, x + 12, y + 12, 7, g_base ? theme::Ok : theme::Warn);
 
     static HFONT fT = NULL, fL = NULL;
     if (!fT) fT = CreateFontA(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
@@ -926,16 +924,16 @@ static void hud_paint(HDC dc, int x, int y) {
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_MODERN, "Consolas");
     HGDIOBJ of = SelectObject(dc, fT);
     SetBkMode(dc, TRANSPARENT);
-    theme::text(dc, x + 14, y + 9, "HV-2  M/O", theme::Accent);
+    theme::text(dc, x + 26, y + 7, "HV-2  M/O", theme::Text);
     SelectObject(dc, fL);
     theme::text(dc, 0, y + 11, RBX_VERSION, theme::Muted, true, x + W - 12);
-    theme::fill(dc, RECT{ x + 14, y + 32, x + W - 12, y + 33 }, theme::Sep);
+    theme::fill(dc, RECT{ x + 14, y + 32, x + W - 12, y + 33 }, theme::BorderSoft);
 
     int yy = y + 38;
     theme::text(dc, x + 14, yy, g_l1, g_c1); yy += 18;
     theme::text(dc, x + 14, yy, g_l2, g_c2); yy += 18;
-    theme::text(dc, x + 14, yy, g_l3, theme::TextDim); yy += 18;
-    theme::text(dc, x + 14, yy, g_l4, theme::Copyright);
+    theme::text(dc, x + 14, yy, g_l3, theme::Text); yy += 18;
+    theme::text(dc, x + 14, yy, g_l4, theme::Foot);
     SelectObject(dc, of);
 }
 
@@ -996,7 +994,7 @@ static void esp_render(void) {
             DeleteObject(p);
         }
     }
-    // HUD in-game no padrao NULL/VISION
+    // HUD in-game no padrao NULL
     hud_paint(dc, 12, 12);
     ReleaseDC(g_esp, dc);
 }
@@ -1151,6 +1149,40 @@ static DWORD WINAPI exec_worker(LPVOID p) {
             } else logline("[compat] tamanho ruim");
             CloseHandle(cf);
         }
+        // autoload: scripts em rbx-scripts\autoload\*.lua rodam ANTES do script do usuario
+        {
+            char pattern[MAX_PATH];
+            _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\autoload\\*.lua", RBX_SCRIPTS_ROOT);
+            WIN32_FIND_DATAA fd;
+            HANDLE ah = FindFirstFileA(pattern, &fd);
+            if (ah != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    char ap[MAX_PATH];
+                    _snprintf_s(ap, sizeof(ap), _TRUNCATE, "%s\\autoload\\%s", RBX_SCRIPTS_ROOT, fd.cFileName);
+                    HANDLE af = CreateFileA(ap, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                    if (af == INVALID_HANDLE_VALUE) continue;
+                    DWORD asz = GetFileSize(af, NULL);
+                    char* abuf = (char*)malloc(asz + 1);
+                    DWORD ard = 0;
+                    ReadFile(af, abuf, asz, &ard, NULL);
+                    abuf[ard] = 0;
+                    CloseHandle(af);
+                    if (luaL_dostring(L, abuf)) {
+                        const char* ae = lua_tostring(L, -1);
+                        logline("[auto erro]"); logline(ae ? ae : "?");
+                        lua_pop(L, 1);
+                    } else {
+                        char am[96];
+                        _snprintf_s(am, sizeof(am), _TRUNCATE, "[auto] %s ok", fd.cFileName);
+                        logline(am);
+                    }
+                    free(abuf);
+                } while (FindNextFileA(ah, &fd));
+                FindClose(ah);
+            }
+        }
+
         char* bundled = maybe_bundle(code);
         const char* toexec = bundled ? bundled : code;
         if (luaL_dostring(L, toexec)) {
@@ -1234,11 +1266,15 @@ static int   g_jpOn = 0;
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "wininet.lib")
 static HWND g_panel = NULL;
-static HWND g_edit = NULL, g_out = NULL, g_list = NULL, g_url = NULL;
+static HWND g_edit = NULL, g_out = NULL, g_list = NULL, g_url = NULL, g_lib = NULL;
+static HWND g_btnRunLib = NULL, g_btnFetch = NULL, g_btnAuto = NULL;
 static HWND g_btnExec = NULL, g_btnClear = NULL, g_btnLoad = NULL, g_btnSave = NULL;
 static HWND g_btnRun = NULL, g_btnRefresh = NULL, g_btnRunUrl = NULL;
 static int  g_panelOpen = 0;
 static int  g_tab = 0;      // 0 = EXECUTOR, 1 = SCRIPTS, 2 = INFO
+
+// painel: funcoes definidas em ui_panel.inc, usadas antes por ui_pipe.inc
+static void panel_layout(void);
 
 // canal de controle (MCP/agente): definido em ui_pipe.inc
 #include "ui_pipe.inc"

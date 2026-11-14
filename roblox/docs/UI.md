@@ -1,83 +1,95 @@
-# UI — padrão visual NULL/VISION
+# UI — padrão visual NULL SIGNAL
 
-A partir da 2.2.0 o executor (painel e HUD in-game) usa a mesma linguagem visual do
-NullSignal/Vision. Os tokens foram **medidos** no código dele
-(`C:\Users\Administrator\Desktop\nullsignal_secret\MainForm.cs`, linhas 16-20 e o layout
-do construtor), não estimados por olho.
+Referência única: o **NullSignal** (o print em `C:\Users\Administrator\Desktop\…`, 620×431).
+Nada aqui deriva de outro produto. As cores foram **medidas no PNG** com um leitor próprio
+(`pngstats.js`), não estimadas por olho.
 
 ## Tokens (fonte: `src/ui_theme.h`)
 
-| Papel | Cor | RGB |
+| Papel | Hex medido | RGB |
 |---|---|---|
-| fundo da janela | `Back` | 15, 17, 19 |
-| painéis / cartões | `PanelBack` | 23, 26, 29 |
-| sidebar | `Sidebar` | 18, 20, 22 |
-| acento (títulos, ativo, LOCK) | `Accent` | 9, 220, 126 |
-| acento escuro (botão primário em repouso) | `AccentDim` | 6, 150, 86 |
-| texto secundário | `Muted` | 132, 137, 143 |
-| alerta / não anexado | `Warn` | 255, 166, 48 |
-| separadores | `Sep` | 40, 44, 48 |
-| seleção / aba ativa | `SelBack` | 32, 70, 55 |
-| copyright | `Copyright` | 100, 104, 108 |
+| fundo da janela | `#0b0d12` | 11, 13, 18 |
+| cartões | `#13171f` | 19, 23, 31 |
+| superfície ativa (pill/hover) | `#191d28` | 25, 29, 40 |
+| borda forte | `#2f3849` | 47, 56, 73 |
+| borda suave | `#272f41` | 39, 47, 65 |
+| CTA (indigo) | `#7488cf` | 116, 136, 207 |
+| CTA hover | `#8c9ede` | 140, 158, 222 |
+| ok / online | `#59ba8d` | 89, 186, 141 |
+| alerta | `#ffa630` | 255, 166, 48 |
+| texto | `#ebeff6` | 235, 239, 246 |
+| texto secundário | `#8b93a7` | 139, 147, 167 |
+| rodapé | `#606778` | 96, 103, 120 |
 
-Tipografia: **Segoe UI** (título 21 bold, subtítulo/seção 12, corpo 9, status 8 bold,
-labels 7 bold) e **Consolas** (editor 9, log 8). Mesmas famílias do Null.
+Tipografia: **Segoe UI** (título 20 bold, seção 13 bold, corpo 10, label 8 bold) e
+**Consolas** (editor 10, log 9) — as mesmas famílias do Null.
 
-## Layout do painel (780×620, sem borda, topmost)
+## Layout (820×648, sem borda, topmost, arrastável pelo header)
 
 ```
-+-----------+--------------------------------------------------+
-|  logo 72  |  HV-2 EXECUTOR                       [ATTACHED] - x|
-|   M/O     |  Roblox M/O over HV-1                            |  72
-+-----------+--------------------------------------------------+
-| EXECUTOR  |  SCRIPT                                          |
-| SCRIPTS   |  +--------------------------------------------+  |
-| INFO      |  | editor (Consolas, unicode, scrollbar escura)|  |
-|           |  +--------------------------------------------+  |
-|           |  [EXECUTE] [CLEAR] [RELOAD] [SAVE]                |
-|           |  OUTPUT                                          |
-|           |  +--------------------------------------------+  |
-|           |  | log ao vivo, auto-scroll                    |  |
-| HV-2      |  +--------------------------------------------+  |
-| 2.2.0     |  WS 55.0 >> 55.0 [LOCK]      JP 50 >> 40 [off]    |  66
-+-----------+--------------------------------------------------+
++----------------------------------------------------------------------+
+| [HV] HV-2            [* ATTACHED  pid 11884]        >   i   -   x     |  68
+|      Roblox M/O executor                                              |
++----------------------------------------------------------------------+
+| (EXECUTOR) (SCRIPTS) (INFO)                                          |  pills 32
++----------------------------------------------------------------------+
+| + Script ------------------------------------------------------+      |
+| | cole o codigo e clique EXECUTE                               |      |
+| | +--------------------------------------------------------+   |      |
+| | | editor (Consolas, unicode, scrollbar escura)            |   |      |
+| | +--------------------------------------------------------+   |      |
+| | [EXECUTE] [CLEAR] [RELOAD] [SAVE]                             |      |
+| +--------------------------------------------------------------+      |
+| + Output ------------------------------------------------------+      |
+| | log ao vivo (auto-scroll)                                    |      |
+| +--------------------------------------------------------------+      |
++----------------------------------------------------------------------+
+| * HV-2  WS 55.0 >> 55.0 [LOCK]          pipe hv2-ctl active  v2.3.0 |  46
++----------------------------------------------------------------------+
 ```
 
-- Sidebar 102 px, abas em 163/223/283 (altura 46), barra de acento 3 px na aba ativa.
-- Header 72 px com título, subtítulo, badge de estado (ATTACHED em acento / NO CLIENT em
-  alerta) e os botões `-` e `x` (escondem o painel; F9 encerra).
-- Arrasto: `WM_NCHITTEST` devolve `HTCAPTION` na sidebar/header.
-- Editor e log são controles **Unicode** (`CreateWindowExW`), com conversão UTF-8 ⇄ UTF-16
-  na leitura/escrita — o motor Luau continua recebendo bytes UTF-8.
-- Botões são owner-draw (`BS_OWNERDRAW` + `WM_DRAWITEM`): primário = acento com texto
-  escuro; secundário = `PanelBack` com borda `Sep` e texto `TextDim`.
-- Scrollbars escuras via `SetWindowTheme(hwnd, L"DarkMode_Explorer", NULL)`.
+- Header: logo desenhado em GDI (marca própria "HV"), wordmark, chip de estado com dot
+  verde (`#59ba8d`) ou laranja, e os ícones `>` (executa), `i` (aba INFO), `-`/`x` (ocultam).
+- Pills de aba: 32 px de altura, raio 16, ativa em `PanelAlt` + borda; hover em `PanelBack`.
+- Botões: primário = CTA indigo com texto escuro; secundário = `PanelBack` com borda.
+- Editor e log são controles **Unicode** (UTF-8 ⇄ UTF-16); o Luau segue recebendo UTF-8.
 
 ## Abas
 
 | Aba | Conteúdo |
 |---|---|
 | EXECUTOR | editor + EXECUTE/CLEAR/RELOAD/SAVE + log |
-| SCRIPTS | lista de `C:\hv\rbx-scripts\*.lua|*.luau` + RUN FILE / REFRESH + campo de URL + RUN URL + log |
-| INFO | versão, contagem de módulos/funções, pid/base, place/job, WS/JP, overlay/painel, pipe, compat, teclas |
+| SCRIPTS | duas listas (LOCAL em `rbx-scripts`, LIBRARY em `rbx-scripts\library`) + RUN LOCAL / RUN LIB / RUN URL / REFRESH + campo de URL + FETCH / AUTOLOAD + log |
+| INFO | versão, módulos/funções, pid/base, place/job, WS/JP, overlay/painel, canal, scripts dir, teclas (2 Hz) |
 
-## HUD in-game
+## Flicker (corrigido na 2.3.0)
 
-Cartão 306×110 em `PanelBack` com borda `Sep`, barra de acento à esquerda, título
-`HV-2  M/O` em acento, versão à direita em `Muted`, separador, e as linhas de estado
-(WS em acento quando `LOCK`, JP/HP, players/pos, dica de teclas em `Copyright`).
-Desenhado por `hud_paint()` no overlay GDI já existente.
+Duas causas, ambas atacadas:
+
+1. **Repintura a 20 Hz.** O loop chamava `InvalidateRect` a cada 50 ms mesmo sem mudança.
+   Agora o footer só invalida quando o texto muda (`strcmp`), e a aba INFO invalida a 2 Hz.
+2. **Sem buffer.** A pintura ia direto para a tela. Agora `panel_paint` monta o frame num
+   `CreateCompatibleDC` + `BitBlt` (buffer duplo), e `WM_ERASEBKGND` devolve 1.
+
+## Scripts externos (estilo Wave)
+
+- `rbx-scripts\library\*.lua` — biblioteca local. `FETCH` baixa a URL (WinINet) e salva com
+  o nome derivado do último segmento; `RUN LIB` executa; `AUTOLOAD` copia para
+  `rbx-scripts\autoload\`.
+- `rbx-scripts\autoload\*.lua` — executados **antes** de cada script do usuário (log
+  `[auto] <arquivo> ok`), o equivalente ao autoload do Wave.
+- Pelo MCP: `hv_library {op: list|fetch|run|autoload|remove}`.
 
 ## Evidência
 
-- `docs/screens/panel-2.2.0.png` — painel com EXECUTE e log real (`bytes: 195 167 195 163 111`
-  / `texto: ção`, provando UTF-8 de ponta a ponta).
-- `docs/screens/hud-2.2.0.png` — HUD sobre o jogo.
+- `docs/screens/panel-executor-2.3.0.png`
+- `docs/screens/panel-scripts-2.3.0.png` (LOCAL + LIBRARY com `hello.lua` e `kalihub.lua`)
+- `docs/screens/hud-2.2.0.png` (HUD in-game 306×110 no mesmo padrão)
 
 ## Limites conhecidos
 
-- Não há redimensionamento (tamanho fixo 780×620) nem suporte a DPI > 100% (as fontes são
-  em pixels negativos fixos).
-- O logo é desenhado em GDI (marca própria); não reusa `Null.png`/`Null.ico` de terceiros.
-- Sem tema claro; o padrão é escuro por definição.
-- A aba SCRIPTS ainda não tem favoritos, autoload nem "build antes de rodar" (fase seguinte).
+- Sem DPI > 100% e sem redimensionamento (fontes e layout em pixels fixos).
+- Logo é marca própria em GDI; `Null.png`/`Null.ico` não foram copiados.
+- `FETCH` não segue redirects (WinINet direto); URLs com redirect precisam do MCP
+  (`hv_library fetch`, que segue até 3 saltos).
+- HUD in-game não tem medidor de FPS nem lista de scripts; é status + teclas.

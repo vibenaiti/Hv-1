@@ -60,7 +60,7 @@ nota no vault `Hv-2-MCP-Comandos.md`.
 
 - Pipe sem autenticação (canal local da bancada). Documentado.
 - `hv_test_run` corta o log por diferença de tamanho; se o buffer girar, confira com `hv_log`.
-- UI/loader **ainda não** repintados no padrão visual Null/Vision (próxima fase: sidebar
+- UI/loader **ainda não** repintados no padrão visual Null (próxima fase: sidebar
   102 px, `RGB(15,17,19)`/`RGB(23,26,29)`/acento `RGB(9,220,126)`, Segoe UI + Consolas).
 - `scripts`/bytecode segue `partial`: `size=0` em todos os scripts — `OFF_SCR_BC_SZ` (0x28)
   não bate nesta build (o dump expõe `ByteCode` em 0x120; o tamanho não é exposto).

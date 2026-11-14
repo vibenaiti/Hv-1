@@ -225,6 +225,13 @@ static void ctl_dispatch(const char* req, char* resp, int respsz) {
         _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":true,\"panel_open\":%d}", g_panelOpen);
         return;
     }
+    if (!strcmp(cmd, "tab")) {
+        int idx = (int)jnum(req, "index", -1);
+        g_tab = (idx < 0 || idx > 2) ? g_tab : idx;
+        if (g_panel) { panel_layout(); InvalidateRect(g_panel, NULL, TRUE); }
+        _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":true,\"tab\":%d}", g_tab);
+        return;
+    }
     if (!strcmp(cmd, "modules")) {
         EnterCriticalSection(&g_luaLock);
         lua_getglobal(L, "executor_status");

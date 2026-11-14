@@ -1,6 +1,6 @@
-# v2.2.0 — UI no padrão NULL/VISION (painel, HUD, UTF-8) + aba de scripts
+# v2.2.0 — UI no padrão NULL (painel, HUD, UTF-8) + aba de scripts
 
-Repintura completa do executor com os tokens do NullSignal/Vision, medidos no código dele, e
+Repintura completa do executor com os tokens do NullSignal, medidos no código dele, e
 primeira versão da aba de scripts (lista local + execução de arquivo e de URL).
 
 ## Validado visualmente (capturas no repo)
@@ -17,7 +17,7 @@ primeira versão da aba de scripts (lista local + execução de arquivo e de URL
 
 ## Mudanças
 
-- `src/ui_theme.h` — paleta e tipografia do Null/Vision (Back 15,17,19 · PanelBack 23,26,29 ·
+- `src/ui_theme.h` — paleta e tipografia do Null (Back 15,17,19 · PanelBack 23,26,29 ·
   Sidebar 18,20,22 · Accent 9,220,126 · AccentDim 6,150,86 · Muted 132,137,143 ·
   Warn 255,166,48 · Sep 40,44,48 · SelBack 32,70,55), Segoe UI + Consolas.
 - `src/ui_panel.inc` — painel novo: janela sem borda arrastável (`WM_NCHITTEST` →

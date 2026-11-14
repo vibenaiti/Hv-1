@@ -91,7 +91,7 @@ ok(r.Error ~= nil, "request reporta Error em falha")
 ok(r.Headers ~= nil, "request devolve tabela Headers mesmo em falha")
 
 -- ---------- misc / console ----------
-ok(hv_version() == "HV-2 2.2.0", "hv_version")
+ok(hv_version() == "HV-2 2.3.0", "hv_version")
 rconsoleinfo("linha de teste do console")
 warn("aviso de teste")
 setclipboard("hv2-selftest")

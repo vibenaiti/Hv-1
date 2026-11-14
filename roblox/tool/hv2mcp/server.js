@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // hv2mcp — servidor MCP local do HV-2 (executor Roblox sobre o hypervisor HV-1).
-// Fala JSON-RPC 2.0 por stdio (uma mensagem JSON por linha) e nao tem dependencias.
+// JSON-RPC 2.0 por stdio (uma mensagem JSON por linha), sem dependencias.
 // Toda operacao passa pelo hv2ctl.exe (canal HV) ou pelo pipe \\.\pipe\hv2-ctl (UI viva).
 //
-// Ferramentas: hv_status, hv_probe, hv_read, hv_write, hv_players, hv_radar, hv_scripts,
-// hv_instance, hv_modules, hv_exec, hv_exec_file, hv_exec_url, hv_log, hv_ui,
-// hv_fs, hv_build, hv_test_run.
+// 18 ferramentas: hv_status, hv_probe, hv_read, hv_write, hv_players, hv_radar, hv_scripts,
+// hv_instance, hv_modules, hv_exec, hv_exec_file, hv_exec_url, hv_log, hv_ui, hv_fs,
+// hv_build, hv_library, hv_test_run.
 
 'use strict';
 const { execFileSync } = require('node:child_process');
@@ -18,15 +18,16 @@ const RBXCC = process.env.RBXCC || path.join(HV_ROOT, 'rbxcc.exe');
 const HOST = process.env.HV2HOST || path.join(HV_ROOT, 'mo-rbx-host.exe');
 const SCRIPTS = process.env.RBX_SCRIPTS || path.join(HV_ROOT, 'rbx-scripts');
 const FSROOT = process.env.RBX_FS || path.join(HV_ROOT, 'rbx-fs');
-const SERVER = { name: 'hv2', version: '2.0.1' };
+const SERVER = { name: 'hv2', version: '2.3.0' };
 
-// ---------- transporte ----------
+// ---------------------------------------------------------------- transporte
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
 function reply(id, result) { send({ jsonrpc: '2.0', id, result }); }
-function fail(id, code, message, data) { send({ jsonrpc: '2.0', id, error: { code, message, data } }); }
+function fail(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
 function text(id, s, isError) { reply(id, { content: [{ type: 'text', text: s }], isError: isError === true }); }
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// ---------- ponte com o executor ----------
+// ---------------------------------------------------------------- ponte
 function ctl(args, timeout = 60000) {
   try {
     const out = execFileSync(CTL, args, { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 1 << 24 });
@@ -38,133 +39,67 @@ function ctl(args, timeout = 60000) {
   }
 }
 function ui(payload, timeout = 60000) { return ctl(['uis', JSON.stringify(payload)], timeout); }
-function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
-// ---------- ferramentas ----------
+// ---------------------------------------------------------------- ferramentas
 const TOOLS = [
-  {
-    name: 'hv_status',
-    description: 'Estado do executor em execucao: pid do Roblox, base do modulo, jogo (place/job), WS alvo, lock, overlay/painel, jogadores.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'hv_probe',
-    description: 'Le a cadeia do DataModel: place, game id, job id, servidor, workspace, local player (nome/UserId/character), posicao, Humanoid (HP/WS/JumpPower/WSCheck) e camera (viewport/FOV).',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
+  { name: 'hv_status', description: 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'hv_probe', description: 'Cadeia do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   {
     name: 'hv_read',
-    description: 'Le memoria do processo alvo por endereco virtual (leitura fisica via CR3-walk; falha e explicita).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        va: { type: 'string', description: 'endereco virtual em hex, ex 0x1CFDA21F2C0' },
-        n: { type: 'integer', description: 'bytes a ler (1..4096)', default: 32 },
-        as_text: { type: 'boolean', description: 'devolve tambem a interpretacao ASCII', default: false },
-      },
-      required: ['va'],
-      additionalProperties: false,
-    },
+    description: 'Le memoria do processo alvo por VA (CR3-walk; falha explicita).',
+    inputSchema: { type: 'object', properties: { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false } }, required: ['va'], additionalProperties: false },
   },
   {
     name: 'hv_write',
-    description: 'Escreve bytes no processo alvo (hex). Devolve readback. Use com parcimonia: write em jogo tem validacao de servidor.',
-    inputSchema: {
-      type: 'object',
-      properties: { va: { type: 'string' }, hex: { type: 'string', description: 'bytes em hex, ex 0000C842' } },
-      required: ['va', 'hex'],
-      additionalProperties: false,
-    },
+    description: 'Escreve bytes (hex) no processo alvo e devolve readback.',
+    inputSchema: { type: 'object', properties: { va: { type: 'string' }, hex: { type: 'string' } }, required: ['va', 'hex'], additionalProperties: false },
   },
-  {
-    name: 'hv_players',
-    description: 'Lista jogadores com posicao, distancia do local player, vida e UserId.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
+  { name: 'hv_players', description: 'Jogadores com posicao, distancia do local player, vida e UserId.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   {
     name: 'hv_radar',
-    description: 'N ticks de radar (posicoes por tick). Util para medir movimento e estabilidade.',
-    inputSchema: {
-      type: 'object',
-      properties: { ticks: { type: 'integer', default: 1 }, interval_ms: { type: 'integer', default: 500 } },
-      additionalProperties: false,
-    },
+    description: 'N ticks de radar (posicoes por tick).',
+    inputSchema: { type: 'object', properties: { ticks: { type: 'integer', default: 1 }, interval_ms: { type: 'integer', default: 500 } }, additionalProperties: false },
   },
   {
     name: 'hv_scripts',
-    description: 'Percorre a arvore procurando LocalScript/ModuleScript/Script (nome, VA, ponteiro de bytecode, hash).',
-    inputSchema: {
-      type: 'object',
-      properties: { root: { type: 'string', description: 'VA da raiz (opcional; default PlayerScripts)' }, depth: { type: 'integer', default: 6 } },
-      additionalProperties: false,
-    },
+    description: 'Walk de LocalScript/ModuleScript/Script (nome, VA, bytecode, hash).',
+    inputSchema: { type: 'object', properties: { root: { type: 'string' }, depth: { type: 'integer', default: 6 } }, additionalProperties: false },
   },
   {
     name: 'hv_instance',
-    description: 'Inspeciona instancias por VA: classe/nome/parent, filho por nome, ou arvore ate N niveis.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        va: { type: 'string' },
-        child: { type: 'string', description: 'nome do filho a localizar' },
-        depth: { type: 'integer', description: 'se >0 devolve arvore ate esse nivel', default: 0 },
-      },
-      required: ['va'],
-      additionalProperties: false,
-    },
+    description: 'Instancia por VA: classe/nome/parent, filho por nome ou arvore ate N niveis.',
+    inputSchema: { type: 'object', properties: { va: { type: 'string' }, child: { type: 'string' }, depth: { type: 'integer', default: 0 } }, required: ['va'], additionalProperties: false },
   },
-  {
-    name: 'hv_modules',
-    description: 'Manifesto de modulos do executor com estado (full/partial/absent), contagem de funcoes e motivo da limitacao.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
+  { name: 'hv_modules', description: 'Manifesto de modulos (full/partial/absent + motivo).', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
   {
     name: 'hv_exec',
-    description: 'Executa codigo Luau dentro do executor em execucao (mesmo caminho do botao EXECUTE). Devolve o que entrou no log.',
-    inputSchema: {
-      type: 'object',
-      properties: { code: { type: 'string' }, wait_ms: { type: 'integer', default: 1200 } },
-      required: ['code'],
-      additionalProperties: false,
-    },
+    description: 'Executa Luau no cliente vivo (mesmo caminho do EXECUTE) e devolve o log.',
+    inputSchema: { type: 'object', properties: { code: { type: 'string' }, wait_ms: { type: 'integer', default: 1200 } }, required: ['code'], additionalProperties: false },
   },
   {
     name: 'hv_exec_file',
-    description: 'Executa um arquivo .lua/.luau local (o painel empacota require("./x") via rbxcc quando necessario).',
-    inputSchema: {
-      type: 'object',
-      properties: { path: { type: 'string' }, wait_ms: { type: 'integer', default: 1500 } },
-      required: ['path'],
-      additionalProperties: false,
-    },
+    description: 'Executa arquivo .lua/.luau local (empacota require quando necessario).',
+    inputSchema: { type: 'object', properties: { path: { type: 'string' }, wait_ms: { type: 'integer', default: 1500 } }, required: ['path'], additionalProperties: false },
   },
   {
     name: 'hv_exec_url',
-    description: 'Baixa um script da web (game:HttpGet) e executa no executor vivo.',
-    inputSchema: {
-      type: 'object',
-      properties: { url: { type: 'string' }, wait_ms: { type: 'integer', default: 2000 } },
-      required: ['url'],
-      additionalProperties: false,
-    },
+    description: 'Baixa um script da web (game:HttpGet) e executa no cliente vivo.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' }, wait_ms: { type: 'integer', default: 2000 } }, required: ['url'], additionalProperties: false },
   },
-  {
-    name: 'hv_log',
-    description: 'Ultimas linhas do log do executor (print, warn, erros, eventos de build).',
-    inputSchema: { type: 'object', properties: { n: { type: 'integer', default: 60 } }, additionalProperties: false },
-  },
+  { name: 'hv_log', description: 'Ultimas linhas do log do executor.', inputSchema: { type: 'object', properties: { n: { type: 'integer', default: 60 } }, additionalProperties: false } },
   {
     name: 'hv_ui',
-    description: 'Controla a UI: overlay on/off, painel on/off, lock de WalkSpeed, alvo de WS, indice de JumpPower, hotkey.',
+    description: 'Controle da UI: overlay, painel, aba, WS alvo, lock, JP, hotkey, quit.',
     inputSchema: {
       type: 'object',
       properties: {
         overlay: { type: 'boolean' },
         panel: { type: 'boolean' },
+        tab: { type: 'integer', description: '0=EXECUTOR, 1=SCRIPTS, 2=INFO' },
         ws: { type: 'number' },
         lock: { type: 'boolean' },
-        jp_index: { type: 'integer', description: '0=off, 1..3 = alvos' },
-        vk: { type: 'integer', description: 'tecla virtual a pressionar' },
+        jp_index: { type: 'integer' },
+        vk: { type: 'integer' },
         quit: { type: 'boolean' },
       },
       additionalProperties: false,
@@ -172,65 +107,127 @@ const TOOLS = [
   },
   {
     name: 'hv_fs',
-    description: 'Filesystem do executor (sandbox) e do projeto: read/write/list dentro de C:\\hv\\rbx-fs, ou leitura de scripts em C:\\hv\\rbx-scripts.',
+    description: 'Filesystem do sandbox (C:\\hv\\rbx-fs) e leitura de scripts sob C:\\hv.',
     inputSchema: {
       type: 'object',
-      properties: {
-        op: { type: 'string', enum: ['read', 'write', 'list', 'delete'] },
-        path: { type: 'string', description: 'caminho relativo ao sandbox (ou absoluto dentro de C:\\hv para leitura)' },
-        data: { type: 'string' },
-      },
+      properties: { op: { type: 'string', enum: ['read', 'write', 'list', 'delete'] }, path: { type: 'string' }, data: { type: 'string' } },
       required: ['op', 'path'],
       additionalProperties: false,
     },
   },
   {
     name: 'hv_build',
-    description: 'Compilador acoplado (darklua): downlevel (Luau -> Lua 5.1), bundle (require por caminho inline), minify, ou check de sintaxe no host Luau.',
+    description: 'Compilador acoplado: downlevel, bundle, minify (darklua) ou check de sintaxe.',
     inputSchema: {
       type: 'object',
-      properties: {
-        op: { type: 'string', enum: ['downlevel', 'bundle', 'minify', 'check'] },
-        input: { type: 'string' },
-        output: { type: 'string' },
-      },
+      properties: { op: { type: 'string', enum: ['downlevel', 'bundle', 'minify', 'check'] }, input: { type: 'string' }, output: { type: 'string' } },
       required: ['op', 'input'],
       additionalProperties: false,
     },
   },
   {
-    name: 'hv_test_run',
-    description: 'Roda um script de teste no executor vivo e devolve APENAS o log produzido por ele (marcado por "[exec] ok"). Base do ciclo de testes automatico.',
+    name: 'hv_library',
+    description: 'Biblioteca de scripts externos (estilo Wave): listar, salvar por URL, executar e marcar para autoload (roda a cada inject).',
     inputSchema: {
       type: 'object',
       properties: {
-        code: { type: 'string', description: 'codigo do teste (opcional se path informado)' },
-        path: { type: 'string' },
-        wait_ms: { type: 'integer', default: 4000 },
+        op: { type: 'string', enum: ['list', 'fetch', 'run', 'autoload', 'remove'] },
+        name: { type: 'string', description: 'nome do arquivo na biblioteca' },
+        url: { type: 'string', description: 'URL para baixar (op=fetch)' },
       },
+      required: ['op'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'hv_test_run',
+    description: 'Roda um teste no executor vivo e devolve so o log dele (base do ciclo de testes).',
+    inputSchema: {
+      type: 'object',
+      properties: { code: { type: 'string' }, path: { type: 'string' }, wait_ms: { type: 'integer', default: 4000 } },
       additionalProperties: false,
     },
   },
 ];
 
-// ---------- execucao das ferramentas ----------
+// ---------------------------------------------------------------- execucao
+// baixa uma URL usando https/http do proprio Node (segue ate 3 redirects)
+function httpGet(url, depth = 0) {
+  return new Promise((resolve, reject) => {
+    if (depth > 3) return reject(new Error('redirects demais'));
+    const lib = url.startsWith('https:') ? require('node:https') : require('node:http');
+    const req = lib.get(url, { timeout: 15000, headers: { 'user-agent': 'hv2/2.3' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        return httpGet(new URL(res.headers.location, url).toString(), depth + 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve(Buffer.concat(chunks)));
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+
+const LIB = path.join(SCRIPTS, 'library');
+const AUTO = path.join(SCRIPTS, 'autoload');
+
+async function library(a) {
+  fs.mkdirSync(LIB, { recursive: true });
+  if (a.op === 'list') {
+    return {
+      ok: true,
+      library: fs.existsSync(LIB) ? fs.readdirSync(LIB) : [],
+      autoload: fs.existsSync(AUTO) ? fs.readdirSync(AUTO) : [],
+    };
+  }
+  if (a.op === 'fetch') {
+    if (!a.url) return { ok: false, error: 'url obrigatoria' };
+    const base = (a.name || a.url.split('/').pop() || 'script').split('?')[0];
+    const fname = /\.(lua|luau)$/i.test(base) ? base : base + '.lua';
+    try {
+      const body = await httpGet(a.url);
+      const out = path.join(LIB, fname);
+      fs.writeFileSync(out, body);
+      return { ok: true, file: out, bytes: body.length };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e), url: a.url };
+    }
+  }
+  if (a.op === 'run') {
+    if (!a.name) return { ok: false, error: 'name obrigatorio' };
+    const q = ui({ cmd: 'execfile', path: path.join(LIB, a.name) });
+    await sleep(1500);
+    return { ok: q.ok === true, queued: q, log: ui({ cmd: 'log', n: 40 }).log || '' };
+  }
+  if (a.op === 'autoload') {
+    if (!a.name) return { ok: false, error: 'name obrigatorio' };
+    fs.mkdirSync(AUTO, { recursive: true });
+    fs.copyFileSync(path.join(LIB, a.name), path.join(AUTO, a.name));
+    return { ok: true, autoload: fs.readdirSync(AUTO) };
+  }
+  if (a.op === 'remove') {
+    if (!a.name) return { ok: false, error: 'name obrigatorio' };
+    fs.rmSync(path.join(LIB, a.name), { force: true });
+    return { ok: true, library: fs.readdirSync(LIB) };
+  }
+  return { ok: false, error: 'op desconhecida' };
+}
+
 async function callTool(name, a) {
   switch (name) {
-    case 'hv_status':
-      return ui({ cmd: 'status' });
-    case 'hv_probe':
-      return ctl(['probe']);
+    case 'hv_status': return ui({ cmd: 'status' });
+    case 'hv_probe': return ctl(['probe']);
     case 'hv_read': {
       const args = ['read', a.va, String(a.n ?? 32)];
       if (a.as_text) args.push('--text');
       return ctl(args);
     }
-    case 'hv_write':
-      return ctl(['write', a.va, a.hex]);
-    case 'hv_players':
-      return ctl(['players']);
-    case 'hv_radar':
-      return ctl(['radar', '--ticks', String(a.ticks ?? 1), '--interval', String(a.interval_ms ?? 500)]);
+    case 'hv_write': return ctl(['write', a.va, a.hex]);
+    case 'hv_players': return ctl(['players']);
+    case 'hv_radar': return ctl(['radar', '--ticks', String(a.ticks ?? 1), '--interval', String(a.interval_ms ?? 500)]);
     case 'hv_scripts': {
       const args = ['scripts', '--depth', String(a.depth ?? 6)];
       if (a.root) args.push('--root', a.root);
@@ -241,25 +238,21 @@ async function callTool(name, a) {
       if (a.child) return ctl(['child', a.va, a.child]);
       return ctl(['class', a.va]);
     }
-    case 'hv_modules':
-      return ui({ cmd: 'modules' });
+    case 'hv_modules': return ui({ cmd: 'modules' });
     case 'hv_exec': {
       const q = ui({ cmd: 'exec', code: a.code });
       await sleep(a.wait_ms ?? 1200);
-      const log = ui({ cmd: 'log', n: 60 });
-      return { queued: q, log: log.log ?? '' };
+      return { queued: q, log: ui({ cmd: 'log', n: 60 }).log || '' };
     }
     case 'hv_exec_file': {
       const q = ui({ cmd: 'execfile', path: a.path });
       await sleep(a.wait_ms ?? 1500);
-      const log = ui({ cmd: 'log', n: 80 });
-      return { queued: q, log: log.log ?? '' };
+      return { queued: q, log: ui({ cmd: 'log', n: 80 }).log || '' };
     }
     case 'hv_exec_url': {
       const q = ui({ cmd: 'execurl', url: a.url });
       await sleep(a.wait_ms ?? 2000);
-      const log = ui({ cmd: 'log', n: 80 });
-      return { queued: q, log: log.log ?? '' };
+      return { queued: q, log: ui({ cmd: 'log', n: 80 }).log || '' };
     }
     case 'hv_log': {
       const r = ui({ cmd: 'log', n: a.n ?? 60 });
@@ -269,6 +262,7 @@ async function callTool(name, a) {
       const out = {};
       if (typeof a.overlay === 'boolean') out.overlay = ui({ cmd: 'overlay', on: a.overlay });
       if (typeof a.panel === 'boolean') out.panel = ui({ cmd: 'panel', on: a.panel });
+      if (typeof a.tab === 'number') out.tab = ui({ cmd: 'tab', index: a.tab });
       if (typeof a.ws === 'number') out.ws = ui({ cmd: 'ws', value: a.ws, lock: a.lock === undefined ? true : a.lock });
       else if (typeof a.lock === 'boolean') out.lock = ui({ cmd: 'lock', on: a.lock });
       if (typeof a.jp_index === 'number') out.jp = ui({ cmd: 'jp', index: a.jp_index });
@@ -310,6 +304,7 @@ async function callTool(name, a) {
         return { ok: false, error: String(e.message || e), stdout: e.stdout ? String(e.stdout) : '' };
       }
     }
+    case 'hv_library': return library(a);
     case 'hv_test_run': {
       const before = ui({ cmd: 'log', n: 200 }).log ?? '';
       let q;
@@ -318,18 +313,15 @@ async function callTool(name, a) {
       else return { ok: false, error: 'informe code ou path' };
       await sleep(a.wait_ms ?? 4000);
       const after = ui({ cmd: 'log', n: 400 }).log ?? '';
-      // devolve so' o que apareceu depois do exec
-      const marker = '[exec] ok';
-      const cut = after.lastIndexOf(marker);
       const fresh = after.length > before.length ? after.slice(before.length) : after;
-      return { ok: q.ok === true, queued: q, new_log: fresh, saw_exec_ok: cut !== -1 };
+      return { ok: q.ok === true, queued: q, new_log: fresh, saw_exec_ok: after.lastIndexOf('[exec] ok') !== -1 };
     }
     default:
       return { ok: false, error: 'ferramenta desconhecida: ' + name };
   }
 }
 
-// ---------- loop ----------
+// ---------------------------------------------------------------- loop
 async function handle(msg) {
   const { id, method, params } = msg;
   if (method === 'initialize') {
@@ -337,7 +329,7 @@ async function handle(msg) {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
       serverInfo: SERVER,
-      instructions: 'Controlador do executor HV-2 (Roblox via hypervisor HV-1). Comece por hv_status e hv_probe. hv_exec roda codigo no cliente vivo; hv_test_run roda um teste e devolve o log dele.',
+      instructions: 'Controlador do executor HV-2 (Roblox via hypervisor HV-1). Comece por hv_status e hv_probe. hv_library cuida de scripts externos (fetch/run/autoload); hv_exec roda codigo no cliente vivo.',
     });
     return;
   }
@@ -351,13 +343,14 @@ async function handle(msg) {
       const out = await callTool(name, args);
       text(id, JSON.stringify(out, null, 1), out && out.ok === false);
     } catch (e) {
-      text(id, JSON.stringify({ ok: false, error: String(e && e.message || e) }), true);
+      text(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) }), true);
     }
     return;
   }
   if (id !== undefined) fail(id, -32601, `metodo nao suportado: ${method}`);
 }
 
+let g_pending = 0;
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => {
@@ -367,10 +360,18 @@ process.stdin.on('data', (chunk) => {
     const line = buf.slice(0, idx).trim();
     buf = buf.slice(idx + 1);
     if (!line) continue;
-    if (/^Content-Length:/i.test(line)) continue;          // tolera framing LSP
+    if (/^Content-Length:/i.test(line)) continue;
     if (!line.startsWith('{')) continue;
-    try { handle(JSON.parse(line)); }
-    catch (e) { /* linha invalida: ignora sem derrubar o servidor */ }
+    try {
+      g_pending++;
+      Promise.resolve(handle(JSON.parse(line))).finally(() => { g_pending--; });
+    } catch (e) { /* linha invalida: ignora */ }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+process.stdin.on('end', () => {
+  // espera as respostas pendentes antes de sair (stdin fechado por pipe/CLI)
+  const t0 = Date.now();
+  const timer = setInterval(() => {
+    if (g_pending === 0 || Date.now() - t0 > 20000) { clearInterval(timer); process.exit(0); }
+  }, 50);
+});

@@ -22,7 +22,7 @@ shell come as barras e o servidor não sobe ("Connection closed").
 
 Ferramentas aparecem como `mcp_hv2_<nome>`. Requer nova sessão ou `/reload-mcp`.
 
-## Ferramentas (17)
+## Ferramentas (18)
 
 | Ferramenta | Argumentos | O que faz |
 |---|---|---|
@@ -39,9 +39,10 @@ Ferramentas aparecem como `mcp_hv2_<nome>`. Requer nova sessão ou `/reload-mcp`
 | `hv_exec_file` | `path`, `wait_ms=1500` | executa arquivo local (empacota `require("./x")`) |
 | `hv_exec_url` | `url`, `wait_ms=2000` | baixa e executa script da web |
 | `hv_log` | `n=60` | últimas linhas do log do executor |
-| `hv_ui` | `overlay`/`panel`/`ws`/`lock`/`jp_index`/`vk`/`quit` | controle da UI |
+| `hv_ui` | `overlay`/`panel`/`tab`/`ws`/`lock`/`jp_index`/`vk`/`quit` | controle da UI (tab: 0=EXECUTOR, 1=SCRIPTS, 2=INFO) |
 | `hv_fs` | `op`(read/write/list/delete), `path`, `data?` | sandbox `C:\hv\rbx-fs` + leitura sob `C:\hv` |
 | `hv_build` | `op`(downlevel/bundle/minify/check), `input`, `output?` | compilador darklua + check de sintaxe |
+| `hv_library` | `op`(list/fetch/run/autoload/remove), `name?`, `url?` | biblioteca de scripts externos: baixa, executa e marca para autoload |
 | `hv_test_run` | `code`\|`path`, `wait_ms=4000` | roda um teste e devolve só o log dele |
 
 ## Camada de baixo: `hv2ctl.exe`
@@ -81,6 +82,15 @@ Uma linha JSON por requisição, uma por resposta:
 | `{"cmd":"modules"}` | manifesto serializado |
 | `{"cmd":"hotkey","vk":45}` | pressiona tecla virtual |
 | `{"cmd":"quit"}` | encerra o executor |
+
+## Scripts externos (estilo Wave)
+
+- `hv_library fetch url=... [name=...]` baixa (Node, segue até 3 redirects) e grava em
+  `C:\hvbx-scripts\library\`.
+- `hv_library run name=...` executa a partir da biblioteca (mesmo caminho do painel).
+- `hv_library autoload name=...` copia para `autoload/`; esses scripts rodam **antes** de
+  cada script do usuário e o log registra `[auto] <arquivo> ok`.
+- No painel, os mesmos fluxos existem na aba SCRIPTS (RUN LIB / FETCH / AUTOLOAD).
 
 ## Segurança e limites
 

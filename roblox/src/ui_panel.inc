@@ -1,19 +1,13 @@
-// ui_panel.inc — painel do executor no padrao visual NULL/VISION.
+// ui_panel.inc — painel do executor no padrao visual NULL SIGNAL.
 // Incluido por mo-rbx-ui.cpp depois de ui_pipe.inc (usa ui_queue_exec).
-// Layout: sidebar 102 | header 72 | conteudo | footer 66, janela sem borda arrastavel.
+// Estrutura: header (logo + wordmark + chip de estado + icones), pills de aba, cartoes, footer.
 #include "ui_theme.h"
 #include <windowsx.h>
 #include <uxtheme.h>
 #pragma comment(lib, "uxtheme.lib")
 
-#define PW 780
-#define PH 620
-#define P_SB  102
-#define P_HDR 72
-#define P_CX  121
-#define P_CY  83
-#define P_CW  (PW - P_CX - 20)
-#define P_CH  (PH - P_CY - 66 - 20)
+#define PW 820
+#define PH 648
 
 #define P_TAB_EDITOR  0
 #define P_TAB_SCRIPTS 1
@@ -26,25 +20,59 @@
 #define ID_RUN        1005
 #define ID_REFRESH    1006
 #define ID_RUNURL     1007
-#define ID_MIN        1008
-#define ID_HIDEPANEL  1009
+#define ID_RUNLIB     1008
+#define ID_FETCH      1009
+#define ID_AUTOLOAD   1010
 #define ID_EDITCTL    1100
 #define ID_OUTCTL     1101
 #define ID_LISTCTL    1102
 #define ID_URLCTL     1103
+#define ID_LIBCTL     1104
 
 static theme::Fonts g_fonts;
-static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp);
 static int  g_hoverTab = -1;
-static int  g_btnHot = -1;
-static char g_info_lines[16][220];
+static char g_info_lines[14][240];
+static char LIB_DIR[MAX_PATH]  = {0};
+static char AUTO_DIR[MAX_PATH] = {0};
+
+// monta library/ e autoload/ a partir da raiz de scripts (uma vez)
+static void ensure_script_dirs(void) {
+    if (LIB_DIR[0]) return;
+    _snprintf_s(LIB_DIR, sizeof(LIB_DIR), _TRUNCATE, "%s\\library", RBX_SCRIPTS_ROOT);
+    _snprintf_s(AUTO_DIR, sizeof(AUTO_DIR), _TRUNCATE, "%s\\autoload", RBX_SCRIPTS_ROOT);
+    CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
+    CreateDirectoryA(LIB_DIR, NULL);
+    CreateDirectoryA(AUTO_DIR, NULL);
+}
 static char g_footer1[160] = {0};
 static char g_footer2[220] = {0};
 
 static const char* TAB_NAMES[3] = { "EXECUTOR", "SCRIPTS", "INFO" };
+static const int   TAB_W[3]     = { 116, 104, 84 };
+
+static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp);
+
+// ---------------------------------------------------------------- geometria
+static RECT tab_rect(int i) {
+    int x = 22;
+    for (int k = 0; k < i; k++) x += TAB_W[k] + 8;
+    RECT r = { x, 84, x + TAB_W[i], 116 };
+    return r;
+}
+
+static RECT card_editor(void) { RECT r = { 22, 128, PW - 22, 402 }; return r; }
+static RECT card_output(void) { RECT r = { 22, 414, PW - 22, 580 }; return r; }
+static RECT card_scripts(void) { RECT r = { 22, 128, PW - 22, 470 }; return r; }
+static RECT card_scripts_out(void) { RECT r = { 22, 482, PW - 22, 580 }; return r; }
+static RECT card_info(void) { RECT r = { 22, 128, PW - 22, 580 }; return r; }
+
+static RECT icon_rect(int i) {   // 0 => run, 1 => info, 2 => minimizar, 3 => fechar
+    int x = PW - 30 - (4 - i) * 34;
+    RECT r = { x, 20, x + 26, 46 };
+    return r;
+}
 
 // ---------------------------------------------------------------- util
-// O editor e' controle Unicode; o resto do produto fala UTF-8 (bytes para o Luau).
 static void u8_to_u16(const char* s, wchar_t* out, int outn) {
     out[0] = 0;
     if (!s || !*s) return;
@@ -79,6 +107,134 @@ static void panel_list_scripts(void) {
     FindClose(h);
 }
 
+// baixa uma URL (WinINet) para um buffer; usado pelo "fetch to library"
+static int fetch_url(const char* url, char* out, int outn) {
+    out[0] = 0;
+    HINTERNET h1 = InternetOpenA("hv2/2.3", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    if (!h1) return 0;
+    DWORD fl = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
+    if (!_strnicmp(url, "https:", 6)) fl |= INTERNET_FLAG_SECURE;
+    HINTERNET h2 = InternetOpenUrlA(h1, url, NULL, 0, fl, 0);
+    int total = 0;
+    if (h2) {
+        DWORD rd = 0;
+        do {
+            if (!InternetReadFile(h2, out + total, (DWORD)(outn - total - 1), &rd)) break;
+            total += (int)rd;
+        } while (rd > 0 && total < outn - 1);
+        InternetCloseHandle(h2);
+    }
+    InternetCloseHandle(h1);
+    out[total] = 0;
+    return total;
+}
+
+static void panel_list_library(void) {
+    if (!g_lib) return;
+    ensure_script_dirs();
+    SendMessageA(g_lib, LB_RESETCONTENT, 0, 0);
+    CreateDirectoryA(LIB_DIR, NULL);
+    char pattern[MAX_PATH];
+    _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*", LIB_DIR);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        SendMessageA(g_lib, LB_ADDSTRING, 0, (LPARAM)fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    {
+        int n = (int)SendMessageA(g_lib, LB_GETCOUNT, 0, 0);
+        char msg[200];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[lib] %d item(s) em %s", n, LIB_DIR);
+        logline(msg);
+        g_logdirty = 1;
+    }
+}
+
+static void panel_run_selected(HWND list, const char* dir) {
+    if (!list) return;
+    int sel = (int)SendMessageA(list, LB_GETCURSEL, 0, 0);
+    if (sel < 0) { logline("[exec] selecione um script"); g_logdirty = 1; return; }
+    char name[MAX_PATH] = {0};
+    SendMessageA(list, LB_GETTEXT, (WPARAM)sel, (LPARAM)name);
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\%s", dir, name);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { logline("[exec] nao abriu o arquivo"); g_logdirty = 1; return; }
+    DWORD sz = GetFileSize(f, NULL);
+    char* buf = (char*)malloc(sz + 1);
+    DWORD rd = 0;
+    ReadFile(f, buf, sz, &rd, NULL);
+    buf[rd] = 0;
+    CloseHandle(f);
+    char msg[MAX_PATH + 48];
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[exec] %s (%lu bytes)", name, (unsigned long)rd);
+    logline(msg);
+    g_logdirty = 1;
+    ui_queue_exec(buf, name);
+    free(buf);
+}
+
+// baixa a URL do campo e salva em library/<nome>.lua
+static void panel_fetch_to_library(void) {
+    if (!g_url) return;
+    ensure_script_dirs();
+    char url[1024] = {0};
+    GetWindowTextA(g_url, url, sizeof(url) - 1);
+    if (!url[0] || !strcmp(url, "https://")) { logline("[lib] informe uma URL"); g_logdirty = 1; return; }
+    static char body[1 << 20];
+    int n = fetch_url(url, body, sizeof(body));
+    if (n <= 0) { logline("[lib] download falhou"); g_logdirty = 1; return; }
+    // nome: ultimo segmento da URL, saneado
+    const char* base = strrchr(url, '/');
+    base = base ? base + 1 : url;
+    char name[MAX_PATH];
+    int o = 0;
+    for (const char* p = base; *p && o < (int)sizeof(name) - 6; p++) {
+        char c = *p;
+        if (c == '?' || c == '&') break;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') name[o++] = c;
+    }
+    name[o] = 0;
+    if (!o) _snprintf_s(name, sizeof(name), _TRUNCATE, "script");
+    if (!strstr(name, ".lua")) _snprintf_s(name, sizeof(name), _TRUNCATE, "%s.lua", name);
+    CreateDirectoryA(LIB_DIR, NULL);
+    char path[MAX_PATH];
+    _snprintf_s(path, sizeof(path), _TRUNCATE, "%s\%s", LIB_DIR, name);
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { logline("[lib] falha ao salvar"); g_logdirty = 1; return; }
+    DWORD wr = 0;
+    WriteFile(f, body, (DWORD)n, &wr, NULL);
+    CloseHandle(f);
+    char msg[MAX_PATH + 64];
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[lib] %s salvo (%d bytes)", name, n);
+    logline(msg);
+    g_logdirty = 1;
+    panel_list_library();
+}
+
+// copia o script da biblioteca para autoload (roda a cada injecao, como o Wave)
+static void panel_mark_autoload(void) {
+    if (!g_lib) return;
+    ensure_script_dirs();
+    int sel = (int)SendMessageA(g_lib, LB_GETCURSEL, 0, 0);
+    if (sel < 0) { logline("[auto] selecione um script da biblioteca"); g_logdirty = 1; return; }
+    char name[MAX_PATH] = {0};
+    SendMessageA(g_lib, LB_GETTEXT, (WPARAM)sel, (LPARAM)name);
+    char src[MAX_PATH], dst[MAX_PATH];
+    _snprintf_s(src, sizeof(src), _TRUNCATE, "%s\%s", LIB_DIR, name);
+    CreateDirectoryA(AUTO_DIR, NULL);
+    _snprintf_s(dst, sizeof(dst), _TRUNCATE, "%s\%s", AUTO_DIR, name);
+    if (CopyFileA(src, dst, FALSE)) {
+        char msg[MAX_PATH + 48];
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[auto] %s marcado para autoload", name);
+        logline(msg);
+    } else logline("[auto] falha ao copiar");
+    g_logdirty = 1;
+}
+
 static void panel_editor_text(char* out, int outsz) {
     out[0] = 0;
     if (!g_edit) return;
@@ -95,7 +251,6 @@ static void panel_exec_from_editor(void) {
     static char code[1 << 16];
     panel_editor_text(code, sizeof(code));
     if (!code[0]) { logline("[exec] editor vazio"); g_logdirty = 1; return; }
-    // persiste o script do usuario (mesmo comportamento do 1.0)
     CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
     char path[MAX_PATH];
     panel_mkfile(RBX_SCRIPTS_ROOT, "main.lua", path, sizeof(path));
@@ -108,35 +263,13 @@ static void panel_exec_from_editor(void) {
     ui_queue_exec(code, "editor");
 }
 
-static void panel_run_file(void) {
-    if (!g_list) return;
-    int sel = (int)SendMessageA(g_list, LB_GETCURSEL, 0, 0);
-    if (sel < 0) { logline("[exec] selecione um script na lista"); g_logdirty = 1; return; }
-    char name[MAX_PATH] = {0};
-    SendMessageA(g_list, LB_GETTEXT, (WPARAM)sel, (LPARAM)name);
-    char path[MAX_PATH];
-    panel_mkfile(RBX_SCRIPTS_ROOT, name, path, sizeof(path));
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) { logline("[exec] nao abriu o arquivo"); g_logdirty = 1; return; }
-    DWORD sz = GetFileSize(f, NULL);
-    char* buf = (char*)malloc(sz + 1);
-    DWORD rd = 0;
-    ReadFile(f, buf, sz, &rd, NULL);
-    buf[rd] = 0;
-    CloseHandle(f);
-    char msg[MAX_PATH + 32];
-    _snprintf_s(msg, sizeof(msg), _TRUNCATE, "[exec] %s (%lu bytes)", name, (unsigned long)rd);
-    logline(msg);
-    g_logdirty = 1;
-    ui_queue_exec(buf, name);
-    free(buf);
-}
+static void panel_run_file(void) { panel_run_selected(g_list, RBX_SCRIPTS_ROOT); }
 
 static void panel_run_url(void) {
     if (!g_url) return;
-    char url[1024] = {0};
+    static char url[1024];
     GetWindowTextA(g_url, url, sizeof(url) - 1);
-    if (!url[0]) { logline("[exec] informe uma URL"); g_logdirty = 1; return; }
+    if (!url[0] || !strcmp(url, "https://")) { logline("[exec] informe uma URL"); g_logdirty = 1; return; }
     size_t n = strlen(url) + 220;
     char* snippet = (char*)malloc(n);
     _snprintf_s(snippet, n, _TRUNCATE,
@@ -151,11 +284,8 @@ static void panel_run_url(void) {
 static void panel_save_as(void) {
     static char code[1 << 16];
     panel_editor_text(code, sizeof(code));
-    char name[128] = "script.lua";
-    if (g_url) { char t[128] = {0}; GetWindowTextA(g_url, t, sizeof(t) - 1); }
-    _snprintf_s(name, sizeof(name), _TRUNCATE, "main.lua");
     char path[MAX_PATH];
-    panel_mkfile(RBX_SCRIPTS_ROOT, name, path, sizeof(path));
+    panel_mkfile(RBX_SCRIPTS_ROOT, "main.lua", path, sizeof(path));
     CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
     HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) { logline("[fs] falha ao salvar"); g_logdirty = 1; return; }
@@ -189,169 +319,180 @@ static void panel_load_main(void) {
 
 // ---------------------------------------------------------------- pintura
 static void paint_logo(HDC dc, int x, int y, int size) {
-    // marca propria: quadrado arredondado no acento + sigla (nao reusa asset de terceiros)
-    HBRUSH b = CreateSolidBrush(theme::Accent);
-    HGDIOBJ old = SelectObject(dc, b);
-    HGDIOBJ pen = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, x, y, x + size, y + size, 14, 14);
-    SelectObject(dc, old);
-    SelectObject(dc, pen);
-    DeleteObject(b);
-    SelectObject(dc, g_fonts.h1);
+    theme::card(dc, RECT{ x, y, x + size, y + size }, theme::Accent, theme::Accent, 10);
+    SelectObject(dc, g_fonts.chip);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, theme::Back);
-    const char* mark = "HV";
-    SIZE sz;
-    GetTextExtentPoint32A(dc, mark, 2, &sz);
-    TextOutA(dc, x + (size - sz.cx) / 2, y + (size - sz.cy) / 2, mark, 2);
+    theme::text_c(dc, RECT{ x, y, x + size, y + size }, "HV", theme::Back);
 }
 
-static void paint_tab(HDC dc, int idx, RECT r, int active, int hover) {
-    if (active) theme::fill(dc, r, theme::SelBack);
-    else if (hover) theme::fill(dc, r, RGB(24, 27, 30));
-    if (active) theme::accent_bar(dc, r.left, r.top + 8, (r.bottom - r.top) - 16, theme::Accent);
+static void paint_tab(HDC dc, int i, int active, int hover) {
+    RECT r = tab_rect(i);
+    COLORREF bg = active ? theme::PanelAlt : (hover ? theme::PanelBack : theme::Back);
+    COLORREF bd = active ? theme::Border : (hover ? theme::BorderSoft : theme::Back);
+    theme::pill(dc, r, bg, bd, 16);
     SelectObject(dc, g_fonts.chip);
-    RECT t = r;
-    t.left += 16;
-    SetBkMode(dc, TRANSPARENT);
-    theme::text(dc, t.left, r.top + (r.bottom - r.top) / 2 - 7, TAB_NAMES[idx],
-                active ? theme::Accent : theme::Muted);
+    theme::text_c(dc, r, TAB_NAMES[i], active ? theme::Text : theme::Muted);
+}
+
+static void paint_button(HDC dc, RECT r, const char* label, int primary, int hot) {
+    if (primary) theme::pill(dc, r, hot ? theme::AccentHi : theme::Accent, theme::Accent, 10);
+    else         theme::pill(dc, r, hot ? theme::PanelAlt : theme::PanelBack, theme::Border, 10);
+    SelectObject(dc, g_fonts.chip);
+    theme::text_c(dc, r, label, primary ? theme::Back : theme::Text);
+}
+
+static void paint_card_title(HDC dc, RECT card, const char* title, const char* sub) {
+    SelectObject(dc, g_fonts.h2);
+    theme::text(dc, card.left + 20, card.top + 16, title, theme::Text);
+    if (sub && *sub) {
+        SelectObject(dc, g_fonts.body);
+        theme::text(dc, card.left + 20, card.top + 44, sub, theme::Muted);
+    }
 }
 
 static void panel_paint(HWND w) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(w, &ps);
+    HDC dc0 = BeginPaint(w, &ps);
+    // buffer duplo: monta o frame fora da tela e joga inteiro (sem piscar)
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bmp = CreateCompatibleBitmap(dc0, PW, PH);
+    HGDIOBJ oldbmp = SelectObject(dc, bmp);
+
     RECT full = { 0, 0, PW, PH };
     theme::fill(dc, full, theme::Back);
+    theme::frame(dc, full, theme::Border);
 
-    // sidebar
-    RECT sb = { 0, 0, P_SB, PH };
-    theme::fill(dc, sb, theme::Sidebar);
-    paint_logo(dc, 15, 15, 72);
-    SelectObject(dc, g_fonts.chip);
-    theme::text(dc, 15, 92, "M/O", theme::Accent);
-
-    // abas
-    for (int i = 0; i < 3; i++) {
-        RECT r = { 0, 163 + i * 60, P_SB, 163 + i * 60 + 46 };
-        paint_tab(dc, i, r, i == g_tab, i == g_hoverTab);
-    }
-    // assinatura na sidebar
-    SelectObject(dc, g_fonts.chip);
-    theme::text(dc, 15, PH - 42, "HV-2", theme::Accent);
-    theme::text(dc, 15, PH - 26, RBX_VERSION, theme::Muted);
-
-    // header
-    RECT hd = { P_SB, 0, PW, P_HDR };
-    theme::fill(dc, hd, theme::Back);
+    // ---- header ----
+    paint_logo(dc, 22, 17, 32);
     SelectObject(dc, g_fonts.h1);
-    theme::text(dc, P_SB + 35, 16, "HV-2 EXECUTOR", RGB(255, 255, 255));
+    theme::text(dc, 66, 16, "HV-2", theme::Text);
     SelectObject(dc, g_fonts.body);
-    theme::text(dc, P_SB + 35, 48, "Roblox M/O over HV-1", theme::Muted);
+    theme::text(dc, 66, 44, "Roblox M/O executor", theme::Muted);
 
-    // badge de estado
-    {
+    {   // chip de estado
         int attached = rbx::attached() || g_base != 0;
-        RECT b = { PW - 230, 24, PW - 80, 50 };
-        theme::fill(dc, b, theme::PanelBack);
-        theme::frame(dc, b, attached ? theme::Accent : theme::Warn);
+        RECT chip = { PW - 356, 22, PW - 210, 48 };
+        theme::pill(dc, chip, theme::PanelBack, theme::Border, 13);
+        theme::dot(dc, chip.left + 12, chip.top + 9, 8, attached ? theme::Ok : theme::Warn);
         SelectObject(dc, g_fonts.chip);
-        const char* s = attached ? "ATTACHED" : "NO CLIENT";
-        SIZE sz;
-        GetTextExtentPoint32A(dc, s, (int)strlen(s), &sz);
-        theme::text(dc, b.left + (b.right - b.left - sz.cx) / 2, b.top + 8, s,
-                    attached ? theme::Accent : theme::Warn);
+        theme::text(dc, chip.left + 28, chip.top + 7, attached ? "ATTACHED" : "NO CLIENT",
+                    attached ? theme::Text : theme::Warn);
+        char pid[48];
+        _snprintf_s(pid, sizeof(pid), _TRUNCATE, "pid %u", g_pid);
+        SelectObject(dc, g_fonts.body);
+        theme::text(dc, chip.left + 28, chip.top + 20, pid, theme::Muted);
     }
-    // botoes de janela
-    SelectObject(dc, g_fonts.glyph);
-    theme::text(dc, PW - 62, 24, "-", theme::Muted);
-    theme::text(dc, PW - 34, 24, "x", theme::Muted);
 
-    // conteudo: moldura da secao
-    RECT cx = { P_CX, P_CY, P_CX + P_CW, P_CY + P_CH };
-    theme::fill(dc, cx, theme::Back);
-    SelectObject(dc, g_fonts.chip);
+    SelectObject(dc, g_fonts.glyph);
+    theme::text_c(dc, icon_rect(0), ">", theme::Text);
+    theme::text_c(dc, icon_rect(1), "i", theme::Text);
+    theme::text_c(dc, icon_rect(2), "-", theme::Text);
+    theme::text_c(dc, icon_rect(3), "x", theme::Text);
+
+    // ---- pills de aba ----
+    for (int i = 0; i < 3; i++) paint_tab(dc, i, i == g_tab, i == g_hoverTab);
+
+    // ---- conteudo ----
     if (g_tab == P_TAB_EDITOR) {
-        theme::text(dc, P_CX, P_CY, "SCRIPT", theme::Accent);
-        theme::text(dc, P_CX + 90, P_CY, "cole o codigo e clique EXECUTE", theme::Muted);
-        RECT e = { P_CX, P_CY + 24, P_CX + P_CW, P_CY + 244 };
-        theme::frame(dc, e, theme::Sep);
-        theme::text(dc, P_CX, P_CY + 292, "OUTPUT", theme::Accent);
-        RECT o = { P_CX, P_CY + 316, P_CX + P_CW, P_CY + 451 };
-        theme::frame(dc, o, theme::Sep);
+        RECT a = card_editor();
+        theme::card(dc, a, theme::PanelBack, theme::Border, 12);
+        paint_card_title(dc, a, "Script", "cole o codigo e clique EXECUTE");
+        RECT e = { a.left + 20, a.top + 68, a.right - 20, a.top + 218 };
+        theme::card(dc, e, theme::Back, theme::BorderSoft, 8);
+        RECT b = card_output();
+        theme::card(dc, b, theme::PanelBack, theme::Border, 12);
+        paint_card_title(dc, b, "Output", NULL);
+        RECT o = { b.left + 20, b.top + 44, b.right - 20, b.bottom - 16 };
+        theme::card(dc, o, theme::Back, theme::BorderSoft, 8);
     } else if (g_tab == P_TAB_SCRIPTS) {
-        theme::text(dc, P_CX, P_CY, "SCRIPTS", theme::Accent);
-        theme::text(dc, P_CX + 90, P_CY, RBX_SCRIPTS_ROOT, theme::Muted);
-        RECT l = { P_CX, P_CY + 24, P_CX + P_CW, P_CY + 204 };
-        theme::frame(dc, l, theme::Sep);
-        theme::text(dc, P_CX, P_CY + 292, "OUTPUT", theme::Accent);
-        RECT o = { P_CX, P_CY + 316, P_CX + P_CW, P_CY + 451 };
-        theme::frame(dc, o, theme::Sep);
+        RECT a = card_scripts();
+        theme::card(dc, a, theme::PanelBack, theme::Border, 12);
+        paint_card_title(dc, a, "Scripts", NULL);
+        int half = (a.right - a.left) / 2 - 34;
+        SelectObject(dc, g_fonts.chip);
+        theme::text(dc, a.left + 24, a.top + 46, "LOCAL", theme::Muted);
+        theme::text(dc, a.left + 24 + half + 20, a.top + 46, "LIBRARY", theme::Muted);
+        RECT l = { a.left + 20, a.top + 62, a.left + 24 + half, a.top + 200 };
+        RECT r2 = { a.left + 24 + half + 20, a.top + 62, a.right - 20, a.top + 200 };
+        theme::card(dc, l, theme::Back, theme::BorderSoft, 8);
+        theme::card(dc, r2, theme::Back, theme::BorderSoft, 8);
+        RECT u = { a.left + 20, a.top + 240, a.right - 20, a.top + 272 };
+        theme::card(dc, u, theme::Back, theme::BorderSoft, 6);
+        SelectObject(dc, g_fonts.body);
+        theme::text(dc, a.left + 24, a.top + 318, "AUTOLOAD: todo script em autoload/ roda antes do script do usuario", theme::Muted);
+        RECT b = card_scripts_out();
+        theme::card(dc, b, theme::PanelBack, theme::Border, 12);
+        paint_card_title(dc, b, "Output", NULL);
+        RECT o = { b.left + 20, b.top + 40, b.right - 20, b.bottom - 14 };
+        theme::card(dc, o, theme::Back, theme::BorderSoft, 8);
     } else {
-        theme::text(dc, P_CX, P_CY, "INFO", theme::Accent);
-        theme::text(dc, P_CX + 60, P_CY, "estado do executor e do canal", theme::Muted);
+        RECT a = card_info();
+        theme::card(dc, a, theme::PanelBack, theme::Border, 12);
+        paint_card_title(dc, a, "Status", "estado do executor e do canal");
         SelectObject(dc, g_fonts.mono_s);
-        int y = P_CY + 34;
-        for (int i = 0; i < 16 && g_info_lines[i][0]; i++) {
-            COLORREF c = theme::TextDim;
-            if (!strncmp(g_info_lines[i], "PASS", 4)) c = theme::Accent;
-            if (!strncmp(g_info_lines[i], "FAIL", 4)) c = theme::Warn;
-            theme::text(dc, P_CX, y, g_info_lines[i], c);
-            y += 22;
+        int y = a.top + 84;
+        for (int i = 0; i < 14 && g_info_lines[i][0]; i++) {
+            COLORREF c = theme::Text;
+            if (!strncmp(g_info_lines[i], "OFFLINE", 7)) c = theme::Warn;
+            theme::text(dc, a.left + 20, y, g_info_lines[i], c);
+            y += 24;
         }
     }
 
-    // footer
-    RECT ft = { P_SB, PH - 66, PW, PH };
-    theme::fill(dc, ft, theme::Back);
-    theme::fill(dc, RECT{ P_SB, PH - 67, PW, PH - 66 }, theme::Sep);
-    SelectObject(dc, g_fonts.chip);
-    theme::text(dc, P_CX, PH - 56, g_footer1, theme::Accent);
+    // ---- footer ----
+    theme::fill(dc, RECT{ 22, PH - 46, PW - 22, PH - 45 }, theme::BorderSoft);
+    theme::dot(dc, 22, PH - 32, 7, g_base ? theme::Ok : theme::Warn);
     SelectObject(dc, g_fonts.body);
-    theme::text(dc, 0, PH - 54, g_footer2, theme::Muted, true, PW - 20);
-    SelectObject(dc, g_fonts.body);
-    theme::text(dc, P_CX + 180, PH - 30, "Copyright 2026 | Vision", theme::Copyright);
+    theme::text(dc, 34, PH - 34, g_footer1, theme::Muted);
+    char right[220];
+    _snprintf_s(right, sizeof(right), _TRUNCATE, "pipe hv2-ctl active      v%s", RBX_VERSION);
+    theme::text(dc, 0, PH - 34, right, theme::Foot, true, PW - 22);
 
+    BitBlt(dc0, 0, 0, PW, PH, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldbmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(w, &ps);
 }
 
-// ---------------------------------------------------------------- botoes
-static void paint_button(HDC dc, RECT r, const char* label, int primary, int hot) {
-    COLORREF bg = primary ? (hot ? theme::Accent : theme::AccentDim) : (hot ? RGB(30, 34, 38) : theme::PanelBack);
-    theme::fill(dc, r, bg);
-    theme::frame(dc, r, primary ? theme::Accent : theme::Sep);
-    SelectObject(dc, g_fonts.chip);
-    SIZE sz;
-    GetTextExtentPoint32A(dc, label, (int)strlen(label), &sz);
-    theme::text(dc, r.left + (r.right - r.left - sz.cx) / 2, r.top + (r.bottom - r.top) / 2 - 7,
-                label, primary ? theme::Back : theme::TextDim);
-}
-
-// ---------------------------------------------------------------- layout por aba
-static void place(HWND b, int x, int w, int y, int show) {
+// ---------------------------------------------------------------- layout
+static void place(HWND b, int x, int y, int w, int h, int show) {
     if (!b) return;
-    if (show) { SetWindowPos(b, NULL, x, y, w, 30, SWP_NOZORDER | SWP_SHOWWINDOW); }
+    if (show) SetWindowPos(b, NULL, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
     else ShowWindow(b, SW_HIDE);
 }
 
 static void panel_layout(void) {
-    int editor  = (g_tab == P_TAB_EDITOR);
-    int scripts = (g_tab == P_TAB_SCRIPTS);
-    if (g_edit) ShowWindow(g_edit, editor ? SW_SHOW : SW_HIDE);
-    if (g_out)  ShowWindow(g_out, (editor || scripts) ? SW_SHOW : SW_HIDE);
-    if (g_list) ShowWindow(g_list, scripts ? SW_SHOW : SW_HIDE);
-    if (g_url)  ShowWindow(g_url, scripts ? SW_SHOW : SW_HIDE);
+    int ed = (g_tab == P_TAB_EDITOR);
+    int sc = (g_tab == P_TAB_SCRIPTS);
+    RECT a = ed ? card_editor() : card_scripts();
+    RECT out = ed ? card_output() : card_scripts_out();
+    int half = (a.right - a.left) / 2 - 34;
 
-    int y = P_CY + 252;
-    int x = P_CX;
-    place(g_btnExec, x, 130, y, editor);      if (editor) x += 138;
-    place(g_btnClear, x, 100, y, editor);     if (editor) x += 108;
-    place(g_btnLoad, x, 100, y, editor);      if (editor) x += 108;
-    place(g_btnSave, x, 100, y, editor);
-    x = P_CX;
-    place(g_btnRun, x, 130, y, scripts);      if (scripts) x += 138;
-    place(g_btnRefresh, x, 100, y, scripts);  if (scripts) x += 108;
-    place(g_btnRunUrl, x, 100, y, scripts);
+    if (g_edit) place(g_edit, a.left + 24, a.top + 72, (a.right - a.left) - 48, 142, ed);
+    if (g_list) place(g_list, a.left + 24, a.top + 66, half, 130, sc);
+    if (g_lib)  place(g_lib, a.left + 24 + half + 20, a.top + 66, half, 130, sc);
+    if (g_url)  place(g_url, a.left + 24, a.top + 244, (a.right - a.left) - 48, 24, sc);
+    if (g_out)  place(g_out, out.left + 24, out.top + 44, (out.right - out.left) - 48,
+                      (out.bottom - out.top) - 58, ed || sc);
+
+    int by = ed ? (a.top + 220) : (a.top + 204);   // aba EXECUTOR tem editor mais alto
+    int x = a.left + 20;
+    place(g_btnExec, x, by, 170, 32, ed);       if (ed) x += 182;
+    place(g_btnClear, x, by, 104, 32, ed);      if (ed) x += 116;
+    place(g_btnLoad, x, by, 104, 32, ed);       if (ed) x += 116;
+    place(g_btnSave, x, by, 104, 32, ed);
+
+    x = a.left + 20;
+    int by2 = a.top + 280;
+    place(g_btnRun, x, by, 130, 32, sc);        if (sc) x += 142;
+    place(g_btnRunLib, x, by, 120, 32, sc);     if (sc) x += 132;
+    place(g_btnRunUrl, x, by, 120, 32, sc);     if (sc) x += 132;
+    place(g_btnRefresh, x, by, 110, 32, sc);
+    x = a.left + 20;
+    place(g_btnFetch, x, by2, 110, 32, sc);     if (sc) x += 122;
+    place(g_btnAuto, x, by2, 120, 32, sc);
+
     InvalidateRect(g_panel, NULL, TRUE);
 }
 
@@ -371,26 +512,28 @@ static void panel_build(HINSTANCE hi) {
     int sy = (GetSystemMetrics(SM_CYSCREEN) - PH) / 2;
     SetWindowPos(g_panel, HWND_TOPMOST, sx, sy, PW, PH, SWP_SHOWWINDOW);
 
-    // editor
+    RECT a = card_editor();
     g_edit = CreateWindowExW(0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | ES_NOHIDESEL,
-        P_CX + 4, P_CY + 28, P_CW - 8, 212, g_panel, (HMENU)ID_EDITCTL, hi, NULL);
+        a.left + 24, a.top + 72, (a.right - a.left) - 48, 142, g_panel, (HMENU)ID_EDITCTL, hi, NULL);
     SendMessageA(g_edit, WM_SETFONT, (WPARAM)g_fonts.mono, 1);
-    SetWindowTheme(g_edit, L"DarkMode_Explorer", NULL);   // scrollbar escura
+    SetWindowTheme(g_edit, L"DarkMode_Explorer", NULL);
 
-    // botoes: todos criados; a aba decide quais aparecem (panel_layout)
     static const struct { int id; const char* label; int w; } BTNS[] = {
-        { ID_EXEC,    "EXECUTE",  130 },
-        { ID_CLEAR,   "CLEAR",    100 },
-        { ID_LOAD,    "RELOAD",   100 },
-        { ID_SAVE,    "SAVE",     100 },
-        { ID_RUN,     "RUN FILE", 130 },
-        { ID_REFRESH, "REFRESH",  100 },
-        { ID_RUNURL,  "RUN URL",  100 },
+        { ID_EXEC,    "EXECUTE",  170 },
+        { ID_CLEAR,   "CLEAR",    104 },
+        { ID_LOAD,    "RELOAD",   104 },
+        { ID_SAVE,    "SAVE",     104 },
+        { ID_RUN,      "RUN LOCAL", 130 },
+        { ID_RUNLIB,   "RUN LIB",   120 },
+        { ID_RUNURL,   "RUN URL",   120 },
+        { ID_REFRESH,  "REFRESH",   110 },
+        { ID_FETCH,    "FETCH",     110 },
+        { ID_AUTOLOAD, "AUTOLOAD",  120 },
     };
     for (int i = 0; i < (int)(sizeof(BTNS) / sizeof(BTNS[0])); i++) {
         HWND b = CreateWindowExA(0, "BUTTON", BTNS[i].label,
-            WS_CHILD | BS_OWNERDRAW, 0, 0, BTNS[i].w, 30, g_panel, (HMENU)(INT_PTR)BTNS[i].id, hi, NULL);
+            WS_CHILD | BS_OWNERDRAW, 0, 0, BTNS[i].w, 32, g_panel, (HMENU)(INT_PTR)BTNS[i].id, hi, NULL);
         SendMessageA(b, WM_SETFONT, (WPARAM)g_fonts.chip, 1);
         switch (BTNS[i].id) {
             case ID_EXEC:    g_btnExec = b; break;
@@ -400,29 +543,42 @@ static void panel_build(HINSTANCE hi) {
             case ID_RUN:     g_btnRun = b; break;
             case ID_REFRESH: g_btnRefresh = b; break;
             case ID_RUNURL:  g_btnRunUrl = b; break;
+            case ID_RUNLIB:  g_btnRunLib = b; break;
+            case ID_FETCH:   g_btnFetch = b; break;
+            case ID_AUTOLOAD: g_btnAuto = b; break;
         }
     }
 
-    // lista de scripts + campo de URL (aba SCRIPTS)
+    RECT s = card_scripts();
     g_list = CreateWindowExA(0, "LISTBOX", "",
         WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_HASSTRINGS,
-        P_CX + 4, P_CY + 28, P_CW - 8, 172, g_panel, (HMENU)ID_LISTCTL, hi, NULL);
+        s.left + 24, s.top + 72, (s.right - s.left) - 48, 142, g_panel, (HMENU)ID_LISTCTL, hi, NULL);
     SendMessageA(g_list, WM_SETFONT, (WPARAM)g_fonts.mono, 1);
-    g_url = CreateWindowExA(0, "EDIT", "",
-        WS_CHILD | ES_AUTOHSCROLL, P_CX, P_CY + 212, 420, 26, g_panel, (HMENU)ID_URLCTL, hi, NULL);
-    SendMessageA(g_url, WM_SETFONT, (WPARAM)g_fonts.mono, 1);
-    SetWindowTextA(g_url, "https://");
-
-    // saida
-    g_out = CreateWindowExW(0, L"EDIT", L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-        P_CX + 4, P_CY + 320, P_CW - 8, 127, g_panel, (HMENU)ID_OUTCTL, hi, NULL);
-    SendMessageA(g_out, WM_SETFONT, (WPARAM)g_fonts.mono_s, 1);
-    SetWindowTheme(g_out, L"DarkMode_Explorer", NULL);
     SetWindowTheme(g_list, L"DarkMode_Explorer", NULL);
 
+    g_lib = CreateWindowExA(0, "LISTBOX", "",
+        WS_CHILD | WS_VSCROLL | LBS_NOTIFY | LBS_HASSTRINGS,
+        s.left + 24, s.top + 72, (s.right - s.left) / 2 - 34, 142, g_panel, (HMENU)ID_LIBCTL, hi, NULL);
+    SendMessageA(g_lib, WM_SETFONT, (WPARAM)g_fonts.mono, 1);
+    SetWindowTheme(g_lib, L"DarkMode_Explorer", NULL);
+
+    g_url = CreateWindowExA(0, "EDIT", "https://",
+        WS_CHILD | ES_AUTOHSCROLL, s.left + 24, s.top + 266, (s.right - s.left) - 48, 26,
+        g_panel, (HMENU)ID_URLCTL, hi, NULL);
+    SendMessageA(g_url, WM_SETFONT, (WPARAM)g_fonts.mono, 1);
+
+    RECT o = card_output();
+    g_out = CreateWindowExW(0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+        o.left + 24, o.top + 48, (o.right - o.left) - 48, (o.bottom - o.top) - 66,
+        g_panel, (HMENU)ID_OUTCTL, hi, NULL);
+    SendMessageA(g_out, WM_SETFONT, (WPARAM)g_fonts.mono_s, 1);
+    SetWindowTheme(g_out, L"DarkMode_Explorer", NULL);
+
+    ensure_script_dirs();
     panel_load_main();
     panel_list_scripts();
+    panel_list_library();
     panel_layout();
 }
 
@@ -431,34 +587,37 @@ static void panel_refresh(void) {
     if (!g_panel) return;
     static DWORD last = 0;
     DWORD now = GetTickCount();
-    _snprintf_s(g_footer1, sizeof(g_footer1), _TRUNCATE, "%s", g_l1[0] ? g_l1 : "aguardando cliente");
-    _snprintf_s(g_footer2, sizeof(g_footer2), _TRUNCATE, "%s | %s", g_l2[0] ? g_l2 : "-", g_l3[0] ? g_l3 : "-");
-    // aba INFO: dados ao vivo (2 Hz)
+    char f1[160];
+    if (g_base) _snprintf_s(f1, sizeof(f1), _TRUNCATE, "%s   %s", RBX_EXECUTOR, g_l1[0] ? g_l1 : "conectado");
+    else        _snprintf_s(f1, sizeof(f1), _TRUNCATE, "aguardando cliente");
+    // evita repintar 20x/s: so' invalida quando o conteudo muda (fim do flicker)
+    int changed = strcmp(f1, g_footer1) != 0;
+    if (changed) _snprintf_s(g_footer1, sizeof(g_footer1), _TRUNCATE, "%s", f1);
+
     if (g_tab == P_TAB_INFO && now - last > 500) {
         last = now;
         uint64_t dm = datamodel();
         int n = 0;
         char job[80] = {0};
-        if (is_ptr(dm)) { rstr(dm + OFF_DM_JOBID, job, sizeof(job)); }
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "versao        %s (%d modulos, %d funcoes)",
+        if (is_ptr(dm)) rstr(dm + OFF_DM_JOBID, job, sizeof(job));
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "versao          %s   (%d modulos / %d funcoes)",
                     RBX_VERSION, rbx::module_count(), rbx::func_count());
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "processo      pid %u @ base 0x%llX",
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "processo        pid %u   base 0x%llX",
                     g_pid, (unsigned long long)g_base);
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "place / job   %llu / %s",
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "place / job     %llu / %s",
                     is_ptr(dm) ? (unsigned long long)r64(dm + OFF_DM_PLACEID) : 0ULL, job[0] ? job : "-");
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "walkspeed     alvo %.1f, lock %s, atual %.1f",
-                    g_wsTarget, g_lockOn ? "ON" : "off", g_wsTarget);
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "jump          alvo %.0f, %s",
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "walkspeed       alvo %.1f   lock %s",
+                    g_wsTarget, g_lockOn ? "ON" : "off");
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "jump            alvo %.0f   %s",
                     g_jpTargets[g_jpIdx], g_jpOn ? "ON" : "off");
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "overlay       %s   painel %s",
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "overlay         %s   painel %s",
                     g_espEnabled ? "visivel" : "oculto", g_panelOpen ? "aberto" : "fechado");
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "pipe          \\\\.\\pipe\\hv2-ctl (MCP ativo)");
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "compat        %s\\compat.lua (polyfills, sem stubs)", RBX_SCRIPTS_ROOT);
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "");
-        _snprintf_s(g_info_lines[n++], 220, _TRUNCATE, "teclas        INSERT painel | F3 overlay | F5/F7 WS +/- | F6 lock | F8 jump | F9 sair");
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "canal           pipe hv2-ctl + IOCTL CR3-walk");
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "scripts         %s", RBX_SCRIPTS_ROOT);
+        _snprintf_s(g_info_lines[n++], 240, _TRUNCATE, "teclas          INSERT painel | F3 overlay | F5/F7 WS | F6 lock | F8 jump | F9 sair");
         g_info_lines[n][0] = 0;
         InvalidateRect(g_panel, NULL, FALSE);
-    } else if (g_tab != P_TAB_INFO) {
+    } else if (changed) {
         InvalidateRect(g_panel, NULL, FALSE);
     }
 }
@@ -475,67 +634,72 @@ static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             ScreenToClient(w, &p);
-            if (p.x < P_SB || p.y < P_HDR) return HTCAPTION;      // arrasta pela sidebar/header
+            if (p.y < 68) return HTCAPTION;     // header arrasta
             return HTCLIENT;
         }
         case WM_MOUSEMOVE: {
-            int y = GET_Y_LPARAM(lp), x = GET_X_LPARAM(lp);
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
             int tab = -1;
-            if (x < P_SB && y >= 163 && y < 163 + 3 * 60) {
-                int idx = (y - 163) / 60;
-                if (idx < 3 && ((y - 163) % 60) < 46) tab = idx;
+            for (int i = 0; i < 3; i++) {
+                RECT r = tab_rect(i);
+                if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) tab = i;
             }
             if (tab != g_hoverTab) { g_hoverTab = tab; InvalidateRect(w, NULL, FALSE); }
             return 0;
         }
         case WM_LBUTTONDOWN: {
-            int y = GET_Y_LPARAM(lp), x = GET_X_LPARAM(lp);
-            if (x < P_SB && y >= 163 && y < 163 + 3 * 60) {
-                int idx = (y - 163) / 60;
-                if (idx < 3 && ((y - 163) % 60) < 46 && idx != g_tab) {
-                    g_tab = idx;
-                    panel_layout();
-                    if (g_tab == P_TAB_SCRIPTS) panel_list_scripts();
-                    InvalidateRect(w, NULL, TRUE);
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            for (int i = 0; i < 3; i++) {
+                RECT r = tab_rect(i);
+                if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+                    if (i != g_tab) {
+                        g_tab = i;
+                        panel_layout();
+                        if (g_tab == P_TAB_SCRIPTS) { panel_list_scripts(); panel_list_library(); }
+                        InvalidateRect(w, NULL, TRUE);
+                    }
+                    return 0;
                 }
-                return 0;
             }
-            if (y < P_HDR && x > PW - 70 && x < PW - 44) { ShowWindow(w, SW_HIDE); g_panelOpen = 0; return 0; }  // -
-            if (y < P_HDR && x >= PW - 44) { ShowWindow(w, SW_HIDE); g_panelOpen = 0; return 0; }               // x
+            for (int i = 0; i < 4; i++) {
+                RECT r = icon_rect(i);
+                if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+                    if (i == 0) { g_tab = P_TAB_EDITOR; panel_exec_from_editor(); panel_layout(); }
+                    if (i == 1) { g_tab = P_TAB_INFO; panel_layout(); }
+                    if (i == 2 || i == 3) { ShowWindow(w, SW_HIDE); g_panelOpen = 0; }
+                    return 0;
+                }
+            }
             return 0;
         }
         case WM_DRAWITEM: {
             DRAWITEMSTRUCT* di = (DRAWITEMSTRUCT*)lp;
-            const char* label = "";
             char buf[64] = {0};
             GetWindowTextA(di->hwndItem, buf, sizeof(buf) - 1);
-            label = buf;
-            RECT r = di->rcItem;
             int primary = (di->CtlID == ID_EXEC || di->CtlID == ID_RUN);
             int hot = (di->itemState & ODS_SELECTED) ? 1 : 0;
-            HDC dc = di->hDC;
-            paint_button(dc, r, label, primary, hot);
+            paint_button(di->hDC, di->rcItem, buf, primary, hot);
             return TRUE;
         }
         case WM_CTLCOLOREDIT:
         case WM_CTLCOLORLISTBOX: {
             HDC dc = (HDC)wp;
-            SetTextColor(dc, RGB(235, 238, 240));
-            SetBkColor(dc, theme::PanelBack);
+            SetTextColor(dc, theme::Text);
+            SetBkColor(dc, theme::Back);
             static HBRUSH b = NULL;
-            if (!b) b = CreateSolidBrush(theme::PanelBack);
+            if (!b) b = CreateSolidBrush(theme::Back);
             return (LRESULT)b;
         }
         case WM_CTLCOLORSTATIC: {
             HDC dc = (HDC)wp;
-            SetTextColor(dc, theme::TextDim);
-            SetBkColor(dc, theme::Back);
+            SetTextColor(dc, theme::Text);
+            SetBkColor(dc, theme::PanelBack);
             static HBRUSH b2 = NULL;
-            if (!b2) b2 = CreateSolidBrush(theme::Back);
+            if (!b2) b2 = CreateSolidBrush(theme::PanelBack);
             return (LRESULT)b2;
         }
         case WM_ERASEBKGND:
-            return 1;   // tudo pintado em WM_PAINT (evita piscar)
+            return 1;
         case WM_PAINT:
             panel_paint(w);
             return 0;
@@ -546,8 +710,11 @@ static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
             if (id == ID_LOAD)    { panel_load_main(); panel_list_scripts(); return 0; }
             if (id == ID_SAVE)    { panel_save_as(); return 0; }
             if (id == ID_RUN)     { panel_run_file(); return 0; }
-            if (id == ID_REFRESH) { panel_list_scripts(); return 0; }
+            if (id == ID_REFRESH) { panel_list_scripts(); panel_list_library(); return 0; }
             if (id == ID_RUNURL)  { panel_run_url(); return 0; }
+            if (id == ID_RUNLIB)  { panel_run_selected(g_lib, LIB_DIR); return 0; }
+            if (id == ID_FETCH)   { panel_fetch_to_library(); return 0; }
+            if (id == ID_AUTOLOAD){ panel_mark_autoload(); return 0; }
             return 0;
         }
         default:
@@ -564,9 +731,10 @@ static void panel_toggle(HINSTANCE hi) {
         InvalidateRect(g_panel, NULL, TRUE);
     }
 }
+
 // WndProc da janela do overlay (o painel tem o seu proprio PanelProc)
 static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    if (m == WM_NCHITTEST) return HTTRANSPARENT;   // overlay nao rouba clique do jogo
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
     return DefWindowProcA(w, m, wp, lp);
 }
