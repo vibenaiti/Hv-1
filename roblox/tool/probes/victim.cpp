@@ -14,6 +14,11 @@ int main(int argc, char** argv) {
         printf("victim(sleep) pid=%lu\n", GetCurrentProcessId());
         for (;;) Sleep(100);
     }
+    // modo spinw: chama PeekMessageW em laco apertado — o hook do hv_load e em PeekMessageW
+    if (argc > 1 && !strcmp(argv[1], "spinw")) {
+        printf("victim(spinw) pid=%lu\n", GetCurrentProcessId());
+        for (;;) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
+    }
     // modo spin: chama PeekMessageA em laco apertado — prova se o hot-patch dispara
     if (argc > 1 && !strcmp(argv[1], "spin")) {
         printf("victim(spin) pid=%lu\n", GetCurrentProcessId());

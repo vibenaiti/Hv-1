@@ -356,8 +356,31 @@ static void install_crash_capture(void) {
     SetUnhandledExceptionFilter(g_uef);
 }
 
-// ---------------- bootstrap -> MinHook ----------------
-typedef BOOL(WINAPI* pPeekMessageA)(LPMSG, HWND, UINT, UINT, UINT);
+// ---------------- traco de boot (sobrevive a morte do processo) ----------------
+// O alvo morre com 0xC0000005 dentro de HvBoot; a memoria dele morre junto, entao o unico
+// instrumento honesto e um arquivo com flush por etapa. Custo irrelevante (so no 1o disparo).
+static int g_trace_init;
+static void trace_open(void) {
+    if (g_trace_init) return;         // nao trunca: a 1a chamada e a que interessa
+    g_trace_init = 1;
+    HANDLE f = CreateFileA("C:\\hv\\boot-trace.txt", GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+}
+static void trace(const char* tag, unsigned long long v) {
+    HANDLE f = CreateFileA("C:\\hv\\boot-trace.txt", FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char buf[192];
+    int n = 0;
+    while (*tag && n < 150) buf[n++] = *tag++;
+    buf[n++] = '=';
+    char t[24]; int L = fmt_hex(t, v);
+    for (int i = 0; i < L && n < 180; i++) buf[n++] = t[i];
+    buf[n++] = '\r'; buf[n++] = '\n';
+    DWORD w = 0; WriteFile(f, buf, (DWORD)n, &w, NULL); CloseHandle(f);
+}
 typedef BOOL(WINAPI* pPeekMessageW)(LPMSG, HWND, UINT, UINT, UINT);
 
 static pPeekMessageW g_origPm = 0;
@@ -369,37 +392,50 @@ static BOOL WINAPI HvPmDetour(LPMSG msg, HWND hwnd, UINT mn, UINT mx, UINT rm) {
 
 // st = pagina de estado do injetor: [0]=contador, [8]=flag, [16]=bytes originais, [24]=qtd
 extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
+    trace_open();
+    trace("boot:enter", st);
     g_self = (HMODULE)(ULONG_PTR)r8(st + 48);      // base da imagem, gravada pelo injetor
+    trace("boot:g_self", (unsigned long long)(ULONG_PTR)g_self);
     install_crash_capture();
+    trace("boot:uef_ok", 0);
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 5;   // trace: entrou
-    if (g_hook_state) return 1;
+    if (g_hook_state) { trace("boot:ja_armado", (unsigned long long)g_hook_state); return 1; }
 
     HMODULE u32 = GetModuleHandleA("user32.dll");
+    trace("boot:user32", (unsigned long long)(ULONG_PTR)u32);
     if (!u32) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 11; return -1; }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 6;
     unsigned char* entry = (unsigned char*)(ULONG_PTR)GetProcAddress(u32, "PeekMessageW");
+    trace("boot:entry", (unsigned long long)(ULONG_PTR)entry);
     if (!entry) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 12; return -2; }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 7;
 
     // 1) devolve o prologo ORIGINAL (o injetor deixou os bytes na pagina de estado)
     unsigned long long nbytes = r8(st + 40);
+    trace("boot:nbytes", nbytes);
     if (nbytes < 5 || nbytes > 24) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 13; return -3; }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 8;
     DWORD oldp = 0;
-    if (!VirtualProtect(entry, 32, PAGE_EXECUTE_READWRITE, &oldp)) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 14; return -4; }
+    BOOL vp = VirtualProtect(entry, 32, PAGE_EXECUTE_READWRITE, &oldp);
+    trace("boot:vprotect", vp ? 1 : 0);
+    if (!vp) { *(unsigned long long*)(ULONG_PTR)(st + 56) = 14; return -4; }
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 9;
     cpy(entry, (const void*)(ULONG_PTR)(st + 16), nbytes);
+    trace("boot:prologo_restaurado", nbytes);
     VirtualProtect(entry, 32, oldp, &oldp);
 
     // 2) instala o hook permanente
     long rc = 0;
     MH_STATUS st1 = MH_Initialize();
+    trace("boot:mh_init", (unsigned long long)st1);
     if (st1 != MH_OK) { rc = -100 - (long)st1; }
     else {
         MH_STATUS st2 = MH_CreateHook(entry, (LPVOID)&HvPmDetour, (LPVOID*)&g_origPm);
+        trace("boot:mh_create", (unsigned long long)st2);
         if (st2 != MH_OK) { rc = -200 - (long)st2; }
         else {
             MH_STATUS st3 = MH_EnableHook(entry);
+            trace("boot:mh_enable", (unsigned long long)st3);
             if (st3 != MH_OK) { rc = -300 - (long)st3; }
         }
     }

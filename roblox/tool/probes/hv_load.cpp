@@ -271,23 +271,32 @@ int main(int argc, char** argv) {
 
     // bloco "init uma vez": SEM chamar entry point (CRT de imagem mapeada travou o thread, medido).
     // So registra .pdata (SEH) e marca a flag.
+    // --stage N permite bisectar o blob: 0=counter puro, 1=+RtlAddFunctionTable, 2=+HvBoot (completo).
+    // Sem isso, "morre" nao diz QUAL instrucao matou.
+    int stage = 2;
+    for (int i = 1; i < argc - 1; i++) if (!strcmp(argv[i], "--stage")) stage = atoi(argv[i + 1]);
+    printf("stage=%d\n", stage);
     Emit K; memset(&K, 0, sizeof(K));
-    K.u8(0x49); K.u8(0xC7); K.u8(0x43); K.u8(0x08); K.u32(1); // mov qword [r11+8],1
-    if (raf_addr) {
+    if (stage >= 1) {
+        K.u8(0x49); K.u8(0xC7); K.u8(0x43); K.u8(0x08); K.u32(1); // mov qword [r11+8],1
+        if (raf_addr) {
+            K.sub_rsp(0x28);
+            K.movabs(1, pdata_addr);
+            K.movabs(2, pdata_count);
+            K.movabs(8, base);
+            K.movabs(0, raf_addr);
+            K.call_rax();
+            K.add_rsp(0x28);
+        }
+    }
+    if (stage >= 2) {
+        // HvBoot(st): devolve o prologo original e instala o hook via MinHook (regime)
         K.sub_rsp(0x28);
-        K.movabs(1, pdata_addr);
-        K.movabs(2, pdata_count);
-        K.movabs(8, base);
-        K.movabs(0, raf_addr);
+        K.movabs(1, st);
+        K.movabs(0, tick_addr);
         K.call_rax();
         K.add_rsp(0x28);
     }
-    // HvBoot(st): devolve o prologo original e instala o hook via MinHook (regime)
-    K.sub_rsp(0x28);
-    K.movabs(1, st);
-    K.movabs(0, tick_addr);
-    K.call_rax();
-    K.add_rsp(0x28);
     if (K.n > 0x7F) { printf("FAIL bloco init (%d)\n", K.n); return 1; }
 
     D.u8(0x49); D.u8(0x8B); D.u8(0x43); D.u8(0x08); // mov rax,[r11+8]   (flag)
@@ -295,17 +304,30 @@ int main(int argc, char** argv) {
     D.u8(0x75); D.u8((unsigned char)K.n);         // jnz <fim do bloco init>
     for (int i = 0; i < K.n; i++) D.u8(K.b[i]);
 
-    // HvTick()
-    D.sub_rsp(0x28);   // 0x20 shadow + 8 pad: no call o RSP precisa ser 0 mod 16
-    D.movabs(0, tick_addr);
-    D.call_rax();
-    D.add_rsp(0x28);
+    // HvTick() — so no estagio completo (no stage 0/1 o objetivo e medir o frame de injecao)
+    // rcx = st OBRIGATORIO: sem isso a 2a chamada roda com lixo de registrador volatil e morre
+    // escrevendo em st+56 (medido: 0xC0000005 em endereco de ntdll).
+    if (stage >= 2) {
+        D.sub_rsp(0x28);   // 0x20 shadow + 8 pad: no call o RSP precisa ser 0 mod 16
+        D.movabs(1, st);
+        D.movabs(0, tick_addr);
+        D.call_rax();
+        D.add_rsp(0x28);
+    }
     for (int i = 6; i >= 0; i--) D.pop_reg(vols[i]);
     D.u8(0x9D);                                   // popfq
     D.movabs(0, tramp);
     D.u8(0xFF); D.u8(0xE0);                       // jmp rax
 
     if (T.n > 64 || D.n > 0x1000) { printf("FAIL tamanho do blob\n"); return 1; }
+    {   // dump do detour emitido (medir o byte real, nao a intencao)
+        char dp[64]; sprintf(dp, "C:\\hv\\detour-stage%d.bin", stage);
+        HANDLE df = CreateFileA(dp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (df != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(df, D.b, D.n, &w, NULL); CloseHandle(df); }
+        printf("detour bytes (%d): ", D.n);
+        for (int i = 0; i < D.n; i++) printf("%02X", D.b[i]);
+        printf("\n");
+    }
     if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)tramp, T.b, T.n, &bw)) { printf("FAIL wpm tramp\n"); return 1; }
     if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)detour, D.b, D.n, &bw)) { printf("FAIL wpm detour\n"); return 1; }
     printf("trampolim=0x%llX detour=0x%llX (%d bytes)\n", tramp, detour, D.n);
@@ -349,16 +371,30 @@ int main(int argc, char** argv) {
             return TRUE;
         }, (LPARAM)&pp); }
     unsigned long long c0 = 0, c1 = 0, ini = 0;
-    Sleep(400);
-    ReadProcessMemory(hp, state, &c0, 8, &rd);
-    ReadProcessMemory(hp, (char*)state + 8, &ini, 8, &rd);
-    Sleep(1200);
-    ReadProcessMemory(hp, state, &c1, 8, &rd);
-    printf("TICKS 400ms=%llu 1600ms=%llu (delta=%llu) dllmain_rodou=%llu\n", c0, c1, c1 - c0, ini);
+    // MEDICAO INSTRUMENTADA: o delta=0 do handoff era ambiguo (nunca disparou x morreu no 1o disparo).
+    // Amostra a cada 100 ms com (a) RPM ok/falhou, (b) contador, (c) flag, (d) rc do MinHook,
+    // (e) vivo/morto e exit code. So assim "0 ticks" vira fato, nao inferencia.
+    for (int i = 0; i < 30; i++) {
+        Sleep(100);
+        unsigned long long ctr = 0, flg = 0, rc = 0;
+        SIZE_T r1 = ReadProcessMemory(hp, state, &ctr, 8, NULL);
+        SIZE_T r2 = ReadProcessMemory(hp, (char*)state + 8, &flg, 8, NULL);
+        SIZE_T r3 = ReadProcessMemory(hp, (char*)state + 56, &rc, 8, NULL);
+        DWORD ws = WaitForSingleObject(hp, 0);
+        DWORD ec = 0; GetExitCodeProcess(hp, &ec);
+        printf("t=%4dms rpm[ctr=%d flag=%d rc=%d] ctr=%llu flag=%llu rc=%llu %s(exit=0x%lX)\n",
+               100 * (i + 1), (int)(r1 ? 1 : 0), (int)(r2 ? 1 : 0), (int)(r3 ? 1 : 0),
+               ctr, flg, rc, ws == WAIT_TIMEOUT ? "VIVO" : "MORTO", ec);
+        if (ws != WAIT_TIMEOUT) { c0 = ctr; c1 = ctr; ini = flg; break; }
+        if (i == 3) { c0 = ctr; ini = flg; }
+        c1 = ctr;
+    }
+    printf("TICKS c0=%llu c1=%llu (delta=%llu) dllmain_rodou=%llu\n", c0, c1, c1 - c0, ini);
     {   // codigo de retorno do MinHook gravado pelo payload (999 = ok)
-        unsigned long long rc = 0; SIZE_T rr = 0;
-        ReadProcessMemory(hp, (char*)state + 56, &rc, 8, &rr);
-        printf("minhook_rc=%llu %s\n", rc, rc == 999 ? "(instalou)" : "(FALHOU)");
+        unsigned long long rc = 0;
+        if (ReadProcessMemory(hp, (char*)state + 56, &rc, 8, NULL))
+            printf("minhook_rc=%llu %s\n", rc, rc == 999 ? "(instalou)" : "(FALHOU)");
+        else printf("minhook_rc=LEITURA-FALHOU (alvo morto antes de gravar)\n");
     }
 
     // prova material: o log escrito pela DLL mapeada, de dentro do alvo
