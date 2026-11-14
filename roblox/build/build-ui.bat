@@ -18,7 +18,7 @@ set "SRC=%~dp0..\src"
 set "INC=/I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\winrt" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include""
 set "INC=%INC% /I"%HV_ROOT%\work-65e\src\products\mo_vanguard\inc" /I"%LUAU_ROOT%\VM\include" /I"%LUAU_ROOT%\Compiler\include" /I"%LUAU_ROOT%\Ast\include" /I"%LUAU_ROOT%\Common\include" /I"%LUAU_ROOT%\Bytecode\include" /I"%LUAU_ROOT%\Config\include" /I"%LUAU_ROOT%\Inliner\include" /I"%~dp0..\include""
 
-set "FILES=%SRC%\rbx_core.cpp %SRC%\rbx_task.cpp %SRC%\rbx_modules.cpp %SRC%\rbx_compiler.cpp %SRC%\mod_fs.cpp %SRC%\mod_crypt.cpp %SRC%\mod_http.cpp %SRC%\mod_env.cpp %SRC%\mod_console.cpp %SRC%\mod_input.cpp %SRC%\mod_misc.cpp %SRC%\mod_debug.cpp %SRC%\mo-rbx-ui.cpp"
+set "FILES=%SRC%\rbx_core.cpp %SRC%\rbx_task.cpp %SRC%\rbx_modules.cpp %SRC%\rbx_compiler.cpp %SRC%\mod_fs.cpp %SRC%\mod_crypt.cpp %SRC%\mod_http.cpp %SRC%\mod_env.cpp %SRC%\mod_console.cpp %SRC%\mod_input.cpp %SRC%\mod_misc.cpp %SRC%\mod_debug.cpp %SRC%\mod_bit.cpp %SRC%\mo-rbx-ui.cpp"
 
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /std:c++17 /W3 /wd4996 /D_CRT_SECURE_NO_WARNINGS %INC% %FILES% @%LUAU_OBJ%\objs.rsp /Fe"%OUT%" /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" winhttp.lib bcrypt.lib user32.lib gdi32.lib wininet.lib advapi32.lib ole32.lib /SUBSYSTEM:WINDOWS /ENTRY:WinMainCRTStartup
 if errorlevel 1 ( echo BUILD-FAIL & exit /b 1 )

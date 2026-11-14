@@ -39,6 +39,10 @@ static const char* F_MISC[] = {
     "setfpscap", "executor_status", NULL
 };
 static const char* F_DEBUG[] = { "debug.getupvalue", "debug.getupvalues", "debug.setupvalue", NULL };
+static const char* F_BIT[] = {
+    "bit.tobit", "bit.bnot", "bit.band", "bit.bor", "bit.bxor", "bit.lshift",
+    "bit.rshift", "bit.arshift", "bit.rol", "bit.ror", "bit.bswap", "bit.tohex", NULL
+};
 static const char* F_INST[] = {
     "game", "workspace", "Instance", "Vector2", "Vector3", "Color3",
     "FindFirstChild", "WaitForChild", "GetChildren", "IsA", "FindFirstChildOfClass", NULL
@@ -85,6 +89,8 @@ static RbxModule g_modules[] = {
       "getconnections/firesignal exigem o heap de sinais do cliente" },
     { "websocket",  "UNC/websocket",  F_WS,      NULL,             RBX_MOD_ABSENT,
       "WebSocket nao implementado; http.request cobre o caso comum" },
+    { "bit",        "lib/compat",     F_BIT,      register_bit,    RBX_MOD_FULL,
+      "biblioteca bit estilo LuaJIT sobre uint32 (Luarmor e hubs antigos pedem)" },
     { "compiler",   "tool",           F_COMPILER, NULL,            RBX_MOD_FULL,
       "darklua 0.19.0 pinado: downlevel Luau -> Lua 5.1 e bundle de require('./x')" },
 };

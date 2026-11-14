@@ -96,6 +96,19 @@ ok(st ~= nil and st.filesystem ~= nil, "executor_status devolve manifesto")
 eq(st.closure and st.closure.state, "absent", "manifesto declara closure como absent")
 eq(st.filesystem.state, "full", "manifesto declara filesystem como full")
 
+-- ---------- bit (compat LuaJIT) ----------
+eq(bit.tobit(0xFFFFFFFF), -1, "bit.tobit de 32 bits com sinal")
+eq(bit.band(0xF0, 0x3C), 0x30, "bit.band")
+eq(bit.bor(0xF0, 0x0F), 0xFF, "bit.bor")
+eq(bit.bxor(0xFF, 0x0F), 0xF0, "bit.bxor")
+eq(bit.lshift(1, 31), -2147483648, "bit.lshift ate o bit de sinal")
+eq(bit.rshift(-1, 28), 0xF, "bit.rshift logico")
+eq(bit.arshift(0x80000000, 31), -1, "bit.arshift propaga sinal")
+eq(bit.rol(0x12345678, 8), 0x34567812, "bit.rol")
+eq(bit.ror(0x12345678, 8), 0x78123456, "bit.ror")
+eq(bit.tohex(0xDEADBEEF), "DEADBEEF", "bit.tohex 8")
+eq(bit.tohex(0xDEADBEEF, 4), "BEEF", "bit.tohex 4")
+
 -- ---------- debug ----------
 -- Captura mutavel de proposito: com optimizationLevel=1 o Luau dobra constantes
 -- e `local c = 1; local f = function() return c end` NAO cria upvalue (nups=0).

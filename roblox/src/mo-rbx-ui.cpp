@@ -654,7 +654,11 @@ static int inst_index(lua_State* S) {
         luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
         return 1;
     }
-    if (!strcmp(k, "FieldOfView")) { lua_pushnumber(S, rf(r->va + OFF_CAM_FOV)); return 1; }
+    if (!strcmp(k, "FieldOfView")) {
+        float fov = rf(r->va + OFF_CAM_FOV);
+        // build 0.747 expoe o FOV em radianos (1.2217 = 70 graus); API do Roblox usa graus
+        if (fov > 0.0f && fov < 3.5f) fov = (float)(fov * 57.2957795);
+        lua_pushnumber(S, fov); return 1; }
     lua_pushnil(S);
     return 1;
 }
