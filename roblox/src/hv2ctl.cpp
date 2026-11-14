@@ -445,10 +445,20 @@ int main(int argc, char** argv) {
     if (!rbx::attached()) {
         uint32_t target = pid ? pid : find_pid();
         if (!target) { printf("{\"ok\":false,\"error\":\"RobloxPlayerBeta.exe nao encontrado\"}\n"); return 1; }
-        if (!rbx::chan_open(rbx::CHAN_HV, target)) {
-            printf("{\"ok\":false,\"error\":\"%s\"}\n", rbx::last_error());
-            return 1;
-        }
+        // Canal: primeiro user-mode (OpenProcess + ReadProcessMemory). A arquitetura abandonou o
+                // driver em 2026-11; CHAN_HV fica apenas como tentativa secundaria. Sem esta ordem,
+                // probe/players/class/child/tree morriam com "attach falhou (status=0, err=1)" em host
+                // sem driver carregado (medido 2026-11-14: painel e cliente vivos, IOCTL err=1).
+                char umerr[256]; umerr[0] = 0;
+                if (!rbx::chan_open(rbx::CHAN_UM, target)) {
+                    const char* e = rbx::last_error();
+                    size_t k = 0; while (e && e[k] && k < sizeof(umerr) - 1) { umerr[k] = e[k]; k++; }
+                    umerr[k] = 0;
+                    if (!rbx::chan_open(rbx::CHAN_HV, target)) {
+                        printf("{\"ok\":false,\"error\":\"um: %s | driver: %s\"}\n", umerr, rbx::last_error());
+                        return 1;
+                    }
+                }
     }
 
     int rc = 0;

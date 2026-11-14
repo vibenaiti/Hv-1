@@ -120,3 +120,39 @@ nao se mata sozinho com o tempo; a diferenca esta no alvo (Roblox + sessao de jo
 
 **Ainda nao atribuivel.** Falta o controle que decide: um cliente Roblox **sem injecao**, janela visivel,
 mesma cena, 5 min. Isso exige o dono entrar no jogo (sem ticket de auth o cliente fica em `place_id=0`).
+
+## Addendum 2 (2026-11-14 15:30) — canal do MCP consertado, crash JSON valido, build reproduzivel
+
+Tres defeitos encontrados porque o MCP dedicado foi usado de verdade pela primeira vez nesta linha:
+
+1. **`hv2ctl` abria o canal do DRIVER**: `chan_open(CHAN_HV)` chamava `DeviceIoControl` num host sem
+   driver e devolvia `{"ok":false,"error":"attach falhou (status=0, err=1)"}` — exatamente o
+   `GetLastError=1` (`ERROR_INVALID_FUNCTION`). Por isso `hv_probe`, `hv_players`, `hv_status`,
+   `hv_scripts` e companhia degradavam e eu estava medindo com `hv_load/hv_mem/dmchain.py` na mao.
+   Agora `hv2ctl` tenta **`CHAN_UM` primeiro** (OpenProcess + ReadProcessMemory, sem driver) e so cai
+   no driver como segunda tentativa, com os dois erros no JSON.
+
+   Medido depois do fix (`hv2ctl probe`, pid=21076):
+   ```
+   attach-UM pid=21076 peb=0x96E971000 base=0x7FF6A8AE0000
+   place_id=137629355240872  game_id=10768652372  job_id=362f8810-25c6-4621-b290-e780da6fe5f3
+   server=128.116.86.33|65403  local_player=Massachusetz_pt (Guska2, 4960247074)
+   humanoid: health=331 max=331 walkspeed=55   camera: viewport=2560x1080 fov=70
+   hv_players -> 5 jogadores com pos/distancia/health
+   ```
+
+2. **O registro de crash nao era JSON valido**: o campo `module` escrevia `C:\hv\victim.exe` com
+   backslash cru e nenhum parser aceitava (`Invalid \escape`, char 132). Corrigido com escape de `\` e
+   `"`. Prova: `crash/exc-21012-53816437` -> `json.loads` OK, `code=0xC0000005`,
+   `module_offset=0x119A`, `dump_ok=0`, `dump_err=2147943398`.
+
+3. **Build nao era reproduzivel**: dois `build-probe.bat` seguidos davam SHA-256 diferentes (timestamp
+   do PE), entao o hash publicado nao identificava nada. `/Brepro` no `mo-client` resolveu: duas builds
+   independentes -> `f5e80605a3120b0ecac631e54a17c878c8ad0edbca65c46297590360e46bbd1b`, identico.
+
+`mo-client.dll` desta versao passa a ser `f5e80605...bbd1b` (o `42823a77...` do topo destas notas foi
+substituido; a diferenca sao os dois fixes acima + `/Brepro`, nenhuma mudanca de arquitetura).
+
+Suite desta entrega: `roblox/tool/probes/verify-hv2.py` -> **17 de 17 PASS** (build limpo, hash,
+`read_inline_ascii` no job_id, `g_scripts` no walk, registro de crash com code/offset/dump_err, alvo de
+controle vivo 30 s com ticks 240->2040, sem crash no controle, `hv2ctl probe` ok lendo place_id).

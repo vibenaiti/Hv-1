@@ -366,7 +366,16 @@ static void crash_record(EXCEPTION_POINTERS* ep) {
     sb_s(&s, ",\"code\":\""); sb_h(&s, (unsigned long long)er->ExceptionCode); sb_s(&s, "\"");
     sb_s(&s, ",\"code_dec\":"); sb_u(&s, (unsigned long long)er->ExceptionCode);
     sb_s(&s, ",\"address\":\""); sb_h(&s, (unsigned long long)(ULONG_PTR)er->ExceptionAddress); sb_s(&s, "\"");
-    sb_s(&s, ",\"module\":\""); sb_s(&s, mod); sb_s(&s, "\"");
+    // JSON valido: backslash e aspas tem de ser escapados. Sem isso o registro de crash
+    // saia com C:\hv\victim.exe cru e nenhum parser aceitava (medido 2026-11-14:
+    // "Invalid \escape" no json.loads).
+    sb_s(&s, ",\"module\":\"");
+    for (const char* q = mod; *q; q++) {
+        char one[2]; one[0] = *q; one[1] = 0;
+        if (*q == '\\' || *q == '"') sb_s(&s, "\\");
+        sb_s(&s, one);
+    }
+    sb_s(&s, "\"");
     sb_s(&s, ",\"module_base\":\""); sb_h(&s, base); sb_s(&s, "\"");
     sb_s(&s, ",\"module_offset\":\""); sb_h(&s, off); sb_s(&s, "\"");
     sb_s(&s, ",\"rip\":\""); sb_h(&s, (unsigned long long)c->Rip); sb_s(&s, "\"");
