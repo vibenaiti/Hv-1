@@ -57,6 +57,50 @@ Somas:
 Em tempo de calendário, com o ritmo de hoje (1 sessão/dia): **~3 a 5 semanas para 75 %**, **~5 a 7
 semanas para 99 %**. Se as sessões forem 2 por dia, corte pela metade.
 
+## 4.1 A VM muda o cronograma?
+
+**Muda — mas nao do jeito "adiciona uma etapa". A VM ja e' o plano; sem ela nao existe cronograma
+para 75 %.** O teto sem VM e' 35-45 % (29-37 testes) e estamos em 27/83: sobram no maximo ~2-10
+testes alcancaveis nesse caminho. Dos 78 nomes (ii), **zero** sai sem VM.
+
+Quebra medida dos 78 nomes (classificacao por prefixo/segmento da lista do Anexo C, soma conferida):
+
+| grupo | nomes | natureza | custo unitario |
+|---|---:|---|---|
+| `debug.*` (constants, protos, registry, stack, upvalues, metatable) | 16 | wrapper sobre `lua_*` depois que o estado e' alcancavel | baixo |
+| thread identity / contexto de thread | 6 | idem (identidade da thread do cliente) | baixo |
+| GC / ambiente (`getgc`, `filtergc`, `gettenv`, `getsenv`, `getscriptclosure`, `cloneref`) | 8 | **primitivas** — varredura do GC e do ambiente do cliente | alto |
+| closures / hooks / metatable / namecall (`hookfunction`, `clonefunction`, `newlclosure`, `setrawmetatable`, `setnamecallmethod`) | 17 | **primitivas** — TValue/closures do cliente | alto |
+| engine bridge (sinais, instancias, gui, cache, `oth.*`) | 22 | ponte para estruturas do engine | medio |
+| `actor.*` / parallel Luau | 9 | o mais profundo (Actors existem no scheduler do cliente) | alto |
+| **total** | **78** | | |
+
+Leitura do cronograma: 24 nomes sao **primitivas** (8 gerais + 16 de debug + 17 de closure, com
+sobreposicao de esforco) e 54 sao **wrappers/ponte** que so existem depois daquelas. Ou seja o bloco C
+da minha estimativa (10-20 sessoes) decompoe em **primitivas 4-6** + **wrappers 6-8** (inferencia a
+8-12 nomes/sessao, medido apenas no caminho out-of-process, onde deu 6/sessao).
+
+### Duas formas de "com a VM" — e o que cada uma compra
+
+| fork | o que e' | UNC alcancavel | custo |
+|---|---|---|---|
+| **1. usar o `lua_State` do proprio cliente** | injetar, achar o estado, andar o GC, trocar closures | **99 % e 100 % sUNC** | 6-12 sessoes (B) + risco de anti-tamper |
+| **2. VM propria com objetos proxy** | nosso Luau in-process, objetos que imitam o DataModel | **~50-55 %** (os 41 nomes de introspecao — `getgc`, `debug.*`, hooks — nao tem como devolver objeto real) | mais barato, mas nao chega a 75 % pelo PROPRIO criterio da metrica |
+
+Consequencia: o fork 2 nao e' atalho para o piso; e' um teto menor. 75 % exige o fork 1.
+
+### Entao o numero muda?
+
+Nao. 18-26 sessoes ate 75 % e 24-34 ate 99 % ja pressupunham o fork 1. O que a VM muda e' a
+**forma da curva**, nao a soma:
+
+- sem VM: reta horizontal em ~35-45 % (nunca cruza 75 %);
+- com VM: 6-12 sessoes de "nada muda na metrica" (bootstrap) e depois degraus rapidos — as 54
+  wrappers caem em bloco quando as primitivas existem.
+
+Se o bootstrap da VM entrar de primeira, o bloco C cai para o piso da faixa (10 sessoes) e o total
+para 75 % vai a **12-15 sessoes** — que e' o cenario "a favor" da secao 5.
+
 ## 5. O que move a estimativa (e o que a estoura)
 
 - **A favor:** se a VM instanciar in-process na primeira tentativa (A/B limpo, sem detecção), B cai de
