@@ -553,6 +553,26 @@ static int inst_tostring(lua_State* S) {
     return 1;
 }
 
+// rastreio de propriedades/metodos de instancia nao implementados (auditoria).
+// Ligado por HV2_TRACE_INST=1: acesso desconhecido vira funcao que loga o nome e chama nil,
+// para o script seguir e denunciar exatamente o que falta. Desligado por padrao.
+static int g_traceInst = -1;
+static int trace_inst_on(void) {
+    if (g_traceInst < 0) {
+        char v[8] = {0};
+        g_traceInst = (GetEnvironmentVariableA("HV2_TRACE_INST", v, sizeof(v)) > 0 && v[0] == '1') ? 1 : 0;
+    }
+    return g_traceInst;
+}
+static int inst_trace_call(lua_State* S) {
+    const char* k = lua_tostring(S, lua_upvalueindex(1));
+    logline("[inst] chamada de metodo ausente: ");
+    logline(k ? k : "?");
+    g_logdirty = 1;
+    lua_pushnil(S);
+    return 1;
+}
+
 // __index: metodos primeiro, depois propriedades
 static int inst_index(lua_State* S) {
     RInst* r = toinst(S, 1);
@@ -660,6 +680,11 @@ static int inst_index(lua_State* S) {
         // build 0.747 expoe o FOV em radianos (1.2217 = 70 graus); API do Roblox usa graus
         if (fov > 0.0f && fov < 3.5f) fov = (float)(fov * 57.2957795);
         lua_pushnumber(S, fov); return 1; }
+    if (trace_inst_on()) {
+        lua_pushstring(S, k);
+        lua_pushcclosurek(S, inst_trace_call, k, 1, NULL);
+        return 1;
+    }
     lua_pushnil(S);
     return 1;
 }
@@ -717,19 +742,25 @@ static int game_httpget(lua_State* S) {
     DWORD fl = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
     if (!_strnicmp(url, "https:", 6)) fl |= INTERNET_FLAG_SECURE;
     HINTERNET h2 = InternetOpenUrlA(h1, url, NULL, 0, fl, 0);
-    static char body[524288];
-    DWORD total = 0, rd = 0;
+    // buffer dinamico: script externo passa de 1 MiB com facilidade (o 1.0 cortava em 512 KiB)
+    const size_t cap = 8u * 1024u * 1024u;
+    char* body = (char*)malloc(cap);
+    if (!body) { InternetCloseHandle(h1); lua_pushstring(S, ""); lua_pushboolean(S, 0); return 2; }
+    size_t total = 0;
+    DWORD rd = 0;
     if (h2) {
         do {
-            if (!InternetReadFile(h2, body + total, sizeof(body) - total - 1, &rd)) break;
+            if (!InternetReadFile(h2, body + total, (DWORD)(cap - total), &rd)) break;
             total += rd;
-        } while (rd > 0 && total < sizeof(body) - 1);
+        } while (rd > 0 && total < cap);
         InternetCloseHandle(h2);
     }
     InternetCloseHandle(h1);
-    body[total] = 0;
-    lua_pushstring(S, body);
-    return 1;
+    lua_pushlstring(S, body, total);
+    lua_pushboolean(S, total >= cap);   // 2o retorno: truncou?
+    if (total >= cap) { logline("[http] resposta truncada em 8 MiB"); g_logdirty = 1; }
+    free(body);
+    return 2;
 }
 static int game_index(lua_State* S) {
     const char* k = luaL_checkstring(S, 2);
@@ -1114,9 +1145,6 @@ static void executor_api(lua_State* S) {
     lua_newtable(S);
     lua_pushcfunction(S, l_wait); lua_setfield(S, -2, "wait");
     lua_setglobal(S, "task");
-    // getgenv
-    lua_pushglobaltable(S);
-    lua_setglobal(S, "getgenv");
     drawing_api(S);
 }
 

@@ -59,6 +59,10 @@ void register_debug(lua_State* L) {
     RBX_REG(L, "getupvalues", l_getupvalues);
     RBX_REG(L, "setupvalue",  l_setupvalue);
     RBX_REG(L, "getconstants", l_getconstants);
+    // alias Lua 5.1: payload ofuscado chama debug.getinfo, Luau so' tem debug.info
+    lua_getfield(L, -1, "info");
+    if (lua_isfunction(L, -1)) lua_setfield(L, -3, "getinfo");
+    else lua_pop(L, 1);
     lua_setfield(L, -2, "debug");
     lua_pop(L, 1);
 }

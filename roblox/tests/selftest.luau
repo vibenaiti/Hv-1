@@ -51,9 +51,9 @@ eq(#crypt.generatebytes(32), 32, "generatebytes devolve 32 bytes")
 ok(crypt.generatebytes(16) ~= crypt.generatebytes(16), "generatebytes nao repete")
 
 -- ---------- environment ----------
--- getgenv atende os dois estilos: tabela (getgenv().x) e chamavel (getgenv())
-eq(type(getgenv()), "table", "getgenv e tabela")
-ok(getgenv() == getgenv, "getgenv e chamavel e devolve a mesma tabela")
+-- getgenv e' funcao (UNC/Wave) que devolve a tabela global
+eq(type(getgenv), "function", "getgenv e funcao")
+eq(type(getgenv()), "table", "getgenv() devolve tabela")
 getgenv().__hv2_probe = 7
 eq(__hv2_probe, 7, "escrita via getgenv() reflete em _G")
 __hv2_probe = nil
@@ -91,7 +91,7 @@ ok(r.Error ~= nil, "request reporta Error em falha")
 ok(r.Headers ~= nil, "request devolve tabela Headers mesmo em falha")
 
 -- ---------- misc / console ----------
-ok(hv_version() == "HV-2 2.3.0", "hv_version")
+ok(hv_version() == "HV-2 2.3.1", "hv_version")
 rconsoleinfo("linha de teste do console")
 warn("aviso de teste")
 setclipboard("hv2-selftest")
