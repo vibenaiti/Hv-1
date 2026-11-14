@@ -49,3 +49,13 @@ echo BUILD-OK %HV_ROOT%\WebView2Loader.dll
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
 if errorlevel 1 ( echo AVISO-PROXYHOST )
 echo BUILD-OK %HV_ROOT%\proxyhost.exe
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\tool\probes\hv_mem.cpp" /Fe"%HV_ROOT%\hv_mem.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo AVISO-HV_MEM )
+echo BUILD-OK %HV_ROOT%\hv_mem.exe
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\tool\probes\hv_watch.cpp" /Fe"%HV_ROOT%\hv_watch.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
+if errorlevel 1 ( echo AVISO-HV_WATCH )
+echo BUILD-OK %HV_ROOT%\hv_watch.exe

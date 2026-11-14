@@ -89,6 +89,7 @@ static LONGLONG g_tick_us_total, g_tick_us_last;
 static LARGE_INTEGER g_freq;
 static char g_job[96];
 static LONG g_hook_state;          // 0 = bootstrap pendente, 1 = MinHook ativo
+static void install_crash_capture(void);   // definida mais abaixo
 
 // ---------------- formatacao sem libc ----------------
 static int fmt_u64(char* b, unsigned long long v) {
@@ -255,13 +256,104 @@ static void write_proof(void) {
 // ---------------- trabalho por disparo ----------------
 static void tick_work(void) {
     g_ticks++;
-    if (g_ticks == 1) { read_dm(); read_ws_children(); start_scan(); }
+    if (g_ticks == 1) { install_crash_capture(); read_dm(); read_ws_children(); start_scan(); }
     if (g_qh < g_qt) {
         walk_step();
         if ((g_cycles & 7) == 0 || g_qh >= g_qt) { read_ws_children(); write_proof(); }
     } else if ((g_ticks % 120) == 0) {
         read_dm(); read_ws_children(); write_proof();
     }
+}
+
+// ---------------- captura de crash DENTRO do processo ----------------
+// Filosofia: nao depender de log do cliente. No exception nao-tratada escrevemos NOSSO registro
+// (codigo, endereco, modulo+offset, registradores) e tentamos um minidump, antes do processo morrer.
+static int g_crash_installed;
+
+typedef BOOL(WINAPI* pMiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, PVOID, PVOID, PVOID);
+
+static void crash_record(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return;
+    CreateDirectoryA("C:\\hv\\crash", NULL);
+    char path[160];
+    char num[24]; fmt_u64(num, (unsigned long long)GetCurrentProcessId());
+    int pn = 0;
+    {   const char* pre = "C:\\hv\\crash\\exc-";
+        while (*pre) path[pn++] = *pre++;
+        for (const char* q = num; *q; q++) path[pn++] = *q;
+        path[pn++] = '-';
+        char t[24]; int L = fmt_u64(t, (unsigned long long)GetTickCount());
+        for (int i = 0; i < L; i++) path[pn++] = t[i];
+        path[pn] = 0;
+    }
+    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    CONTEXT* c = ep->ContextRecord;
+
+    // modulo do fault: resolve pelo endereco
+    char mod[300]; mod[0] = 0;
+    unsigned long long base = 0, off = 0;
+    HMODULE hm = 0;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)(ULONG_PTR)er->ExceptionAddress, &hm) && hm) {
+        base = (unsigned long long)(ULONG_PTR)hm;
+        off = (unsigned long long)(ULONG_PTR)er->ExceptionAddress - base;
+        GetModuleFileNameA(hm, mod, sizeof(mod));
+    }
+
+    char pay[1600]; SB s = { pay, 0, (int)sizeof(pay) }; pay[0] = 0;
+    sb_s(&s, "{\"event\":\"crash\",\"pid\":"); sb_u(&s, (unsigned long long)GetCurrentProcessId());
+    sb_s(&s, ",\"tid\":"); sb_u(&s, (unsigned long long)GetCurrentThreadId());
+    sb_s(&s, ",\"ticks\":"); sb_i(&s, (long long)g_ticks);
+    sb_s(&s, ",\"code\":\""); sb_h(&s, (unsigned long long)er->ExceptionCode); sb_s(&s, "\"");
+    sb_s(&s, ",\"code_dec\":"); sb_u(&s, (unsigned long long)er->ExceptionCode);
+    sb_s(&s, ",\"address\":\""); sb_h(&s, (unsigned long long)(ULONG_PTR)er->ExceptionAddress); sb_s(&s, "\"");
+    sb_s(&s, ",\"module\":\""); sb_s(&s, mod); sb_s(&s, "\"");
+    sb_s(&s, ",\"module_base\":\""); sb_h(&s, base); sb_s(&s, "\"");
+    sb_s(&s, ",\"module_offset\":\""); sb_h(&s, off); sb_s(&s, "\"");
+    sb_s(&s, ",\"rip\":\""); sb_h(&s, (unsigned long long)c->Rip); sb_s(&s, "\"");
+    sb_s(&s, ",\"rsp\":\""); sb_h(&s, (unsigned long long)c->Rsp); sb_s(&s, "\"");
+    sb_s(&s, ",\"rax\":\""); sb_h(&s, (unsigned long long)c->Rax); sb_s(&s, "\"");
+    sb_s(&s, ",\"rcx\":\""); sb_h(&s, (unsigned long long)c->Rcx); sb_s(&s, "\"");
+    sb_s(&s, ",\"rdx\":\""); sb_h(&s, (unsigned long long)c->Rdx); sb_s(&s, "\"");
+    sb_s(&s, ",\"r8\":\""); sb_h(&s, (unsigned long long)c->R8); sb_s(&s, "\"");
+    sb_s(&s, ",\"place_id\":"); sb_i(&s, is_ptr(g_dm) ? (long long)r8(g_dm + OFF_DM_PLACEID) : 0);
+    sb_s(&s, ",\"readable\":");
+    {   const char* str = (const char*)er->ExceptionAddress; int ok = 0;
+        __try { volatile char v = str[0]; (void)v; ok = 1; } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+        sb_s(&s, ok ? "true" : "false"); }
+    sb_s(&s, "}\r\n");
+
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, pay, (DWORD)s.n, &w, NULL); CloseHandle(f); }
+
+    // minidump (se dbghelp existir no processo)
+    HMODULE dbg = LoadLibraryA("dbghelp.dll");
+    if (dbg) {
+        pMiniDumpWriteDump mdp = (pMiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
+        if (mdp) {
+            char dpath[160]; int dn = 0;
+            const char* pre = "C:\\hv\\crash\\exc-"; while (*pre) dpath[dn++] = *pre++;
+            for (const char* q = num; *q; q++) dpath[dn++] = *q;
+            const char* ext = ".dmp"; for (int i = 0; ext[i]; i++) dpath[dn++] = ext[i];
+            dpath[dn] = 0;
+            HANDLE df = CreateFileA(dpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (df != INVALID_HANDLE_VALUE) {
+                mdp(GetCurrentProcess(), GetCurrentProcessId(), df, 0 /*MiniDumpNormal*/, ep, NULL, NULL);
+                CloseHandle(df);
+            }
+        }
+    }
+}
+
+static LONG WINAPI g_uef(EXCEPTION_POINTERS* ep) {
+    crash_record(ep);
+    return EXCEPTION_EXECUTE_HANDLER;   // deixa o processo morrer com o codigo original
+}
+
+static void install_crash_capture(void) {
+    if (g_crash_installed) return;
+    g_crash_installed = 1;
+    SetUnhandledExceptionFilter(g_uef);
 }
 
 // ---------------- bootstrap -> MinHook ----------------
@@ -278,6 +370,7 @@ static BOOL WINAPI HvPmDetour(LPMSG msg, HWND hwnd, UINT mn, UINT mx, UINT rm) {
 // st = pagina de estado do injetor: [0]=contador, [8]=flag, [16]=bytes originais, [24]=qtd
 extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     g_self = (HMODULE)(ULONG_PTR)r8(st + 48);      // base da imagem, gravada pelo injetor
+    install_crash_capture();
     *(unsigned long long*)(ULONG_PTR)(st + 56) = 5;   // trace: entrou
     if (g_hook_state) return 1;
 

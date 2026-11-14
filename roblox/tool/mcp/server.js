@@ -103,6 +103,51 @@ const TOOLS = [
     },
   },
   {
+    name: 'hv_pstate',
+    description: 'Estado de injecao medido: pids vivos, modulos do alvo, bytes do entry de user32!PeekMessageW com classificacao (original/patch14/MinHook), prova (inject-proof.log), ultimas injecoes e ultimas escritas. Diagnostico pronto, sem adivinhar.',
+    inputSchema: { type: 'object', properties: { pid: { type: 'integer' } }, additionalProperties: false },
+  },
+  {
+    name: 'hv_mem_read',
+    description: 'Le memoria do alvo por VA (ou por modulo!export). Somente leitura.',
+    inputSchema: { type: 'object', properties: { pid: { type: 'integer' }, va: { type: 'string' }, export: { type: 'string', description: 'ex: user32.dll!PeekMessageW' }, n: { type: 'integer', default: 32 } }, additionalProperties: false },
+  },
+  {
+    name: 'hv_mem_write',
+    description: 'ESCRITA SEGURA: dry-run por padrao (devolve before/after e protecao). Com confirm=true grava backup em hd, aplica VirtualProtectEx+WriteProcessMemory, le de volta e verifica; tudo entra no ledger com id para undo.',
+    inputSchema: { type: 'object', properties: { pid: { type: 'integer' }, va: { type: 'string' }, hex: { type: 'string' }, confirm: { type: 'boolean', default: false } }, required: ['va', 'hex'], additionalProperties: false },
+  },
+  {
+    name: 'hv_mem_undo',
+    description: 'Restaura bytes a partir de um backup do ledger (id devolvido por hv_mem_write), com verify.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+  },
+  {
+    name: 'hv_inject',
+    description: 'Roda o injetor (load = mapa manual + bootstrap; patch = hot-patch simples), devolve saida parseada, a prova e o estado do entry depois. Registra em C:\\hv\\injections.jsonl.',
+    inputSchema: { type: 'object', properties: { pid: { type: 'integer' }, which: { type: 'string', enum: ['load', 'patch'], default: 'load' }, dll: { type: 'string' }, export: { type: 'string' }, args: { type: 'array', items: { type: 'string' } }, timeout_ms: { type: 'integer' } }, additionalProperties: false },
+  },
+  {
+    name: 'hv_events',
+    description: 'Linha do tempo unificada com veredito: exit codes do watcher, nao-tratadas capturadas DENTRO do payload (codigo/endereco/modulo+offset), minidumps, crashes do cliente e WER do Windows. Nao depende de print do cliente.',
+    inputSchema: { type: 'object', properties: { tail: { type: 'integer', default: 40 }, pid: { type: 'integer' } }, additionalProperties: false },
+  },
+  {
+    name: 'hv_watch',
+    description: 'Sobe um watcher do processo (exit code no instante da morte + stall do heartbeat). action=start|status|stop.',
+    inputSchema: { type: 'object', properties: { action: { type: 'string', enum: ['start', 'status', 'stop'], default: 'start' }, pid: { type: 'integer' }, stall_sec: { type: 'integer', default: 20 } }, additionalProperties: false },
+  },
+  {
+    name: 'hv_crash',
+    description: 'Forense rapida: minidumps do Windows, crashes do cliente Roblox e logs de CrashHandler com data.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'hv_report',
+    description: 'Relatorio unico para decidir proximo passo: estado do cliente, engine de hook, ticks, ultima injecao, ultima escrita e crashes.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
     name: 'hv_ui',
     description: 'Controle da UI: overlay, painel, aba, WS alvo, lock, JP, hotkey, quit.',
     inputSchema: {
@@ -297,6 +342,42 @@ async function callTool(name, a) {
         level: a.level || 'all',
         since_min: a.since_min,
       });
+    }
+    case 'hv_pstate': {
+      const S = require('./state.js');
+      return S.pstate({ pid: a.pid });
+    }
+    case 'hv_mem_read': {
+      const S = require('./state.js');
+      return S.memRead(a);
+    }
+    case 'hv_mem_write': {
+      const S = require('./state.js');
+      return S.memWrite(a);
+    }
+    case 'hv_mem_undo': {
+      const S = require('./state.js');
+      return S.memUndo(a);
+    }
+    case 'hv_inject': {
+      const S = require('./state.js');
+      return S.inject(a);
+    }
+    case 'hv_crash': {
+      const S = require('./state.js');
+      return S.crashInfo();
+    }
+    case 'hv_events': {
+      const S = require('./state.js');
+      return S.events(a);
+    }
+    case 'hv_watch': {
+      const S = require('./state.js');
+      return S.watch(a);
+    }
+    case 'hv_report': {
+      const S = require('./state.js');
+      return S.report();
     }
     case 'hv_ui': {
       const out = {};
