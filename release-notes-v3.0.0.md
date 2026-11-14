@@ -100,3 +100,23 @@ e3917a2bf363562ce9a346b8bc061a1711d50771e9a2f37549b5b2860241ac99  victim.exe
 `roblox/tool/probes/dmchain.py` — le a cadeia do DataModel por fora (`hv_mem read`), imprime
 place/game/job/dm. Foi o instrumento da validacao cruzada e e o jeito barato de checar em qual jogo o
 cliente esta antes de injetar.
+## Addendum (2026-11-14 15:18) — segunda morte, e o que ela mede
+
+O known issue 3 passou de uma para **duas** ocorrencias, com o mesmo codigo e a mesma pre-condicao:
+
+| pid | injecao | morte | codigo | prova antes da morte |
+|---|---|---|---|---|
+| 20300 | ~18:09:25Z | 18:11:24Z (+119 s) | `0xC0000409` | place/job/60.149 inst |
+| 8432 | ~18:13:30Z | 18:15:27Z (+117 s) | `0xC0000409` | place/job/59.237 inst, scripts 38.555 |
+
+Pre-condicoes iguais nos dois: janela do cliente em **16x16 invisivel** (`hwnd` visivel=False, rect
+`0,0,16,16`) — logo `PeekMessageW` para de disparar e `ticks` congela —, `Disconnected - Websocket
+closed` e `CreatorWarning` de script do jogo rodando 19,9 s / 20,6 s no log do proprio cliente, nenhuma
+linha de excecao do Roblox e nenhum `exc-*.json` (fail-fast nao passa pelo `SetUnhandledExceptionFilter`).
+
+**Teste de isolamento (feito):** o mesmo `mo-client.dll` injetado no alvo de controle `victim.exe spinw`
+segue **vivo com 161 s de uptime, ticks=10.200 e prova fresca** (mtime 15:18:41). Ou seja, o payload
+nao se mata sozinho com o tempo; a diferenca esta no alvo (Roblox + sessao de jogo).
+
+**Ainda nao atribuivel.** Falta o controle que decide: um cliente Roblox **sem injecao**, janela visivel,
+mesma cena, 5 min. Isso exige o dono entrar no jogo (sem ticket de auth o cliente fica em `place_id=0`).
