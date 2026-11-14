@@ -243,3 +243,27 @@ exposicao — pode ser tempo de patch ou o instante de uma varredura periodica d
 Protocolo a partir de agora: **`hv_load <pid> C:/hv/mo-client.dll "user32.dll!PeekMessageW" --stage 3
 --restore`** e, para medicao longa, `hv_watch <pid> --stall-sec 25`. O `--restore` e' o que mantem a
 janela de modificacao em ~3 s.
+
+## Addendum 6 (2026-11-14 16:03) — dump por fora estava 2/5 e virou 5/5 (com o erro medido)
+
+O dump externo do addendum 4 era instavel e isso so apareceu quando o proprio teste rodou 5 vezes:
+
+```
+2/5  (primeira versao)   falhas com MiniDumpWriteDump=0, err=0x800706F8 (ERROR_INVALID_USER_BUFFER)
+3/5  (dump so na 2a chance, dwFirstChance==0)
+5/5  (3 estrategias em cascata + crash do alvo em 9 s em vez de 2,5 s)
+```
+
+Duas causas, ambas medidas:
+
+1. **Exception stream do `MiniDumpWriteDump` falha de forma intermitente** com `0x800706F8` mesmo com o
+   alvo parado no AV. Agora o `hv_watch` tenta em cascata: `MiniDumpNormal` + exception stream ->
+   `MiniDumpNormal` sem exception stream -> `MiniDumpWithDataSegs` sem exception stream, e grava no
+   evento qual modo pegou (`"mode":0|1|2`). Nas 5 rodadas: 4 x modo 0, 1 x modo 1 — a cascata e' o que
+   garante o dump.
+2. **`victim.exe spinw-crash` crashava em 2,5 s, antes do `hv_load` terminar de mapear (~3 s)**, o que
+   fazia o dump sair de um processo meio-injetado. O modo agora aceita o atraso: `spinw-crash 9000`.
+
+Suite final: `roblox/tool/probes/verify-hv2.py` -> **24 checks, exit 0**, incluindo
+`hv_watch --dump gera MDMP -- 41742 bytes` e a checagem de offset agora valida
+`module_base + module_offset == address` em vez de fixar o RVA do `victim.exe` (que muda a cada edit).

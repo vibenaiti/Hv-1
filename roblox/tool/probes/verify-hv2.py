@@ -76,7 +76,13 @@ def main():
         pass
     check("registro de crash gravado", ok_rec, recs[0] if ok_rec else "sem arquivo")
     check("codigo da AV", j.get("code") == "0xC0000005", str(j.get("code")))
-    check("offset resolvido no modulo", j.get("module_offset") == "0x119A", str(j.get("module_offset")))
+    # nao fixar o RVA do victim (muda a cada edit do fonte): validar a consistencia do registro
+    try:
+        off_ok = int(j["address"], 16) == int(j["module_base"], 16) + int(j["module_offset"], 16)
+    except Exception:
+        off_ok = False
+    check("offset consistente com base+endereco", off_ok and int(j.get("module_offset", "0x0"), 16) > 0,
+          f'{j.get("module")} + {j.get("module_offset")} -> {j.get("address")}')
     check("campos dump_ok/dump_err presentes", "dump_ok" in j and "dump_err" in j,
           f"dump_ok={j.get('dump_ok')} dump_err={j.get('dump_err')}")
 
@@ -148,24 +154,32 @@ def main():
     sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
 
     # ---- 9. dump por fora: hv_watch --dump escreve MDMP valido (in-process da 0 byte)
+    # Ordem importa: o depurador tem de estar anexado ANTES do crash (victim crasha 2,5 s apos nascer),
+    # senao DebugActiveProcess chega tarde e nao ha dump (medido: falhava 1x a cada 2 sessoes).
     import glob as _g
+    sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
     for p in _g.glob(os.path.join(HV, "crash", "dm-*.dmp")):
         os.remove(p)
-    subprocess.Popen([os.path.join(HV, "victim.exe"), "spinw-crash"], cwd=HV,
+    ev_path = os.path.join(HV, "crash", "events.jsonl")
+    dumps_before = 0
+    if os.path.exists(ev_path):
+        dumps_before = sum(1 for l in open(ev_path, encoding="utf-8") if '"event":"dump"' in l)
+    subprocess.Popen([os.path.join(HV, "victim.exe"), "spinw-crash", "9000"], cwd=HV,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(1)
+    time.sleep(0.5)
     pid4 = int(sh('powershell -NoProfile -Command "(Get-Process victim).Id"', cwd=HV).stdout.strip())
     w = subprocess.Popen([os.path.join(HV, "hv_watch.exe"), str(pid4), "--stall-sec", "0",
-                          "--dump", "--max-sec", "30"], cwd=HV, stdout=subprocess.PIPE,
+                          "--dump", "--max-sec", "20"], cwd=HV, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
-    time.sleep(2)
+    time.sleep(1.0)
     sh(f'"C:/hv/hv_load.exe" {pid4} C:/hv/mo-client.dll "user32.dll!PeekMessageW" --stage 3', cwd=HV)
-    wout, _ = w.communicate(timeout=45)
+    wout, _ = w.communicate(timeout=40)
     dmps = _g.glob(os.path.join(HV, "crash", "dm-*.dmp"))
     size = os.path.getsize(dmps[0]) if dmps else 0
     magic = open(dmps[0], "rb").read(4) if dmps else b""
     check("hv_watch --dump gera MDMP", magic == b"MDMP" and size > 4096, f"{size} bytes")
-    check("evento de dump registrado", '"event":"dump"' in open(os.path.join(HV, "crash", "events.jsonl"), encoding="utf-8").read())
+    dumps_after = sum(1 for l in open(ev_path, encoding="utf-8") if '"event":"dump"' in l)
+    check("evento de dump novo registrado", dumps_after == dumps_before + 1, f"{dumps_before} -> {dumps_after}")
     sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
 
     print("\nRESULTADO:", "OK" if not FAIL else "FALHAS: " + ", ".join(FAIL))

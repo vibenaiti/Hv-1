@@ -2,6 +2,7 @@
 // Serve para medir hot-patch sem ambiguidade sobre qual API o alvo usa.
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
@@ -25,8 +26,12 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "spinw-crash")) {
         printf("victim(spinw-crash) pid=%lu\n", GetCurrentProcessId());
         fflush(stdout);
+        // atraso configuravel: hv_load leva ~3 s para mapear a imagem, entao 2500 ms fazia o alvo
+        // morrer NO MEIO da injecao e o dump saia intermitente (medido: 2/5 e 3/5 validos).
+        int delay = (argc > 2) ? atoi(argv[2]) : 2500;
+        if (delay < 500) delay = 500;
         ULONGLONG t0 = GetTickCount64();
-        while (GetTickCount64() - t0 < 2500) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
+        while (GetTickCount64() - t0 < (ULONGLONG)delay) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); Sleep(1); }
         printf("victim: provocando AV agora\n");
         fflush(stdout);
         *(volatile int*)0 = 1;

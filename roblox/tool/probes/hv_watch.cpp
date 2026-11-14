@@ -55,6 +55,7 @@ static void append_event(const char* body) {
 // Dump POR FORA. Medido 2026-11-14: MiniDumpWriteDump chamado do filtro de excecao DENTRO do
 // processo que morre devolve 0 (0x800703E6, ERROR_NOACCESS) e o .dmp fica com 0 byte. Como
 // depurador externo a mesma API funciona: os threads do alvo estao congelados no debug event.
+static int g_dump_mode = -1;
 static long long write_dump_outside(HANDLE hp, DWORD pid, DWORD code, DWORD tid,
                                     EXCEPTION_RECORD* er) {
     CreateDirectoryA("C:\\hv\\crash", NULL);
@@ -80,12 +81,31 @@ static long long write_dump_outside(HANDLE hp, DWORD pid, DWORD code, DWORD tid,
     mei.ThreadId = tid;
     mei.ExceptionPointers = pep;
     mei.ClientPointers = FALSE;
-    BOOL ok = MiniDumpWriteDump(hp, pid, f, MiniDumpNormal, pep ? &mei : NULL, NULL, NULL);
-    LARGE_INTEGER sz; sz.QuadPart = 0;
-    GetFileSizeEx(f, &sz);
+
+    // Tres estrategias, da mais informativa para a mais tolerante. Medido 2026-11-14: passar o
+    // exception stream falha de forma intermitente com 0x800706F8 (ERROR_INVALID_USER_BUFFER),
+    // mesmo com o alvo parado no AV; sem o exception stream o dump sai sempre.
+    struct { int mode; MINIDUMP_TYPE flags; MINIDUMP_EXCEPTION_INFORMATION* mei; const char* name; } tries[3] = {
+        { 0, MiniDumpNormal,            pep ? &mei : NULL, "normal+excecao" },
+        { 1, MiniDumpNormal,            NULL,              "normal" },
+        { 2, MiniDumpWithDataSegs,      NULL,              "segs" },
+    };
+    DWORD last_err = 0;
+    long long szv = -1;
+    for (int i = 0; i < 3; i++) {
+        SetLastError(0);
+        SetFilePointer(f, 0, NULL, FILE_BEGIN);
+        SetEndOfFile(f);
+        BOOL ok = MiniDumpWriteDump(hp, pid, f, tries[i].flags, tries[i].mei, NULL, NULL);
+        LARGE_INTEGER sz; sz.QuadPart = 0;
+        GetFileSizeEx(f, &sz);
+        if (ok && sz.QuadPart > 0) { szv = sz.QuadPart; g_dump_mode = tries[i].mode; last_err = 0; break; }
+        last_err = GetLastError();
+    }
     CloseHandle(f);
-    if (!ok) { DeleteFileA(path); return -1; }
-    return sz.QuadPart;
+    if (szv <= 0) { DeleteFileA(path); SetLastError(last_err); return -1; }
+    SetLastError(0);
+    return szv;
 }
 
 // idade do heartbeat do payload (segundos); -1 se nao existe
@@ -138,16 +158,23 @@ int main(int argc, char** argv) {
             }
             if (de.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
                 DWORD code = de.u.Exception.ExceptionRecord.ExceptionCode;
+                // So na SEGUNDA chance (excecao nao tratada). Medido 2026-11-14: dumpar na 1a chance
+                // dava MiniDumpWriteDump=0 com ERROR_INVALID_USER_BUFFER (0x800706F8) em 3 de 5 runs,
+                // porque o processo ainda esta em estado parcial dentro do proprio dispatcher.
                 if (code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP &&
-                    code != 0x40010006 /* DBG_PRINTEXCEPTION_C */ && !dump_reported) {
-                    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+                    code != 0x40010006 /* DBG_PRINTEXCEPTION_C */ && !dump_reported &&
+                    de.u.Exception.dwFirstChance == 0) {
+                    // Alvo depurado: MiniDumpWriteDump pede PROCESS_ALL_ACCESS para andar stacks/threads.
+                    // Medido 2026-11-14: com QUERY_INFORMATION|VM_READ falhava de forma intermitente.
+                    HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+                    if (!hp) hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
                     long long bytes = hp ? write_dump_outside(hp, pid, code, de.dwThreadId,
                                                               &de.u.Exception.ExceptionRecord) : -1;
                     if (hp) CloseHandle(hp);
                     _snprintf_s(body, sizeof(body), _TRUNCATE,
-                        "\"event\":\"dump\",\"pid\":%lu,\"code\":%lu,\"hex\":\"0x%08lX\",\"bytes\":%lld,\"thread\":%lu",
+                        "\"event\":\"dump\",\"pid\":%lu,\"code\":%lu,\"hex\":\"0x%08lX\",\"bytes\":%lld,\"thread\":%lu,\"err\":%lu,\"mode\":%d",
                         pid, (unsigned long)code, (unsigned long)code, bytes,
-                        (unsigned long)de.dwThreadId);
+                        (unsigned long)de.dwThreadId, (unsigned long)(bytes < 0 ? GetLastError() : 0), g_dump_mode);
                     append_event(body);
                     printf("DUMP pid=%lu code=0x%08lX bytes=%lld\n", pid, (unsigned long)code, bytes);
                     dump_reported = 1;
