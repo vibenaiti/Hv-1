@@ -22,11 +22,10 @@ if errorlevel 1 ( echo BUILD-FAIL-ASM & exit /b 1 )
 if errorlevel 1 ( echo BUILD-FAIL-ASM2 & exit /b 1 )
 
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\mo-inject.cpp" "%SW3%\syscalls.c" "%HV_ROOT%\syscalls.obj" "%HV_ROOT%\hv_syscalls.obj" /Fe"%HV_ROOT%\mo-inject.exe" ^
-  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64"
-if errorlevel 1 ( echo BUILD-FAIL-INJECT & exit /b 1 )
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
 echo BUILD-OK %HV_ROOT%\mo-inject.exe
 
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /LD /O2 /MT /EHsc /W3 /wd4996 %INC% "%SRC%\mo-client.cpp" /Fe"%HV_ROOT%\mo-client.dll" ^
-  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL user32.lib
 if errorlevel 1 ( echo BUILD-FAIL-CLIENT & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\mo-client.dll

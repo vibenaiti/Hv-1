@@ -33,3 +33,9 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
     }
     return TRUE;
 }
+
+// Export necessario para SetWindowsHookEx: o alvo carrega esta DLL pelo loader dele e chama este
+// proc com o mesmo RVA. E o caminho de injecao "legitimo" (nao cria thread, nao usa APC).
+extern "C" __declspec(dllexport) LRESULT CALLBACK HvHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
