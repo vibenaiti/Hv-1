@@ -172,6 +172,12 @@ static int find_rbx_pid(void) {
 static lua_State* L = NULL;
 static char g_logbuf[16384] = {0};
 static int g_logdirty = 0;
+static void logline(const char* s);
+static int  g_schedLog = 0;   // HV2_SCHED_LOG=1 para depurar o scheduler
+
+// log do core (rbx::log) -> log do painel: erro de thread do scheduler deixa de ser invisivel
+static void ui_log_sink(const char* s) { logline(s); g_logdirty = 1; }
+
 static void logline(const char* s) {
     size_t cur = strlen(g_logbuf), add = strlen(s) + 3;
     if (cur + add > sizeof(g_logbuf) - 1) {
@@ -496,8 +502,9 @@ typedef struct { float x, y; } V2;
 // ---- Vector3 ----
 typedef struct { float x, y, z; } V3;
 static int v3_new(lua_State* S) {
+    float x = (float)luaL_optnumber(S, 1, 0), y = (float)luaL_optnumber(S, 2, 0), z = (float)luaL_optnumber(S, 3, 0);
     V3* v = (V3*)lua_newuserdata(S, sizeof(V3));
-    v->x = (float)luaL_optnumber(S, 1, 0); v->y = (float)luaL_optnumber(S, 2, 0); v->z = (float)luaL_optnumber(S, 3, 0);
+    v->x = x; v->y = y; v->z = z;
     luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
     return 1;
 }
@@ -518,7 +525,15 @@ static int v3_index(lua_State* S) {
 static int v3_tostring(lua_State* S) { V3* v = tov3(S, 1); lua_pushfstring(S, "%f, %f, %f", v->x, v->y, v->z); return 1; }
 static int v3_add(lua_State* S) { V3* a = tov3(S, 1); V3* b = tov3(S, 2); lua_Number x = a->x+b->x, y = a->y+b->y, z = a->z+b->z; V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); r->x=(float)x; r->y=(float)y; r->z=(float)z; luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
 static int v3_sub(lua_State* S) { V3* a = tov3(S, 1); V3* b = tov3(S, 2); V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); r->x=a->x-b->x; r->y=a->y-b->y; r->z=a->z-b->z; luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
-static int v3_mul(lua_State* S) { V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); if (lua_type(S,1)==LUA_TNUMBER) { lua_Number n=lua_tonumber(S,1); V3* b=tov3(S,2); r->x=(float)(n*b->x); r->y=(float)(n*b->y); r->z=(float)(n*b->z);} else { V3* a=tov3(S,1); lua_Number n=lua_tonumber(S,2); r->x=(float)(a->x*n); r->y=(float)(a->y*n); r->z=(float)(a->z*n);} luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
+static int v3_mul(lua_State* S) {
+    float x, y, z;
+    if (lua_type(S,1)==LUA_TNUMBER) { lua_Number n=lua_tonumber(S,1); V3* b=tov3(S,2); x=(float)(n*b->x); y=(float)(n*b->y); z=(float)(n*b->z); }
+    else { V3* a=tov3(S,1); lua_Number n=lua_tonumber(S,2); x=(float)(a->x*n); y=(float)(a->y*n); z=(float)(a->z*n); }
+    V3* r = (V3*)lua_newuserdata(S, sizeof(V3));
+    r->x=x; r->y=y; r->z=z;
+    luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    return 1;
+}
 
 // ---- Instance ----
 typedef struct { uint64_t va; } RInst;
@@ -866,6 +881,13 @@ static int game_getservice(lua_State* S) {
     const char* name = luaL_checkstring(S, 2);
     uint64_t dm = g_dm();
     if (!is_ptr(dm)) { lua_pushnil(S); return 1; }
+    // RunService: o compat registra um proxy com RenderStepped/Heartbeat/Stepped reais
+    // (alimentados pelo tick do painel); devolvemos ele no lugar da instancia.
+    if (name_loose_eq(name, "RunService")) {
+        lua_getglobal(S, "__HV2_RUNSVC");
+        if (lua_istable(S, -1)) return 1;
+        lua_pop(S, 1);
+    }
     uint64_t svc = find_child(dm, name);
     if (!is_ptr(svc)) svc = find_child_by_class(dm, name);   // "Run Service" atende "RunService"
     if (!is_ptr(svc) && name_loose_eq(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
@@ -936,6 +958,21 @@ static int x_luaL_dostring(lua_State* S, const char* code) {
 }
 #define luaL_loadstring x_luaL_loadstring
 #define luaL_dostring x_luaL_dostring
+
+// wrapper de exec: leva erro assincrono para o log do painel (o scheduler engole)
+static void ensure_execwrap(lua_State* S) {
+    lua_getglobal(S, "__HV2_WRAP");
+    if (lua_isfunction(S, -1)) { lua_pop(S, 1); return; }
+    lua_pop(S, 1);
+    luaL_dostring(S,
+        "__HV2_WRAP = function(f)\n"
+        "  return function()\n"
+        "    local ok, e = pcall(f)\n"
+        "    if not ok then print('[erro]') print(tostring(e)) end\n"
+        "    return ok\n"
+        "  end\n"
+        "end");
+}
 
 static int l_debug_getupvalues(lua_State* S) {
     luaL_checktype(S, 1, LUA_TFUNCTION);
@@ -1011,8 +1048,9 @@ static int color3_index(lua_State* S) {
 }
 // Vector2
 static int v2_new(lua_State* S) {
+    float x = (float)luaL_optnumber(S, 1, 0), y = (float)luaL_optnumber(S, 2, 0);
     V2* v = (V2*)lua_newuserdata(S, sizeof(V2));
-    v->x = (float)luaL_optnumber(S, 1, 0); v->y = (float)luaL_optnumber(S, 2, 0);
+    v->x = x; v->y = y;
     luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
     return 1;
 }
@@ -1286,12 +1324,18 @@ static void executor_api(lua_State* S) {
     lua_newtable(S);
     lua_pushcfunction(S, l_instance_new); lua_setfield(S, -2, "new");
     lua_setglobal(S, "Instance");
-    // funcs
-    lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait");
+    // funcs — wait PRECISA ceder (task.wait); l_wait (Sleep) fica so como fallback
+    lua_getglobal(S, "task");
+    if (lua_istable(S, -1)) {
+        lua_getfield(S, -1, "wait");
+        if (lua_isfunction(S, -1)) { lua_setglobal(S, "wait"); lua_pop(S, 1); }
+        else { lua_pop(S, 2); lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait"); }
+    } else { lua_pop(S, 1); lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait"); }
     lua_pushcfunction(S, l_tick); lua_setglobal(S, "tick");
     // task: o modulo rbx_task registra spawn/delay/defer/wait/cancel. NAO sobrescrever aqui
     // (era o defeito: a UI criava task = {wait} e matava spawn/delay/defer).
     drawing_api(S);
+    ensure_execwrap(S);
 }
 
 // ---------- exec assincrono (script roda em worker thread; UI nao congela) ----------
@@ -1359,12 +1403,42 @@ static DWORD WINAPI exec_worker(LPVOID p) {
 
         char* bundled = maybe_bundle(code);
         const char* toexec = bundled ? bundled : code;
-        if (luaL_dostring(L, toexec)) {
+        // compila; se ok, roda DENTRO de uma thread do scheduler (task.spawn) —
+        // sem isso wait()/task.wait() bloqueiam o worker e o tick da UI nunca roda.
+        if (luaL_loadstring(L, toexec) != 0) {
             const char* e = lua_tostring(L, -1);
             logline("[erro]"); logline(e ? e : "?");
             lua_pop(L, 1);
         } else {
-            logline("[exec] ok");
+            // envolve em pcall para que erro assincrono chegue no log do painel
+            lua_getglobal(L, "__HV2_WRAP");
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, -2);            // funcao compilada
+                if (lua_pcall(L, 1, 1, 0) == 0) { lua_remove(L, -2); }  // troca fn -> wrapped
+                else { lua_pop(L, 2); logline("[erro wrap]"); }
+            } else lua_pop(L, 1);
+
+            lua_getglobal(L, "task");
+            int spawned = 0;
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "spawn");
+                if (lua_isfunction(L, -1)) {
+                    lua_pushvalue(L, -3);        // wrapped
+                    if (lua_pcall(L, 1, 0, 0) == 0) spawned = 1;
+                    else { const char* e = lua_tostring(L, -1); logline("[erro spawn]"); logline(e ? e : "?"); lua_pop(L, 1); }
+                } else lua_pop(L, 1);
+            }
+            lua_pop(L, 1);                       // task table
+            if (spawned) {
+                lua_settop(L, 0);
+                logline("[exec] ok (scheduler)");
+            } else if (lua_gettop(L) >= 1) {      // fallback sincrono
+                if (lua_pcall(L, 1, 0, 0)) {
+                    const char* e = lua_tostring(L, -1);
+                    logline("[erro]"); logline(e ? e : "?");
+                    lua_pop(L, 1);
+                } else logline("[exec] ok");
+            }
             lua_getglobal(L, "ontick");
             g_hasTick = lua_isfunction(L, -1);
             lua_pop(L, 1);
@@ -1491,6 +1565,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
           return 1;
       }
       g_base = res.BaseAddress; }
+    { const char* sl = getenv("HV2_SCHED_LOG"); g_schedLog = sl && sl[0] == '1'; }
+    rbx::set_log(ui_log_sink);
     lua_setup();
     InitializeCriticalSection(&g_luaLock);
     CreateThread(NULL, 0, exec_worker, NULL, 0, NULL);
@@ -1557,11 +1633,16 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
             // um unico estado Lua: compatPump, scheduler e ontick sob o mesmo lock
             EnterCriticalSection(&g_luaLock);
             lua_getglobal(L, "__compatPump");
-            if (lua_isfunction(L, -1)) { lua_pushnumber(L, 0.05); if (lua_pcall(L, 1, 0, 0)) lua_pop(L, 1); }
+            if (lua_isfunction(L, -1)) { lua_pushnumber(L, 0.05); if (lua_pcall(L, 1, 0, 0)) { const char* pe = lua_tostring(L, -1); logline("[erro pump]"); logline(pe ? pe : "?"); lua_pop(L, 1); } }
             else lua_pop(L, 1);
 
             // scheduler (task.spawn/delay/defer/wait) no tick da UI
             rbx::task_step((double)GetTickCount64() / 1000.0);
+            if (g_schedLog) {
+                char m[80];
+                _snprintf_s(m, sizeof(m), _TRUNCATE, "[sched] pend=%d", rbx::task_pending());
+                logline(m);
+            }
 
             if (g_hasTick) {
                 static DWORD t0 = 0;
