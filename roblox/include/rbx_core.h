@@ -8,7 +8,7 @@
 #include "lua.h"
 #include "lualib.h"
 
-#define RBX_VERSION      "2.6.0"
+#define RBX_VERSION      "2.7.0"
 #define RBX_EXECUTOR     "HV-2"
 #define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
 #define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"
@@ -32,7 +32,7 @@ typedef struct RbxModule {
 
 namespace rbx {
 
-enum ChanKind { CHAN_NULL = 0, CHAN_HV = 1 };
+enum ChanKind { CHAN_NULL = 0, CHAN_HV = 1, CHAN_UM = 2 };
 
 // ---- canal ----
 bool     chan_open(ChanKind kind, uint32_t pid);

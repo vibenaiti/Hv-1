@@ -55,7 +55,7 @@ void log(const char* fmt, ...) {
     else       fprintf(stderr, "%s\n", line);
 }
 
-bool     attached() { return g_kind == CHAN_HV && g_h != INVALID_HANDLE_VALUE && g_base != 0; }
+bool     attached() { return (g_kind == CHAN_HV || g_kind == CHAN_UM) && g_h != INVALID_HANDLE_VALUE && g_base != 0; }
 uint32_t pid()      { return g_pid; }
 uint64_t base()     { return g_base; }
 
@@ -66,6 +66,32 @@ bool chan_open(ChanKind kind, uint32_t pid) {
     g_base = 0;
     g_err[0] = 0;
     if (kind == CHAN_NULL) return true;   // modo offline: toda leitura falha por desenho
+
+    if (kind == CHAN_UM) {
+        // canal user-mode: OpenProcess + ReadProcessMemory/WriteProcessMemory. SEM driver, SEM BYOVD.
+        // Requer que o cliente NAO esteja protegido (Hyperion/Byfron ausente). Medido em 2026-11-14.
+        g_h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
+                          FALSE, pid);
+        if (!g_h) { set_error("OpenProcess falhou (err=%lu)", GetLastError()); return false; }
+
+        struct PBI_ { void* Reserved1; void* PebBaseAddress; void* Reserved2[2]; unsigned __int64 UniqueProcessId; void* Reserved3; } pbi;
+        memset(&pbi, 0, sizeof(pbi));
+        ULONG retlen = 0;
+        typedef LONG (NTAPI *NtQIP_t)(HANDLE, ULONG, void*, ULONG, PULONG);
+        NtQIP_t ntQIP = (NtQIP_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+        if (!ntQIP || ntQIP(g_h, 0 /* ProcessBasicInformation */, &pbi, sizeof(pbi), &retlen) < 0 || !pbi.PebBaseAddress) {
+            set_error("NtQueryInformationProcess falhou"); CloseHandle(g_h); g_h = INVALID_HANDLE_VALUE; return false;
+        }
+        uint64_t imgbase = 0;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(g_h, (LPCVOID)((uint64_t)pbi.PebBaseAddress + 0x10), &imgbase, 8, &got) || got != 8 || !imgbase) {
+            set_error("PEB.ImageBaseAddress ilegivel"); CloseHandle(g_h); g_h = INVALID_HANDLE_VALUE; return false;
+        }
+        g_base = imgbase;
+        log("attach-UM pid=%u peb=0x%llX base=0x%llX", g_pid,
+            (unsigned long long)(uint64_t)pbi.PebBaseAddress, (unsigned long long)g_base);
+        return true;
+    }
 
     g_h = CreateFileA("\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -99,8 +125,12 @@ void chan_close() {
 }
 
 bool mem_read(uint64_t va, void* out, uint32_t n) {
-    if (g_kind != CHAN_HV || g_h == INVALID_HANDLE_VALUE) return false;
+    if (g_h == INVALID_HANDLE_VALUE || g_kind == CHAN_NULL) return false;
     if (!out || n == 0 || n > 0x1000) return false;
+    if (g_kind == CHAN_UM) {
+        SIZE_T got = 0;
+        return ReadProcessMemory(g_h, (LPCVOID)(uintptr_t)va, out, n, &got) != 0 && got == n;
+    }
 
     MO_CHEAT_RW_REQUEST*  req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(MO_CHEAT_RW_REQUEST) + n);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(MO_CHEAT_RW_RESPONSE) + n);
@@ -122,8 +152,12 @@ bool mem_read(uint64_t va, void* out, uint32_t n) {
 }
 
 bool mem_write(uint64_t va, const void* in, uint32_t n) {
-    if (g_kind != CHAN_HV || g_h == INVALID_HANDLE_VALUE) return false;
+    if (g_h == INVALID_HANDLE_VALUE || g_kind == CHAN_NULL) return false;
     if (!in || n == 0 || n > 0x1000) return false;
+    if (g_kind == CHAN_UM) {
+        SIZE_T put = 0;
+        return WriteProcessMemory(g_h, (LPVOID)(uintptr_t)va, in, n, &put) != 0 && put == n;
+    }
 
     MO_CHEAT_RW_REQUEST*  req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(MO_CHEAT_RW_REQUEST) + n);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(MO_CHEAT_RW_RESPONSE));

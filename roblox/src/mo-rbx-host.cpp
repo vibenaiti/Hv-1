@@ -150,6 +150,7 @@ int main(int argc, char** argv) {
     const char* file     = NULL;
     const char* inline_  = NULL;
     int         attach   = 0;
+    int         um       = 0;
     uint32_t    want_pid = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -159,6 +160,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--run"))    { mode = "run";    if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
         else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
         else if (!strcmp(argv[i], "--attach")) { attach = 1; if (i + 1 < argc && argv[i+1][0] != '-') want_pid = (uint32_t)strtoul(argv[++i], NULL, 10); }
+        else if (!strcmp(argv[i], "--um"))     { um = 1; }
         else if (!strcmp(argv[i], "--no-tick")) { /* ignora ontick loop */ }
         else if (argv[i][0] != '-') { if (!mode) { mode = "run"; file = argv[i]; } }
     }
@@ -194,8 +196,8 @@ int main(int argc, char** argv) {
     if (attach) {
         uint32_t pid = want_pid ? want_pid : find_rbx_pid();
         if (!pid) { printf("FAIL: RobloxPlayerBeta.exe nao encontrado\n"); return 1; }
-        if (!rbx::chan_open(rbx::CHAN_HV, pid)) {
-            printf("FAIL: canal HV indisponivel: %s\n", rbx::last_error());
+        if (!rbx::chan_open(um ? rbx::CHAN_UM : rbx::CHAN_HV, pid)) {
+            printf("FAIL: canal %s indisponivel: %s\n", um ? "UM" : "HV", rbx::last_error());
             return 1;
         }
     } else {
