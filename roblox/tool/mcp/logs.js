@@ -6,6 +6,7 @@
 //   node logs.js --source fishstrap|roblox|both --tail 40 [--grep texto] [--since-min 30] [--level error|warn|all]
 // Uso como modulo:
 //   const { collectLogs } = require('./logs.js'); collectLogs({source:'both', tail:40})
+require('./silent.js');   // SEMPRE primeiro: nenhum filho abre console (silent.js)
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');

@@ -7,6 +7,7 @@
 // hv_instance, hv_modules, hv_exec, hv_exec_file, hv_exec_url, hv_log, hv_ui, hv_fs,
 // hv_build, hv_library, hv_test_run.
 
+require('./silent.js');   // SEMPRE primeiro: nenhum filho abre console (silent.js)
 'use strict';
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');

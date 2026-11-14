@@ -1,5 +1,6 @@
 // state.js — estado de injeção + escrita segura para o MCP do HV-2.
 // Tudo aqui mede; nada adivinha. Escrever no alvo SEMPRE passa por hv_mem.exe (backup + verify + undo).
+require('./silent.js');   // SEMPRE primeiro: nenhum filho abre console (silent.js)
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
