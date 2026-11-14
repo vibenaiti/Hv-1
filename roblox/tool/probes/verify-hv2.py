@@ -41,7 +41,7 @@ def main():
     check("build limpo (mo-client.dll)", ok_build, f"exit={b.returncode}")
 
     h = hashlib.sha256(open(os.path.join(HV, "mo-client.dll"), "rb").read()).hexdigest()
-    want = "f5e80605a3120b0ecac631e54a17c878c8ad0edbca65c46297590360e46bbd1b"  # /Brepro: build reproduzivel
+    want = "a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3"  # /Brepro: build reproduzivel
     check("binario identico ao do release", h == want, h[:16])
 
     # ---- 2/3. presenca e uso dos patches no fonte
@@ -122,6 +122,24 @@ def main():
     check("hv2ctl probe ok (canal UM)", j2.get("ok") is True, str(j2.get("error", ""))[:80])
     check("hv2ctl le place_id", isinstance(j2.get("place_id"), int) and j2.get("place_id", 0) > 0,
           str(j2.get("place_id")))
+
+    # ---- 8. desarme automatico: o entry volta ao prologo original sem reinjecao
+    subprocess.Popen([os.path.join(HV, "victim.exe"), "spinw"], cwd=HV,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    pid3 = int(sh('powershell -NoProfile -Command "(Get-Process victim).Id"', cwd=HV).stdout.strip())
+    sh(f'"C:/hv/hv_load.exe" {pid3} C:/hv/mo-client.dll "user32.dll!PeekMessageW" --stage 3', cwd=HV)
+    armed = sh(f'"C:/hv/hv_mem.exe" peek {pid3} "user32.dll!PeekMessageW"', cwd=HV).stdout
+    check("entry armado logo apos injetar", "FF25000000" in armed.upper(), armed.strip()[:60])
+    time.sleep(6)
+    disarmed = sh(f'"C:/hv/hv_mem.exe" peek {pid3} "user32.dll!PeekMessageW"', cwd=HV).stdout
+    proof3 = open(os.path.join(HV, "inject-proof.log"), encoding="utf-8", errors="replace").read()
+    check("entry devolvido ao original (desarme)",
+          "48895C240848896C2410488974241857" in disarmed.upper(), disarmed.strip()[:60])
+    check("proof registra abs-jmp-desarmado", "abs-jmp-desarmado" in proof3)
+    alive3 = sh('powershell -NoProfile -Command "if (Get-Process -Id %d -ErrorAction SilentlyContinue) {\"1\"} else {\"0\"}"' % pid3, cwd=HV).stdout.strip()
+    check("alvo vivo depois do desarme", alive3 == "1")
+    sh('powershell -NoProfile -Command "Get-Process victim -ErrorAction SilentlyContinue | Stop-Process -Force"', cwd=HV)
 
     print("\nRESULTADO:", "OK" if not FAIL else "FALHAS: " + ", ".join(FAIL))
     return 0 if not FAIL else 1

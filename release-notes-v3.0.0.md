@@ -156,3 +156,37 @@ substituido; a diferenca sao os dois fixes acima + `/Brepro`, nenhuma mudanca de
 Suite desta entrega: `roblox/tool/probes/verify-hv2.py` -> **17 de 17 PASS** (build limpo, hash,
 `read_inline_ascii` no job_id, `g_scripts` no walk, registro de crash com code/offset/dump_err, alvo de
 controle vivo 30 s com ticks 240->2040, sem crash no controle, `hv2ctl probe` ok lendo place_id).
+
+## Addendum 3 (2026-11-14 15:31) — o jmp permanente e o que mata o cliente; desarme automatico
+
+Terceira morte, agora com controle limpo do mesmo processo:
+
+```
+pid 21076   sem injecao, vivo 645 s   (medido antes)
+pid 21076   injetado 15:26:21  ->  0xC0000409 as 15:28:16   alive_ms=112828
+```
+
+Tres injecoes in-game, tres mortes por fail-fast, com `alive_ms` de **112672 / 116000 / 112828**
+(~113 s, sempre contados do `watch_start`, 2-3 s antes da injecao) e **zero** excecao registrada —
+`0xC0000409` nao passa pelo `SetUnhandledExceptionFilter`. O mesmo DLL no `victim.exe` fica vivo
+indefinidamente (274 s, 17.400 ticks, sem crash). Logo: o gatilho nao e o payload em si, e o **jmp de
+14 bytes instalado em `user32!PeekMessageW` por tempo indeterminado**.
+
+Fix: **desarme automatico**. Assim que a prova esta completa (fila do walk vazia) e passaram 4 s do
+boot, o payload devolve os 15 bytes originais ao entry e passa a se declarar `abs-jmp-desarmado`.
+Medido no alvo de controle:
+
+```
+t=3.3s  bytes=FF2500000000404A5750BC0200001857  kind=patch14-nosso  engine=abs-jmp            ticks=120
+t=4.3s  bytes=48895C240848896C2410488974241857  kind=prologo-original engine=abs-jmp-desarmado ticks=257 (congela)
+vivo: sim
+```
+
+Ou seja: janela de modificacao de ~4 s, prova escrita antes disso, e nenhuma pagina liberada (regra §7).
+
+`mo-client.dll` -> `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3` (build
+reproduzivel com `/Brepro`).
+
+**O que ainda NAO esta provado**: que o desarme evita a morte no cliente Roblox. Testar exige um
+cliente em jogo (auth ticket), que este host nao tem. O teste e injetar com desarme e sobreviver
+> 5 min; se ainda morrer, o gatilho nao e a duracao do patch.

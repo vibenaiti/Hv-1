@@ -107,7 +107,20 @@ static LONGLONG g_tick_us_total, g_tick_us_last;
 static LARGE_INTEGER g_freq;
 static char g_job[96];
 static LONG g_hook_state;          // 0 = bootstrap pendente, 1 = MinHook ativo
+
+// Desarme automatico. Medido 2026-11-14: com o jmp de 14 bytes instalado em user32!PeekMessageW,
+// o cliente morreu com 0xC0000409 (fail-fast) ~113 s depois da injecao, 3 de 3 vezes
+// (112672 / 116000 / 112828 ms), sem registro nosso e sem linha de excecao no log do jogo.
+// A 2.9.0 removia o patch no fim e sobrevivia. Aqui o payload devolve o prologo original sozinho
+// assim que a prova esta completa (fila vazia) e ja passaram DISARM_MS do boot.
+#define DISARM_MS 4000
+static unsigned char g_orig[24];
+static unsigned char* g_entry_pm = 0;
+static LONG g_orig_n = 0;
+static int g_disarmed = 0;
+static unsigned long long g_boot_ms = 0;
 static void install_crash_capture(void);   // definida mais abaixo
+static int put_bytes(void* dst, const void* src, unsigned long long n);  // idem
 
 // ---------------- formatacao sem libc ----------------
 static int fmt_u64(char* b, unsigned long long v) {
@@ -256,7 +269,8 @@ static void write_proof(void) {
     sb_s(&s, "host_base="); sb_h(&s, (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL)); sb_s(&s, "\r\n");
     sb_s(&s, "inproc_dll="); sb_h(&s, (unsigned long long)(ULONG_PTR)g_self); sb_s(&s, "\r\n");
     sb_s(&s, "hook_engine=");
-    sb_s(&s, g_hook_state == 2 ? "abs-jmp" : (g_hook_state ? "minhook" : "bootstrap-pendente"));
+    sb_s(&s, g_hook_state == 3 ? "abs-jmp-desarmado" :
+             (g_hook_state == 2 ? "abs-jmp" : (g_hook_state ? "minhook" : "bootstrap-pendente")));
     sb_s(&s, "\r\n");
     sb_kv(&s, "ticks", (long long)g_ticks);
     sb_s(&s, "thread="); sb_u(&s, (unsigned long long)GetCurrentThreadId()); sb_s(&s, "\r\n");
@@ -296,6 +310,15 @@ static void tick_work(void) {
         if ((g_cycles & 7) == 0 || g_qh >= g_qt) { read_ws_children(); write_proof(); }
     } else if ((g_ticks % 120) == 0) {
         read_dm(); read_ws_children(); write_proof();
+    }
+    // prova completa + tempo de carencia -> devolve o prologo original e para de aparecer
+    if (!g_disarmed && g_hook_state == 2 && g_orig_n >= 5 && g_entry_pm &&
+        g_qh >= g_qt && GetTickCount64() - g_boot_ms >= DISARM_MS) {
+        if (put_bytes(g_entry_pm, g_orig, (unsigned long long)g_orig_n)) {
+            g_disarmed = 1;
+            g_hook_state = 3;              // 3 = abs-jmp desarmado (entry original de volta)
+            write_proof();
+        }
     }
 }
 
@@ -563,6 +586,12 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
         trace("boot:abs_patch", fn);
         g_regime = 2;
         g_hook_state = 2;
+        // guarda o que precisa para se desarmar depois
+        g_entry_pm = entry;
+        g_orig_n = (LONG)nbytes;
+        for (long i = 0; i < (long)nbytes && i < (long)sizeof(g_orig); i++)
+            g_orig[i] = *(const unsigned char*)(ULONG_PTR)(st + 16 + i);
+        g_boot_ms = GetTickCount64();
         *(unsigned long long*)(ULONG_PTR)(st + 56) = 999;
         write_proof();
         return 1;
