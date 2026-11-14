@@ -4,7 +4,7 @@ Fonte de verdade: `src/rbx_modules.cpp` (manifesto). A tabela abaixo é gerada a
 de `mo-rbx-host.exe --status`, não escrita à mão.
 
 ```
-HV-2 2.6.0 — 18 modulos, 140 funcoes
+HV-2 2.7.0 — 18 modulos, 140 funcoes
 ```
 
 A tabela abaixo é gerada de `mo-rbx-host.exe --status` (fonte: `src/rbx_modules.cpp`).

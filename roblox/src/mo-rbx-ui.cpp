@@ -37,12 +37,15 @@ static int l_debug_setupvalue(lua_State* S);
 static HANDLE g_h = INVALID_HANDLE_VALUE;
 static uint32_t g_pid = 0;
 static uint64_t g_base = 0;
+static int g_um = 0;                       // 1 = canal user-mode (sem driver), 0 = canal HV
+static char g_chan_msg[192] = {0};
 static int mo_open(void) {
     g_h = CreateFileA("\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     return g_h != INVALID_HANDLE_VALUE;
 }
 static int mo_read(uint64_t va, void* out, uint32_t size) {
+    if (g_um) { SIZE_T got = 0; return ReadProcessMemory(g_h, (LPCVOID)(uintptr_t)va, out, size, &got) != 0 && got == size; }
     MO_CHEAT_RW_REQUEST* req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(*req) + size);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(*res) + size);
     DWORD ret = 0; BOOL ok;
@@ -55,6 +58,7 @@ static int mo_read(uint64_t va, void* out, uint32_t size) {
     return ok == TRUE;
 }
 static int mo_write(uint64_t va, const void* data, uint32_t size) {
+    if (g_um) { SIZE_T put = 0; return WriteProcessMemory(g_h, (LPVOID)(uintptr_t)va, data, size, &put) != 0 && put == size; }
     MO_CHEAT_RW_REQUEST* req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(*req) + size);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(*res));
     DWORD ret = 0; BOOL ok;
@@ -1554,19 +1558,41 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
         }
     }
 
-    // 3. attach no processo
+    // 3. attach no processo: canal HV (driver) e, se indisponivel, canal user-mode (sem driver)
     { MO_CHEAT_ATTACH_REQUEST req; MO_CHEAT_ATTACH_RESPONSE res; DWORD ret = 0;
       memset(&req,0,sizeof(req)); memset(&res,0,sizeof(res));
       req.Magic = MO_REQUEST_MAGIC; req.ProcessId = g_pid;
       if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req), &res, sizeof(res), &ret, NULL) || res.Status) {
-          char m[256];
-          _snprintf(m, sizeof(m), "attach falhou (status=%lu, pid=%u).\n\nO canal respondeu mas nao aceitou o PID; rode hv-up.bat e reabra o cliente.", res.Status, g_pid);
-          MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
-          return 1;
-      }
-      g_base = res.BaseAddress; }
+          // fallback user-mode: OpenProcess + PEB. Usavel quando o cliente NAO esta protegido.
+          if (g_h != INVALID_HANDLE_VALUE) { CloseHandle(g_h); g_h = INVALID_HANDLE_VALUE; }
+          HANDLE ph = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, g_pid);
+          if (!ph) {
+              char m[256];
+              _snprintf(m, sizeof(m), "attach HV falhou (status=%lu) e OpenProcess falhou (err=%lu, pid=%u).\n\nSem driver o cliente precisa estar sem protecao (Hyperion).", res.Status, GetLastError(), g_pid);
+              MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+              return 1;
+          }
+          struct { void* R1; void* Peb; void* R2[2]; unsigned __int64 U; void* R3; } pbi;
+          memset(&pbi, 0, sizeof(pbi));
+          ULONG rl = 0;
+          typedef LONG (NTAPI *NtQIP_t)(HANDLE, ULONG, void*, ULONG, PULONG);
+          NtQIP_t q = (NtQIP_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+          uint64_t img = 0; SIZE_T got = 0;
+          if (!q || q(ph, 0, &pbi, sizeof(pbi), &rl) < 0 || !pbi.Peb ||
+              !ReadProcessMemory(ph, (LPCVOID)((uint64_t)pbi.Peb + 0x10), &img, 8, &got) || got != 8 || !img) {
+              char m[256];
+              _snprintf(m, sizeof(m), "attach user-mode falhou: PEB.ImageBaseAddress ilegivel (pid=%u).", g_pid);
+              MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+              return 1;
+          }
+          g_h = ph; g_base = img; g_um = 1;
+          _snprintf(g_chan_msg, sizeof(g_chan_msg), "[chan] user-mode ativo (sem driver): pid=%u base=0x%llX", g_pid, (unsigned long long)g_base);
+      } else {
+          g_base = res.BaseAddress;
+      } }
     { const char* sl = getenv("HV2_SCHED_LOG"); g_schedLog = sl && sl[0] == '1'; }
     rbx::set_log(ui_log_sink);
+    if (g_chan_msg[0]) rbx::log("%s", g_chan_msg);
     lua_setup();
     InitializeCriticalSection(&g_luaLock);
     CreateThread(NULL, 0, exec_worker, NULL, 0, NULL);
