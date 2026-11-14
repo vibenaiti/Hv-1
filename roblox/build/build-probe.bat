@@ -35,7 +35,7 @@ echo BUILD-OK %HV_ROOT%\victim.exe
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
 if errorlevel 1 ( echo BUILD-FAIL-LOAD & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\hv_load.exe
-"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /LD /O2 /MT /EHsc /W3 /wd4996 %INC% "%~dp0..\src\mo-client.cpp" /Fe"%HV_ROOT%\mo-client.dll" ^
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /LD /O2 /MT /GS- /EHsc /W3 /wd4996 %INC% "%~dp0..\src\mo-client.cpp" /Fe"%HV_ROOT%\mo-client.dll" ^
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" /DLL
 if errorlevel 1 ( echo BUILD-FAIL-MOCLIENT & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\mo-client.dll

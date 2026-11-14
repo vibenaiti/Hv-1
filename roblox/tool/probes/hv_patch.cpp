@@ -192,8 +192,8 @@ int main(int argc, char** argv) {
         WriteProcessMemory(hp, (void*)(ULONG_PTR)target, theirs, stolen, &bw);
         VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, o2, &o2);
         printf("PATCH removido (restaurados %d bytes)\n", stolen);
-        VirtualFreeEx(hp, page, 0, MEM_RELEASE);
-        VirtualFreeEx(hp, ctr, 0, MEM_RELEASE);
+        // NAO liberar: uma thread pode estar dentro do detour/trampolim (race medida: congelou a UI)
+
     } else {
         printf("PATCH mantido (--keep): trampolim em %p\n", page);
     }

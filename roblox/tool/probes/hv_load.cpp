@@ -256,10 +256,10 @@ int main(int argc, char** argv) {
     printf("pdata=0x%llX entradas=%u RtlAddFunctionTable=0x%llX\n", pdata_addr, pdata_count, raf_addr);
     if (!raf_addr) { printf("AVISO: RtlAddFunctionTable nao resolvido (SEH no alvo vai falhar)\n"); }
 
-    // bloco "init uma vez" (emitido a parte para o desvio ser CALCULADO, nao chutado)
+    // bloco "init uma vez": SEM chamar entry point (CRT de imagem mapeada travou o thread, medido).
+    // So registra .pdata (SEH) e marca a flag.
     Emit K; memset(&K, 0, sizeof(K));
     K.u8(0x49); K.u8(0xC7); K.u8(0x43); K.u8(0x08); K.u32(1); // mov qword [r11+8],1
-    // RtlAddFunctionTable(pdata, count, base)
     if (raf_addr) {
         K.sub_rsp(0x28);
         K.movabs(1, pdata_addr);
@@ -269,13 +269,6 @@ int main(int argc, char** argv) {
         K.call_rax();
         K.add_rsp(0x28);
     }
-    K.sub_rsp(0x28);
-    K.movabs(1, base);                            // rcx = HINSTANCE
-    K.movabs(2, 1);                               // rdx = DLL_PROCESS_ATTACH
-    K.movabs(8, 0);                               // r8  = 0
-    K.movabs(0, entry_addr);
-    K.call_rax();
-    K.add_rsp(0x28);
     if (K.n > 0x7F) { printf("FAIL bloco init (%d)\n", K.n); return 1; }
 
     D.u8(0x49); D.u8(0x8B); D.u8(0x43); D.u8(0x08); // mov rax,[r11+8]   (flag)
