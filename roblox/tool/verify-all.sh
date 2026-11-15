@@ -15,7 +15,7 @@ BU="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-ui.bat"
 HOST="C:/hv/mo-rbx-host.exe"
 UI="C:/hv/mo-rbx-ui.exe"
 DLL="C:/hv/mo-client.dll"
-NOTES="release-notes-v3.2.2.md"
+NOTES="${NOTES:-release-notes-v3.3.0.md}"
 
 P=0; F=0
 ck() { # ck <nome> <got> <want>
@@ -37,10 +37,11 @@ if [ "${1:-}" != "--no-build" ]; then
   ck "ui: hash impresso == sha256sum" "$HU" "$(sha "$UI")"
 fi
 
-echo "== notas: hash afirmado == hash real =="
-ck "nota host" "$(grep -o 'f4c5ef06[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$HOST")"
-ck "nota ui"   "$(grep -o '4dd5b549[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$UI")"
-ck "nota mo-client.dll" "$(grep -o 'a46c86d1[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$DLL")"
+echo "== notas ($NOTES): hash afirmado == hash real =="
+hash_in_notes() { grep -F "$1" "$NOTES" | grep -v "INVALIDO" | grep -oE "[0-9a-f]{64}" | head -1; }
+ck "nota host"          "$(hash_in_notes 'mo-rbx-host.exe')" "$(sha "$HOST")"
+ck "nota ui"            "$(hash_in_notes 'mo-rbx-ui.exe')"   "$(sha "$UI")"
+ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 
 echo "== suite e artefato =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
@@ -50,8 +51,8 @@ echo "$O" | grep -q "P=137629355240872 W=Workspace C=1"; ck "game/workspace/Colo
 
 echo "== ledger de veredito =="
 "$PY" roblox/tool/corpus/verdict.py report --json \
-  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==24 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
-ck "ledger 24 scripts / FUNCIONA 0" $? 0
+  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==28 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
+ck "ledger 28 scripts / FUNCIONA 0" $? 0
 
 echo "== repo =="
 ck "tree limpa" "$(git status --porcelain | wc -l)" 0

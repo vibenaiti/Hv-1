@@ -69,6 +69,7 @@ int  check_source(lua_State* L, const char* src, size_t len, const char* chunkna
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);
 int  task_step(double now_s);   // threads retomadas neste passo
+void push_ref_value(lua_State* L, int ref);  // empilha o valor de um ref do scheduler
 int  task_pending();
 
 // ---- thread safety: uma unica VM, acesso serializado entre UI e worker ----
@@ -76,7 +77,9 @@ void lock();
 void unlock();
 
 // ---- registro ----
-void register_all(lua_State* L);   // registra todos os modulos
+void register_all(lua_State* L);
+// hook chamado a cada passo do scheduler (UI e CLI ja tem loop); usado por mod_instance p/ sinais
+void set_tick_hook(void (*fn)(void));   // registra todos os modulos
 void push_status(lua_State* L);    // tabela {modulo = {state, note, funcs}}
 int  module_count();
 int  func_count();

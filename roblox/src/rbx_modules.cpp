@@ -160,6 +160,7 @@ void register_all(lua_State* L) {
     }
     register_vector3(L);   // metatable RBX.Vector3 + global Vector3 (dono unico)
     register_color3(L);    // Color3.new/fromRGB/fromHSV (gap medido no sweep do corpus)
+    register_aux_values(L);// Rect/UDim/UDim2 (gap medido: lib/windui.lua:38)
     // prelude roda por ultimo para nao sobrescrever nada dos modulos
     int r = check_source(L, PRELUDE, strlen(PRELUDE), "=prelude");
     if (r != 0) {

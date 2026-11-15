@@ -24,6 +24,7 @@ int      classname_of(uint64_t inst, char* out, int maxn);
 int  push_vector3(lua_State* L, float x, float y, float z);
 void register_vector3(lua_State* L);
 void register_color3(lua_State* L);
+void register_aux_values(lua_State* L);
 
 // registro dos globais (idempotente por estado: cria a metatable RBX.Instance)
 void register_instance(lua_State* L);

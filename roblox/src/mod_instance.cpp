@@ -28,6 +28,7 @@ static int pushinst(lua_State* S, uint64_t va) { return push_instance(S, va); }
 int push_vector3(lua_State* S, float x, float y, float z);
 void register_vector3(lua_State* S);
 void register_color3(lua_State* S);
+void register_aux_values(lua_State* S);
 
 // ---- Vector2/3 (movido do UI: dono unico da metatable RBX.Vector3) ----
 // ---- Vector2/3 ----
@@ -121,6 +122,263 @@ static int c3_eq(lua_State* S) {
     C3* a = toc3(S, 1); C3* b = toc3(S, 2);
     lua_pushboolean(S, a->r == b->r && a->g == b->g && a->b == b->b);
     return 1;
+}
+
+
+// ---- Rect / UDim / UDim2 (gaps medidos no sweep: lib/windui.lua:38 pede Rect.new) ----
+struct RT { float x, y, w, h; };
+static RT* tort(lua_State* S, int i) { return (RT*)luaL_checkudata(S, i, "RBX.Rect"); }
+static int rt_push(lua_State* S, float x, float y, float w, float h) {
+    RT* r = (RT*)lua_newuserdata(S, sizeof(RT)); r->x = x; r->y = y; r->w = w; r->h = h;
+    luaL_getmetatable(S, "RBX.Rect"); lua_setmetatable(S, -2); return 1;
+}
+static int rt_new(lua_State* S) {
+    return rt_push(S, (float)luaL_optnumber(S,1,0), (float)luaL_optnumber(S,2,0),
+                      (float)luaL_optnumber(S,3,0), (float)luaL_optnumber(S,4,0));
+}
+static int rt_index(lua_State* S) {
+    RT* r = tort(S, 1); const char* k = luaL_checkstring(S, 2);
+    if (!strcmp(k,"X")||!strcmp(k,"x")) lua_pushnumber(S, r->x);
+    else if (!strcmp(k,"Y")||!strcmp(k,"y")) lua_pushnumber(S, r->y);
+    else if (!strcmp(k,"Width")) lua_pushnumber(S, r->w);
+    else if (!strcmp(k,"Height")) lua_pushnumber(S, r->h);
+    else lua_pushnil(S);
+    return 1;
+}
+static int rt_tostring(lua_State* S) { RT* r = tort(S,1); lua_pushfstring(S, "%f, %f, %f, %f", r->x, r->y, r->w, r->h); return 1; }
+
+struct UD { float s, o; };
+static int ud_new(lua_State* S) {
+    UD* u = (UD*)lua_newuserdata(S, sizeof(UD));
+    u->s = (float)luaL_optnumber(S,1,0); u->o = (float)luaL_optnumber(S,2,0);
+    luaL_getmetatable(S, "RBX.UDim"); lua_setmetatable(S, -2); return 1;
+}
+static UD* toud(lua_State* S, int i) { return (UD*)luaL_checkudata(S, i, "RBX.UDim"); }
+static int ud_index(lua_State* S) {
+    UD* u = toud(S,1); const char* k = luaL_checkstring(S,2);
+    if (!strcmp(k,"Scale")) lua_pushnumber(S, u->s);
+    else if (!strcmp(k,"Offset")) lua_pushnumber(S, u->o);
+    else lua_pushnil(S);
+    return 1;
+}
+struct UD2 { UD x, y; };
+static UD2* toud2(lua_State* S, int i) { return (UD2*)luaL_checkudata(S, i, "RBX.UDim2"); }
+static int ud2_push(lua_State* S, UD x, UD y) {
+    UD2* u = (UD2*)lua_newuserdata(S, sizeof(UD2)); u->x = x; u->y = y;
+    luaL_getmetatable(S, "RBX.UDim2"); lua_setmetatable(S, -2); return 1;
+}
+static int ud2_new(lua_State* S) {
+    UD x = { (float)luaL_optnumber(S,1,0), (float)luaL_optnumber(S,2,0) };
+    UD y = { (float)luaL_optnumber(S,3,0), (float)luaL_optnumber(S,4,0) };
+    return ud2_push(S, x, y);
+}
+static int ud2_fromscale(lua_State* S) {
+    UD x = { (float)luaL_optnumber(S,1,0), 0 }, y = { (float)luaL_optnumber(S,2,0), 0 };
+    return ud2_push(S, x, y);
+}
+static int ud2_fromoffset(lua_State* S) {
+    UD x = { 0, (float)luaL_optnumber(S,1,0) }, y = { 0, (float)luaL_optnumber(S,2,0) };
+    return ud2_push(S, x, y);
+}
+static int ud2_index(lua_State* S) {
+    UD2* u = toud2(S,1); const char* k = luaL_checkstring(S,2);
+    if (!strcmp(k,"X")) { UD* d = (UD*)lua_newuserdata(S, sizeof(UD)); *d = u->x; luaL_getmetatable(S,"RBX.UDim"); lua_setmetatable(S,-2); return 1; }
+    if (!strcmp(k,"Y")) { UD* d = (UD*)lua_newuserdata(S, sizeof(UD)); *d = u->y; luaL_getmetatable(S,"RBX.UDim"); lua_setmetatable(S,-2); return 1; }
+    lua_pushnil(S); return 1;
+}
+
+
+
+// ---- sinais (gap medido: ESP do corpus para em players.PlayerAdded:Connect; RunService vinha nil)
+// Disparam de verdade: PlayerAdded (jogador novo) e Heartbeat/RenderStepped/Stepped (por tick do
+// scheduler). Outro nome recebe conexao valida que NAO dispara, com o nome no log (gap nomeado).
+enum { SIG_PLAYERADDED = 0, SIG_HEARTBEAT, SIG_RENDERSTEPPED, SIG_STEPPED,
+       SIG_PLAYERREMOVING, SIG_CHARACTERADDED, SIG_CHARACTERREMOVING, SIG_DIED,
+       SIG_CHILDADDED, SIG_CHILDREMOVED, SIG_DESCENDANTADDED, SIG_DESCENDANTREMOVING,
+       SIG_CHANGED, SIG_ANCESTRYCHANGED, SIG_TOUCHED, SIG_TOUCHEDENDED,
+       SIG_INPUTBEGAN, SIG_INPUTCHANGED, SIG_INPUTENDED, SIG_ACTIVATED, SIG_TRIGGERED,
+       SIG_DESTROYING, SIG_STATECHANGED, SIG__N };
+static const char* SIG_NAMES[SIG__N] = {
+    "PlayerAdded", "Heartbeat", "RenderStepped", "Stepped",
+    "PlayerRemoving", "CharacterAdded", "CharacterRemoving", "Died",
+    "ChildAdded", "ChildRemoved", "DescendantAdded", "DescendantRemoving",
+    "Changed", "AncestryChanged", "Touched", "TouchedEnded",
+    "InputBegan", "InputChanged", "InputEnded", "Activated", "Triggered",
+    "Destroying", "StateChanged"
+};
+#define MAX_CONN 128
+struct Conn { uint64_t owner; int ref; int dead; int sig; };
+static Conn g_conn[MAX_CONN];
+static int  g_nconn = 0;
+static lua_State* g_sigL = NULL;
+static uint64_t g_seen[MAX_CONN];
+static int  g_nseen = 0;
+
+static int sig_index_of(const char* k) {
+    for (int i = 0; i < SIG__N; i++) if (!strcmp(k, SIG_NAMES[i])) return i;
+    return -1;
+}
+static int conn_disconnect(lua_State* S);
+static int conn_add(lua_State* S, uint64_t owner, const char* name, int fnidx);
+static int sig_connect_impl(lua_State* S);
+static int sig_wait(lua_State* S);
+
+static int sig_push(lua_State* S, uint64_t owner, const char* name) {
+    lua_newtable(S);
+    lua_pushnumber(S, (double)owner); lua_setfield(S, -2, "__va");
+    lua_pushstring(S, name);          lua_setfield(S, -2, "__name");
+    luaL_getmetatable(S, "RBX.Signal"); lua_setmetatable(S, -2);
+    return 1;
+}
+static int conn_push(lua_State* S, int ref) {
+    lua_newtable(S);
+    lua_pushinteger(S, ref); lua_setfield(S, -2, "__ref");
+    luaL_getmetatable(S, "RBX.Connection"); lua_setmetatable(S, -2);
+    return 1;
+}
+static int conn_disconnect(lua_State* S) {
+    lua_getfield(S, 1, "__ref"); int ref = (int)lua_tointeger(S, -1); lua_pop(S, 1);
+    for (int i = 0; i < g_nconn; i++) if (g_conn[i].ref == ref) g_conn[i].dead = 1;
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int conn_index(lua_State* S) {
+    const char* k = luaL_checkstring(S, 2);
+    if (!strcmp(k, "Disconnect") || !strcmp(k, "disconnect")) { lua_pushcfunction(S, conn_disconnect); return 1; }
+    if (!strcmp(k, "Connected")) { lua_pushboolean(S, 1); return 1; }
+    lua_pushnil(S);
+    return 1;
+}
+static int sig_connect_impl(lua_State* S) {
+    lua_getfield(S, 1, "__va");   uint64_t va = (uint64_t)lua_tonumber(S, -1); lua_pop(S, 1);
+    lua_getfield(S, 1, "__name"); const char* nm = lua_tostring(S, -1);        lua_pop(S, 1);
+    return conn_add(S, va, nm ? nm : "", 2);
+}
+static int sig_wait(lua_State* S) {
+    lua_getfield(S, 1, "__name"); const char* nm = lua_tostring(S, -1); lua_pop(S, 1);
+    rbx::log("[gap] %s:Wait() nao implementado; use :Connect", nm ? nm : "?");
+    lua_pushnil(S);
+    return 1;
+}
+static void sig_fire(lua_State* S, int ref, uint64_t arg_inst, int has_arg) {
+    rbx::push_ref_value(S, ref);
+    if (!lua_isfunction(S, -1)) { lua_pop(S, 1); return; }
+    if (has_arg) pushinst(S, arg_inst);
+    if (lua_pcall(S, has_arg ? 1 : 0, 0, 0) != 0) {
+        const char* er = lua_tostring(S, -1);
+        rbx::log("[erro] sinal: %s", er ? er : "?");
+        lua_pop(S, 1);
+    }
+}
+static void instance_pump(void) {
+    lua_State* S = g_sigL;
+    if (!S || !attached()) return;
+    for (int i = 0; i < g_nconn; i++) {
+        if (g_conn[i].dead) continue;
+        if (g_conn[i].sig == SIG_HEARTBEAT || g_conn[i].sig == SIG_RENDERSTEPPED || g_conn[i].sig == SIG_STEPPED)
+            sig_fire(S, g_conn[i].ref, 0, 0);
+    }
+    for (int i = 0; i < g_nconn; i++) {
+        if (g_conn[i].dead || g_conn[i].sig != SIG_PLAYERADDED) continue;
+        uint64_t svc = g_conn[i].owner;
+        char cn[64] = {0};
+        if (!classname_of(svc, cn, sizeof(cn)) || _stricmp(cn, "Players")) continue;
+        uint64_t arr = r64(svc + OFF_INST_CHILDREN);
+        if (!is_ptr(arr)) continue;
+        uint64_t st = 0, en = 0;
+        mem_read(arr, &st, 8); mem_read(arr + 8, &en, 8);
+        if (!is_ptr(st) || !is_ptr(en) || en <= st) continue;
+        uint64_t n = (en - st) / 8; if (n > 128) n = 128;
+        for (uint64_t j = 0; j < n; j++) {
+            uint64_t c = r64(st + j * 8);
+            if (!is_ptr(c)) continue;
+            char pc[64] = {0};
+            if (!classname_of(c, pc, sizeof(pc)) || _stricmp(pc, "Player")) continue;
+            int seen = 0;
+            for (int k2 = 0; k2 < g_nseen; k2++) if (g_seen[k2] == c) { seen = 1; break; }
+            if (seen) continue;
+            if (g_nseen < MAX_CONN) g_seen[g_nseen++] = c;
+            sig_fire(S, g_conn[i].ref, c, 1);
+        }
+    }
+}
+
+
+// ---- BindToRenderStep / UnbindFromRenderStep + Enum sintetico (gaps medidos no ESP do corpus) ----
+static int inst_getpropchanged(lua_State* S) {   // (propriedade) -> sinal Changed nomeado
+    const char* p = luaL_checkstring(S, 2);
+    RInst* r = (RInst*)luaL_checkudata(S, 1, "RBX.Instance");
+    rbx::log("[gap] GetPropertyChangedSignal(%s): devolve sinal Changed (nao dispara)", p);
+    return sig_push(S, r->va, "Changed");
+}
+
+static int conn_add(lua_State* S, uint64_t owner, const char* name, int fnidx) {
+    if (!lua_isfunction(S, fnidx)) return RBX_ERR(S, "Connect espera uma funcao");
+    if (!attached()) return RBX_ERR(S, "%s exige canal de jogo aberto", name);
+    int sig = sig_index_of(name);
+    if (g_nconn >= MAX_CONN) return RBX_ERR(S, "Connect: limite de %d conexoes", MAX_CONN);
+    lua_pushvalue(S, fnidx); int ref = lua_ref(S, -1); lua_pop(S, 1);
+    g_conn[g_nconn].owner = owner; g_conn[g_nconn].ref = ref; g_conn[g_nconn].dead = 0;
+    g_conn[g_nconn].sig = sig; g_nconn++;
+    return conn_push(S, ref);
+}
+static int rs_bind(lua_State* S) {          // self, nome, prioridade, funcao
+    return conn_add(S, instance_va(S, 1), "RenderStepped", 4);
+}
+static int rs_unbind(lua_State* S) {        // self, nome -> desliga todas as conexoes do dono
+    uint64_t ova = instance_va(S, 1);
+    for (int i = 0; i < g_nconn; i++) if (g_conn[i].owner == ova) g_conn[i].dead = 1;
+    lua_pushnil(S);
+    return 1;
+}
+static int g_enum_seq = 0;
+static int enum_item_index(lua_State* S) {  // Enum.<X>.<Y> -> {Name=Y, Value=n}
+    const char* k = luaL_checkstring(S, 2);
+    lua_newtable(S);
+    lua_pushstring(S, k);       lua_setfield(S, -2, "Name");
+    lua_pushstring(S, k);       lua_setfield(S, -2, "EnumType");
+    lua_pushinteger(S, ++g_enum_seq); lua_setfield(S, -2, "Value");
+    return 1;
+}
+static int enum_index(lua_State* S) {       // Enum.<X> -> tabela (criada sob demanda)
+    const char* k = luaL_checkstring(S, 2);
+    static char seen[32][48]; static int nseen = 0;
+    int known = 0;
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], k)) { known = 1; break; }
+    if (!known && nseen < 32) {
+        strncpy_s(seen[nseen++], sizeof(seen[0]), k, _TRUNCATE);
+        rbx::log("[gap] Enum.%s: valores sinteticos (so .Value numerico e .Name)", k);
+    }
+    lua_newtable(S);
+    lua_newtable(S);
+    lua_pushcfunction(S, enum_item_index); lua_setfield(S, -2, "__index");
+    lua_setmetatable(S, -2);
+    return 1;
+}
+
+void register_aux_values(lua_State* S) {
+    luaL_newmetatable(S, "RBX.Rect");
+    lua_pushcfunction(S, rt_index);    lua_setfield(S, -2, "__index");
+    lua_pushcfunction(S, rt_tostring); lua_setfield(S, -2, "__tostring");
+    lua_pushstring(S, "Rect");        lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, rt_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "Rect");
+    luaL_newmetatable(S, "RBX.UDim");
+    lua_pushcfunction(S, ud_index); lua_setfield(S, -2, "__index");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, ud_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "UDim");
+    luaL_newmetatable(S, "RBX.UDim2");
+    lua_pushcfunction(S, ud2_index); lua_setfield(S, -2, "__index");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, ud2_new);       lua_setfield(S, -2, "new");
+    lua_pushcfunction(S, ud2_fromscale); lua_setfield(S, -2, "fromScale");
+    lua_pushcfunction(S, ud2_fromoffset);lua_setfield(S, -2, "fromOffset");
+    lua_setglobal(S, "UDim2");
 }
 
 void register_color3(lua_State* S) {
@@ -399,6 +657,52 @@ static int inst_getfullname(lua_State* S) {
 }
 
 // __index: metodos primeiro, depois propriedades
+// ---- Players: GetPlayers / GetPlayerFromCharacter (gap medido: ESP do corpus falhava em
+// "attempt to call missing method 'GetPlayers' of Instance") ----
+static void push_players_table(lua_State* S, uint64_t svc) {
+    lua_newtable(S);
+    uint64_t arr = r64(svc + OFF_INST_CHILDREN);
+    if (!mem_read(svc + OFF_INST_CHILDREN, &arr, 8) || !is_ptr(arr)) return;
+    uint64_t s = 0, e = 0;
+    mem_read(arr, &s, 8); mem_read(arr + 8, &e, 8);
+    if (!is_ptr(s) || !is_ptr(e) || e <= s) return;
+    uint64_t n = (e - s) / 8; if (n > 256) n = 256;
+    int idx = 1;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t c = r64(s + i * 8);
+        if (!is_ptr(c)) continue;
+        char cn[64] = {0};
+        if (!classname_of(c, cn, sizeof(cn)) || _stricmp(cn, "Player")) continue;
+        lua_pushinteger(S, idx++);
+        pushinst(S, c);
+        lua_settable(S, -3);
+    }
+}
+static int inst_getplayers(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    push_players_table(S, r->va);
+    return 1;
+}
+static int inst_getplayerfromchar(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    RInst* ch = toinst(S, 2);
+    uint64_t arr = r64(r->va + OFF_INST_CHILDREN);
+    if (!is_ptr(arr)) { lua_pushnil(S); return 1; }
+    uint64_t st = 0, en = 0;
+    mem_read(arr, &st, 8); mem_read(arr + 8, &en, 8);
+    if (!is_ptr(st) || !is_ptr(en) || en <= st) { lua_pushnil(S); return 1; }
+    uint64_t n = (en - st) / 8; if (n > 256) n = 256;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t c = r64(st + i * 8);
+        if (!is_ptr(c)) continue;
+        char cn[64] = {0};
+        if (!classname_of(c, cn, sizeof(cn)) || _stricmp(cn, "Player")) continue;
+        if (r64(c + OFF_PLAYER_CHAR) == ch->va) { pushinst(S, c); return 1; }
+    }
+    lua_pushnil(S);
+    return 1;
+}
+
 static int inst_index(lua_State* S) {
     RInst* r = toinst(S, 1);
     const char* k = luaL_checkstring(S, 2);
@@ -413,6 +717,8 @@ static int inst_index(lua_State* S) {
     if (!strcmp(k, "ClassName")) { char c[64]={0}; classname_of(r->va, c, sizeof(c)); lua_pushstring(S, c); return 1; }
     if (!strcmp(k, "Parent")) { return pushinst(S, r64(r->va + 0x60)); }
     if (!strcmp(k, "LocalPlayer")) { return pushinst(S, r64(r->va + 0x118)); }
+    { int si = sig_index_of(k); if (si >= 0) return sig_push(S, r->va, SIG_NAMES[si]); }
+    if (!strcmp(k, "GetPropertyChangedSignal")) { lua_pushcfunction(S, inst_getpropchanged); return 1; }
     char cls[64] = {0};
     classname_of(r->va, cls, sizeof(cls));
     if (!_stricmp(cls, "Humanoid")) {
@@ -426,6 +732,14 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "IsClient"))  { lua_pushcfunction(S, inst_ret_true);  return 1; }
         if (!strcmp(k, "IsServer"))  { lua_pushcfunction(S, inst_ret_false); return 1; }
         if (!strcmp(k, "IsRunning")) { lua_pushcfunction(S, inst_ret_true);  return 1; }
+        if (!strcmp(k, "BindToRenderStep"))   { lua_pushcfunction(S, rs_bind);   return 1; }
+        if (!strcmp(k, "UnbindFromRenderStep")){ lua_pushcfunction(S, rs_unbind); return 1; }
+    }
+
+    if (!_stricmp(cls, "Players")) {
+        if (!strcmp(k, "GetPlayers"))            { lua_pushcfunction(S, inst_getplayers); return 1; }
+        if (!strcmp(k, "GetPlayerFromCharacter")){ lua_pushcfunction(S, inst_getplayerfromchar); return 1; }
+        if (!strcmp(k, "LocalPlayer"))          { return pushinst(S, r64(r->va + OFF_PLAYERS_LOCAL)); }
     }
     if (!_stricmp(cls, "Player")) {
         if (!strcmp(k, "UserId")) { lua_pushnumber(S, (double)r64(r->va + OFF_PLAYER_USERID)); return 1; }
@@ -563,13 +877,10 @@ static int game_getservice(lua_State* S) {
     const char* name = luaL_checkstring(S, 2);
     uint64_t dm = g_dm();
     if (!is_ptr(dm)) { lua_pushnil(S); return 1; }
-    // RunService: o compat registra um proxy com RenderStepped/Heartbeat/Stepped reais
-    // (alimentados pelo tick do painel); devolvemos ele no lugar da instancia.
-    if (name_loose_eq(name, "RunService")) {
-        lua_getglobal(S, "__HV2_RUNSVC");
-        if (lua_istable(S, -1)) return 1;
-        lua_pop(S, 1);
-    }
+    // RunService: era devolvido o proxy __HV2_RUNSVC do compat (tabela, sem BindToRenderStep).
+    // Agora a propria camada de instancia serve os sinais (Heartbeat/RenderStepped/Stepped/
+    // BindToRenderStep) -> uma dona so (medido: ESP do corpus parava em BindToRenderStep).
+    (void)0;
     uint64_t svc = find_child(dm, name);
     if (!is_ptr(svc)) svc = find_child_by_class(dm, name);   // "Run Service" atende "RunService"
     if (!is_ptr(svc) && name_loose_eq(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
@@ -642,9 +953,27 @@ void register_instance(lua_State* S) {
     lua_setglobal(S, "workspace");
 
     // Instance.new: porta de falha explicita (nao um fake que mente)
+    // Instance.new: porta de falha explicita (nao um fake que mente)
     lua_newtable(S);
     lua_pushcfunction(S, l_instance_new); lua_setfield(S, -2, "new");
     lua_setglobal(S, "Instance");
+    luaL_newmetatable(S, "RBX.Signal");
+    lua_newtable(S);
+    lua_pushcfunction(S, sig_connect_impl); lua_setfield(S, -2, "Connect");
+    lua_pushcfunction(S, sig_connect_impl); lua_setfield(S, -2, "Once");
+    lua_pushcfunction(S, sig_wait);         lua_setfield(S, -2, "Wait");
+    lua_setfield(S, -2, "__index");
+    lua_pop(S, 1);
+    luaL_newmetatable(S, "RBX.Connection");
+    lua_pushcfunction(S, conn_index); lua_setfield(S, -2, "__index");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_newtable(S);
+    lua_pushcfunction(S, enum_index); lua_setfield(S, -2, "__index");
+    lua_setmetatable(S, -2);
+    lua_setglobal(S, "Enum");
+    g_sigL = S;
+    set_tick_hook(instance_pump);
 }
 
 } // namespace rbx
