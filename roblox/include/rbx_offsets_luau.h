@@ -23,7 +23,7 @@
 #define LUAU_RVA_lua_newstate          0x2672AA0
 #define LUAU_RVA_f_luaopen             0x2670A90
 #define LUAU_RVA_luau_execute          0x26A91B0
-#define LUAU_RVA_loadsafe              0x2691BD0  // luau_load interno. Legivel no pid 20520 (prologo real), NOACCESS no 13664: legibilidade e' POR SESSAO, releia antes de assumir
+#define LUAU_RVA_loadsafe              0x2691BD0  // NAO E' luau_load(L,chunkname,data,size,env). Refutado em 2026-11-15 por dump: a funcao le o 2o argumento como STRUCT (+0x18/+0x30/+0x38=data/+0x40=tamanho/+0x48) e morre em movzx [rdi] com rdx=char* (AV 0xC0000005 em RVA 0x2691C19). Evidencia: docs/P1.2b-FLASH-2026-11-15.md §5. Caminho de CONTAINER de bytecode, nao API do Luau
 #define LUAU_RVA_luaVM_load            0x42C8020  // wrapper do engine (container de bytecode). NOACCESS no pid 20520, legivel no 13664
 #define LUAU_RVA_lua_createtable       0x14B1640
 #define LUAU_RVA_GetLuaStateForInstance 0x148E350 // rota alternativa ao lua_State. Legivel no pid 20520, NOACCESS no 13664

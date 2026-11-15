@@ -3,6 +3,15 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.11 — 2026-11-15 — P1.2b flash: instrumento calibrado + premissa de RVA refutada por dump (sem recomilar host/ui/dll)
+- `hv_b1 --inject-flash` (detour unico em `user32!PeekMessageW`, 5 argumentos na ordem da ABI x64,
+  EAX publicado em secao compartilhada `Global\hv1_result` via `NtMapViewOfSection`) e `--poll-fast`.
+- Controle `flashvictim.exe`: 4/4 PASS (`eax=0`, `L=0xC0FFEE size=3514 env=0`), negativo `eax=0xFFFFFFFF`.
+- Cliente pid 24856: **cenario C com causa medida** — detour entrou (`entry=0xDEADBEEF`), nao voltou,
+  alvo morreu em 2750 ms; dump do crashpad: `0xC0000005` em RVA `0x2691C19`, `movzx r15d,[rdi]` com
+  `rdi=[rdx+0x38]=0` -> `0x2691BD0` **nao** e' `luau_load` (le o 2o argumento como struct).
+- `.text` em disco com entropia 8,0 (cifrado): analise estatica so' sobre a imagem viva.
+
 ## v3.5.10 — 2026-11-15 — B1 fechado no cliente + mecanismo da morte do alvo (sem recomilar host/ui/dll)
 - `hv_b1`: carimbo de entrada `0xDEADBEEF` (data+0x30) antes de qualquer logica, contador de
   dispatch (data+0x38), carimbo de saida `0xFEEDFACE` (data+0x40), monitor de vida/exit_code de 3 s
