@@ -20,3 +20,8 @@ echo BUILD-OK %HV_ROOT%\hv_b1.exe
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
 if errorlevel 1 ( echo BUILD-FAIL-FLASHVICTIM & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\flashvictim.exe
+
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% /I"%HV_ROOT%\hde64" "%SRC%\hv_snoop.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_snoop.exe" ^
+  /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
+if errorlevel 1 ( echo BUILD-FAIL-HV_SNOOP & exit /b 1 )
+echo BUILD-OK %HV_ROOT%\hv_snoop.exe

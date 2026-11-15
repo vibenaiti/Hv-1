@@ -3,6 +3,17 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.14 — 2026-11-15 — snoop: instrumento validado (1796 capturas) e hook inline no cliente refutado por proteção de página
+- `callee_abi.py` v2: corrige leitura em `image_base+rva` (todo `head16` saía vazio) e passa a emitir
+  RVA, VA, hexdump+ASCII dos 16 primeiros bytes, marcas de ABI por padrão de bytes e deref por arg.
+- `hv_snoop.exe` (novo): hook espião pass-through (detour 103 B, trampolim com bytes roubados),
+  captura rcx/rdx/r8/r9/rax/ret em seção compartilhada; self-test em `user32!PeekMessageW` = **1796
+  capturas em 3 s**, alvo vivo, unhook 1/1.
+- Medido nos 6 alvos do cliente (0x2664200/0x2665690/0x26A0350/0x43752B0/0x5FED7F0/0x26A9DB8):
+  `VirtualProtectEx(RWX)` → **87**, `WriteProcessMemory` → **998** — código do cliente não é gravável
+  nem protegivível de fora.
+- `SetThreadContext` OK em **6/6** threads: caminho viável é breakpoint de hardware (`DR0..DR3`).
+
 ## v3.5.13 — 2026-11-15 — LIVE-FLASH no cliente: primitiva validada com numero PREVISTO (load segue aberto)
 - `hv_b1 --inject-flash --expect-arith`: alvo de aritmetica conhecida (`0x26904E0` = `lea rax,[rdx+rcx]`)
   com esperado calculado em runtime; cliente pid 25540 respondeu `0x1BAEA110` == esperado

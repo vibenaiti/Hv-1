@@ -9,6 +9,20 @@ formatador de string le rdx/r8 como char*; um erro-report le rcx (estado).
 
 uso: <python> callee_abi.py <pid> <rva> [--len 0x800] [--head 0x60]
 
+COMO LER O HEXDUMP (x64, home space de 32 B na entrada; 1o argumento = RCX):
+    48 89 4C 24 08   mov [rsp+0x08],rcx   -> arg1 usado/guardado (lua_State, se for loader)
+    48 89 54 24 10   mov [rsp+0x10],rdx   -> arg2
+    4C 89 44 24 18   mov [rsp+0x18],r8    -> arg3
+    4C 89 4C 24 20   mov [rsp+0x20],r9    -> arg4
+    41 0F B6 00      movzx eax,[r8]       -> DERREFERENCIA arg3: arg3 e' ponteiro real
+    85 D2            test edx,edx         -> arg2 e' escalar (int), NAO ponteiro
+    48 83 EC xx      sub rsp,xx           -> nenhum argumento tocado no inicio
+    40 53 / 53 55 56 57                  -> pushes de nao-volateis (funcao grande/seria)
+    48 8B C4         mov rax,rsp          -> prologo de varargs
+    4C 8D 15 xx      lea r10,[rip+xx]     -> referencia a dado global
+Um leitor de bytecode tem `home_r8` E deref de r8 (arg3 = buffer). Um formatador de string tambem le
+[r8] -- o hexdump reduz o espaco de candidatos, nao decide sozinho.
+
 LIMITE medido: o corpo de um callee costuma cair em pagina NAO legivel (guarda por pagina da
 protecao do cliente). Quando `first` sai vazio e todos os `deref` sao 0, a leitura do callee FALHOU —
 nao e' "funcao sem argumento". O tamanho lido da funcao-alvo aparece em `bytes` (ex.: 1072 de 1536
@@ -25,6 +39,34 @@ import capstone
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 IMAGE_BASE = 0x140000000
 ARGREGS = ("rcx", "rdx", "r8", "r9")
+
+# marcas de prologo reconhecidas por PADRAO de bytes (nao por heuristica de desmonte)
+MARKS = [
+    ("home_rcx", bytes.fromhex("48894c2408")),
+    ("home_rdx", bytes.fromhex("4889542410")),
+    ("home_r8", bytes.fromhex("4c89442418")),
+    ("home_r9", bytes.fromhex("4c894c2420")),
+    ("sub_rsp_imm8", bytes.fromhex("4883ec")),
+    ("push_rbx", bytes.fromhex("4053")),
+    ("push_rbp_rsi_rdi", bytes.fromhex("53555657")),
+    ("push_r12_r15", bytes.fromhex("4154415541564157")),
+    ("mov_rax_rsp", bytes.fromhex("488bc4")),
+    ("lea_r10_rip", bytes.fromhex("4c8d15")),
+    ("movzx_eax_r8", bytes.fromhex("410fb600")),
+    ("test_edx", bytes.fromhex("85d2")),
+]
+
+
+def hexdump(b):
+    return " ".join("%02X" % x for x in b)
+
+
+def ascii_of(b):
+    return "".join(chr(x) if 32 <= x < 127 else "." for x in b)
+
+
+def marks_of(b):
+    return [name for name, pat in MARKS if pat in b]
 
 
 class MODULEENTRY32W(ctypes.Structure):
@@ -104,7 +146,9 @@ def main(argv):
            "call_sites": len(calls), "callees": []}
     for tgt, sites in sorted(calls.items()):
         trva = tgt - IMAGE_BASE
-        head = read(hp, tgt, a.head)
+        tva = base + trva          # VA REAL no processo (tgt e' endereco de desmonte, nao VA)
+        head = read(hp, tva, a.head)
+        h16 = head[:16]
         deref = {r: 0 for r in ARGREGS}
         stack5 = 0
         first = []
@@ -119,10 +163,26 @@ def main(argv):
                     stack5 += 1
                 if len(first) >= 10:
                     break
-        out["callees"].append({"rva": hex(trva), "sites": [hex(s) for s in sites],
-                               "bytes_head": head[:8].hex(), "deref": deref, "stack_arg_reads": stack5,
+        out["callees"].append({"rva": hex(trva), "va": hex(tva), "sites": [hex(s) for s in sites],
+                               "read_bytes": len(head),
+                               "head16": hexdump(h16), "ascii16": ascii_of(h16),
+                               "marks": marks_of(h16),
+                               "deref": deref, "stack_arg_reads": stack5,
                                "first": first})
     k32.CloseHandle(hp)
+
+    # saida legivel: o hexdump primeiro, porque e' ele que decide o candidato
+    print("pid=%d base=%s rva=%s lidos=%d B · call_sites=%d" % (a.pid, hex(base), hex(a.rva), len(blob), len(calls)))
+    for c in out["callees"]:
+        print("\n  callee %s (va %s) chamado de %s" % (c["rva"], c["va"], ", ".join(c["sites"])))
+        print("    head16 : %s" % (c["head16"] or "<ILEGIVEL>"))
+        print("    ascii  : %s" % (c["ascii16"] or "-"))
+        print("    marcas : %s" % (", ".join(c["marks"]) or "-"))
+        print("    deref  : rcx=%d rdx=%d r8=%d r9=%d · stack5=%d" %
+              (c["deref"]["rcx"], c["deref"]["rdx"], c["deref"]["r8"], c["deref"]["r9"], c["stack_arg_reads"]))
+        if c["first"]:
+            print("    inicio : %s" % (" ; ".join(c["first"][:3])))
+    print("\nJSON:")
     print(json.dumps(out, indent=1))
     return 0
 
