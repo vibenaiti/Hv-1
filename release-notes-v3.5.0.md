@@ -18,7 +18,17 @@ proprio SHA-256, e ele bate com o binario em uso).
    `RobloxExtraSpace`/`LuaTable` desta build, para o modulo in-process de P1.3/P1.4 consumir.
 5. `verify-all.sh` compila tambem os 4 scripts de sonda (antes so 2) e para de afirmar "corpus 28
    scripts" (contava `.lua` e ignorava `.luau`; agora conta arquivos com as duas extensoes e diz
-   que o numero de scripts e' o do ledger).
+   que o numero de scripts e' o do ledger). A checagem do CLI deixou de ter o place id **constante**
+   no script (o cliente fica na tela inicial com `PlaceId=0` parte do tempo, e isso derrubava a
+   verificacao sem que nada tivesse regredido): agora exige `W=Workspace C=1` e que o `game.PlaceId`
+   que o CLI le seja **igual ao da sonda independente** (`aob_live.py dm`) no mesmo pid. Esperado:
+   **17 PASS / 0 FAIL**.
+
+## Reprodutibilidade em processo novo
+
+Depois desta release o cliente reiniciou (pid 20520, base `0x7FF6A8AE0000` reutilizada, `PlaceId=0`).
+O mesmo `findstate.py` fechou **5/5 outra vez** em 2,56 s (2,32 GiB de heap, 4 VMs encontradas, mesma
+estrutura) — confirma o que a regra de offsets exige: **RVA e' por build, ponteiro e' por processo**.
 
 ## Numeros medidos (pid 13664, base `0x7FF6A8AE0000`)
 

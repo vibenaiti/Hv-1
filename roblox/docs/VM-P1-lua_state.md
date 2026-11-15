@@ -99,6 +99,23 @@ escuro — deixe o ENGINE escolher (hook em `whjs_step` RVA `0x43B00A0` / `Scrip
 RVA `0x4379900` e leia o thread que ele passa) ou teste as duas com um chunk de 3 linhas e meca
 qual cria instancia.
 
+## 4b. Reprocessamento em processo novo (mesma build, heap diferente)
+
+Depois do fechamento, o cliente reiniciou (pid **20520**, base reutilizada `0x7FF6A8AE0000`,
+`PlaceId=0` — tela inicial). O MESMO `findstate.py` fechou **5/5** outra vez, em **2,56 s**
+(2.317.533.184 B varridos, 197.975 candidatos T1, **4** sobreviventes), achando esta vez:
+
+| L | gt keys (n) | Shared.threadCount |
+|---|---|---|
+| `0x244480E60D0` | 8 | 1 |
+| `0x244480EC0D0` | 7 | 621 |
+| `0x244552CC0D0` | 8 | 517 |
+| `0x244552D20D0` | 8 | 1.558 |
+
+Confirma a regra: **RVA e' por build, ponteiro e' por processo** — nao reuse `state_va` de medicao
+anterior, e nao re-varra simbolo so porque o processo mudou. A varredura escala pelo heap, nao pelo
+jogo (2,56 s na tela inicial vs 3,6 s em partida cheia).
+
 ## 5. Dados de P1.3 ja medidos (identity / capabilities)
 
 Andando a lista intrusiva a partir do ExtraSpace do estado escolhido (`_container` = `0x1D8B0564A20`,

@@ -58,7 +58,15 @@ echo "== suite e artefato =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
 "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
 O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
-echo "$O" | grep -q "P=137629355240872 W=Workspace C=1"; ck "game/workspace/Color3 no CLI" $? 0
+echo "$O" | grep -q "W=Workspace C=1"; ck "workspace/Color3 no CLI" $? 0
+# O place id NAO pode ser constante no script: o cliente vive na tela inicial (place 0) parte do
+# tempo. A checagem que vale e' a de auto-consistencia: o que o CLI le tem de bater com a sonda
+# independente (aob_live.py) no MESMO pid.
+CLIPID=$(echo "$O" | sed -n 's/.*P=\([0-9][0-9]*\).*/\1/p' | head -1)
+CPID=$(echo "$O" | sed -n 's/^canal=UM pid=\([0-9][0-9]*\).*/\1/p' | head -1)
+LIVEPID=$("$PY" roblox/tool/probes/aob_live.py "${CPID:-0}" dm 2>/dev/null \
+  | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
+ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"
 
 echo "== ledger de veredito =="
 "$PY" roblox/tool/corpus/verdict.py report --json \
