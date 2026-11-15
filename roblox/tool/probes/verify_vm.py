@@ -157,8 +157,16 @@ def main():
     ck("LS_OFF_gt -> LuaTable(tt=6)", rd(gt + mac["TBL_OFF_tt"], 1)[0], mac["LUA_T_VAL_TABLE"])
     ud = rq(Lva + mac["LS_OFF_userdata"])
     sc = rq(rq(ud + mac["ES_OFF_shared"]) + mac["SH_OFF_scriptContext"])
-    ck("cadeia amarra no ScriptContext do jogo",
-       sc in [x["scriptContext"] for x in s["script_contexts"]["whsj"] if x["is_game_vm"]], True)
+    scs_all = [x["scriptContext"] for x in s["script_contexts"]["whsj"] if x.get("scriptContext")]
+    scs_game = [x["scriptContext"] for x in s["script_contexts"]["whsj"] if x["is_game_vm"]]
+    # O que o header afirma e' o OFFSET da cadeia, nao qual VM o findstate elegeu: exigir o
+    # ScriptContext do jogo torna o checker refem do estado do cliente (medido: depois de um
+    # reload/novo DataModel nao ha candidato ligado ao WHSJ do jogo). Exija vinculo com um
+    # ScriptContext DESTE processo e reporte a que VM ele pertence.
+    ck("ExtraSpace->Shared->scriptContext amarra em um ScriptContext deste processo",
+       sc in scs_all, True)
+    print("      shared.ctx=%s | e' a VM do jogo? %s | WHSJ ctxs=%s"
+          % (hex(sc or 0), sc in scs_game, [hex(x) for x in scs_all]))
     ck("tt == LUA_T_VAL_THREAD no estado", rd(Lva + mac["LS_OFF_tt"], 1)[0], mac["LUA_T_VAL_THREAD"])
 
     # 5. TSTR_OFF_len/data: decodifica as chaves de gt (a via que de fato usa esses campos). Nao
