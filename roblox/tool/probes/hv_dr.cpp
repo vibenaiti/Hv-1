@@ -147,6 +147,172 @@ static int emit_veh(Emit* e, unsigned long long shm_va) {
     return e->n;
 }
 
+// ======================= modo --lua-scrape (sem DR) =======================
+// Hook no UNICO ponto gravavel medido (user32!PeekMessageW): kernel32/kernelbase Wait*/Sleep* sao
+// thunk `FF 25` ou recusam VirtualProtectEx com 87. Captura RSP na entrada e varre a pilha em
+// blocos de 4 KB. Valida com os offsets MEDIDOS nesta build, nao com os 0x00/0x08 da diretiva:
+//   tt(thread)=9 @L+0x00 | global=*(L+0x60) | global-L==0x90 | *(global+0x1E0)==L | gt=*(L+0x78) tt==6
+static int rpm_n(HANDLE hp, unsigned long long va, void* out, size_t n) {
+    SIZE_T got = 0;
+    return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, out, n, &got) && got == n;
+}
+
+static int is_lua_state(HANDLE hp, unsigned long long L, unsigned long long* gt_out) {
+    unsigned char b8[8];
+    if (!rpm_n(hp, L, b8, 1)) return 0;
+    if (b8[0] != 9) return 0;                              // tt == "thread"
+    unsigned long long g = 0, mt = 0, gt = 0;
+    if (!rpm_n(hp, L + 0x60, &g, 8)) return 0;
+    if (g - L != 0x90) return 0;                           // assinatura LG{lua_State;global_State}
+    if (!rpm_n(hp, g + 0x1E0, &mt, 8)) return 0;
+    if (mt != L) return 0;                                 // mainthread back-pointer
+    if (!rpm_n(hp, L + 0x78, &gt, 8)) return 0;
+    unsigned char tgt = 0;
+    if (!rpm_n(hp, gt, &tgt, 1)) return 0;
+    if (tgt != 6) return 0;                                // LuaTable de globais
+    if (gt_out) *gt_out = gt;
+    return 1;
+}
+
+static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const char* modname) {
+    HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);
+    if (!hp) { printf("SCRAPE=FAIL (OpenProcess)\n"); return 1; }
+    unsigned long long base = 0, bend = 0;
+    if (!module_range(pid, modname, &base, &bend)) { printf("FAIL modulo %s\n", modname); return 1; }
+
+    HMODULE hloc = LoadLibraryA("user32.dll");
+    FARPROC pe = GetProcAddress(hloc, "PeekMessageW");
+    unsigned long long u_rva = (unsigned long long)((ULONG_PTR)pe - (ULONG_PTR)hloc);
+    unsigned long long ulo = 0, uhi = 0;
+    if (!module_range(pid, "user32.dll", &ulo, &uhi)) { printf("FAIL user32 no alvo\n"); return 1; }
+    unsigned long long hook_va = ulo + u_rva;
+    unsigned char pro[32] = {0}; SIZE_T rd = 0;
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, 32, &rd)) { printf("FAIL rpm prologo\n"); return 1; }
+    int stolen = 0;
+    for (int i = 0; i < 12 && stolen < 14; i++) {
+        hde64s hs; memset(&hs, 0, sizeof(hs));
+        unsigned int len = hde64_disasm(pro + stolen, &hs);
+        if (!len || (hs.flags & F_ERROR)) { printf("FAIL hde64\n"); return 1; }
+        if ((hs.flags & F_DISP32) && (hs.modrm & 0xC7) == 0x05) { printf("FAIL prologo RIP-relativo\n"); return 1; }
+        stolen += (int)len;
+    }
+    unsigned char* dp = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char* code = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!dp || !code) { printf("FAIL valloc err=%lu\n", GetLastError()); return 1; }
+    unsigned long long dp_va = (unsigned long long)(ULONG_PTR)dp;
+    unsigned long long code_va = (unsigned long long)(ULONG_PTR)code;
+    unsigned long long tramp_va = code_va, detour_va = code_va + 0x100;
+    SIZE_T bw = 0;
+
+    Emit t; memcpy(t.b, pro, stolen); t.n = stolen;
+    t.u8(0xFF); t.u8(0x25); t.u32(0); t.u64(hook_va + stolen);
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)tramp_va, t.b, t.n, &bw)) { printf("FAIL wpm tramp\n"); return 1; }
+
+    Emit d;
+    d.u8(0x9C);                                                   // pushfq
+    d.u8(0x50); d.u8(0x51); d.u8(0x52);                           // push rax rcx rdx
+    d.u8(0x41); d.u8(0x50); d.u8(0x41); d.u8(0x51);               // push r8 r9
+    d.rax(dp_va);
+    d.u8(0x48); d.u8(0xFF); d.u8(0x00);                           // inc qword [rax]  (hits)
+    d.u8(0x48); d.u8(0x89); d.u8(0xE2);                           // mov rdx,rsp
+    d.u8(0x48); d.u8(0x83); d.u8(0xC2); d.u8(0x30);               // add rdx,0x30 (6 pushes: RSP na entrada)
+    d.u8(0x48); d.u8(0x89); d.u8(0x50); d.u8(0x08);               // [rax+8]=rsp
+    d.u8(0x48); d.u8(0x8B); d.u8(0x54); d.u8(0x24); d.u8(0x28); d.u8(0x48); d.u8(0x89); d.u8(0x50); d.u8(0x10); // rcx
+    d.u8(0x48); d.u8(0x8B); d.u8(0x54); d.u8(0x24); d.u8(0x20); d.u8(0x48); d.u8(0x89); d.u8(0x50); d.u8(0x18); // rdx
+    d.u8(0x48); d.u8(0x8B); d.u8(0x54); d.u8(0x24); d.u8(0x18); d.u8(0x48); d.u8(0x89); d.u8(0x50); d.u8(0x20); // r8
+    d.u8(0x48); d.u8(0x8B); d.u8(0x54); d.u8(0x24); d.u8(0x10); d.u8(0x48); d.u8(0x89); d.u8(0x50); d.u8(0x28); // r9
+    d.u8(0x41); d.u8(0x59); d.u8(0x41); d.u8(0x58);               // pop r9 r8
+    d.u8(0x5A); d.u8(0x59); d.u8(0x58);                           // pop rdx rcx rax
+    d.u8(0x9D);                                                   // popfq
+    d.rax(tramp_va); d.u8(0xFF); d.u8(0xE0);                      // jmp tramp
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)detour_va, d.b, d.n, &bw)) { printf("FAIL wpm detour\n"); return 1; }
+
+    unsigned char patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    memcpy(patch + 6, &detour_va, 8);
+    DWORD oldp = 0;
+    if (!VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &oldp)) {
+        printf("FAIL vprotect hook err=%lu\n", GetLastError()); return 1;
+    }
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, patch, 14, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, oldp, &oldp);
+    printf("MEASURE hook rva=0x%llX stolen=%d detour=%d\n", u_rva, stolen, d.n);
+
+    volatile long stop = 0;
+    struct P { volatile long* stop; DWORD pid; unsigned long long posts; } pa = { &stop, pid, 0 };
+    HANDLE th = CreateThread(NULL, 0, pump_thread, &pa, 0, NULL);
+    unsigned long long t0 = GetTickCount64(), hits = 0, rsp = 0;
+    unsigned char lb[0x40];
+    while (GetTickCount64() - t0 < (unsigned long long)seconds * 1000) {
+        // `dp` e' endereco NO ALVO: nunca dereferenciar aqui (era o segfault da 1a versao)
+        SIZE_T g = 0;
+        if (ReadProcessMemory(hp, (void*)(ULONG_PTR)dp_va, lb, 0x30, &g) && g == 0x30) {
+            memcpy(&hits, lb, 8);
+            if (hits) { memcpy(&rsp, lb + 8, 8); break; }
+        }
+        if (WaitForSingleObject(hp, 0) == WAIT_OBJECT_0) break;
+        Sleep(20);
+    }
+    stop = 1; if (th) { WaitForSingleObject(th, 2000); CloseHandle(th); }
+    printf("MEASURE hits=%llu rsp=0x%llX posts=%llu\n", hits, rsp, pa.posts);
+
+    // varredura: blocos de 4 KB (evita RPM por ponteiro), passo 8
+    unsigned long long found = 0, found_gt = 0, scanned = 0, retp = 0, t_scan0 = GetTickCount64();
+    unsigned char* buf = (unsigned char*)malloc(0x1000);
+    for (unsigned long long off = 0; off < 0x4000 && rsp; ) {
+        // alinhado ao fim da pagina: uma leitura que cruza a pagina de guarda volta VAZIA inteira
+        unsigned long long va = rsp + off;
+        SIZE_T want = (SIZE_T)(0x1000 - (va & 0xFFF));
+        if (want > 0x4000 - off) want = (SIZE_T)(0x4000 - off);
+        SIZE_T g = 0;
+        if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)va, buf, want, &g) || !g) break;
+        scanned += g;
+        off += g;
+        for (SIZE_T i = 0; i + 8 <= g; i += 8) {
+            unsigned long long v; memcpy(&v, buf + i, 8);
+            if (v < 0x10000) continue;
+            if (v >= base && v < bend) { retp++; continue; }
+            unsigned long long gt = 0;
+            if (is_lua_state(hp, v, &gt)) { found = v; found_gt = gt; break; }
+        }
+        if (found) break;
+    }
+    free(buf);
+    unsigned long long scan_ms = GetTickCount64() - t_scan0;
+    printf("MEASURE scraped=%llu B ret_addrs=%llu lua_state=0x%llX gt=0x%llX scan_ms=%llu\n",
+           scanned, retp, found, found_gt, scan_ms);
+
+    const char* status = found
+        ? "BLOCKED_NO_RVA: luau_load/luaL_loadstring/lua_pcall sem RVA nesta build (0x2691BD0 refutado)"
+        : "NO_LUA_STATE_ON_STACK";
+    FILE* jf = fopen(out_json, "wb");
+    if (jf) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
+                pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        fprintf(jf, "  \"mode\": \"lua-scrape\",\n  \"hook_rva\": %llu,\n  \"hits\": %llu,\n", u_rva, hits);
+        fprintf(jf, "  \"rsp\": %llu,\n  \"scraped_stack_size\": %llu,\n  \"ret_addr_count\": %llu,\n", rsp, scanned, retp);
+        fprintf(jf, "  \"scan_ms\": %llu,\n", scan_ms);
+        fprintf(jf, "  \"lua_state_found\": %s,\n  \"lua_state_addr\": %llu,\n  \"lua_state_gt\": %llu,\n",
+                found ? "true" : "false", found, found_gt);
+        fprintf(jf, "  \"game_object_addr\": 0,\n  \"lua_exec_status\": \"%s\",\n", status);
+        fprintf(jf, "  \"offsets_used\": {\"LS_global\": \"0x60\", \"GS_mainthread\": \"0x1e0\", \"LG_DELTA\": \"0x90\", \"LS_gt\": \"0x78\"},\n");
+        fprintf(jf, "  \"alive\": %s\n}\n", (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
+        fclose(jf);
+        printf("MEASURE json=%s\n", out_json);
+    }
+
+    DWORD o2 = 0;
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &o2);
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, stolen, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, o2, &o2);
+    printf("MEASURE unhook=1\n");
+    CloseHandle(hp);
+    printf("SCRAPE=%s (hits=%llu scraped=%llu lua_state=%s)\n",
+           found ? "FOUND" : (hits ? "VAZIO" : "SEM_HITS"), hits, scanned, found ? "sim" : "nao");
+    return found ? 0 : 3;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         printf("uso: hv_dr.exe <pid|nome.exe> --dll C:/hv/dr_interceptor.dll --targets 0xVA[,0xVA...]\n"
@@ -164,7 +330,7 @@ int main(int argc, char** argv) {
     const char* modname = "RobloxPlayerBeta.exe";
     unsigned long long targets[4]; int ntgt = 0;
     unsigned long long victim_hot = 0;
-    int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0;
+    int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0, lua_scrape = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -175,12 +341,15 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--pump")) pump = 1;
         if (!strcmp(argv[i], "--try-crt")) try_crt = 1;   // fallback: CreateRemoteThread(LoadLibraryW)
         if (!strcmp(argv[i], "--raw-veh")) raw_veh = 1;   // VEH em codigo dinamico (sem imagem)
+        if (!strcmp(argv[i], "--lua-scrape")) lua_scrape = 1;   // hook + varredura de pilha, SEM DR
         if (!strcmp(argv[i], "--victim-hot") && i + 1 < argc) victim_hot = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--targets") && i + 1 < argc) {
             char* s = argv[++i];
             while (*s && ntgt < 4) { targets[ntgt++] = strtoull(s, &s, 0); if (*s == ',') s++; else break; }
         }
     }
+
+    if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname);
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);

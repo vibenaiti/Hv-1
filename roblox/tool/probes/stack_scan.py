@@ -117,6 +117,8 @@ def main(argv):
     ap.add_argument("--state", type=lambda s: int(s, 0), default=0)
     ap.add_argument("--json", default=None)
     ap.add_argument("--module", default="RobloxPlayerBeta.exe")
+    ap.add_argument("--game", action="store_true", help="resolver game_object_addr na tabela de globais da L (--state)")
+    ap.add_argument("--json-out", default=None)
     a = ap.parse_args(argv)
 
     mb = module_base(a.pid, a.module)
@@ -161,6 +163,26 @@ def main(argv):
     if a.state:
         hit = any(c["va"] == a.state for c in cands)
         print("  comparacao com findstate (0x%X): %s" % (a.state, "ENCONTRADA na pilha" if hit else "nao apareceu"))
+    # game_object_addr: valor da chave "game" na LuaTable de globais da L (offsets medidos).
+    # Precisa de --state (a L medida por findstate): a pilha deste hook nao carrega a VM.
+    if a.game and a.state:
+        try:
+            import findstate as fs
+            pr = fs.Proc(a.pid)
+            gt = pr.rq(a.state + LS_OFF_gt)
+            found, info = fs.table_lookup(pr, gt, {"game", "workspace", "Instance", "game:GetService"})
+            out["global_table"] = hex(gt) if gt else None
+            out["globals_found"] = found
+            if "game" in found:
+                out["game_object_addr"] = found["game"]["value_ptr"]
+                out["game_value_tt"] = found["game"]["value_tt"]
+                print("  game_object_addr = 0x%X (TObject, tt=%s)" % (
+                    found["game"]["value_ptr"], found["game"]["value_tt"]))
+            else:
+                print("  game nao encontrado na tabela de globais (chaves: %s)" % list(found))
+        except Exception as e:
+            print("  --game falhou: %s" % e)
+
     if a.json:
         open(a.json, "w", encoding="utf-8").write(json.dumps(out, indent=1))
         print("  json=%s" % a.json)
