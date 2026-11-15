@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     const char* modname = "RobloxPlayerBeta.exe";
     unsigned long long targets[4]; int ntgt = 0;
     unsigned long long victim_hot = 0;
-    int seconds = 10, pump = 1;
+    int seconds = 10, pump = 1, try_crt = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--module") && i + 1 < argc) modname = argv[++i];
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         if (!strcmp(argv[i], "--pump")) pump = 1;
+        if (!strcmp(argv[i], "--try-crt")) try_crt = 1;   // fallback: CreateRemoteThread(LoadLibraryW)
         if (!strcmp(argv[i], "--victim-hot") && i + 1 < argc) victim_hot = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--targets") && i + 1 < argc) {
             char* s = argv[++i];
@@ -154,7 +155,35 @@ int main(int argc, char** argv) {
     if (!module_range(pid, "kernel32.dll", &k32_t, &k32_e)) { printf("FAIL kernel32 no alvo\n"); return 1; }
     unsigned long long loadlib_va = k32_t + k32_rva;
     unsigned long long getproc_va = k32_t + (unsigned long long)((ULONG_PTR)GetProcAddress(hk32l, "GetProcAddress") - (ULONG_PTR)hk32l);
+    unsigned long long getlasterr_va = k32_t + (unsigned long long)((ULONG_PTR)GetProcAddress(hk32l, "GetLastError") - (ULONG_PTR)hk32l);
     printf("MEASURE LoadLibraryA no alvo=0x%llX GetProcAddress=0x%llX (rva 0x%llX)\n", loadlib_va, getproc_va, k32_rva);
+
+    // ---- 1b. FALLBACK pedido pela diretiva: CreateRemoteThread(LoadLibraryW).
+    // Não se presume que funcione: registra-se o erro do CreateRemoteThread, o exit code da thread
+    // (HMODULE truncado em x64) e se o módulo aparece na lista do alvo.
+    unsigned long long crt_hmodule = 0, crt_exit = 0; DWORD crt_thread_err = 0;
+    if (try_crt) {
+        size_t wlen = strlen(dllpath) + 1;
+        wchar_t* wbuf = (wchar_t*)malloc(wlen * sizeof(wchar_t));
+        for (size_t i = 0; i < wlen; i++) wbuf[i] = (wchar_t)(unsigned char)dllpath[i];
+        unsigned char* pwide = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        SIZE_T wb = 0;
+        if (pwide && WriteProcessMemory(hp, pwide, wbuf, wlen * sizeof(wchar_t), &wb)) {
+            unsigned long long loadw_va = k32_t + (unsigned long long)((ULONG_PTR)GetProcAddress(hk32l, "LoadLibraryW") - (ULONG_PTR)hk32l);
+            HANDLE th = CreateRemoteThread(hp, NULL, 0, (LPTHREAD_START_ROUTINE)(ULONG_PTR)loadw_va, pwide, 0, NULL);
+            crt_thread_err = th ? 0 : GetLastError();
+            if (th) {
+                WaitForSingleObject(th, 5000);
+                DWORD ec = 0; if (GetExitCodeThread(th, &ec)) crt_exit = ec;
+                CloseHandle(th);
+                unsigned long long lo = 0, hi = 0;
+                if (module_range(pid, "dr_i2.dll", &lo, &hi)) crt_hmodule = lo;
+            }
+        }
+        printf("MEASURE crt: create_err=%lu exit=0x%llX modulo_no_alvo=%s\n",
+               crt_thread_err, crt_exit, crt_hmodule ? "sim" : "nao");
+        free(wbuf);
+    }
 
     // string "DrHandlerInitAt" numa pagina do alvo (o detour a passa a GetProcAddress)
     unsigned char* pname = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -211,6 +240,15 @@ int main(int argc, char** argv) {
         d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
         d.u8(0x48); d.u8(0xBA); d.u64(flag_va);       // mov rdx,flag
         d.u8(0x48); d.u8(0x89); d.u8(0x42); d.u8(0x08); // mov [rdx+8],rax (HMODULE)
+        // GetLastError() IMEDIATAMENTE apos o LoadLibraryA: e' o numero que diz POR QUE falhou
+        // (126=not found, 5=denied, 193=bad format, 1114=init failed). Sem ele, "hmodule=0" e' cego.
+        d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+        d.rax(getlasterr_va);
+        d.u8(0xFF); d.u8(0xD0);
+        d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+        d.u8(0x48); d.u8(0xBA); d.u64(flag_va);       // mov rdx,flag
+        d.u8(0x48); d.u8(0x89); d.u8(0x42); d.u8(0x18); // mov [rdx+0x18],rax (GetLastError)
+        d.u8(0x48); d.u8(0x8B); d.u8(0x42); d.u8(0x08); // mov rax,[rdx+8] (recupera HMODULE)
         // (2) GetProcAddress(h, "DrHandlerInitAt")
         d.u8(0x48); d.u8(0x89); d.u8(0xC1);           // mov rcx,rax
         d.u8(0x48); d.u8(0xBA); d.u64((unsigned long long)(ULONG_PTR)pname);
@@ -257,10 +295,30 @@ int main(int argc, char** argv) {
         Sleep(20);
     }
     printf("MEASURE stage=%llu veh_token=0x%llX posts=%llu err=%llu\n", stage, shm->veh_token, pa.posts, shm->err);
+    unsigned long long flag_hmodule = 0, flag_lasterr = 0;
     { unsigned long long f[4] = {0,0,0,0}; SIZE_T g = 0;
-      if (ReadProcessMemory(hp, (void*)(ULONG_PTR)flag_va, f, 32, &g) && g == 32)
-          printf("MEASURE detour: entradas=%llu hmodule=0x%llX\n", f[2], f[1]); }
+      if (ReadProcessMemory(hp, (void*)(ULONG_PTR)flag_va, f, 32, &g) && g == 32) {
+          flag_hmodule = f[1]; flag_lasterr = f[3];
+          printf("MEASURE detour: hmodule=0x%llX getlasterror=%llu (0=sucesso, 126=nao achou, 5=negado, 193=formato, 1114=init)\n", f[1], f[3]); }
+    }
     if (stage < 2) {
+        // JSON TAMBEM no caminho de falha: a diretiva pede error_code/hmodule no artefato final, e e'
+        // justamente aqui que eles existem (577 = ERROR_INVALID_IMAGE_HASH medido no cliente).
+        FILE* jf = fopen(out_json, "wb");
+        if (jf) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
+                    pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            fprintf(jf, "  \"veh_installed\": false,\n  \"stage\": %llu,\n", stage);
+            fprintf(jf, "  \"hmodule\": %llu,\n  \"error_code\": %llu,\n", flag_hmodule, flag_lasterr);
+            fprintf(jf, "  \"crt_hmodule\": %llu,\n  \"crt_exit\": %llu,\n  \"crt_thread_err\": %lu,\n",
+                    crt_hmodule, crt_exit, crt_thread_err);
+            fprintf(jf, "  \"dr_armed\": [],\n  \"hits\": 0,\n  \"captured_state\": 0,\n");
+            fprintf(jf, "  \"alive\": %s,\n  \"injection_mechanism\": \"PeekMessageW hook + LoadLibraryA; fallback CreateRemoteThread(LoadLibraryW)\"\n}\n",
+                    (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
+            fclose(jf);
+            printf("MEASURE json=%s (caminho de falha, error_code=%llu)\n", out_json, flag_lasterr);
+        }
         // DEFEITO da versao anterior: este return saia SEM restaurar o prologo -> o hook ficava
         // instalado no alvo para sempre (medido: proxima execucao falhava em "prologo RIP-relativo"
         // porque lia FF 25 ...). Restaurar aqui e' obrigatorio.
@@ -335,7 +393,11 @@ int main(int argc, char** argv) {
                 pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
         fprintf(jf, "  \"veh_installed\": true,\n  \"veh_token\": %llu,\n", shm->veh_token);
         fprintf(jf, "  \"threads\": %d,\n  \"threads_armed\": %d,\n", nt, armed);
-        fprintf(jf, "  \"observed_ms\": %llu,\n  \"hits\": %llu,\n  \"alive\": %s,\n",
+        fprintf(jf, "  \"hmodule\": %llu,\n  \"crt_hmodule\": %llu,\n  \"crt_exit\": %llu,\n  \"crt_thread_err\": %lu,\n",
+                flag_hmodule, crt_hmodule, crt_exit, crt_thread_err);
+        fprintf(jf, "  \"error_code\": %llu,\n  \"dr_armed\": [", flag_lasterr);
+        for (int i = 0; i < ntgt && i < 4; i++) fprintf(jf, "%s%llu", i ? "," : "", targets[i]);
+        fprintf(jf, "],\n  \"observed_ms\": %llu,\n  \"hits\": %llu,\n  \"alive\": %s,\n",
                 elapsed, hits, (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
         fprintf(jf, "  \"targets\": [");
         for (int i = 0; i < ntgt; i++) fprintf(jf, "%s%llu", i ? "," : "", targets[i]);
