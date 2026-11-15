@@ -31,10 +31,15 @@ if [ "${1:-}" != "--no-build" ]; then
   ck "host reescrito (mtime mudou)" "$([ "$M0" != "$(stat -c %Y "$HOST")" ] && echo sim)" sim
   HB=$(echo "$O" | tail -1 | tr -d '\r')
   ck "host: hash impresso == sha256sum" "$HB" "$(sha "$HOST")"
-  OU=$(cmd.exe /c "$BU" 2>&1); RC=$?
+  # UI: compila para caminho temporario — com o painel rodando o binario esta travado (LNK1104)
+  # e isso nao pode derrubar a verificacao.
+  UIVFY="C:/hv/mo-rbx-ui-vfy.exe"
+  OU=$(cmd.exe /c "set OUT=$UIVFY&& $BU" 2>&1); RC=$?
   ck "build-ui exit" "$RC" 0
   HU=$(echo "$OU" | tail -1 | tr -d '\r')
-  ck "ui: hash impresso == sha256sum" "$HU" "$(sha "$UI")"
+  ck "ui: hash da build == teste" "$HU" "$(sha "$UIVFY")"
+  ck "ui: hash == binario em uso" "$(sha "$UIVFY")" "$(sha "$UI")"
+  rm -f "$UIVFY"
 fi
 
 echo "== notas ($NOTES): hash afirmado == hash real =="
