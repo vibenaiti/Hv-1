@@ -21,8 +21,8 @@ P=0; F=0; S=0
 ck() { # ck <nome> <got> <want>
   if [ "$2" = "$3" ]; then P=$((P+1)); echo "PASS $1 ($2)"; else F=$((F+1)); echo "FAIL $1 got=$2 want=$3"; fi
 }
-sk() { # sk <nome> — checagem que depende de cliente vivo, pulada por ausencia de cliente
-  echo "SKIP $1 (sem cliente vivo)"; S=$((S+1))
+sk() { # sk <mensagem> — checagem pulada por precondicao de ambiente (motivo na propria mensagem)
+  echo "SKIP $*"; S=$((S+1))
 }
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
@@ -50,20 +50,37 @@ client_live() {
 
 if [ "${1:-}" != "--no-build" ]; then
   echo "== build (caminho absoluto: relativo faz o cmd.exe nao rodar) =="
+  # Lock de artefato de build = precondicao de ambiente, nao regressao -> SKIP, nao FAIL. As builds
+  # rodam no CWD do repo e emitem os MESMOS .obj intermediarios: dois cl.exe concorrentes colidem
+  # ("fatal error C1083: Cannot open compiler generated file ... Permission denied") e o link pode
+  # dar LNK1104/LNK1168. Erro de FONTE (ex.: include ausente -> "Cannot open include file") NAO bate
+  # aqui, entao continua FAIL.
+  lock_err() { printf '%s' "$1" | grep -qiE 'Cannot open compiler generated file|LNK1104|LNK1168'; }
   M0=$(stat -c %Y "$HOST" 2>/dev/null || echo 0)
   O=$(cmd.exe /c "$BH" 2>&1); RC=$?
-  ck "build-host exit" "$RC" 0
-  ck "host reescrito (mtime mudou)" "$([ "$M0" != "$(stat -c %Y "$HOST")" ] && echo sim)" sim
-  HB=$(echo "$O" | tail -1 | tr -d '\r')
-  ck "host: hash impresso == sha256sum" "$HB" "$(sha "$HOST")"
-  # UI: compila para caminho temporario — com o painel rodando o binario esta travado (LNK1104)
-  # e isso nao pode derrubar a verificacao.
-  UIVFY="C:/hv/mo-rbx-ui-vfy.exe"
+  if [ "$RC" != 0 ] && lock_err "$O"; then
+    sk "build-host (binario travado por outra execucao)"
+  else
+    ck "build-host exit" "$RC" 0
+    ck "host reescrito (mtime mudou)" "$([ "$M0" != "$(stat -c %Y "$HOST")" ] && echo sim)" sim
+    HB=$(echo "$O" | tail -1 | tr -d '\015')
+    ck "host: hash impresso == sha256sum" "$HB" "$(sha "$HOST")"
+  fi
+  # UI: compila para caminho temporario UNICO por execucao. Com o painel rodando o binario em uso
+  # esta travado (LNK1104) e isso nao pode derrubar a verificacao. Um nome FIXO compartilhado
+  # (mo-rbx-ui-vfy.exe) tornava o gate NAO-REENTRANTE: duas execucoes concorrentes colidiam nesse
+  # .exe (LNK1104) e uma delas reportava build-ui FAIL + "hash == binario em uso" vazio. Agora o
+  # sufixo e' o pid do shell -> nenhuma colisao. Lock de build = precondicao de ambiente -> SKIP.
+  UIVFY="C:/hv/mo-rbx-ui-vfy-$$.exe"
   OU=$(cmd.exe /c "set OUT=$UIVFY&& $BU" 2>&1); RC=$?
-  ck "build-ui exit" "$RC" 0
-  HU=$(echo "$OU" | tail -1 | tr -d '\r')
-  ck "ui: hash da build == teste" "$HU" "$(sha "$UIVFY")"
-  ck "ui: hash == binario em uso" "$(sha "$UIVFY")" "$(sha "$UI")"
+  if [ "$RC" != 0 ] && lock_err "$OU"; then
+    sk "ui: build (binario travado por outra execucao)"
+  else
+    ck "build-ui exit" "$RC" 0
+    HU=$(echo "$OU" | tail -1 | tr -d '\015')
+    ck "ui: hash da build == teste" "$HU" "$(sha "$UIVFY")"
+    ck "ui: hash == binario em uso" "$(sha "$UIVFY")" "$(sha "$UI")"
+  fi
   rm -f "$UIVFY"
 fi
 
@@ -94,9 +111,9 @@ if client_live; then
     | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
   ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"
 else
-  sk "canal UM"
-  sk "workspace/Color3 no CLI"
-  sk "CLI game.PlaceId == sonda independente"
+  sk "canal UM (sem cliente vivo)"
+  sk "workspace/Color3 no CLI (sem cliente vivo)"
+  sk "CLI game.PlaceId == sonda independente (sem cliente vivo)"
 fi
 
 echo "== ledger de veredito =="
