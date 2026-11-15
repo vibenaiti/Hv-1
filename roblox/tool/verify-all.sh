@@ -49,7 +49,9 @@ ck "nota ui"            "$(hash_in_notes 'mo-rbx-ui.exe')"   "$(sha "$UI")"
 ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 
 echo "== sintaxe dos artefatos Python (py_compile) =="
-"$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py
+"$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \
+  roblox/tool/probes/findstate.py roblox/tool/probes/hvwalk.py \
+  roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py
 ck "py_compile dos artefatos" $? 0
 
 echo "== suite e artefato =="
@@ -68,6 +70,6 @@ ck "tree limpa" "$(git status --porcelain | wc -l)" 0
 ck "HEAD == origin/main" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"
 
 echo
-echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(find C:/hv/corpus -name '*.lua' | wc -l) scripts no disco"
+echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(find C:/hv/corpus \( -name '*.lua' -o -name '*.luau' \) | wc -l) arquivos no disco | ledger conta scripts (ver acima)"
 echo "RESULTADO: $P PASS / $F FAIL"
 [ "$F" -eq 0 ]

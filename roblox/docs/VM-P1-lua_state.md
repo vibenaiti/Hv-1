@@ -1,0 +1,143 @@
+# P1.1 — o `lua_State` do cliente (medido, nao inferido)
+
+Build: `version-4ea8e85481e34f46` / canal `0.747.0.7471481` (Fishstrap). Medicao de 2026-11-15,
+cliente pid 13664, base `0x7FF6A8AE0000`, place `137629355240872`.
+
+Este documento e' a fonte para a etapa P1.1 do handoff v4 ("obter o lua_State"). Tudo aqui saiu de
+`ReadProcessMemory` no processo vivo; nada foi copiado de dump sem reconferencia.
+
+## 1. Proveniencia dos offsets (o que permite isto existir)
+
+| fonte | o que deu | como foi validada |
+|---|---|---|
+| `github.com/codexvsberserkerxylo/offsets`, `versions/version-4ea8e85481e34f46/{offsets,structs,encs}.hpp` | RVAs do Luau/engine + layout de struct desta **mesma** hash | dumpara em 2026-11-10, `success rate 100%`; a hash bate byte a byte com a do nosso bootstrapper |
+| AOB de 2024 (RbxStu-V2), `luaD_throw` | RVA `0x266A470` | **independente**: os bytes que o dump declara em `0x266A470` e os que a AOB de 2024 acha sao o mesmo `48 83 EC 58 44 8B C2 48 8B D1 48 8D 4C 24 20 E8` |
+| string `bytecode version mismatch` | RVA `0x7419604` | o literal esta' exatamente nesse RVA no processo vivo (`match: true`) |
+| string `RSB1` | RVA `0x68CD6B4` | idem (`match: true`) |
+
+Comando: `findstate.py <pid> --anchors`. Ele imprime `readable` por RVA — dois simbolos
+(`loadsafe` RVA `0x2691BD0`, `GetLuaStateForInstance` RVA `0x148E350`) caem em pagina NAO legivel
+nesta sessao: **nao foram medidos**, nao sao "confirmados" nem "refutados".
+
+## 2. Onde o `lua_State` vive (medido — a hipotese do v3 estava errada)
+
+O heap do Luau **nao** esta dentro da imagem do modulo. Varrer so `[base, base+size)` devolve
+`0` candidatos legitimos (2.059.966 objetos com byte de tipo 0, nenhum thread real). O heap e'
+`MEM_PRIVATE`:
+
+```
+regioes legiveis no espaco de endereco   : 3660   (private 1109 / image 664 / mapped 1890)
+bytes MEM_PRIVATE legiveis (escopo real) : 2.845.442.048  (2,65 GiB)
+tempo de varredura de uma passada        : 3,6-3,7 s   (1651 RPM de 4 MiB, 0 falhas na varredura)
+```
+
+## 3. A cadeia medida (struct `lua_State` e vizinhos)
+
+Deslocamentos **confirmados por medicao**, nao por copia:
+
+```
+lua_State (L)                tt u8 @0x00    memcat @0x01   marked @0x02
+                             userdata (RobloxExtraSpace*) @0x10
+                             global (global_State*)        @0x60
+                             gt (LuaTable*)                @0x78
+global_State                 mainthread (lua_State*)       @0x1E0
+global - L                   == 0x90  (assinatura de LG{lua_State; global_State} de lua_newstate;
+                                       4/4 candidatos reproduzem)
+RobloxExtraSpace (ES = *(L+0x10))
+                             next @0x00  _container @0x08  prev @0x10
+                             shared_ptr<Shared> @0x18 (ptr), ctrl @0x20
+                             scriptContext @0x28
+                             identity.type u32 @0x48   identity.assetid u64 @0x50
+                             capabilities u64 @0x98
+Shared (S = *(ES+0x18))
+                             scriptContext @0x08   scriptVmState @0x10
+                             engineContext @0x18   threadCount i32 @0x30
+LuaTable                     tt @0x00  lsizenode @0x05  sizearray @0x08  node @0x28
+TValue                       value @0x00 extra @0x08 tt @0x0C          LuaNode = 0x20 B
+TString                      len @0x14  data @0x18   (hash @0x10 cifrado: nao usar)
+luaT_typenames (RVA 0x69919E0) e' `const char*[]` -- NAO TString*
+                             indice: 0 nil,1 boolean,2 userdata,3 number,4 vector,5 string,
+                                     6 table,7 function,8 userdata,9 thread,10 buffer,11 class,
+                                     12 object,13 ...
+```
+
+## 4. Bateria de aceitacao (o que o handoff exigia: 3 testes independentes)
+
+`python findstate.py <pid>` — uma invocacao, JSON. Contagem de sobreviventes por etapa:
+
+```
+T1  byte de tipo == o valor que o PROPRIO processo chama de "thread"       260.841 candidatos
+    (calibrado lendo luaT_typenames; valor medido = 9; (memcat,marked)<32 filtra ruido)
+T2  *(*(L+0x60)+0x1E0) == L          (global_State.mainthread volta para L)          4
+T3  *(L+0x78) e' LuaTable(tt==6) e resolve nomes conhecidos para valor nao-nil        4
+T4  ES->shared->scriptContext == ScriptContext do WaitingHybridScriptsJob (job+0x1C0) 4
+T5  global - L == 0x90                                                                4
+```
+
+**5/5 PASS**, reproduzido em 3 execucoes independentes (mesmo `state_va`, mesmas chaves de `gt`).
+
+`gt` do estado selecionado (256 nos inspecionados, `lsizenode=8`) resolveu:
+`game, workspace, Instance, task, script, Enum, CFrame, Vector3, Color3, require, typeof, print`.
+Valor de `state_va` desta sessao: `0x1D8B91300D0` (global `0x1D8B9130160`) — **ponteiro e' por
+processo**; os RVAs acima sao por build.
+
+### As 4 VMs encontradas (nao e' 1)
+
+| L | Shared.scriptContext | threadCount | leitura |
+|---|---|---|---|
+| `0x1D19EC960D0` | `0x1D197FF00D0` | 1 | VM do **menu** |
+| `0x1D19EC9C0D0` | `0x1D197FF00D0` | 1.706→4.168 | menu (2a VM do mesmo ScriptContext) |
+| `0x1D8B91300D0` | `0x1D1C91118D0` | 5.187→7.394 | **VM do jogo** (escolhida) |
+| `0x1D8B91660D0` | `0x1D1C91118D0` | 2.239→2.730 | jogo (2a VM do mesmo ScriptContext) |
+
+`ScriptContext` do jogo = `0x1D1C91118D0` (o do `WaitingHybridScriptsJob` cujo `+0x60` e' o DataModel
+`0x1D1B61BE8C0`, o mesmo da cadeia `base+0x8F8E968 -> +0x1F8`).
+
+**Ponto fraco declarado:** ha DUAS `lua_State` legitimas ligadas ao ScriptContext do jogo e este
+instrumento nao decide qual delas o engine resume. O handoff herda isso: em P1.4 nao escolha no
+escuro — deixe o ENGINE escolher (hook em `whjs_step` RVA `0x43B00A0` / `ScriptContext::Resume`
+RVA `0x4379900` e leia o thread que ele passa) ou teste as duas com um chunk de 3 linhas e meca
+qual cria instancia.
+
+## 5. Dados de P1.3 ja medidos (identity / capabilities)
+
+Andando a lista intrusiva a partir do ExtraSpace do estado escolhido (`_container` = `0x1D8B0564A20`,
+campo de contagem = **5187**, igual ao `threadCount` do `Shared`):
+
+```
+64/64 membros amostrados: identity.type == 3        (nenhum outro valor em 64 amostras)
+64/64 membros amostrados: capabilities == 0x303FFFFFFFFFFF0B
+```
+
+Ou seja: **os valores-alvo de P1.3 nao sao mais chute** — identidade 3 e a mascara
+`0x303FFFFFFFFFFF0B` sao o que o proprio cliente usa nos threads do jogo. A thread principal
+(`state_va` selecionado) tem `identity.type = 0` e `capabilities = 0`, coerente com "a main thread
+nao e' um script".
+
+## 6. Negativo medido: a lei de encoding NAO e' `op*227` nesta build
+
+As duas janelas de 256 bytes perto do `OpcodeLookupTable` (RVA `0x7419400`) e
+`OpcodeDecodeTable` (RVA `0x7419500`) foram lidas do processo vivo:
+
+- as duas sao **permutacoes** de `0..255` (`sorted(t) == range(256)`);
+- **nenhuma** delas bate com `i*227`, `i*203`, `i*201`, `i*53`, `i*29` ou qualquer multiplicador
+  testado (14 testados, todos `False`);
+- `decode[lookup[i]] == i` e' **falso** -> as duas tabelas nao sao inversas uma da outra.
+
+Consequencia: a frase "`finalOpcode = lookupTable[opcode * 227]`" que circula nos executores
+**nao descreve estas duas tabelas**. P1.2 tem de re-derivar a lei com teste de verdade (decodificar
+o bytecode de um ModuleScript real do cliente e exigir stream coerente), nao herdar a constante.
+Isto refuta a premissa do handoff v4 §3/P1.2 e a nota de `references/client-vm-hijack.md`.
+
+## 7. Comandos
+
+```bash
+PY="C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
+P="C:/Users/Administrator/work/hv-1/roblox/tool/probes/findstate.py"
+"$PY" "$P" <pid> --anchors          # RVAs + strings desta build (nao varre heap)
+"$PY" "$P" <pid> --tt-names         # calibracao luaT_typenames (thread == 9 aqui)
+"$PY" "$P" <pid>                    # bateria T1..T5 + extraspaces; JSON unico
+"$PY" "$P" <pid> --scope all        # inclui image/mapped (mais lento, ~+1 s)
+```
+
+Escopo padrao `private`. Ponteiro muda a cada restart do cliente; RVA nao. Releia o pid.
