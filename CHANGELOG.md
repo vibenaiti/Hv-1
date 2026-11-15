@@ -3,6 +3,12 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.12 — 2026-11-15 — correcao de JSON no flash (`null`, nao `null_0`) achada pela verificacao ad-hoc
+- `hv_b1 --inject-flash` emitia `"eax_value": null_0` no caminho `have==0` (cenario C) — JSON
+  invalido, so' visivel quando o resultado NAO chegava. Corrigido para `null`.
+- Verificacao ad-hoc fora do repo: **21 PASS / 0 FAIL** (build dos 2 artefatos, `py_compile` das 3
+  sondas, `bash -n` do runner, controle positivo/negativo, caminho `have==0`, `--poll-fast` ausente).
+
 ## v3.5.11 — 2026-11-15 — P1.2b flash: instrumento calibrado + premissa de RVA refutada por dump (sem recomilar host/ui/dll)
 - `hv_b1 --inject-flash` (detour unico em `user32!PeekMessageW`, 5 argumentos na ordem da ABI x64,
   EAX publicado em secao compartilhada `Global\hv1_result` via `NtMapViewOfSection`) e `--poll-fast`.

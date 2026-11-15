@@ -485,7 +485,10 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
         json_u64(jf, "exit_stamp", v_exit);
         json_u64(jf, "ret_magic", v_ret);
         json_u64(jf, "ran_flag", v_ran);
-        fprintf(jf, "  \"eax_value\": %s%llu,\n", have ? "" : "null_", have ? eax_v : 0);
+        // have==0 -> `null` (JSON valido). O placeholder antigo ("null_0") so' aparecia quando o resultado
+                // NAO chegava e quebrava qualquer parser -- pego na verificacao ad-hoc de 2026-11-15.
+                if (have) fprintf(jf, "  \"eax_value\": %llu,\n", eax_v);
+                else      fprintf(jf, "  \"eax_value\": null,\n");
                 fprintf(jf, "  \"eax_hex\": \"0x%llX\",\n", eax_v);
                 fprintf(jf, "  \"probe_eax\": %ld,\n", probe32);
                 fprintf(jf, "  \"probe_callable_luau_status\": %s,\n", probe_callable ? "true" : "false");
