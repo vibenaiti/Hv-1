@@ -17,11 +17,36 @@ UI="C:/hv/mo-rbx-ui.exe"
 DLL="C:/hv/mo-client.dll"
 NOTES="${NOTES:-release-notes-v3.4.2.md}"
 
-P=0; F=0
+P=0; F=0; S=0
 ck() { # ck <nome> <got> <want>
   if [ "$2" = "$3" ]; then P=$((P+1)); echo "PASS $1 ($2)"; else F=$((F+1)); echo "FAIL $1 got=$2 want=$3"; fi
 }
+sk() { # sk <nome> — checagem que depende de cliente vivo, pulada por ausencia de cliente
+  echo "SKIP $1 (sem cliente vivo)"; S=$((S+1))
+}
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+# --- precondicao de ambiente: existe cliente VIVO? ---
+# As 3 checagens marcadas com sk() so' podem rodar com um cliente vivo que o CLI consiga atachar
+# e ler. "Vivo" = um processo RobloxPlayerBeta.exe cuja cadeia do DataModel e' LEGIVEL
+# (aob_live.py <pid> dm -> ok:true). NAO se exige place_id != 0: a tela inicial (place 0) e' estado
+# NORMAL do cliente (ver commit 4ef5bda) e as 3 checagens PASSAM nela (medido nesta rodada: pid
+# 11200, place 0 -> as 3 PASS). Exigir place_id != 0 trocaria PASS por SKIP e faria o "verde"
+# voltar a depender do ambiente — exatamente o defeito que esta checagem corrige.
+# Cliente fechado (tasklist imprime "INFO: No tasks are running...", que NAO e' pid) -> SKIP.
+# HV_CLIENT_IMAGE aponta para outro nome de build (e permite exercitar o caminho de ausencia
+# sem tocar no cliente em uso).
+client_live() {
+  local p
+  for p in $(tasklist /fi "imagename eq ${HV_CLIENT_IMAGE:-RobloxPlayerBeta.exe}" /fo csv /nh 2>/dev/null \
+             | awk -F'","' '{print $2}' | grep -E '^[0-9]+$'); do
+    if "$PY" roblox/tool/probes/aob_live.py "$p" dm 2>/dev/null \
+       | "$PY" -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d.get('ok') else 1)" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
 
 if [ "${1:-}" != "--no-build" ]; then
   echo "== build (caminho absoluto: relativo faz o cmd.exe nao rodar) =="
@@ -56,17 +81,23 @@ ck "py_compile dos artefatos" $? 0
 
 echo "== suite e artefato =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
-"$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
-O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
-echo "$O" | grep -q "W=Workspace C=1"; ck "workspace/Color3 no CLI" $? 0
-# O place id NAO pode ser constante no script: o cliente vive na tela inicial (place 0) parte do
-# tempo. A checagem que vale e' a de auto-consistencia: o que o CLI le tem de bater com a sonda
-# independente (aob_live.py) no MESMO pid.
-CLIPID=$(echo "$O" | sed -n 's/.*P=\([0-9][0-9]*\).*/\1/p' | head -1)
-CPID=$(echo "$O" | sed -n 's/^canal=UM pid=\([0-9][0-9]*\).*/\1/p' | head -1)
-LIVEPID=$("$PY" roblox/tool/probes/aob_live.py "${CPID:-0}" dm 2>/dev/null \
-  | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
-ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"
+if client_live; then
+  "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
+  O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
+  echo "$O" | grep -q "W=Workspace C=1"; ck "workspace/Color3 no CLI" $? 0
+  # O place id NAO pode ser constante no script: o cliente vive na tela inicial (place 0) parte do
+  # tempo. A checagem que vale e' a de auto-consistencia: o que o CLI le tem de bater com a sonda
+  # independente (aob_live.py) no MESMO pid.
+  CLIPID=$(echo "$O" | sed -n 's/.*P=\([0-9][0-9]*\).*/\1/p' | head -1)
+  CPID=$(echo "$O" | sed -n 's/^canal=UM pid=\([0-9][0-9]*\).*/\1/p' | head -1)
+  LIVEPID=$("$PY" roblox/tool/probes/aob_live.py "${CPID:-0}" dm 2>/dev/null \
+    | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
+  ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"
+else
+  sk "canal UM"
+  sk "workspace/Color3 no CLI"
+  sk "CLI game.PlaceId == sonda independente"
+fi
 
 echo "== ledger de veredito =="
 "$PY" roblox/tool/corpus/verdict.py report --json \
@@ -79,5 +110,5 @@ ck "HEAD == origin/main" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"
 
 echo
 echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(find C:/hv/corpus \( -name '*.lua' -o -name '*.luau' \) | wc -l) arquivos no disco | ledger conta scripts (ver acima)"
-echo "RESULTADO: $P PASS / $F FAIL"
+echo "RESULTADO: $P PASS / $F FAIL / $S SKIP"
 [ "$F" -eq 0 ]
