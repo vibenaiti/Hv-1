@@ -117,7 +117,12 @@ def main():
     best = s["selected"]
     ck("selected.t4_game_vm", best["t4_game_vm"], True)
     ck("gt e' LuaTable (tt=6)", best["gt_tt"], 6)
-    ck("gt resolve game", "game" in best["gt_keys"], True)
+    # Exige que a eleicao tenha sido feita pelas GLOBAIS DO ENGINE (nao pelo threadCount sozinho):
+    # o campo novo `selection_weak`/`selection_rule` do findstate sustenta o "gt resolve game".
+    ck("gt resolve game e eleicao nao-fraca",
+       ("game" in best["gt_keys"], bool(s.get("selection_weak"))), (True, False))
+    print("      selection_rule=%r selection_pool_size=%r"
+          % (s.get("selection_rule"), s.get("selection_pool_size")))
 
     # 4. leitura independente das tabelas + header contra o processo
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)

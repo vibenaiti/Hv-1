@@ -457,21 +457,44 @@ def main(argv):
         if keys:
             es, shared = extraspace_of(p, L)
             rec["extraspace"] = es
+            rec["shared_threadCount"] = (es or {}).get("shared_threadCount")
+            rec["gt_key_count"] = len(keys)
             rec["t4_game_vm"] = bool(es) and es.get("shared_scriptContext") in scs
             rec["t4_shared_scriptContext"] = (es or {}).get("shared_scriptContext")
             survivors.append(rec)
     out["t3_gt_has_known_global_count"] = len(survivors)
     out["survivors"] = survivors
 
-    # eleicao: a VM do jogo (shared->scriptContext == ScriptContext do WHSJ do jogo)
-    best = None
-    for s in survivors:
-        if s.get("t4_game_vm") and (best is None
-                                   or (s.get("extraspace", {}).get("shared_threadCount") or 0)
-                                   > (best.get("extraspace", {}).get("shared_threadCount") or 0)):
-            best = s
-    if best is None and survivors:
-        best = max(survivors, key=lambda s: s.get("gt_nodes_scanned") or 0)
+    # ---- eleicao: exige as GLOBAIS DO ENGINE no gt, e so' entre esses o MAIOR threadCount --------
+    # Correcao (medida no cliente vivo): a eleicao antiga era `t4_game_vm` + maior shared.threadCount.
+    # Medido: os 4 sobreviventes sao TODOS t4=True e o de maior threadCount carregava um `gt` SEM
+    # `game` (a VM do jogo registra game/Instance/workspace/task; a de maior churn nao). Eleger pelo
+    # threadCount sozinho escolhia uma VM, nao a do jogo -- e foi o que fez `gt resolve game` e o
+    # check do TSTR reprovarem. O criterio que identifica a VM do jogo e' o CONTEUDO do gt.
+    def _keys(s):
+        return set(s.get("gt_keys") or [])
+
+    def _thr(s):
+        return (s.get("extraspace") or {}).get("shared_threadCount") or s.get("shared_threadCount") or 0
+
+    has_game = [s for s in survivors if "game" in _keys(s)]
+    engine = [s for s in has_game if _keys(s) & {"workspace", "Instance", "task"}]
+    pool = engine or has_game
+    selection_weak = not has_game
+    if pool:
+        best = max(pool, key=_thr)
+        rule = ("gt contem 'game'" + (" + um de workspace/Instance/task" if engine else "")
+                + "; entre esses, MAIOR shared.threadCount")
+    elif survivors:
+        # nao eleger no escuro: NENHUM candidato tem 'game' -> reporte fraco e diga a regra usada
+        best = max(survivors, key=lambda s: (len(_keys(s)), _thr(s)))
+        rule = "NENHUM gt com 'game': fallback pelo MAIOR numero de chaves em gt (tie-break threadCount)"
+    else:
+        best = None
+        rule = "sem sobreviventes"
+    out["selection_rule"] = rule
+    out["selection_weak"] = selection_weak
+    out["selection_pool_size"] = len(pool)
     out["selected"] = best
 
     if best and not a.no_es:
