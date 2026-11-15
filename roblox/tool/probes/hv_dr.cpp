@@ -69,14 +69,83 @@ static DWORD WINAPI pump_thread(LPVOID lp) {
 }
 
 struct Emit {
-    unsigned char b[256]; int n;
+    unsigned char b[1024]; int n;
     Emit() : n(0) {}
     void u8(unsigned v) { b[n++] = (unsigned char)v; }
     void u32(unsigned v) { memcpy(b + n, &v, 4); n += 4; }
     void u64(unsigned long long v) { memcpy(b + n, &v, 8); n += 8; }
     void rax(unsigned long long v) { u8(0x48); u8(0xB8); u64(v); }
     void rcx(unsigned long long v) { u8(0x48); u8(0xB9); u64(v); }
+    void rdx(unsigned long long v) { u8(0x48); u8(0xBA); u64(v); }
 };
+
+// Emissor do VEH como CODIGO DINAMICO (sem imagem, sem PE, sem IAT).
+// Entrada rcx = EXCEPTION_POINTERS*; saida eax = -1 (CONTINUE_EXECUTION) ou 0 (CONTINUE_SEARCH).
+// MEDIDO nesta plataforma: EXCEPTION_SINGLE_STEP de breakpoint de execucao chega com
+// NumberParameters=0 -> o indice do DR vem de ContextRecord->Dr6 (bits 0..3), nunca de
+// ExceptionInformation. Grava 6 campos no slot idx e desarma aquele DR (one-shot).
+static int emit_veh(Emit* e, unsigned long long shm_va) {
+    int fix[8]; int nf = 0;
+    auto J = [&](int c1, int c2) { e->u8(c1); e->u8(c2); int at = e->n; e->u32(0); fix[nf] = at; return nf++; };
+    auto BIND = [&](int id) { int rel = e->n - (fix[id] + 4); memcpy(e->b + fix[id], &rel, 4); };
+
+    e->u8(0x48); e->u8(0x8B); e->u8(0x01);                        // mov rax,[rcx]     ExceptionRecord
+    e->u8(0x8B); e->u8(0x10);                                     // mov edx,[rax]     ExceptionCode
+    e->u8(0x81); e->u8(0xFA); e->u32(0x80000004);                 // cmp edx,80000004h
+    int j_search = J(0x0F, 0x85);                                 // jne .search
+    e->u8(0x4C); e->u8(0x8B); e->u8(0x41); e->u8(0x08);           // mov r8,[rcx+8]    ContextRecord
+    e->u8(0x4D); e->u8(0x8B); e->u8(0x88); e->u32(0x68);          // mov r9,[r8+68h]   Dr6
+    e->u8(0x49); e->u8(0xC7); e->u8(0xC3); e->u32(0);             // mov r11,0
+    e->u8(0x49); e->u8(0xF7); e->u8(0xC1); e->u32(1);             // test r9,1
+    int j0 = J(0x0F, 0x85);
+    e->u8(0x49); e->u8(0xC7); e->u8(0xC3); e->u32(1);
+    e->u8(0x49); e->u8(0xF7); e->u8(0xC1); e->u32(2);
+    int j1 = J(0x0F, 0x85);
+    e->u8(0x49); e->u8(0xC7); e->u8(0xC3); e->u32(2);
+    e->u8(0x49); e->u8(0xF7); e->u8(0xC1); e->u32(4);
+    int j2 = J(0x0F, 0x85);
+    e->u8(0x49); e->u8(0xC7); e->u8(0xC3); e->u32(3);
+    BIND(j0); BIND(j1); BIND(j2);                                 // .found:
+    // FILTRO OBRIGATORIO: só aceitar se Rip == Dr[idx]. Sem isso, um EXCEPTION_SINGLE_STEP alheio
+    // (trap flag de outro componente) era tratado como hit nosso -- medido no cliente: slot com
+    // rcx/rdx sem sentido, addr=0 e o processo morrendo depois.
+    e->u8(0x49); e->u8(0x8B); e->u8(0x90); e->u32(0xF8);          // mov rdx,[r8+F8h]  (Rip)
+    e->u8(0x4C); e->u8(0x89); e->u8(0xD8);                        // mov rax,r11
+    e->u8(0x48); e->u8(0xC1); e->u8(0xE0); e->u8(0x03);           // shl rax,3
+    e->u8(0x49); e->u8(0x8D); e->u8(0x88); e->u32(0x48);          // lea rcx,[r8+48h]  (Dr0..Dr3)
+    e->u8(0x48); e->u8(0x01); e->u8(0xC8);                        // add rax,rcx
+    e->u8(0x48); e->u8(0x3B); e->u8(0x10);                        // cmp rdx,[rax]
+    int j_notours = J(0x0F, 0x85);                                // jne .search
+    e->u8(0x4C); e->u8(0x89); e->u8(0xD8);                        // mov rax,r11
+    e->u8(0x48); e->u8(0xC1); e->u8(0xE0); e->u8(0x06);           // shl rax,6
+    e->u8(0x48); e->u8(0xBA); e->u64(shm_va + 0x100);             // mov rdx, shm+0x100
+    e->u8(0x48); e->u8(0x01); e->u8(0xD0);                        // add rax,rdx
+    e->u8(0x48); e->u8(0xFF); e->u8(0x00);                        // inc qword [rax]
+    const unsigned int coff[5] = { 0x80, 0x88, 0xB8, 0xC0, 0xF8 }; // Rcx,Rdx,R8,R9,Rip
+    const unsigned int soff[5] = { 0x18, 0x20, 0x28, 0x30, 0x38 };
+    for (int i = 0; i < 5; i++) {
+        e->u8(0x49); e->u8(0x8B); e->u8(0x90); e->u32(coff[i]);    // mov rdx,[r8+off]
+        e->u8(0x48); e->u8(0x89); e->u8(0x50); e->u8(soff[i]);     // mov [rax+off],rdx
+    }
+    e->u8(0x4C); e->u8(0x89); e->u8(0x58); e->u8(0x08);           // mov [rax+8],r11
+    e->u8(0x48); e->u8(0xB9); e->u64(shm_va);                     // mov rcx, shm
+    e->u8(0x48); e->u8(0xFF); e->u8(0x41); e->u8(0x18);           // inc qword [rcx+18h]
+    e->u8(0x48); e->u8(0xC7); e->u8(0x41); e->u8(0x08); e->u32(3);// mov qword [rcx+8],3
+    e->u8(0x4C); e->u8(0x89); e->u8(0xD9);                        // mov rcx,r11
+    e->u8(0x48); e->u8(0xD1); e->u8(0xE1);                        // shl rcx,1
+    e->u8(0x48); e->u8(0xC7); e->u8(0xC2); e->u32(3);             // mov rdx,3
+    e->u8(0x48); e->u8(0xD3); e->u8(0xE2);                        // shl rdx,cl
+    e->u8(0x48); e->u8(0xF7); e->u8(0xD2);                        // not rdx
+    e->u8(0x49); e->u8(0x21); e->u8(0x90); e->u32(0x70);          // and [r8+70h],rdx
+    e->u8(0x49); e->u8(0xC7); e->u8(0x80); e->u32(0x68); e->u32(0); // mov qword [r8+68h],0
+    e->u8(0xB8); e->u32(0xFFFFFFFF);                              // mov eax,-1
+    e->u8(0xC3);                                                  // ret
+    BIND(j_search);                                               // .search:
+    BIND(j_notours);                                              // single-step alheio -> busca
+    e->u8(0x31); e->u8(0xC0);                                     // xor eax,eax
+    e->u8(0xC3);                                                  // ret
+    return e->n;
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {
@@ -95,7 +164,7 @@ int main(int argc, char** argv) {
     const char* modname = "RobloxPlayerBeta.exe";
     unsigned long long targets[4]; int ntgt = 0;
     unsigned long long victim_hot = 0;
-    int seconds = 10, pump = 1, try_crt = 0;
+    int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -105,6 +174,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         if (!strcmp(argv[i], "--pump")) pump = 1;
         if (!strcmp(argv[i], "--try-crt")) try_crt = 1;   // fallback: CreateRemoteThread(LoadLibraryW)
+        if (!strcmp(argv[i], "--raw-veh")) raw_veh = 1;   // VEH em codigo dinamico (sem imagem)
         if (!strcmp(argv[i], "--victim-hot") && i + 1 < argc) victim_hot = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--targets") && i + 1 < argc) {
             char* s = argv[++i];
@@ -185,6 +255,16 @@ int main(int argc, char** argv) {
         free(wbuf);
     }
 
+    // ---- 1c. caminho SEM imagem: VEH emitido como codigo dinamico (--raw-veh)
+    unsigned long long regveh_va = 0, handler_va = 0;
+    if (raw_veh) {
+        unsigned long long ntd_t = 0, ntd_e = 0;
+        if (!module_range(pid, "ntdll.dll", &ntd_t, &ntd_e)) { printf("FAIL ntdll no alvo\n"); return 1; }
+        HMODULE ntdl = GetModuleHandleA("ntdll.dll");
+        regveh_va = ntd_t + (unsigned long long)((ULONG_PTR)GetProcAddress(ntdl, "RtlAddVectoredExceptionHandler") - (ULONG_PTR)ntdl);
+        printf("MEASURE raw-veh: RtlAddVectoredExceptionHandler=0x%llX\n", regveh_va);
+    }
+
     // string "DrHandlerInitAt" numa pagina do alvo (o detour a passa a GetProcAddress)
     unsigned char* pname = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     const char* expname = "DrHandlerInitAt";
@@ -220,6 +300,16 @@ int main(int argc, char** argv) {
     unsigned long long flag_va = (unsigned long long)(ULONG_PTR)flagpage;
     printf("MEASURE flag_no_alvo=0x%llX\n", flag_va);
 
+    if (raw_veh) {
+        handler_va = code_va + 0x200;                 // pagina de codigo do alvo, longe do detour
+        Emit hv;
+        int hlen = emit_veh(&hv, shm_remote_va);
+        if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)handler_va, hv.b, hlen, &bw)) {
+            printf("FAIL wpm veh err=%lu\n", GetLastError()); return 1;
+        }
+        printf("MEASURE raw-veh: handler=0x%llX bytes=%d\n", handler_va, hlen);
+    }
+
     Emit t; memcpy(t.b, pro, stolen); t.n = stolen;
     t.u8(0xFF); t.u8(0x25); t.u32(0); t.u64(hook_va + stolen);
     if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)tramp_va, t.b, t.n, &bw)) { printf("FAIL wpm tramp\n"); return 1; }
@@ -232,6 +322,17 @@ int main(int argc, char** argv) {
     d.u8(0x48); d.u8(0x83); d.u8(0x38); d.u8(0x00);   // cmp qword [rax],0
     d.u8(0x0F); d.u8(0x85); { int at = d.n; d.u32(0); // jne skip
         d.u8(0x48); d.u8(0xC7); d.u8(0x00); d.u32(1); // mov qword [rax],1
+        if (raw_veh) {
+            // RtlAddVectoredExceptionHandler(1, handler) — registra o VEH SEM carregar imagem
+            d.u8(0x48); d.u8(0xC7); d.u8(0xC1); d.u32(1);     // mov rcx,1  (First=1)
+            d.rdx(handler_va);                                 // mov rdx,handler
+            d.rax(regveh_va);
+            d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+            d.u8(0xFF); d.u8(0xD0);                           // call rax
+            d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+            d.u8(0x48); d.u8(0xBA); d.u64(flag_va);
+            d.u8(0x48); d.u8(0x89); d.u8(0x42); d.u8(0x08);   // [flag+8] = token do VEH
+        } else {
         // (1) LoadLibraryA(path)
         d.rcx((unsigned long long)(ULONG_PTR)ppath);
         d.rax(loadlib_va);
@@ -266,6 +367,7 @@ int main(int argc, char** argv) {
             int rel2 = d.n - (at2 + 4); memcpy(d.b + at2, &rel2, 4);
         }
         int rel = d.n - (at + 4); memcpy(d.b + at, &rel, 4);
+        }   // fim do ramo LoadLibrary (else do raw_veh)
     }
     d.u8(0x41); d.u8(0x59); d.u8(0x41); d.u8(0x58);   // pop r9 r8
     d.u8(0x5A); d.u8(0x59); d.u8(0x58);               // pop rdx rcx rax
@@ -292,6 +394,13 @@ int main(int argc, char** argv) {
     while (GetTickCount64() - t0 < 8000) {
         stage = shm->stage;
         if (stage >= 2) break;
+        if (raw_veh) {
+            // no caminho sem imagem quem sinaliza e' o token devolvido pelo RtlAddVectoredExceptionHandler
+            unsigned long long f2[4] = {0,0,0,0}; SIZE_T g2 = 0;
+            if (ReadProcessMemory(hp, (void*)(ULONG_PTR)flag_va, f2, 32, &g2) && g2 == 32 && f2[1]) {
+                shm->veh_token = f2[1]; shm->stage = 2; stage = 2; break;
+            }
+        }
         Sleep(20);
     }
     printf("MEASURE stage=%llu veh_token=0x%llX posts=%llu err=%llu\n", stage, shm->veh_token, pa.posts, shm->err);
