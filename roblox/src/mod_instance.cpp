@@ -766,7 +766,7 @@ static int inst_index(lua_State* S) {
             V3* v=(V3*)lua_newuserdata(S,sizeof(V3)); v->x=p[0]; v->y=p[1]; v->z=p[2];
             luaL_getmetatable(S,"RBX.Vector3"); lua_setmetatable(S,-2); return 1; }
         if (!strcmp(k,"ViewportSize")) { float p[2]={0,0}; mem_read(r->va + OFF_CAM_VIEWPORTSIZE, p, 8); return v2_push(S, p[0], p[1]); }
-        if (!strcmp(k,"FieldOfView")) { lua_pushnumber(S, rf(r->va + OFF_CAM_FOV)); return 1; }
+        if (!strcmp(k,"FieldOfView")) { lua_pushnumber(S, rf(r->va + OFF_CAM_FOV) * 57.29577951308232); return 1; }  // engine guarda radianos; API expoe GRAUS
         if (!strcmp(k,"CFrame")) { float p[3]={0,0,0}; mem_read(r->va + OFF_CAM_POS, p, 12); return cf_push(S, p[0], p[1], p[2]); }
     }
     if (!_stricmp(cls, "Model") || !_stricmp(cls, "Tool") || !_stricmp(cls, "Accessory")) {

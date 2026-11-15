@@ -351,7 +351,7 @@ static int l_getcamerafov(lua_State* S) {
     uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
     uint64_t cam = is_ptr(ws) ? r64(ws + 0x4a0) : 0;
     float fov = 70.0f;
-    if (is_ptr(cam)) mo_read(cam + 0x128, &fov, 4);
+    if (is_ptr(cam)) { mo_read(cam + 0x128, &fov, 4); fov *= 57.29577951308232f; }  // rad -> graus (API do Roblox)
     lua_pushnumber(S, fov);
     return 1;
 }
