@@ -1,6 +1,7 @@
 # HV-2 v3.2.1 — build determinístico (`/Brepro`) e hashes reproduzíveis
 
-Data: 2026-11-14 · máquina `SecHex-T0LZZT1` · repo `vibenaiti/Hv-1`
+Data: 2026-11-14 · **Corrigido na v3.2.2: os hashes desta nota estavam errados
+(a build nao rodava por caminho relativo); a build passou a imprimir o proprio hash.** · máquina `SecHex-T0LZZT1` · repo `vibenaiti/Hv-1`
 
 ## Por que existe
 
@@ -43,8 +44,8 @@ o hash canônico do host a partir de agora é o de build `--Brepro`. Tags anteri
 
 | arquivo | SHA-256 (build `--Brepro`) |
 |---|---|
-| `C:\hv\mo-rbx-host.exe` | `0455a7575bc1fd5bdaba44a2397b915045f32ab42d097f647c708ef348df9881` |
-| `C:\hv\mo-rbx-ui.exe` | `6c0440b31d0f0b091a7419553c94e891524032f68cb7843944980dacf8d63f4a` |
+| `C:\hv\mo-rbx-host.exe` | ~~`0455a757…`~~ **HASH INVALIDO** — binario de build anterior; ver v3.2.2 |
+| `C:\hv\mo-rbx-ui.exe` | ~~`6c0440b3…`~~ **HASH INVALIDO** — idem; ver v3.2.2 |
 | `C:\hv\mo-client.dll` (payload in-process, inalterado) | `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3` |
 
 ## Known issues
