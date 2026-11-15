@@ -67,7 +67,11 @@ plus`) e o `Hub.lua`, que roda até a decisão do próprio script
 
 | arquivo | SHA-256 |
 |---|---|
-| `C:\hv\mo-rbx-host.exe` | `1f3f92fea687a7462db44e5fab684437f5761eeecafab657f06d026e5e39a5b6` |
+> **Atenção:** o hash do host abaixo é **artefato não reproduzível** — a build desta release
+> rodava sem `/Brepro` e o `cl.exe` grava timestamp no PE. Hash canônico a partir da v3.2.1.
+>
+> | arquivo | SHA-256 |
+| `C:\hv\mo-rbx-host.exe` (não reproduzível) | `1f3f92fea687a7462db44e5fab684437f5761eeecafab657f06d026e5e39a5b6` |
 | `C:\hv\mo-rbx-ui.exe` | `6c0440b31d0f0b091a7419553c94e891524032f68cb7843944980dacf8d63f4a` |
 | `C:\hv\mo-client.dll` (inalterado) | `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3` |
 
