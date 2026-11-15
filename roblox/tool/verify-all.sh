@@ -48,6 +48,10 @@ ck "nota host"          "$(hash_in_notes 'mo-rbx-host.exe')" "$(sha "$HOST")"
 ck "nota ui"            "$(hash_in_notes 'mo-rbx-ui.exe')"   "$(sha "$UI")"
 ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 
+echo "== sintaxe dos artefatos Python (py_compile) =="
+"$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py
+ck "py_compile dos artefatos" $? 0
+
 echo "== suite e artefato =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
 "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
