@@ -3,6 +3,18 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.10 — 2026-11-15 — B1 fechado no cliente + mecanismo da morte do alvo (sem recomilar host/ui/dll)
+- `hv_b1`: carimbo de entrada `0xDEADBEEF` (data+0x30) antes de qualquer logica, contador de
+  dispatch (data+0x38), carimbo de saida `0xFEEDFACE` (data+0x40), monitor de vida/exit_code de 3 s
+  e modo `--unhook <pid> --target <VA>`.
+- Cliente pid 17856: **B1=PASS** — `wpm 16/16`, patch readback `sim`, `dispatch=3635` em 3 s,
+  `sum=0x3333`, `ret=0x600D`, `magic=0xB1B1B1B1B1`, `alvo_vivo_apos_3000ms=sim`.
+- Morte do alvo: pid 17856 morreu ~30-60 s DEPOIS, com os dois carimbos escritos e `busy=0` ->
+  deteccao externa com latencia, nao falha no dispatch (tabela comparativa nas notas).
+- B2 sem hook: `hv_exec` + `loadstring('return 1+1')` -> `ok=true val=2` (bytecode cru aceito no
+  estado que o executor usa; qual `lua_State` segue nao medido).
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
+
 ## v3.5.9 — 2026-11-15 — B1: prova de escrita/execucao in-process (probe novo, sem recompilar os 3 binarios)
 - `roblox/tool/probes/hv_b1.cpp` + build em `build-probe.bat`: sonda pagina-a-pagina, WPM/RPM
   16 B com readback, stub que SOMA operandos (`0x1111+0x2222`, retorno `0x600D`) e retirada de

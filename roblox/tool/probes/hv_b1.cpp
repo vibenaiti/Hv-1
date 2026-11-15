@@ -63,9 +63,44 @@ static int probe_pages(HANDLE hp, unsigned long long va, int pages, const char* 
     return ok;
 }
 
+// --unhook <pid> --target 0xVA : restaura o prologo original de user32!PeekMessageW no alvo,
+// lendo os bytes da NOSSA copia do modulo (mesma build conferida no inicio do probe). Existe porque
+// --keep deixa o hook instalado e nao ha' como "desinstalar" rodando o probe de novo: uma segunda
+// instalacao leria o prologo JA' patchado e montaria trampolim em cima do jmp.
+static int unhook(int argc, char** argv) {
+    if (argc < 4) { printf("uso: hv_b1.exe --unhook <pid> --target 0xVA\n"); return 2; }
+    DWORD pid = (DWORD)strtoul(argv[2], NULL, 10);
+    unsigned long long target = strtoull(argv[4], NULL, 0);
+    HMODULE hloc = LoadLibraryA("user32.dll");
+    FARPROC pe = GetProcAddress(hloc, "PeekMessageW");
+    unsigned char orig[15];
+    memcpy(orig, (void*)(ULONG_PTR)pe, 15);
+    printf("MEASURE orig="); for (int i = 0; i < 15; i++) printf("%02X", orig[i]); printf("\n");
+    HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    printf("MEASURE openprocess err=%lu\n", hp ? 0 : GetLastError());
+    if (!hp) return 1;
+    DWORD oldp = 0;
+    if (!VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &oldp)) { printf("FAIL vprotect err=%lu\n", GetLastError()); return 1; }
+    SIZE_T bw = 0;
+    BOOL ok = WriteProcessMemory(hp, (void*)(ULONG_PTR)target, orig, 15, &bw);
+    printf("MEASURE unhook.write err=%lu wrote=%llu\n", ok ? 0 : GetLastError(), (unsigned long long)bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oldp, &oldp);
+    unsigned char chk[16] = {0}; SIZE_T rd = 0;
+    ReadProcessMemory(hp, (void*)(ULONG_PTR)target, chk, 15, &rd);
+    printf("MEASURE unhook.readback_equal=%s read=%llu\n", (rd == 15 && !memcmp(chk, orig, 15)) ? "sim" : "nao", (unsigned long long)rd);
+    Sleep(500);
+    DWORD code = 0;
+    int alive = (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0);
+    if (!alive) GetExitCodeProcess(hp, &code);
+    printf("MEASURE alvo_vivo=%s exit_code=0x%lX\n", alive ? "sim" : "nao", alive ? 0 : code);
+    CloseHandle(hp);
+    return (rd == 15 && !memcmp(chk, orig, 15) && alive) ? 0 : 3;
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("uso: hv_b1.exe <pid|nome.exe> [--rva 0x...] [--keep]\n"); return 2; }
+    if (argc < 2) { printf("uso: hv_b1.exe <pid|nome.exe> [--rva 0x...] [--keep]\n       hv_b1.exe --unhook <pid> --target 0xVA\n"); return 2; }
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (!strcmp(argv[1], "--unhook")) return unhook(argc, argv);
     DWORD pid = (argv[1][0] >= '0' && argv[1][0] <= '9') ? (DWORD)strtoul(argv[1], NULL, 10) : find_pid(argv[1]);
     if (!pid) { printf("FAIL alvo nao encontrado\n"); return 1; }
     unsigned long long rva = 0x2691BD0ULL;   // loadsafe (Luau interno), medido na build 4ea8e854
@@ -155,8 +190,13 @@ int main(int argc, char** argv) {
     // detour: chama o stub, grava o EAX devolvido e o magic, e volta
     blob[d++] = 0x9C;                                                     // pushfq
     blob[d++] = 0x50; blob[d++] = 0x51; blob[d++] = 0x52;                 // push rax rcx rdx
-    // marca "detour ocupado" em [data+0x28] para a retirada do patch ser segura
+    // CARIMBO DE ENTRADA (data+0x30) ANTES de qualquer logica: se o processo morrer com este
+    // valor zerado, o detour nao chegou a rodar; se estiver 0xDEADBEEF, rodou.
     blob[d++] = 0x48; blob[d++] = 0xB8; memcpy(blob + d, &data_addr, 8); d += 8;
+    blob[d++] = 0x48; blob[d++] = 0xBA; { unsigned long long st = 0xDEADBEEFULL;
+        memcpy(blob + d, &st, 8); d += 8; }                               // mov rdx,0xDEADBEEF
+    blob[d++] = 0x48; blob[d++] = 0x89; blob[d++] = 0x50; blob[d++] = 0x30;   // mov [rax+0x30],rdx
+    blob[d++] = 0x48; blob[d++] = 0xFF; blob[d++] = 0x40; blob[d++] = 0x38;   // inc qword [rax+0x38]
     blob[d++] = 0x48; blob[d++] = 0xFF; blob[d++] = 0x40; blob[d++] = 0x28;   // inc qword [rax+0x28]
     blob[d++] = 0x48; blob[d++] = 0x83; blob[d++] = 0xEC; blob[d++] = 0x20; // sub rsp,0x20 (sombra)
     blob[d++] = 0x48; blob[d++] = 0xB8; memcpy(blob + d, &stub_addr, 8); d += 8;  // mov rax,stub
@@ -167,7 +207,11 @@ int main(int argc, char** argv) {
         memcpy(blob + d, &mv, 8); d += 8; }                               // mov rax,magic
     blob[d++] = 0x48; blob[d++] = 0x89; blob[d++] = 0x41; blob[d++] = 0x18; // mov [rcx+0x18],rax
     blob[d++] = 0x48; blob[d++] = 0x83; blob[d++] = 0xC4; blob[d++] = 0x20; // add rsp,0x20
+    // CARIMBO DE SAIDA (data+0x40): distingue "entrou e voltou" de "entrou e morreu dentro".
     blob[d++] = 0x48; blob[d++] = 0xB8; memcpy(blob + d, &data_addr, 8); d += 8;
+    blob[d++] = 0x48; blob[d++] = 0xBA; { unsigned long long st = 0xFEEDFACEULL;
+        memcpy(blob + d, &st, 8); d += 8; }                               // mov rdx,0xFEEDFACE
+    blob[d++] = 0x48; blob[d++] = 0x89; blob[d++] = 0x50; blob[d++] = 0x40;   // mov [rax+0x40],rdx
     blob[d++] = 0x48; blob[d++] = 0xFF; blob[d++] = 0x48; blob[d++] = 0x28;   // dec qword [rax+0x28]
     blob[d++] = 0x5A; blob[d++] = 0x59; blob[d++] = 0x58;                 // pop rdx rcx rax
     blob[d++] = 0x9D;                                                     // popfq
@@ -208,6 +252,27 @@ int main(int argc, char** argv) {
     printf("MEASURE windows=%d\n", pp.n);
     Sleep(1000);
 
+    // ---- 5b. monitor: 3 s observando vida do alvo + carimbos (post-mortem sem dump)
+    unsigned long long stamps[10] = {0};
+    DWORD exit_code = 0xFFFFFFFF;
+    int died_at_ms = -1;
+    for (int t = 0; t < 30; t++) {
+        DWORD w = WaitForSingleObject(hp, 0);
+        ReadProcessMemory(hp, data, stamps, sizeof(stamps), &rd);
+        if (t % 5 == 0) {
+            printf("MEASURE t=%dms entry=0x%llX exit=0x%llX dispatch=%llu busy=%llu\n",
+                   t * 100, stamps[6], stamps[8], stamps[7], stamps[5]);
+        }
+        if (w == WAIT_OBJECT_0) {
+            GetExitCodeProcess(hp, &exit_code);
+            died_at_ms = t * 100;
+            printf("MEASURE alvo_morreu_ms=%d exit_code=0x%lX\n", died_at_ms, exit_code);
+            break;
+        }
+        Sleep(100);
+    }
+    if (died_at_ms < 0) { GetExitCodeProcess(hp, &exit_code); printf("MEASURE alvo_vivo_apos_3000ms=sim exit_code=STILL_ACTIVE(0x%lX)\n", exit_code); }
+
     unsigned long long out[4] = {0, 0, 0, 0};
     ReadProcessMemory(hp, data, out, 32, &rd);
     unsigned long long magic = out[3] ? out[3] : 0;   // +0x18 = indice 3
@@ -222,6 +287,14 @@ int main(int argc, char** argv) {
     int computed = (sum == 0x3333ULL);
     int returned = ((retv & 0xFFFFFFFFULL) == 0x600DULL);
 
+    if (died_at_ms >= 0) {
+        printf("MEASURE post_mortem entry_stamp=0x%llX exit_stamp=0x%llX dispatch=%llu\n",
+               stamps[6], stamps[8], stamps[7]);
+        printf("B1=FAIL (alvo morreu em %d ms, exit_code=0x%lX, entry_stamp=0x%llX)\n",
+               died_at_ms, exit_code, stamps[6]);
+        CloseHandle(hp);
+        return 4;
+    }
     if (!keep) {
         // A retirada enquanto uma thread esta' DENTRO do detour executa bytes sobrescritos: e' a
         // race que o hv_patch documenta. Aqui ela e' MEDIDA: espera [data+0x28] ficar zerado.
