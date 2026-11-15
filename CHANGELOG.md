@@ -3,6 +3,14 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.13 — 2026-11-15 — LIVE-FLASH no cliente: primitiva validada com numero PREVISTO (load segue aberto)
+- `hv_b1 --inject-flash --expect-arith`: alvo de aritmetica conhecida (`0x26904E0` = `lea rax,[rdx+rcx]`)
+  com esperado calculado em runtime; cliente pid 25540 respondeu `0x1BAEA110` == esperado
+  (`PREDICT_EQ`, cenario A, `FLASH=PASS`, exit 0, poll 15 ms, alvo vivo).
+- `callee_abi.py`: censo de ABI dos callees de uma funcao viva (quais de rcx/rdx/r8/r9 sao
+  derreferenciados) — usado para recusar chamada de assinatura desconhecida.
+- 16 xrefs a `OpcodeLookupTable` medidas; site de decode troca so' o byte baixo da palavra de 32 bits.
+
 ## v3.5.12 — 2026-11-15 — correcao de JSON no flash (`null`, nao `null_0`) achada pela verificacao ad-hoc
 - `hv_b1 --inject-flash` emitia `"eax_value": null_0` no caminho `have==0` (cenario C) — JSON
   invalido, so' visivel quando o resultado NAO chegava. Corrigido para `null`.

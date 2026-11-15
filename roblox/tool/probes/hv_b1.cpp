@@ -254,7 +254,8 @@ static DWORD WINAPI pump_thread(LPVOID lp) {
 // chama luau_load UMA vez, grava o EAX na secao compartilhada e volta ao fluxo original.
 static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
                         unsigned long long state_va, unsigned long long load_rva,
-                        int timeout_ms, const char* out_json, const char* modname) {
+                        int timeout_ms, const char* out_json, const char* modname,
+                        int has_expect, unsigned long long expect_eax) {
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);
     if (!hp) { printf("FLASH=FAIL (OpenProcess)\n"); return 1; }
@@ -275,6 +276,16 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
     SIZE_T bw = 0;
     if (!WriteProcessMemory(hp, cpage, chunk, clen, &bw) || bw != clen) { printf("FAIL wpm chunk err=%lu\n", GetLastError()); return 1; }
     if (!WriteProcessMemory(hp, cpage + 0x40, cname, strlen(cname) + 1, &bw)) { printf("FAIL wpm chunkname\n"); return 1; }
+    printf("MEASURE chunk_page=0x%llX chunkname_va=0x%llX zero_page=0x%llX\n",
+               (unsigned long long)(ULONG_PTR)cpage, (unsigned long long)(ULONG_PTR)(cpage + 0x40),
+               (unsigned long long)(ULONG_PTR)(cpage + 0x800));
+        // has_expect==2: alvo cujo retorno e' aritmetica conhecida do codigo lido -- para 0x26904E0
+        // (`lea rax,[rdx+rcx]; ret`) o retorno e' (chunkname_va + L) & 0xFFFFFFFF. Calculado AQUI porque
+        // a pagina do chunk so' existe em tempo de execucao (duas invocacoes dariam enderecos diferentes).
+        if (has_expect == 2) {
+            expect_eax = ((unsigned long long)(ULONG_PTR)(cpage + 0x40) + state_va) & 0xFFFFFFFFULL;
+            printf("MEASURE expect.calculado=0x%llX (chunkname+L)&0xFFFFFFFF\n", expect_eax);
+        }
 
     // ---- 2. secao compartilhada: nossa vista + vista remota no alvo
     HANDLE hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, FSH_ALLOC, shm_name);
@@ -452,7 +463,17 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
         long probe32 = 0; memcpy(&probe32, lv + FSH_EAX_PROBE, 4);
         int probe_callable = (probe32 >= 1 && probe32 <= 5);
         const char* aux_status; const char* cenario; unsigned long long eax_v = 0; int have = 0;
-        if (v_ret == FSH_RET_VAL) {
+            if (has_expect) {
+                // Alvo de ARITMETICA CONHECIDA (nao e' loader): o criterio deixa de ser "eax==0" e passa a ser
+                // IGUALDADE com o valor previsto pela leitura do codigo. Sem isso o JSON diria
+                // "AUX_REJECTED" para uma chamada que devolveu exatamente o que devia.
+                if (v_ret == FSH_RET_VAL) {
+                    long e32 = 0; memcpy(&e32, lv + FSH_EAX, 4); eax_v = (unsigned long long)(unsigned)e32; have = 1;
+                    int eq = (eax_v == expect_eax);
+                    aux_status = eq ? "PREDICT_EQ" : "PREDICT_NE";
+                    cenario = eq ? "A" : "B";
+                } else { aux_status = "DETOUR_RAN_NO_RETURN"; cenario = "C"; }
+            } else if (v_ret == FSH_RET_VAL) {
             long e32 = 0; memcpy(&e32, lv + FSH_EAX, 4); eax_v = (unsigned long long)(unsigned)e32; have = 1;
             if (e32 == 0) { aux_status = "AUX_OK_AT_LOAD"; cenario = "A"; }
             else          { aux_status = "AUX_REJECTED_AT_LOAD"; cenario = "B"; }
@@ -490,7 +511,9 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
                 if (have) fprintf(jf, "  \"eax_value\": %llu,\n", eax_v);
                 else      fprintf(jf, "  \"eax_value\": null,\n");
                 fprintf(jf, "  \"eax_hex\": \"0x%llX\",\n", eax_v);
-                fprintf(jf, "  \"probe_eax\": %ld,\n", probe32);
+                if (has_expect) fprintf(jf, "  \"expect_eax\": %llu,\n  \"target_kind\": \"arith_predicted\",\n", expect_eax);
+        else            fprintf(jf, "  \"target_kind\": \"loader\",\n");
+        fprintf(jf, "  \"probe_eax\": %ld,\n", probe32);
                 fprintf(jf, "  \"probe_callable_luau_status\": %s,\n", probe_callable ? "true" : "false");
         json_str(jf, "aux_status", aux_status);
         json_str(jf, "cenario", cenario);
@@ -503,7 +526,7 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
     printf("MEASURE probe_eax=%ld probe_callable=%s\n", probe32, probe_callable ? "sim" : "nao");
     printf("MEASURE eax=0x%llX aux_status=%s cenario=%s\n", eax_v, aux_status, cenario);
     printf("FLASH=%s cenario=%s eax=0x%llX elapsed_ms=%llu dispatch=%llu json=%s\n",
-           have && eax_v == 0 ? "PASS" : (have ? "FAIL" : "UNKNOWN"), cenario, eax_v, elapsed,
+               (has_expect ? (have && eax_v == expect_eax) : (have && eax_v == 0)) ? "PASS" : (have ? "FAIL" : "UNKNOWN"), cenario, eax_v, elapsed,
            v_entry == FSH_ENTRY_VAL ? fs.dispatch : 0, out_json);
 
     // ---- 7. retirada do patch (espera o detour ficar ocioso: mesma disciplina do B1)
@@ -515,8 +538,9 @@ static int flash_inject(DWORD pid, const char* shm_name, const char* chunk_path,
     UnmapViewOfFile(lv);
     CloseHandle(hMap);
     CloseHandle(hp);
-    return (have && eax_v == 0) ? 0 : 3;
-}
+    if (has_expect) return (have && eax_v == expect_eax) ? 0 : 3;
+        return (have && eax_v == 0) ? 0 : 3;
+    }
 
 // --poll-fast: le SO' a secao (nenhum acesso ao alvo) e emite o JSON. Existe para o caso em que
 // a injecao morreu junto com o alvo e o veredito ainda precisa ser colhido.
@@ -574,18 +598,21 @@ int main(int argc, char** argv) {
             const char* out = "C:\\hv\\flash_result.json";
             const char* fmod = "RobloxPlayerBeta.exe";
             unsigned long long stt = 0, lrva = 0x2691BD0ULL;
-            int tmo = 5000;
-            for (int i = 2; i < argc; i++) {
-                if (!strcmp(argv[i], "--state") && i + 1 < argc) stt = strtoull(argv[++i], NULL, 0);
-                if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = argv[++i];
-                if (!strcmp(argv[i], "--shm") && i + 1 < argc) shm = argv[++i];
-                if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
-                if (!strcmp(argv[i], "--module") && i + 1 < argc) fmod = argv[++i];
-                if (!strcmp(argv[i], "--luau-load-rva") && i + 1 < argc) lrva = strtoull(argv[++i], NULL, 0);
-                if (!strcmp(argv[i], "--timeout-ms") && i + 1 < argc) tmo = atoi(argv[++i]);
-            }
-            if (!stt) { printf("FAIL --state 0xVA obrigatorio (findstate.py)\n"); return 2; }
-            return flash_inject(fpid, shm, chunk, stt, lrva, tmo, out, fmod);
+                        int tmo = 5000;
+                        int has_expect = 0; unsigned long long expect_eax = 0;
+                        for (int i = 2; i < argc; i++) {
+                            if (!strcmp(argv[i], "--state") && i + 1 < argc) stt = strtoull(argv[++i], NULL, 0);
+                            if (!strcmp(argv[i], "--chunk") && i + 1 < argc) chunk = argv[++i];
+                            if (!strcmp(argv[i], "--shm") && i + 1 < argc) shm = argv[++i];
+                            if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+                            if (!strcmp(argv[i], "--module") && i + 1 < argc) fmod = argv[++i];
+                            if (!strcmp(argv[i], "--luau-load-rva") && i + 1 < argc) lrva = strtoull(argv[++i], NULL, 0);
+                            if (!strcmp(argv[i], "--timeout-ms") && i + 1 < argc) tmo = atoi(argv[++i]);
+                            if (!strcmp(argv[i], "--expect-eax") && i + 1 < argc) { expect_eax = strtoull(argv[++i], NULL, 0); has_expect = 1; }
+                if (!strcmp(argv[i], "--expect-arith")) { has_expect = 2; }
+                        }
+                        if (!stt) { printf("FAIL --state 0xVA obrigatorio (findstate.py)\n"); return 2; }
+                        return flash_inject(fpid, shm, chunk, stt, lrva, tmo, out, fmod, has_expect, expect_eax);
         }
     }
     DWORD pid = (argv[1][0] >= '0' && argv[1][0] <= '9') ? (DWORD)strtoul(argv[1], NULL, 10) : find_pid(argv[1]);
