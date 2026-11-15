@@ -27,7 +27,7 @@
 
 #define SNOOP_MAGIC 0x504F4F4E53563148ULL   /* "HV1SNOOP" */
 #define MAX_SITES   8
-#define SLOT_SIZE   0x40
+#define SLOT_SIZE   0x50
 #define HDR_SIZE    0x40
 #define SHM_SIZE    0x1000
 
@@ -40,6 +40,7 @@
 #define S_RAX  0x28
 #define S_RET  0x30
 #define S_RVA  0x38
+#define S_RSP  0x40   // RSP na ENTRADA da funcao (para stack scraping fora do alvo)
 
 static DWORD find_pid(const char* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -77,7 +78,7 @@ struct Site {
     unsigned long long rva, va, slot_va, tramp_va, detour_va, code_va;
     unsigned char orig[32];
     int stolen, ok;
-    unsigned long long hits, rcx, rdx, r8, r9, rax, ret;
+    unsigned long long hits, rcx, rdx, r8, r9, rax, ret, rsp;
     unsigned char head_rdx[16], head_r8[16];
     int head_rdx_ok, head_r8_ok;
 };
@@ -117,6 +118,9 @@ static int build_site(E* d, unsigned long long slot_va, unsigned long long tramp
     d->ld_rdx_rsp(0x10); d->st_rax_rdx(S_R9);               // r9
     d->ld_rdx_rsp(0x30); d->st_rax_rdx(S_RAX);              // rax de entrada
     d->ld_rdx_rsp(0x40); d->st_rax_rdx(S_RET);              // endereco de retorno (quem chamou)
+    d->u8(0x48); d->u8(0x89); d->u8(0xE2);                   // mov rdx,rsp
+    d->u8(0x48); d->u8(0x83); d->u8(0xC2); d->u8(0x40);      // add rdx,0x40  -> RSP na entrada
+    d->st_rax_rdx(S_RSP);
     d->u8(0x41); d->u8(0x5B);                               // pop r11
     d->u8(0x41); d->u8(0x5A);                               // pop r10
     d->u8(0x41); d->u8(0x59);                               // pop r9
@@ -348,10 +352,11 @@ int main(int argc, char** argv) {
         memcpy(&s->r9, sl + S_R9, 8);
         memcpy(&s->rax, sl + S_RAX, 8);
         memcpy(&s->ret, sl + S_RET, 8);
+        memcpy(&s->rsp, sl + S_RSP, 8);
         s->head_rdx_ok = read_remote(hp, s->rdx, s->head_rdx, 16);
         s->head_r8_ok = read_remote(hp, s->r8, s->head_r8, 16);
-        printf("MEASURE site[%d] rva=0x%llX hits=%llu rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX rax=0x%llX ret=0x%llX\n",
-               i, s->rva, s->hits, s->rcx, s->rdx, s->r8, s->r9, s->rax, s->ret);
+        printf("MEASURE site[%d] rva=0x%llX hits=%llu rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX rax=0x%llX ret=0x%llX rsp=0x%llX\n",
+               i, s->rva, s->hits, s->rcx, s->rdx, s->r8, s->r9, s->rax, s->ret, s->rsp);
         if (s->hits) {
             printf("MEASURE site[%d] head@rdx=", i);
             for (int k = 0; k < 16; k++) printf("%02X", s->head_rdx[k]);
@@ -376,9 +381,9 @@ int main(int argc, char** argv) {
             Site* s = &sites[i];
             fprintf(jf, "    {\"index\": %d, \"rva\": %llu, \"rva_hex\": \"0x%llX\", \"va\": %llu, \"installed\": %d,"
                         " \"stolen\": %d, \"hits\": %llu, \"rcx\": %llu, \"rdx\": %llu, \"r8\": %llu, \"r9\": %llu,"
-                        " \"rax\": %llu, \"ret_addr\": %llu, \"head_rdx_ok\": %d, \"head_r8_ok\": %d,"
+                        " \"rax\": %llu, \"ret_addr\": %llu, \"rsp\": %llu, \"head_rdx_ok\": %d, \"head_r8_ok\": %d,"
                         " \"head_rdx\": \"", i, s->rva, s->rva, s->va, s->ok, s->stolen, s->hits,
-                    s->rcx, s->rdx, s->r8, s->r9, s->rax, s->ret, s->head_rdx_ok, s->head_r8_ok);
+                    s->rcx, s->rdx, s->r8, s->r9, s->rax, s->ret, s->rsp, s->head_rdx_ok, s->head_r8_ok);
             for (int k = 0; k < 16; k++) fprintf(jf, "%02X", s->head_rdx[k]);
             fprintf(jf, "\", \"head_r8\": \"");
             for (int k = 0; k < 16; k++) fprintf(jf, "%02X", s->head_r8[k]);
