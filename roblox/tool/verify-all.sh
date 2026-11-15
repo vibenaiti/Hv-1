@@ -59,6 +59,6 @@ ck "tree limpa" "$(git status --porcelain | wc -l)" 0
 ck "HEAD == origin/main" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"
 
 echo
-echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(ls C:/hv/corpus/*.lua C:/hv/corpus/lib/*.lua 2>/dev/null | wc -l) scripts"
+echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(find C:/hv/corpus -name '*.lua' | wc -l) scripts no disco"
 echo "RESULTADO: $P PASS / $F FAIL"
 [ "$F" -eq 0 ]
