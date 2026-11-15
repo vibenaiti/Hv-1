@@ -12,6 +12,7 @@
 // qualquer ponto ABAIXO da nossa pilha, (3) a pilha do Lua e' restaurada em todos os caminhos.
 #include "lua_candidate_validator.h"
 #include "tobject_mapper.h"
+#include "state_calibrator.h"
 #include "hde64.h"
 #include <tlhelp32.h>
 #include <stdio.h>
@@ -410,6 +411,32 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
     printf("MEASURE cv: L=0x%llX gt=0x%llX | sonda typeof tt=%d (TValue 0x%llX) | game: TValue 0x%llX valor 0x%llX tt=%d\n",
            L, gt, ftt, tv_typeof, tv_game, gv, gtt);
 
+    // ---- CALIBRAÇÃO (antes de qualquer chamada): todo campo por leitura, nada chutado
+    ScReport sc; memset(&sc, 0, sizeof(sc));
+    int sc_ok = sc_validate(e->hp, L, &sc);
+    if (sc_ok) {
+        sc_validate_sample_tstring(e->pid, module, gt, &sc);
+        if (sc.tstring_ok == 0) sc_ok = 0;   // TString inválido também barra a chamada
+    }
+    printf("MEASURE cal: lua_state=%s gt=%s tstring=%s L=0x%llX tt=%u top=0x%llX gt=0x%llX tt=%u "
+           "lsizenode=%u nos=%llu node=0x%llX %s %llu ms%s%s\n",
+           sc.lua_state_ok ? "VALID" : "INVALID", sc.gt_ok ? "VALID" : "INVALID",
+           sc.tstring_ok == 1 ? "VALID" : (sc.tstring_ok == 0 ? "INVALID" : "N/A"),
+           sc.L, sc.tt_byte, sc.top, sc.gt, sc.gt_tt, sc.lsizenode, sc.node_count, sc.node,
+           sc.reason[0] ? sc.reason : "ok", sc.ms,
+           sc.tstring_info[0] ? " | " : "", sc.tstring_info);
+    out->cal_lua_state_ok = sc.lua_state_ok;
+    out->cal_gt_ok = sc.gt_ok;
+    out->cal_tstring_ok = sc.tstring_ok;
+    out->cal_ms = sc.ms;
+    snprintf(out->cal_reason, sizeof(out->cal_reason), "%s", sc.reason);
+    out->cal_top = sc.top;
+    if (!sc_ok) {
+        printf("MEASURE cv: estado INVALIDO (%s) -> nenhuma chamada sera feita\n", sc.reason);
+        out->total_ms = GetTickCount64() - t0;
+        return 0;
+    }
+
     // Lista de trabalho.
     //   - sem `only`: os nos do scanner, ordem por score desc (camada de API primeiro). Medido:
     //     sondar em ordem de endereco gastou a unica chamada util no candidato mais improvavel.
@@ -479,6 +506,17 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
             } else p->ret_tt = -1;
         }
         rpm_u64(e->hp, L + L_TOP, &p->top_after);
+        // diagnóstico de rax estranho: re-lê top/gt e despeja os últimos 4 TValues da pilha
+        if (r.hits && !r.faulted && r.rax != 0) {
+            ScReport sc2; memset(&sc2, 0, sizeof(sc2));
+            int ok2 = sc_validate(e->hp, L, &sc2);
+            char dump[384] = {0};
+            sc_dump_stack(e->hp, L, 4, dump, sizeof(dump));
+            printf("MEASURE cv[%02d] rax!=0 DIAG: estado_apos=%s top=0x%llX gt=0x%llX tt_gt=%u | %s\n",
+                   i, ok2 ? "VALID" : (sc2.reason[0] ? sc2.reason : "INVALID"),
+                   sc2.top, sc2.gt, sc2.gt_tt, dump);
+            snprintf(p->stack_dump, sizeof(p->stack_dump), "%s", dump);
+        }
         p->status_lua_ok = (r.hits && !r.faulted && r.rax == 0);
         if (p->status_lua_ok && cv_read_string(e->hp, saved_top, p->ret_str, sizeof(p->ret_str))) {
             p->ret_is_string = 1;

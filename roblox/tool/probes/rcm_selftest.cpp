@@ -19,6 +19,8 @@
 #include "lua_candidate_validator.h"
 #include "rcm_vmlua.h"
 #include "snippet_executor.h"
+#include "state_calibrator.h"
+#include "tobject_mapper.h"
 
 static volatile long long g_calls = 0;
 
@@ -113,6 +115,80 @@ int main(int argc, char** argv) {
         if (!sx.ran) { printf("SX=FAIL chunk nao executou\n"); fails++; }
         if (sx.ret_tt != 3) { printf("SX=FAIL retorno tt=%d (esperado 3=number)\n", sx.ret_tt); fails++; }
         printf("SX=%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+
+    // --cal-drive <pid> <L> <gt> : exercita TODAS as vias negativas do calibrador, corrompendo
+    // um campo por vez na VM do alvo e conferindo o código de erro exato.
+    if (!strcmp(argv[1], "--cal-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long gt = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, vpid);
+        if (!hp) { printf("CAL=FAIL OpenProcess\n"); return 1; }
+        int fails = 0;
+        struct Case { const char* want; unsigned long long off; unsigned char v; unsigned long long wide; int is_wide; };
+        // ordem: caso nomeado, offset, byte novo (ou qword novo quando is_wide)
+        auto run_case = [&](const char* label, const char* want, unsigned long long va,
+                            unsigned long long newv, int wide) -> void {
+            unsigned char save[8] = {0}; SIZE_T g = 0;
+            ReadProcessMemory(hp, (void*)(ULONG_PTR)va, save, wide ? 8 : 1, &g);
+            SIZE_T bw = 0;
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)va, &newv, wide ? 8 : 1, &bw);
+            ScReport sc; memset(&sc, 0, sizeof(sc));
+            int ok = sc_validate(hp, L, &sc);
+            sc_validate_sample_tstring(vpid, "rcm_selftest.exe", gt, &sc);   // SEMPRE: a amostra de
+            // TString só era checada quando o resto falhava, e os casos de TString davam "ok".
+            int all = ok && sc.tstring_ok == 1;
+            printf("CAL[%s] ok=%d reason=%s (esperado %s)\n", label, all, sc.reason, want);
+            if (all || strcmp(sc.reason, want) != 0) { printf("CAL=FAIL %s: veio \"%s\"\n", label, sc.reason); fails++; }
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)va, save, wide ? 8 : 1, &bw);   // restaura
+        };
+        {   // 1. referência: estado bom
+            ScReport sc; memset(&sc, 0, sizeof(sc));
+            int ok = sc_validate(hp, L, &sc);
+            if (ok) sc_validate_sample_tstring(vpid, "rcm_selftest.exe", gt, &sc);
+            printf("CAL[ok] lua_state=%d gt=%d tstring=%d %llu ms\n", sc.lua_state_ok, sc.gt_ok, sc.tstring_ok, sc.ms);
+            if (!ok || sc.lua_state_ok != 1 || sc.gt_ok != 1 || sc.tstring_ok != 1) { printf("CAL=FAIL referencia\n"); fails++; }
+        }
+        unsigned long long v7 = 7, v5b = 5, vzero = 0, vbad = 1;
+        run_case("L.tt=7",      "INVALID_LUA_STATE_TAG", L + 0x00, v7, 0);
+        run_case("L.top=0x10",  "INVALID_TOP",           L + 0x68, 0x10, 1);
+        run_case("gt.tt=5",     "INVALID_GT_TAG",        gt + 0x00, v5b, 0);
+        run_case("gt.lsize=0",  "INVALID_LSIZENODE",     gt + 0x05, vzero, 0);
+        run_case("gt.node=1",   "INVALID_NODE",          gt + 0x28, vbad, 1);
+        // ---- TString: usa a chave "typeof" (mesma amostra que a sonda empilha)
+        {
+            unsigned long long tv = 0, val = 0, ts = 0; int tt = 0;   // ts em 64 bits: com int
+            // o ponteiro era truncado (0xFFFFFFFFA7FC0800) e o WriteProcessMemory ia para endereco invalido
+            if (tobject_find_global(vpid, "rcm_selftest.exe", gt, "typeof", &tv, &val, &tt)) {
+                unsigned char b[16]; SIZE_T g = 0;
+                if (ReadProcessMemory(hp, (void*)(ULONG_PTR)(tv + 0x10), b, 16, &g) && g == 16) {
+                    memcpy(&ts, b, 8);
+                    printf("CAL[tstring] ts=0x%llX (chave \"typeof\")\n", ts);
+                    // end-to-end: com o TString da chave corrompido, a resolução do global falha
+                    run_case("ts.tt=4", "INVALID_TSTRING_TAG", ts + 0x00, 4, 0);
+                    // unitário: os códigos de len/data são do sc_validate_tstring e precisam ser
+                    // exercitados direto -- corromper len quebra o próprio tobject_find_global
+                    // (que compara len), e o motivo viraria KEY_NOT_FOUND.
+                    auto ts_case = [&](const char* label, const char* want, unsigned long long va,
+                                       unsigned long long newv, int wide) -> void {
+                        unsigned char save[8] = {0}; SIZE_T g2 = 0, bw = 0;
+                        ReadProcessMemory(hp, (void*)(ULONG_PTR)va, save, wide ? 8 : 1, &g2);
+                        WriteProcessMemory(hp, (void*)(ULONG_PTR)va, &newv, wide ? 8 : 1, &bw);
+                        ScReport sc2; memset(&sc2, 0, sizeof(sc2));
+                        int ok2 = sc_validate_tstring(hp, ts, &sc2, NULL);
+                        printf("CAL[%s] ok=%d reason=%s (esperado %s)\n", label, ok2, sc2.reason, want);
+                        if (ok2 || strcmp(sc2.reason, want) != 0) { printf("CAL=FAIL %s: veio \"%s\"\n", label, sc2.reason); fails++; }
+                        WriteProcessMemory(hp, (void*)(ULONG_PTR)va, save, wide ? 8 : 1, &bw);
+                    };
+                    ts_case("ts.len=0",  "INVALID_TSTRING_LEN",  ts + 0x14, 0, 1);
+                    ts_case("ts.len=2G", "INVALID_TSTRING_DATA", ts + 0x14, 0x20000000ULL, 1);
+                }
+            } else printf("CAL=FAIL nao resolvel a chave typeof\n"), fails++;
+        }
+        CloseHandle(hp);
+        printf("CAL=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
         return fails ? 1 : 0;
     }
 

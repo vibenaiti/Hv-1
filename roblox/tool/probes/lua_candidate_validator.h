@@ -56,6 +56,7 @@ struct CvProbe {
     unsigned long long gt;
     unsigned long long ms;
     char note[120];
+    char stack_dump[384];         // últimos 4 TValues quando rax != 0
 };
 
 struct CvReport {
@@ -65,6 +66,10 @@ struct CvReport {
     unsigned long long valid_rva;
     unsigned long long total_ms;
     int range_only_38_40mb;       // quantos caem na faixa 38-40 MB que a diretiva pede
+    // calibração de estado (roda antes de qualquer chamada)
+    int cal_lua_state_ok, cal_gt_ok, cal_tstring_ok, cal_ms;
+    unsigned long long cal_top;
+    char cal_reason[192];
     CvProbe probes[RCM_MAX_CAND];
 };
 

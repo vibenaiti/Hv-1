@@ -608,6 +608,9 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
             snprintf(status, sizeof(status), "ERROR: motor de chamada remota nao abriu");
         } else {
             cv_validate_ex(&eng, &xs, state_va, gt, game_obj, only_list, n_only, &cv);
+            printf("MEASURE cal: resumo lua_state=%d gt=%d tstring=%d (%s) %d ms\n",
+                   cv.cal_lua_state_ok, cv.cal_gt_ok, cv.cal_tstring_ok,
+                   cv.cal_reason[0] ? cv.cal_reason : "ok", cv.cal_ms);
             if (!cv.valid_rva) {
                 int faults = 0;
                 for (int i = 0; i < cv.n_cand; i++) faults += cv.probes[i].faulted ? 1 : 0;
@@ -675,13 +678,19 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         else fprintf(jf, "    \"name_offset\": %u,\n", tm.name_offset);
         fprintf(jf, "    \"name_str\": \"%s\",\n    \"sub_obj\": %llu,\n    \"sub_vtable_offset\": %u,\n    \"sub_vtable\": %llu\n  },\n",
                 tm.name_str, tm.sub_obj, tm.sub_vtable_offset, tm.sub_vtable);
+        fprintf(jf, "  \"state_calibration\": {\"lua_state\": \"%s\", \"gt\": \"%s\", \"tstring\": \"%s\","
+                    " \"reason\": \"%s\", \"top\": %llu, \"ms\": %d},\n",
+                cv.cal_lua_state_ok ? "VALID" : "INVALID",
+                cv.cal_gt_ok ? "VALID" : "INVALID",
+                cv.cal_tstring_ok == 1 ? "VALID" : (cv.cal_tstring_ok == 0 ? "INVALID" : "N/A"),
+                cv.cal_reason, cv.cal_top, cv.cal_ms);
         fprintf(jf, "  \"candidate_validation\": [\n");
         for (int i = 0; i < cv.n_cand; i++) {
             CvProbe* pr = &cv.probes[i];
             fprintf(jf, "%s    {\"rva\": %llu, \"va\": %llu, \"status\": \"%s\", \"called\": %s, \"faulted\": %s,"
                         " \"rax\": %llu, \"exception_code\": %llu, \"exception_rip\": %llu,"
                         " \"ret_tt\": %d, \"measured\": %s, \"top_before\": %llu, \"top_after\": %llu, \"lua_state\": %llu,"
-                        " \"ret\": \"%s\", \"ms\": %llu, \"error\": \"%s\"}",
+                        " \"ret\": \"%s\", \"ms\": %llu, \"stack_dump\": \"%s\", \"error\": \"%s\"}",
                     i ? ",\n" : "", pr->rva, pr->va,
                     (pr->status_lua_ok && pr->ret_is_string) ? "VALID"
                         : (!pr->measured ? "NO_MEASURE" : "INVALID"),
@@ -689,7 +698,7 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                     pr->rax, pr->ex_code, pr->ex_rip, pr->ret_tt,
                     pr->measured ? "true" : "false",
                     pr->top_before, pr->top_after, state_va,
-                    pr->ret_str, pr->ms, pr->note);
+                    pr->ret_str, pr->ms, pr->stack_dump, pr->note);
         }
         fprintf(jf, "\n  ],\n");
         fprintf(jf, "  \"runtime_validation_ms\": %llu,\n", cv.total_ms);

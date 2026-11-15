@@ -19,6 +19,8 @@ struct SxReport {
     int  ret_tt;                        // tag do TValue de retorno do chunk
     char test_output[512];              // saida capturada (log do cliente) ou retorno
     char fallback[96];                  // qual caminho foi usado
+    int  cal_ok;                        // calibração de estado antes de cada pcall
+    char cal_reason[96];
     unsigned long long exec_ms;
 };
 

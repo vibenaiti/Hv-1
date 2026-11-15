@@ -11,6 +11,7 @@
 // tabela Lua nem sobreviver a uma coleta — ela serve para a chamada e é descartada.
 #include "snippet_executor.h"
 #include "tobject_mapper.h"
+#include "state_calibrator.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -118,6 +119,21 @@ int sx_execute_mod(RcEngine* e, const char* module, unsigned long long L, unsign
 
     unsigned long long top0 = 0;
     if (!sx_rpm(e->hp, L + L_TOP, &top0, 8) || !top0) { printf("MEASURE sx: FAIL L->top\n"); return 0; }
+
+    // ---- calibração obrigatória: sem estado válido, nenhuma chamada é feita
+    {   ScReport sc; memset(&sc, 0, sizeof(sc));
+        out->cal_ok = sc_validate(e->hp, L, &sc);
+        snprintf(out->cal_reason, sizeof(out->cal_reason), "%s", sc.reason[0] ? sc.reason : "ok");
+        printf("MEASURE sx: calibracao lua_state=%s gt=%s top=0x%llX %llu ms (%s)\n",
+               sc.lua_state_ok ? "VALID" : "INVALID", sc.gt_ok ? "VALID" : "INVALID",
+               sc.top, sc.ms, out->cal_reason);
+        if (!out->cal_ok) {
+            snprintf(out->fallback, sizeof(out->fallback), "ABORTADO: calibracao do estado (%s)", out->cal_reason);
+            out->exec_ms = GetTickCount64() - t0;
+            printf("MEASURE sx: ABORTADO pela calibracao (%s) - nenhuma chamada feita\n", out->cal_reason);
+            return 0;
+        }
+    }
 
     // ---- 2. loadstring(<fonte>) via candidato -> 2 resultados (funcao|nil, erro)
     out->load_attempted = have_load;
