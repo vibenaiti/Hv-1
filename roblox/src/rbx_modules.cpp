@@ -2,6 +2,7 @@
 // O manifesto e' a fonte unica de verdade sobre o que existe, o que e' parcial
 // e o que e' impossivel neste desenho (fora de processo). docs/MODULES.md espelha isto.
 #include "rbx_modules.h"
+#include "rbx_instance.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -93,8 +94,8 @@ static RbxModule g_modules[] = {
       "queue_on_teleport e setfpscap retornam false com motivo (sem gancho no cliente)" },
     { "debug",      "UNC/debug",      F_DEBUG,   register_debug,   RBX_MOD_PARTIAL,
       "upvalues da VM do executor; getconstants/getprotos ausentes na API C do Luau" },
-    { "instances",  "game",           F_INST,    NULL,             RBX_MOD_PARTIAL,
-      "leitura/escrita por offset (UI/CLI); Instance.new nao existe (sem heap do cliente)" },
+    { "instances",  "game",           F_INST,    register_instance, RBX_MOD_PARTIAL,
+      "leitura por offset, dono unico em mod_instance.cpp (UI e CLI host); Instance.new/GetObjects sao porta de falha nomeada" },
     { "drawing",    "UNC/drawing",    F_DRAWING, NULL,             RBX_MOD_PARTIAL,
       "overlay GDI; Text/Square/Line; Image/Circle/Quad/Triangle em v2.1" },
     { "scripts",    "UNC/scripts",    F_SCRIPTS, NULL,             RBX_MOD_PARTIAL,
@@ -157,6 +158,8 @@ void register_all(lua_State* L) {
     for (int i = 0; i < N_MODULES; i++) {
         if (g_modules[i].reg) g_modules[i].reg(L);
     }
+    register_vector3(L);   // metatable RBX.Vector3 + global Vector3 (dono unico)
+    register_color3(L);    // Color3.new/fromRGB/fromHSV (gap medido no sweep do corpus)
     // prelude roda por ultimo para nao sobrescrever nada dos modulos
     int r = check_source(L, PRELUDE, strlen(PRELUDE), "=prelude");
     if (r != 0) {

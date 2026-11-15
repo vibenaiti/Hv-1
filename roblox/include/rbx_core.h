@@ -94,3 +94,12 @@ int  func_count();
 #ifndef lua_pushglobaltable
 #define lua_pushglobaltable(L) lua_pushvalue((L), LUA_GLOBALSINDEX)
 #endif
+
+// Luau: lua_pushcfunction exige debugname; Shim unico para UI/CLI/modulos.
+#ifndef RBX_PUSHCFN_SHIM
+#define RBX_PUSHCFN_SHIM
+#ifdef lua_pushcfunction
+#undef lua_pushcfunction
+#endif
+#define lua_pushcfunction(L, f) lua_pushcclosurek((L), (f), #f, 0, NULL)
+#endif

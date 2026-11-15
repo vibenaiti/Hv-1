@@ -171,6 +171,31 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // CANAL PRIMEIRO, registrador depois: mod_instance resolve o global `workspace` (e o
+    // DataModel) no momento do registro. Registrar antes de abrir o canal deixava
+    // `workspace = nil` no CLI (medido 2026-11-14) porque datamodel() respondia 0.
+    if (attach) {
+        uint32_t pid = want_pid ? want_pid : find_rbx_pid();
+        if (!pid) { printf("FAIL: RobloxPlayerBeta.exe nao encontrado\n"); return 1; }
+        char e_um[220] = "nao tentado", e_hv[220] = "nao tentado";
+        const char* live = NULL;
+        if (!hv) {
+            if (rbx::chan_open(rbx::CHAN_UM, pid)) live = "UM";
+            else { strncpy_s(e_um, sizeof(e_um), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
+        }
+        if (!live && !um) {
+            if (rbx::chan_open(rbx::CHAN_HV, pid)) live = "HV";
+            else { strncpy_s(e_hv, sizeof(e_hv), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
+        }
+        if (!live) {
+            printf("FAIL: nenhum canal abriu (pid=%u) UM=\"%s\" HV=\"%s\"\n", pid, e_um, e_hv);
+            return 1;
+        }
+        printf("canal=%s pid=%u\n", live, pid);
+    } else {
+        rbx::chan_open(rbx::CHAN_NULL, 0);
+    }
+
     L = luaL_newstate();
     if (!L) { printf("FAIL: luaL_newstate\n"); return 2; }
     luaL_openlibs(L);
@@ -193,31 +218,6 @@ int main(int argc, char** argv) {
         if (r != 0) { printf("SYNTAX-FAIL: %s\n", lua_tostring(L, -1)); return 1; }
         printf("SYNTAX-OK %s\n", file);
         return 0;
-    }
-
-    if (attach) {
-        uint32_t pid = want_pid ? want_pid : find_rbx_pid();
-        if (!pid) { printf("FAIL: RobloxPlayerBeta.exe nao encontrado\n"); return 1; }
-        // Ordem corrigida em 2026-11-14: user-mode primeiro. O host abria CHAN_HV (DeviceIoControl)
-        // num host sem driver e devolvia err=1 (ERROR_INVALID_FUNCTION) com o cliente vivo -
-        // mesmo defeito que o hv2ctl tinha. --um forca user-mode; --hv forca driver.
-        char e_um[220] = "nao tentado", e_hv[220] = "nao tentado";
-        const char* live = NULL;
-        if (!hv) {
-            if (rbx::chan_open(rbx::CHAN_UM, pid)) live = "UM";
-            else { strncpy_s(e_um, sizeof(e_um), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
-        }
-        if (!live && !um) {
-            if (rbx::chan_open(rbx::CHAN_HV, pid)) live = "HV";
-            else { strncpy_s(e_hv, sizeof(e_hv), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
-        }
-        if (!live) {
-            printf("FAIL: nenhum canal abriu (pid=%u) UM=\"%s\" HV=\"%s\"\n", pid, e_um, e_hv);
-            return 1;
-        }
-        printf("canal=%s pid=%u\n", live, pid);
-    } else {
-        rbx::chan_open(rbx::CHAN_NULL, 0);
     }
 
     if (strcmp(mode, "exec") == 0) {

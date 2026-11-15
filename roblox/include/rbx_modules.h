@@ -13,5 +13,6 @@ void register_console(lua_State* L);
 void register_input(lua_State* L);
 void register_misc(lua_State* L);
 void register_debug(lua_State* L);
-void register_bit(lua_State* L);
+void register_bit(lua_State* L);
+void register_instance(lua_State* L);
 }
