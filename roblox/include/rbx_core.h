@@ -51,6 +51,8 @@ float    rf(uint64_t va);
 bool     is_ptr(uint64_t v);
 bool     read_str(uint64_t addr, char* out, int maxn);
 bool     read_classname(uint64_t inst, char* out, int maxn);
+// W2S via ViewMatrix do VisualEngine: 1 = dentro da tela; preenche sx/sy e o depth (w da view)
+bool     world_to_screen(float wx, float wy, float wz, float* sx, float* sy, float* depth);
 uint64_t datamodel();
 
 // ---- log ----

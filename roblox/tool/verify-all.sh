@@ -15,7 +15,7 @@ BU="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-ui.bat"
 HOST="C:/hv/mo-rbx-host.exe"
 UI="C:/hv/mo-rbx-ui.exe"
 DLL="C:/hv/mo-client.dll"
-NOTES="${NOTES:-release-notes-v3.3.0.md}"
+NOTES="${NOTES:-release-notes-v3.4.0.md}"
 
 P=0; F=0
 ck() { # ck <nome> <got> <want>

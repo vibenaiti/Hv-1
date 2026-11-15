@@ -80,3 +80,5 @@
 #define OFF_SCR_BC_PTR      0x120
 #define OFF_SCR_HASH        0x348
 #define OFF_SCR_GUID        0xb8
+#define OFF_CAM_VIEWPORTSIZE 0x2c4
+#define OFF_MODEL_PRIMARY    0x240

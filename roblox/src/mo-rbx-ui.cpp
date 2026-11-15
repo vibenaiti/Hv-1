@@ -267,29 +267,16 @@ static BOOL CALLBACK enum_rbx_hwnd(HWND w, LPARAM lp) {
     }
     return TRUE;
 }
-// W2S via ViewMatrix do VisualEngine (metodo externo — game-updated a cada frame)
-static int w2s_project(float wx, float wy, float wz, float* sx, float* sy) {
-    uint64_t ve = r64(g_base + OFF_VE_PTR);
-    if (!is_ptr(ve)) return 0;
-    float m[16];
-    if (!mo_read(ve + OFF_VE_VIEWMATRIX, m, sizeof(m))) return 0;
-    // NDC eh resolucao-independente: projeta no tamanho REAL da tela (overlay)
-    float sw = (float)GetSystemMetrics(SM_CXSCREEN);
-    float sh = (float)GetSystemMetrics(SM_CYSCREEN);
-    float qx = wx * m[0] + wy * m[1] + wz * m[2] + m[3];
-    float qy = wx * m[4] + wy * m[5] + wz * m[6] + m[7];
-    float qw = wx * m[12] + wy * m[13] + wz * m[14] + m[15];
-    if (qw < 0.1f) return 0;
-    float ndx = qx / qw, ndy = qy / qw;
-    *sx = (ndx + 1.0f) * 0.5f * sw;
-    *sy = (1.0f - ndy) * 0.5f * sh;
-    return 1;
-}
+// W2S: implementacao unica no core (rbx::world_to_screen)
+
+// W2S: implementacao unica no core (rbx::world_to_screen) — era uma copia local ate 2026-11-15
 static int l_w2s(lua_State* S) {
     float x = (float)luaL_checknumber(S, 1), y = (float)luaL_checknumber(S, 2), z = (float)luaL_checknumber(S, 3);
     float sx = 0, sy = 0;
-    int ok = w2s_project(x, y, z, &sx, &sy);
-    lua_pushnumber(S, sx); lua_pushnumber(S, sy); lua_pushboolean(S, ok);
+    int ok = rbx::world_to_screen(x, y, z, &sx, &sy, NULL) ? 1 : 0;
+    lua_pushnumber(S, sx);
+    lua_pushnumber(S, sy);
+    lua_pushboolean(S, ok);
     return 3;
 }
 static int l_jiggle(lua_State* S) {
@@ -525,6 +512,7 @@ COLORREF g_c1 = RGB(255, 80, 80), g_c2 = RGB(200, 200, 200);
 enum { D_TEXT=1, D_SQUARE=2, D_LINE=3 };
 typedef struct {
     int used, type, visible, filled, center, outline;
+    int size_is_vec;                 // 1 = Size foi definido como Vector2 (round-trip fiel)
     float x1, y1, x2, y2;
     float r, g, b, thickness, size, alpha;
     char text[256];
@@ -601,7 +589,26 @@ static int draw_index(lua_State* S) {
     const char* k = luaL_checkstring(S, 2);
     if (!strcmp(k, "Visible")) lua_pushboolean(S, d->visible);
     else if (!strcmp(k, "Text")) lua_pushstring(S, d->text);
-    else if (!strcmp(k, "Size")) lua_pushnumber(S, d->size);
+    else if (!strcmp(k, "Position") || !strcmp(k, "From")) {
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x1; v->y = d->y1;
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+    }
+    else if (!strcmp(k, "To")) {
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x2; v->y = d->y2;
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+    }
+    else if (!strcmp(k, "Size")) {
+        if (d->size_is_vec) {
+            V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x2; v->y = d->y2;
+            luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+        } else lua_pushnumber(S, d->size);
+    }
+    else if (!strcmp(k, "Color")) {
+        // Color3 = 3 floats (mesmo layout de mod_instance.cpp); tocolor() ja' trata assim
+        float* c = (float*)lua_newuserdata(S, 3 * sizeof(float));
+        c[0] = d->r; c[1] = d->g; c[2] = d->b;
+        luaL_getmetatable(S, "RBX.Color3"); lua_setmetatable(S, -2);
+    }
     else if (!strcmp(k, "Thickness")) lua_pushnumber(S, d->thickness);
     else if (!strcmp(k, "Filled")) lua_pushboolean(S, d->filled);
     else if (!strcmp(k, "Center")) lua_pushboolean(S, d->center);
@@ -619,7 +626,7 @@ static int draw_newindex(lua_State* S) {
     else if (!strcmp(k, "Text")) { const char* t = luaL_checkstring(S, 3); strncpy(d->text, t, sizeof(d->text) - 1); }
     else if (!strcmp(k, "Size")) {
         if (lua_type(S, 3) == LUA_TNUMBER) d->size = (float)lua_tonumber(S, 3);
-        else { V2* v = tov2(S, 3); d->x2 = v->x; d->y2 = v->y; }
+        else { V2* v = tov2(S, 3); d->x2 = v->x; d->y2 = v->y; d->size_is_vec = 1; }
     }
     else if (!strcmp(k, "Position")) { V2* v = tov2(S, 3); d->x1 = v->x; d->y1 = v->y; }
     else if (!strcmp(k, "From")) { V2* v = tov2(S, 3); d->x1 = v->x; d->y1 = v->y; }

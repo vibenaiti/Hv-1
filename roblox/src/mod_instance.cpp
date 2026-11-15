@@ -25,6 +25,13 @@ uint64_t find_child(uint64_t parent, const char* name);
 uint64_t find_child_by_class(uint64_t parent, const char* cls);
 int      classname_of(uint64_t inst, char* out, int maxn);
 static int pushinst(lua_State* S, uint64_t va) { return push_instance(S, va); }
+
+// decls usadas pelo inst_index antes da definicao (bloco Camera/CFrame/Vector2 fica depois)
+static int v2_push(lua_State* S, float x, float y);
+static int cf_push(lua_State* S, float x, float y, float z);
+static int cam_wtvp(lua_State* S);
+static int inst_getmodelcframe(lua_State* S);
+static int bc_push(lua_State* S, uint32_t n);
 int push_vector3(lua_State* S, float x, float y, float z);
 void register_vector3(lua_State* S);
 void register_color3(lua_State* S);
@@ -266,7 +273,18 @@ static void sig_fire(lua_State* S, int ref, uint64_t arg_inst, int has_arg) {
     if (has_arg) pushinst(S, arg_inst);
     if (lua_pcall(S, has_arg ? 1 : 0, 0, 0) != 0) {
         const char* er = lua_tostring(S, -1);
-        rbx::log("[erro] sinal: %s", er ? er : "?");
+        // limite: um erro por frame inundava o log (medido: centenas de linhas iguais).
+        // Registra a 1a ocorrencia de cada mensagem e depois a cada 120 falhas.
+        static char last[192] = {0};
+        static int same = 0;
+        if (!er) er = "?";
+        if (strncmp(last, er, sizeof(last) - 1) != 0) {
+            strncpy_s(last, sizeof(last), er, _TRUNCATE);
+            same = 0;
+            rbx::log("[erro] sinal: %s", er);
+        } else if (++same % 120 == 0) {
+            rbx::log("[erro] sinal (x%d): %s", same + 1, er);
+        }
         lua_pop(S, 1);
     }
 }
@@ -355,6 +373,7 @@ static int enum_index(lua_State* S) {       // Enum.<X> -> tabela (criada sob de
     lua_setmetatable(S, -2);
     return 1;
 }
+
 
 void register_aux_values(lua_State* S) {
     luaL_newmetatable(S, "RBX.Rect");
@@ -741,8 +760,24 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "GetPlayerFromCharacter")){ lua_pushcfunction(S, inst_getplayerfromchar); return 1; }
         if (!strcmp(k, "LocalPlayer"))          { return pushinst(S, r64(r->va + OFF_PLAYERS_LOCAL)); }
     }
+    if (!_stricmp(cls, "Camera")) {
+        if (!strcmp(k,"WorldToViewportPoint") || !strcmp(k,"WorldToScreenPoint")) { lua_pushcfunction(S, cam_wtvp); return 1; }
+        if (!strcmp(k,"Position")) { float p[3]={0,0,0}; mem_read(r->va + OFF_CAM_POS, p, 12);
+            V3* v=(V3*)lua_newuserdata(S,sizeof(V3)); v->x=p[0]; v->y=p[1]; v->z=p[2];
+            luaL_getmetatable(S,"RBX.Vector3"); lua_setmetatable(S,-2); return 1; }
+        if (!strcmp(k,"ViewportSize")) { float p[2]={0,0}; mem_read(r->va + OFF_CAM_VIEWPORTSIZE, p, 8); return v2_push(S, p[0], p[1]); }
+        if (!strcmp(k,"FieldOfView")) { lua_pushnumber(S, rf(r->va + OFF_CAM_FOV)); return 1; }
+        if (!strcmp(k,"CFrame")) { float p[3]={0,0,0}; mem_read(r->va + OFF_CAM_POS, p, 12); return cf_push(S, p[0], p[1], p[2]); }
+    }
+    if (!_stricmp(cls, "Model") || !_stricmp(cls, "Tool") || !_stricmp(cls, "Accessory")) {
+        if (!strcmp(k,"GetModelCFrame") || !strcmp(k,"GetPivot")) { lua_pushcfunction(S, inst_getmodelcframe); return 1; }
+        if (!strcmp(k,"PrimaryPart")) { return pushinst(S, r64(r->va + OFF_MODEL_PRIMARY)); }
+    }
+    if (!strcmp(k, "CurrentCamera")) { return pushinst(S, r64(r->va + OFF_WS_CAMERA)); }
     if (!_stricmp(cls, "Player")) {
         if (!strcmp(k, "UserId")) { lua_pushnumber(S, (double)r64(r->va + OFF_PLAYER_USERID)); return 1; }
+        if (!strcmp(k, "TeamColor")) { return bc_push(S, (uint32_t)r32(r->va + OFF_PLAYER_TEAMCOLOR)); }
+        if (!strcmp(k, "Team")) { return pushinst(S, r64(r->va + OFF_PLAYER_TEAM)); }
         if (!strcmp(k, "DisplayName")) { char d[64]={0}; rstr(r->va + OFF_PLAYER_DISPNAME, d, sizeof(d)); lua_pushstring(S, d); return 1; }
         if (!strcmp(k, "Character")) { return pushinst(S, r64(r->va + OFF_PLAYER_CHAR)); }
         if (!strcmp(k, "Team")) { return pushinst(S, r64(r->va + OFF_PLAYER_TEAM)); }
@@ -934,6 +969,137 @@ static int game_index(lua_State* S) {
 }
 
 // ---- registro (dono unico dos globais game/workspace/Instance) ----
+// ---- Vector2: o modulo criava userdata "RBX.Vector2" mas NUNCA registrava a metatable nem o
+// global (defeito medido: Vector2.new era nil e os Vector2 de GUI vinham sem metatable) ----
+static V2* tov2(lua_State* S, int i) { return (V2*)luaL_checkudata(S, i, "RBX.Vector2"); }
+static int v2_push(lua_State* S, float x, float y) {
+    V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = x; v->y = y;
+    luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+    return 1;
+}
+static int v2_new(lua_State* S) {
+    return v2_push(S, (float)luaL_optnumber(S,1,0), (float)luaL_optnumber(S,2,0));
+}
+static int v2_index(lua_State* S) {
+    V2* v = tov2(S,1); const char* k = luaL_checkstring(S,2);
+    if (!strcmp(k,"X")) lua_pushnumber(S, v->x);
+    else if (!strcmp(k,"Y")) lua_pushnumber(S, v->y);
+    else if (!strcmp(k,"Magnitude")) lua_pushnumber(S, sqrt(v->x*v->x + v->y*v->y));
+    else lua_pushnil(S);
+    return 1;
+}
+static int v2_tostring(lua_State* S) { V2* v = tov2(S,1); lua_pushfstring(S, "%f, %f", v->x, v->y); return 1; }
+
+// ---- CFrame (PARCIAL: posicao apenas; rotacao nao e' modelada e isso vai ao log uma vez) ----
+struct CF { float x, y, z; };
+static int g_cframe_warned = 0;
+static CF* tocf(lua_State* S, int i) { return (CF*)luaL_checkudata(S, i, "RBX.CFrame"); }
+static int cf_push(lua_State* S, float x, float y, float z) {
+    CF* c = (CF*)lua_newuserdata(S, sizeof(CF)); c->x = x; c->y = y; c->z = z;
+    luaL_getmetatable(S, "RBX.CFrame"); lua_setmetatable(S, -2);
+    if (!g_cframe_warned) { g_cframe_warned = 1; rbx::log("[gap] CFrame parcial: so posicao (X/Y/Z/Position); rotacao vem [0,0,-1]"); }
+    return 1;
+}
+static int cf_new(lua_State* S) {
+    if (lua_type(S,1) == LUA_TUSERDATA) { V3* v = (V3*)luaL_checkudata(S,1,"RBX.Vector3"); return cf_push(S, v->x, v->y, v->z); }
+    return cf_push(S, (float)luaL_optnumber(S,1,0), (float)luaL_optnumber(S,2,0), (float)luaL_optnumber(S,3,0));
+}
+static int cf_index(lua_State* S) {
+    CF* c = tocf(S,1); const char* k = luaL_checkstring(S,2);
+    if (!strcmp(k,"X")) lua_pushnumber(S, c->x);
+    else if (!strcmp(k,"Y")) lua_pushnumber(S, c->y);
+    else if (!strcmp(k,"Z")) lua_pushnumber(S, c->z);
+    else if (!strcmp(k,"Position") || !strcmp(k,"p")) {
+        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = c->x; v->y = c->y; v->z = c->z;
+        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    } else if (!strcmp(k,"LookVector")) {
+        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = 0; v->y = 0; v->z = -1;
+        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    } else lua_pushnil(S);
+    return 1;
+}
+static int cf_tostring(lua_State* S) { CF* c = tocf(S,1); lua_pushfstring(S, "%f, %f, %f", c->x, c->y, c->z); return 1; }
+
+// ---- Camera / Model (usados pelo ESP externo do corpus) ----
+static int part_position(uint64_t part, float out[3]) {
+    uint64_t prim = r64(part + OFF_PART_PRIM);
+    if (!is_ptr(prim)) return 0;
+    return mem_read(prim + OFF_PRIM_POS, out, 12) ? 1 : 0;
+}
+static uint64_t first_base_part(uint64_t model) {
+    uint64_t pp = r64(model + OFF_MODEL_PRIMARY);
+    if (is_ptr(pp)) return pp;
+    uint64_t hrp = find_child(model, "HumanoidRootPart");
+    if (is_ptr(hrp)) return hrp;
+    uint64_t arr = r64(model + OFF_INST_CHILDREN);
+    if (!is_ptr(arr)) return 0;
+    uint64_t st = 0, en = 0;
+    mem_read(arr, &st, 8); mem_read(arr + 8, &en, 8);
+    if (!is_ptr(st) || !is_ptr(en) || en <= st) return 0;
+    uint64_t n = (en - st) / 8; if (n > 256) n = 256;
+    for (uint64_t i = 0; i < n; i++) {
+        uint64_t c = r64(st + i * 8);
+        if (!is_ptr(c)) continue;
+        char cn[64] = {0};
+        if (!classname_of(c, cn, sizeof(cn))) continue;
+        if (!strncmp(cn,"Part",4) || !strncmp(cn,"MeshPart",8) || !strncmp(cn,"WedgePart",9) ||
+            !strncmp(cn,"UnionOperation",14) || !strncmp(cn,"TrussPart",9) || !strncmp(cn,"CornerWedgePart",15)) return c;
+    }
+    return 0;
+}
+static int inst_getmodelcframe(lua_State* S) {
+    RInst* r = toinst(S, 1);
+    float p[3] = {0, 0, 0};
+    uint64_t part = first_base_part(r->va);
+    if (is_ptr(part)) part_position(part, p);
+    return cf_push(S, p[0], p[1], p[2]);
+}
+static int cam_wtvp(lua_State* S) {   // (Vector3) -> Vector3(x,y na tela; z = depth), visivel
+    // Contrato da API real: WorldToViewportPoint devolve Vector3 (Z = profundidade) e boolean.
+    // A 1a versao devolveu Vector2+bool+numero e o script quebrava em `a.Z` (medido).
+    RInst* r = toinst(S, 1);
+    V3* v = (V3*)luaL_checkudata(S, 2, "RBX.Vector3");
+    float sx = 0, sy = 0, d = 0;
+    int ok = rbx::world_to_screen(v->x, v->y, v->z, &sx, &sy, &d) ? 1 : 0;
+    (void)r;
+    V3* o = (V3*)lua_newuserdata(S, sizeof(V3));
+    o->x = sx; o->y = sy; o->z = ok ? d : 0.0f;
+    luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    lua_pushboolean(S, ok);
+    return 2;
+}
+
+
+// ---- BrickColor (bloqueio medido: ESP usa player.TeamColor.Color) ----
+// .Number e' o valor real lido do cliente. A COR e' sintetica: nao temos a paleta oficial do engine
+// aqui, entao derivamos um cinza do numero e avisamos no log — cor de time e' cosmética, mas o
+// numero e' dado real. Nao invento paleta.
+struct BC { uint32_t n; };
+static BC* tobc(lua_State* S, int i) { return (BC*)luaL_checkudata(S, i, "RBX.BrickColor"); }
+static int g_bc_warned = 0;
+static int bc_push(lua_State* S, uint32_t n) {
+    BC* b = (BC*)lua_newuserdata(S, sizeof(BC)); b->n = n;
+    luaL_getmetatable(S, "RBX.BrickColor"); lua_setmetatable(S, -2);
+    if (!g_bc_warned) { g_bc_warned = 1; rbx::log("[gap] BrickColor: .Number e' real; .Color e' cinza sintetico (paleta oficial ausente)"); }
+    return 1;
+}
+static int bc_new(lua_State* S) { return bc_push(S, (uint32_t)luaL_optnumber(S, 1, 0)); }
+static int bc_index(lua_State* S) {
+    BC* b = tobc(S, 1); const char* k = luaL_checkstring(S, 2);
+    if (!strcmp(k, "Number")) { lua_pushnumber(S, b->n); return 1; }
+    if (!strcmp(k, "Name"))   { lua_pushfstring(S, "BrickColor%d", b->n); return 1; }
+    if (!strcmp(k, "Color") || !strcmp(k, "color")) {
+        float g = (float)((b->n % 64) / 63.0);   // sintetico, documentado acima
+        C3* c = (C3*)lua_newuserdata(S, sizeof(C3));
+        c->r = g; c->g = g; c->b = g;
+        luaL_getmetatable(S, "RBX.Color3"); lua_setmetatable(S, -2);
+        return 1;
+    }
+    lua_pushnil(S);
+    return 1;
+}
+static int bc_tostring(lua_State* S) { BC* b = tobc(S, 1); lua_pushfstring(S, "BrickColor(%u)", b->n); return 1; }
+
 void register_instance(lua_State* S) {
     luaL_newmetatable(S, "RBX.Instance");
     lua_pushcfunction(S, inst_index);    lua_setfield(S, -2, "__index");
@@ -957,6 +1123,30 @@ void register_instance(lua_State* S) {
     lua_newtable(S);
     lua_pushcfunction(S, l_instance_new); lua_setfield(S, -2, "new");
     lua_setglobal(S, "Instance");
+    luaL_newmetatable(S, "RBX.BrickColor");
+    lua_pushcfunction(S, bc_index);    lua_setfield(S, -2, "__index");
+    lua_pushcfunction(S, bc_tostring); lua_setfield(S, -2, "__tostring");
+    lua_pushstring(S, "BrickColor");   lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, bc_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "BrickColor");
+    luaL_newmetatable(S, "RBX.Vector2");
+    lua_pushcfunction(S, v2_index);    lua_setfield(S, -2, "__index");
+    lua_pushcfunction(S, v2_tostring); lua_setfield(S, -2, "__tostring");
+    lua_pushstring(S, "Vector2");      lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, v2_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "Vector2");
+    luaL_newmetatable(S, "RBX.CFrame");
+    lua_pushcfunction(S, cf_index);    lua_setfield(S, -2, "__index");
+    lua_pushcfunction(S, cf_tostring); lua_setfield(S, -2, "__tostring");
+    lua_pushstring(S, "CFrame");       lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
+    lua_newtable(S);
+    lua_pushcfunction(S, cf_new); lua_setfield(S, -2, "new");
+    lua_setglobal(S, "CFrame");
     luaL_newmetatable(S, "RBX.Signal");
     lua_newtable(S);
     lua_pushcfunction(S, sig_connect_impl); lua_setfield(S, -2, "Connect");

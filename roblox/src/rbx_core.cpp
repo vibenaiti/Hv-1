@@ -247,4 +247,25 @@ int exec_source(lua_State* L, const char* src, size_t len, const char* chunkname
     return lua_pcall(L, 0, 0, 0);
 }
 
+// ---- W2S (movido de mo-rbx-ui.cpp em 2026-11-15: UI e CLI usam o mesmo dono) ----
+bool world_to_screen(float wx, float wy, float wz, float* sx, float* sy, float* depth) {
+    uint64_t ve = r64(base() + OFF_VE_PTR);
+    if (!is_ptr(ve)) return false;
+    float m[16];
+    if (!mem_read(ve + OFF_VE_VIEWMATRIX, m, sizeof(m))) return false;
+    // NDC e' resolucao-independente: projeta no tamanho real da tela
+    float sw = (float)GetSystemMetrics(SM_CXSCREEN);
+    float sh = (float)GetSystemMetrics(SM_CYSCREEN);
+    float qx = wx * m[0] + wy * m[1] + wz * m[2] + m[3];
+    float qy = wx * m[4] + wy * m[5] + wz * m[6] + m[7];
+    float qw = wx * m[12] + wy * m[13] + wz * m[14] + m[15];
+    if (depth) *depth = qw;
+    if (qw < 0.1f) return false;
+    float ndx = qx / qw, ndy = qy / qw;
+    *sx = (ndx + 1.0f) * 0.5f * sw;
+    *sy = (1.0f - ndy) * 0.5f * sh;
+    return true;
+}
+
 } // namespace rbx
+
