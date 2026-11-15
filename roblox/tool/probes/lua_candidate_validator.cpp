@@ -410,17 +410,31 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
     printf("MEASURE cv: L=0x%llX gt=0x%llX | sonda typeof tt=%d (TValue 0x%llX) | game: TValue 0x%llX valor 0x%llX tt=%d\n",
            L, gt, ftt, tv_typeof, tv_game, gv, gtt);
 
-    // ordem: score desc (camada de API + status-check primeiro). Medido na tentativa anterior:
-    // sondar em ordem de endereco gastou a unica chamada util no candidato MAIS improvavel.
-    int order[RCM_MAX_CAND]; int nord = 0;
-    for (int i = 0; i < xs->nodes && i < RCM_MAX_CAND; i++) order[nord++] = i;
-    for (int a = 0; a < nord; a++)
-        for (int b = a + 1; b < nord; b++)
-            if (xs->list[order[b]].score > xs->list[order[a]].score) { int t = order[a]; order[a] = order[b]; order[b] = t; }
+    // Lista de trabalho.
+    //   - sem `only`: os nos do scanner, ordem por score desc (camada de API primeiro). Medido:
+    //     sondar em ordem de endereco gastou a unica chamada util no candidato mais improvavel.
+    //   - com `only`: EXATAMENTE os RVAs pedidos, inclusive os que o scanner nao listou nesta
+    //     execucao (o conjunto de paginas legiveis muda entre rodadas -- um RVA pedido era
+    //     silenciosamente descartado e a rodada saia com "candidatos=0").
+    XsNode work[RCM_MAX_CAND]; int nord = 0;
+    if (only && n_only) {
+        for (int q = 0; q < n_only && nord < RCM_MAX_CAND; q++) {
+            memset(&work[nord], 0, sizeof(XsNode));
+            work[nord].func_rva = only[q];
+            for (int k = 0; k < xs->nodes; k++)
+                if (xs->list[k].func_rva == only[q]) { work[nord] = xs->list[k]; break; }
+            nord++;
+        }
+    } else {
+        for (int i = 0; i < xs->nodes && i < RCM_MAX_CAND; i++) work[nord++] = xs->list[i];
+        for (int a = 0; a < nord; a++)
+            for (int b = a + 1; b < nord; b++)
+                if (work[b].score > work[a].score) { XsNode t = work[a]; work[a] = work[b]; work[b] = t; }
+    }
 
     for (int oi = 0; oi < nord; oi++) {
-        int i = order[oi];
-        const XsNode* n = &xs->list[i];
+        int i = oi;
+        const XsNode* n = &work[i];
         CvProbe* p = &out->probes[out->n_cand];
         memset(p, 0, sizeof(*p));
         p->rva = n->func_rva;
@@ -428,11 +442,6 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
         p->score = n->score;
         // gate RELAXADO (pedido): chama rawrun + prologue com sub rsp. Medimos a faixa da .text
         // inteira; a faixa 38-40 MB da diretiva e' contada em separado porque nela caem 0 dos 13.
-        if (only && n_only) {                                  // sonda SO' a lista escolhida
-            int hit = 0;
-            for (int q = 0; q < n_only; q++) if (only[q] == n->func_rva) { hit = 1; break; }
-            if (!hit) continue;
-        }
         if (n->func_rva >= 0x2600000ULL && n->func_rva < 0x2800000ULL) out->range_only_38_40mb++;
         out->n_cand++;
 

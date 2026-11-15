@@ -708,6 +708,7 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                 sx.source_len, sx.snippet_va, sx.load_attempted ? "true" : "false", sx.load_ok ? "true" : "false",
                 sx.load_err, sx.load_ms, sx.ran ? "true" : "false", sx.run_rax,
                 sx.run_faulted ? "true" : "false", sx.ret_tt, sx.fallback, sx.exec_ms);
+        fprintf(jf, "  \"lua_pcall_rva\": %llu,\n", cv.valid_rva);
         fprintf(jf, "  \"stubs\": {\"lua_pcall_stub\": %llu, \"lua_loadstring_stub\": %llu},\n", stub_pcall, stub_load);
         fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n", status, test_out);
         unsigned long long img = 0, iend = 0;
