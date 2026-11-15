@@ -3,6 +3,17 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.9 — 2026-11-15 — B1: prova de escrita/execucao in-process (probe novo, sem recompilar os 3 binarios)
+- `roblox/tool/probes/hv_b1.cpp` + build em `build-probe.bat`: sonda pagina-a-pagina, WPM/RPM
+  16 B com readback, stub que SOMA operandos (`0x1111+0x2222`, retorno `0x600D`) e retirada de
+  patch com contador de reentrancia.
+- Medido: controle `victim.exe` **B1=PASS** (soma `0x3333`, ret `0x600D`, magic `0xB1B1B1B1B1`);
+  cliente pid 19588 **escrita PASS** (`wpm err=0 16/16`, readback `sim`, 4/4 paginas legiveis) e
+  **execucao FAIL** (magic `0x0`) — o cliente morreu nessa corrida (pid novo `17856`).
+- `hv_status` ficou obsoleto (`pid=19588`); executor nao re-resolve pid.
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
+- Evidencia: `roblox/docs/B1-EVIDENCIA-2026-11-15.md`.
+
 ## v3.5.8 — 2026-11-15 — P1.2b: canario de escopo de AUX + A/B de encoder (host recompilado)
 - `rbx_compiler.cpp`: `compile_source_variant()` com 4 variantes (raw / W palavra inteira / O so
   opcode / a so AUX = controle negativo) e censo `inst_words`/`aux_words` por `Luau::getOpLength`.
