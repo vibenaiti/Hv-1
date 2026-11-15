@@ -22,6 +22,8 @@
 #include <string.h>
 #include "hde64.h"
 #include "dr_manager.h"
+#include "luau_resolver.h"
+#include "call_stub.h"
 
 static DWORD find_pid(const char* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -174,7 +176,8 @@ static int is_lua_state(HANDLE hp, unsigned long long L, unsigned long long* gt_
     return 1;
 }
 
-static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const char* modname) {
+static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const char* modname,
+                          unsigned long long game_obj) {
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);
     if (!hp) { printf("SCRAPE=FAIL (OpenProcess)\n"); return 1; }
@@ -282,9 +285,31 @@ static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const ch
     printf("MEASURE scraped=%llu B ret_addrs=%llu lua_state=0x%llX gt=0x%llX scan_ms=%llu\n",
            scanned, retp, found, found_gt, scan_ms);
 
-    const char* status = found
-        ? "BLOCKED_NO_RVA: luau_load/luaL_loadstring/lua_pcall sem RVA nesta build (0x2691BD0 refutado)"
-        : "NO_LUA_STATE_ON_STACK";
+    // ---- resolver do Luau na imagem viva (auto-teste com verdade de campo + censo + vtable)
+    LrReport lr; memset(&lr, 0, sizeof(lr));
+    int lr_ok = luau_resolve(pid, modname, game_obj, 10ULL * 1024 * 1024, &lr);
+    printf("MEASURE resolver ok=%d base=0x%llX varridos=%llu B selftest=%s@0x%llX\n",
+           lr_ok, lr.base, lr.scanned, lr.selftest_ok ? "ok" : "FALHOU", lr.selftest_rva);
+    for (int i = 0; i < lr.n_patterns; i++)
+        printf("MEASURE scan %-16s hits=%llu%s\n", lr.pats[i].name, lr.pats[i].total,
+               (lr.pats[i].total == 1) ? " (UNICO -> resolvivel)" : " (ambiguo/ausente -> NAO chame)");
+    if (lr.vt_count) {
+        printf("MEASURE vtable(game)=0x%llX entradas=%d\n", lr.vtable, lr.vt_count);
+        for (int i = 0; i < lr.vt_count; i++)
+            if (lr.vt_entries[i] >= lr.base) printf("MEASURE vt[%d] rva=0x%llX\n", i, lr.vt_entries[i] - lr.base);
+    }
+    unsigned long long resolved_getglobal = 0, resolved_pcall = 0;
+    for (int i = 0; i < lr.n_patterns; i++) {
+        if (lr.pats[i].total != 1) continue;
+        if (!strcmp(lr.pats[i].name, "lua_getglobal")) resolved_getglobal = lr.base + lr.pats[i].hits[0].rva;
+        if (!strcmp(lr.pats[i].name, "lua_pcall")) resolved_pcall = lr.base + lr.pats[i].hits[0].rva;
+    }
+
+    const char* status;
+    if (!found) status = "NO_LUA_STATE_ON_STACK";
+    else if (!resolved_getglobal || !resolved_pcall)
+        status = "BLOCKED_PATTERN_AMBIGUOUS: nenhuma assinatura candidata e' unica na imagem viva";
+    else status = "RESOLVED_PENDING_CALL_TEST";
     FILE* jf = fopen(out_json, "wb");
     if (jf) {
         SYSTEMTIME st; GetLocalTime(&st);
@@ -295,7 +320,15 @@ static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const ch
         fprintf(jf, "  \"scan_ms\": %llu,\n", scan_ms);
         fprintf(jf, "  \"lua_state_found\": %s,\n  \"lua_state_addr\": %llu,\n  \"lua_state_gt\": %llu,\n",
                 found ? "true" : "false", found, found_gt);
-        fprintf(jf, "  \"game_object_addr\": 0,\n  \"lua_exec_status\": \"%s\",\n", status);
+        fprintf(jf, "  \"game_object_addr\": %llu,\n  \"lua_exec_status\": \"%s\",\n", game_obj, status);
+        fprintf(jf, "  \"luau_functions_resolved\": {\"lua_getglobal\": %llu, \"lua_pcall\": %llu, \"luaL_loadstring\": 0},\n",
+                resolved_getglobal, resolved_pcall);
+        fprintf(jf, "  \"stub_addresses\": [],\n");
+        fprintf(jf, "  \"resolver\": {\"ok\": %d, \"base\": %llu, \"scanned\": %llu, \"selftest_ok\": %d, \"selftest_rva\": %llu, \"vtable\": %llu, \"vt_count\": %d, \"patterns\": [",
+                lr_ok, lr.base, lr.scanned, lr.selftest_ok, lr.selftest_rva, lr.vtable, lr.vt_count);
+        for (int i = 0; i < lr.n_patterns; i++)
+            fprintf(jf, "%s{\"name\": \"%s\", \"hits\": %llu}", i ? "," : "", lr.pats[i].name, lr.pats[i].total);
+        fprintf(jf, "]},\n");
         fprintf(jf, "  \"offsets_used\": {\"LS_global\": \"0x60\", \"GS_mainthread\": \"0x1e0\", \"LG_DELTA\": \"0x90\", \"LS_gt\": \"0x78\"},\n");
         fprintf(jf, "  \"alive\": %s\n}\n", (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
         fclose(jf);
@@ -331,6 +364,7 @@ int main(int argc, char** argv) {
     unsigned long long targets[4]; int ntgt = 0;
     unsigned long long victim_hot = 0;
     int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0, lua_scrape = 0;
+    unsigned long long game_obj = 0, call_va = 0, arg1 = 0, arg2 = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -342,6 +376,10 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--try-crt")) try_crt = 1;   // fallback: CreateRemoteThread(LoadLibraryW)
         if (!strcmp(argv[i], "--raw-veh")) raw_veh = 1;   // VEH em codigo dinamico (sem imagem)
         if (!strcmp(argv[i], "--lua-scrape")) lua_scrape = 1;   // hook + varredura de pilha, SEM DR
+        if (!strcmp(argv[i], "--game-obj") && i + 1 < argc) game_obj = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--call2") && i + 1 < argc) call_va = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--arg1") && i + 1 < argc) arg1 = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--arg2") && i + 1 < argc) arg2 = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--victim-hot") && i + 1 < argc) victim_hot = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--targets") && i + 1 < argc) {
             char* s = argv[++i];
@@ -349,7 +387,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname);
+    if (call_va) return run_call2(pid, call_va, arg1, arg2, out_json, seconds, modname);
+    if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname, game_obj);
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);
