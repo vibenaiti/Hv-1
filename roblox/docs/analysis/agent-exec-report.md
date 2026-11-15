@@ -7,10 +7,27 @@
          nossa v3.5.0 e foi corrigida na v3.5.1);
        - as strings de ancora: medidas ao vivo por aob_live.py (RVAs em
          roblox/docs/VM-P1-lua_state.md secao 8 e no handoff v5);
-       - o xref por string: testado com controle positivo (ScriptContext::Resume acha a sua);
-         para lua_newstate/loadsafe o teste deu 0 hits dentro da propria funcao -> a string e'
-         carregada por tabela, entao essa rota NAO resolve esses enderecos.
+       - o xref por string: testado com controle positivo (ScriptContext::Resume acha a sua em
+         0x4379DBF, 16384 B lidos); para lua_newstate/loadsafe deu 0 hits. ATENCAO: a PRIMEIRA versao
+         desse teste estava cega (ReadProcessMemory de 0x1000 que cruza pagina NOACCESS devolve 0
+         bytes) e a conclusao "carregada por tabela" saiu dela; com o instrumento corrigido o
+         negativo para lua_newstate/GetLuaStateForInstance e' real, mas o de loadsafe e' FRACO
+         (so' 1072 de 36.864 B legiveis). Detalhe no handoff v5 (armadilha 24).
      Nada aqui entra em release sem reproducao propria.
+
+     RECONCILIACAO (2026-11-15, medida neste host/processo pelo agente principal):
+     1. "ScriptContext = *(job+0x1F8)" REFUTADO: para os DOIS WaitingHybridScriptsJob o
+        +0x1F8 le 0x7FF6B1A10C80, que esta' DENTRO da imagem do modulo (mesmo valor nos dois jobs),
+        ou seja nao e' campo de job nem o ScriptContext. A cadeia verificada e' job+0x1C0 ->
+        (ScriptContext) cujo +0x60 == DataModel (True no job do jogo, medido de novo agora).
+     2. capabilities/identity: o valor do relatorio (identity 7, caps 0x7800000FFFFFFF3F) foi
+        derivado de um enum; NENHUM dos dois candidatos aparece como literal de 8 bytes em memoria
+        legivel do modulo (nem 0x7800000FFFFFFF3F, nem o medido 0x303FFFFFFFFFFF0B) - os dois sao
+        construidos em runtime. O que os threads do jogo carregam de fato e' identity.type=3 e
+        caps=0x303FFFFFFFFFFF0B (64/64 medidos). P1.3 deve testar por medicao, nao adotar.
+     3. O "bloqueio externo" declarado ("nao existe cliente dessa hash neste host") e' FALSO: a
+        pasta do bootstrapper e' version-f0ea5da9412f4e35, mas a hash do cliente e' version-
+        4ea8e85481e34f46 e aparece em 10/10 logs do Player. Pasta != hash do build.
 -->
 
 # HV-2 — Relatório de Execução In-Process (Roblox client `version-4ea8e85481e34f46`, channel `0.747.0.7471481`)

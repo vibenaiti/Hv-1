@@ -163,6 +163,14 @@ campo de contagem = **5187**, igual ao `threadCount` do `Shared`):
 64/64 membros amostrados: capabilities == 0x303FFFFFFFFFFF0B
 ```
 
+**Dois candidatos para P1.3, e nenhum dos dois e' constante no binario.** Um relatorio de execucao
+(anexo, `roblox/docs/analysis/agent-exec-report.md`) propoe o par derivado de um enum de capabilities
+`identity = 7` / `capabilities = 0x7800000FFFFFFF3F` (+ `EXECUTOR_MARK 0x7800000FFFFFFF7F`).
+Varredura da memoria legivel do modulo pelas DUAS constantes de 8 bytes: **0 ocorrencias de
+qualquer uma** — os dois valores sao construidos em runtime, entao nao ha' como decidir por busca de
+constante. O que os threads do jogo realmente carregam e' o par medido acima; teste esse primeiro, o
+do relatorio depois, e registre qual faz `Instance.new` criar.
+
 Ou seja: **os valores-alvo de P1.3 nao sao mais chute** — identidade 3 e a mascara
 `0x303FFFFFFFFFFF0B` sao o que o proprio cliente usa nos threads do jogo. A thread principal
 (`state_va` selecionado) tem `identity.type = 0` e `capabilities = 0`, coerente com "a main thread
