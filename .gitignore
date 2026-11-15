@@ -11,6 +11,7 @@
 !/roblox/
 !/roblox/**
 !/release-notes-*.md
+!/CHANGELOG.md
 
 # Generated outputs and caches inside the canonical tree.
 /src/**/out/
@@ -44,3 +45,6 @@
 *.der
 .env
 .env.*
+
+# Saidas de medicao dos probes (dados, nao codigo).
+/roblox/tool/probes/*.json
