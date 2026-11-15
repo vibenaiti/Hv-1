@@ -1,0 +1,349 @@
+// hv_dr.cpp — controlador do interceptor por hardware breakpoint (metade EXTERNA).
+//
+// Fluxo (cada passo com pre-condicao medida, nada presumido):
+//   1. cria a secao "Global\hv1_dr" (a DLL vai mapea-la);
+//   2. injeta dr_interceptor.dll usando o vetor JA' MEDIDO do projeto: hook em
+//      user32!PeekMessageW (pagina gravavel) cujo detour chama LoadLibraryA(path) UMA vez;
+//   3. bombeia mensagens ate' a DLL escrever stage>=2 (VEH instalado) na secao;
+//   4. arma Dr0..Dr3 (exec, byte) nos VAs alvo, em TODAS as threads do processo (o breakpoint e'
+//      por thread) via SetThreadContext — medido OK 6/6 no cliente;
+//   5. espera hits; o VEH in-process copia RCX/RDX/R8/R9/RIP para a secao e desarma o DR;
+//   6. se sobrar alvo sem captura, faz UMA rodada de round-robin com os DRs liberados;
+//   7. desarma tudo, retira o hook, escreve o JSON.
+//
+// Uso:
+//   hv_dr.exe <pid> --dll C:/hv/dr_interceptor.dll --targets 0xVA[,0xVA...]
+//              [--shm Global\hv1_dr] [--seconds 10] [--out dr_result.json] [--pump]
+//   --victim-hot RVA   atalho de teste: arma em modulo_base+0xRV (sem --targets)
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hde64.h"
+#include "dr_manager.h"
+
+static DWORD find_pid(const char* name) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
+    DWORD pid = 0;
+    if (Process32First(snap, &pe)) do {
+        if (!_stricmp(pe.szExeFile, name)) { pid = pe.th32ProcessID; break; }
+    } while (Process32Next(snap, &pe));
+    CloseHandle(snap);
+    return pid;
+}
+
+static int module_range(DWORD pid, const char* dll, unsigned long long* lo, unsigned long long* hi) {
+    HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (ms == INVALID_HANDLE_VALUE) return 0;
+    int found = 0;
+    MODULEENTRY32 me; memset(&me, 0, sizeof(me)); me.dwSize = sizeof(me);
+    if (Module32First(ms, &me)) do {
+        if (!_stricmp(me.szModule, dll)) {
+            *lo = (unsigned long long)(ULONG_PTR)me.modBaseAddr;
+            *hi = *lo + me.modBaseSize;
+            found = 1; break;
+        }
+    } while (Module32Next(ms, &me));
+    CloseHandle(ms);
+    return found;
+}
+
+static DWORD WINAPI pump_thread(LPVOID lp) {
+    struct P { volatile long* stop; DWORD pid; unsigned long long posts; }* a =
+        (struct P*)lp;
+    while (!*a->stop) {
+        EnumWindows([](HWND hw, LPARAM l) -> BOOL {
+            struct P* a = (struct P*)l; DWORD op = 0;
+            GetWindowThreadProcessId(hw, &op);
+            if (op == a->pid) {
+                for (int i = 0; i < 8 && !*a->stop; i++) { PostMessageA(hw, WM_NULL, 0, 0); a->posts++; Sleep(10); }
+            }
+            return TRUE;
+        }, (LPARAM)a);
+        Sleep(5);
+    }
+    return 0;
+}
+
+struct Emit {
+    unsigned char b[256]; int n;
+    Emit() : n(0) {}
+    void u8(unsigned v) { b[n++] = (unsigned char)v; }
+    void u32(unsigned v) { memcpy(b + n, &v, 4); n += 4; }
+    void u64(unsigned long long v) { memcpy(b + n, &v, 8); n += 8; }
+    void rax(unsigned long long v) { u8(0x48); u8(0xB8); u64(v); }
+    void rcx(unsigned long long v) { u8(0x48); u8(0xB9); u64(v); }
+};
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        printf("uso: hv_dr.exe <pid|nome.exe> --dll C:/hv/dr_interceptor.dll --targets 0xVA[,0xVA...]\n"
+               "                 [--shm Global\\hv1_dr] [--seconds 10] [--out dr_result.json] [--pump]\n"
+               "       hv_dr.exe <pid|nome.exe> --dll ... --victim-hot 0xRVA\n");
+        return 2;
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+    DWORD pid = (argv[1][0] >= '0' && argv[1][0] <= '9') ? (DWORD)strtoul(argv[1], NULL, 10) : find_pid(argv[1]);
+    if (!pid) { printf("FAIL alvo nao encontrado\n"); return 1; }
+
+    const char* dllpath = "C:\\hv\\dr_interceptor.dll";
+    const char* shm_name = DRD_SHM;
+    const char* out_json = "C:\\hv\\dr_result.json";
+    const char* modname = "RobloxPlayerBeta.exe";
+    unsigned long long targets[4]; int ntgt = 0;
+    unsigned long long victim_hot = 0;
+    int seconds = 10, pump = 1;
+
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
+        if (!strcmp(argv[i], "--shm") && i + 1 < argc) shm_name = argv[++i];
+        if (!strcmp(argv[i], "--out") && i + 1 < argc) out_json = argv[++i];
+        if (!strcmp(argv[i], "--module") && i + 1 < argc) modname = argv[++i];
+        if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--pump")) pump = 1;
+        if (!strcmp(argv[i], "--victim-hot") && i + 1 < argc) victim_hot = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--targets") && i + 1 < argc) {
+            char* s = argv[++i];
+            while (*s && ntgt < 4) { targets[ntgt++] = strtoull(s, &s, 0); if (*s == ',') s++; else break; }
+        }
+    }
+
+    HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    printf("MEASURE openprocess err=%lu pid=%lu\n", hp ? 0 : GetLastError(), pid);
+    if (!hp) { printf("DR=FAIL (OpenProcess)\n"); return 1; }
+
+    unsigned long long base = 0, end = 0;
+    if (!module_range(pid, modname, &base, &end)) { printf("FAIL modulo %s nao enumerado\n", modname); return 1; }
+    if (victim_hot) { targets[0] = base + victim_hot; ntgt = 1; }
+    if (!ntgt) { printf("FAIL nenhum alvo (--targets ou --victim-hot)\n"); return 1; }
+    printf("MEASURE module=%s base=0x%llX alvos=%d\n", modname, base, ntgt);
+    for (int i = 0; i < ntgt; i++) printf("MEASURE alvo[%d]=0x%llX\n", i, targets[i]);
+
+    // ---- 1. secao
+    HANDLE hmap = NULL;
+    DrShmOut* shm = DrdCreateShm(shm_name, &hmap);
+    if (!shm) { printf("FAIL CreateFileMapping err=%lu\n", GetLastError()); return 1; }
+    printf("MEASURE shm criar ok magic=0x%llX\n", shm->magic);
+
+    // A secao precisa ser MAPEADA POR NOS dentro do alvo: o cliente roda em IL menor que este
+    // processo, e OpenFileMapping de um objeto criado por processo elevado falha por politica de
+    // integridade (medido: a DLL carregava, stage ficava 0, err=0). NtMapViewOfSection nao depende
+    // da DACL do objeto — o handle e' nosso.
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    typedef LONG (WINAPI* pNtMap)(HANDLE, HANDLE, void**, ULONG_PTR, SIZE_T, PLARGE_INTEGER, SIZE_T*, ULONG, ULONG, ULONG);
+    pNtMap pMapSec = (pNtMap)GetProcAddress(ntdll, "NtMapViewOfSection");
+    void* rview = NULL; SIZE_T vsize = 0;
+    LONG mst = pMapSec ? pMapSec(hmap, hp, &rview, 0, 0, NULL, &vsize, 2, 0, PAGE_READWRITE) : -1;
+    printf("MEASURE shm no alvo status=0x%lX view=%p size=%llu\n", (unsigned long)mst, rview, (unsigned long long)vsize);
+    if (mst < 0 || !rview) { printf("FAIL shm no alvo\n"); return 1; }
+    unsigned long long shm_remote_va = (unsigned long long)(ULONG_PTR)rview;
+
+    // ---- 2. injecao da DLL pelo vetor do B1 (hook em user32!PeekMessageW)
+    size_t plen = strlen(dllpath) + 1;
+    unsigned char* ppath = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    SIZE_T bw = 0;
+    if (!ppath || !WriteProcessMemory(hp, ppath, dllpath, plen, &bw)) {
+        printf("FAIL wpm path err=%lu\n", GetLastError()); return 1;
+    }
+    HMODULE hk32l = GetModuleHandleA("kernel32.dll");
+    unsigned long long k32_rva = (unsigned long long)((ULONG_PTR)GetProcAddress(hk32l, "LoadLibraryA") - (ULONG_PTR)hk32l);
+    unsigned long long k32_t = 0, k32_e = 0;
+    if (!module_range(pid, "kernel32.dll", &k32_t, &k32_e)) { printf("FAIL kernel32 no alvo\n"); return 1; }
+    unsigned long long loadlib_va = k32_t + k32_rva;
+    unsigned long long getproc_va = k32_t + (unsigned long long)((ULONG_PTR)GetProcAddress(hk32l, "GetProcAddress") - (ULONG_PTR)hk32l);
+    printf("MEASURE LoadLibraryA no alvo=0x%llX GetProcAddress=0x%llX (rva 0x%llX)\n", loadlib_va, getproc_va, k32_rva);
+
+    // string "DrHandlerInitAt" numa pagina do alvo (o detour a passa a GetProcAddress)
+    unsigned char* pname = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    const char* expname = "DrHandlerInitAt";
+    if (!pname || !WriteProcessMemory(hp, pname, expname, strlen(expname) + 1, &bw)) {
+        printf("FAIL wpm expname err=%lu\n", GetLastError()); return 1;
+    }
+
+    HMODULE hloc = LoadLibraryA("user32.dll");
+    FARPROC pe = GetProcAddress(hloc, "PeekMessageW");
+    unsigned long long u_rva = (unsigned long long)((ULONG_PTR)pe - (ULONG_PTR)hloc);
+    unsigned long long ulo = 0, uhi = 0;
+    if (!module_range(pid, "user32.dll", &ulo, &uhi)) { printf("FAIL user32 no alvo\n"); return 1; }
+    unsigned long long hook_va = ulo + u_rva;
+
+    unsigned char pro[32] = {0}; SIZE_T rd = 0;
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, 32, &rd)) { printf("FAIL rpm prologo err=%lu\n", GetLastError()); return 1; }
+    int stolen = 0;
+    for (int i = 0; i < 12 && stolen < 14; i++) {
+        hde64s hs; memset(&hs, 0, sizeof(hs));
+        unsigned int len = hde64_disasm(pro + stolen, &hs);
+        if (!len || (hs.flags & F_ERROR)) { printf("FAIL hde64\n"); return 1; }
+        if ((hs.flags & F_DISP32) && (hs.modrm & 0xC7) == 0x05) { printf("FAIL prologo RIP-relativo\n"); return 1; }
+        stolen += (int)len;
+    }
+    unsigned char* code = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!code) { printf("FAIL valloc code err=%lu\n", GetLastError()); return 1; }
+    unsigned long long code_va = (unsigned long long)(ULONG_PTR)code;
+    unsigned long long tramp_va = code_va, detour_va = code_va + 0x100;
+    // A flag "ja' carregou" precisa existir NO ALVO. Usar o endereco da NOSSA vista da secao foi o
+    // defeito da 1a montagem: o alvo escrevia em VA nao mapeado e morria com AV no 1o PeekMessageW.
+    unsigned char* flagpage = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!flagpage) { printf("FAIL valloc flag err=%lu\n", GetLastError()); return 1; }
+    unsigned long long flag_va = (unsigned long long)(ULONG_PTR)flagpage;
+    printf("MEASURE flag_no_alvo=0x%llX\n", flag_va);
+
+    Emit t; memcpy(t.b, pro, stolen); t.n = stolen;
+    t.u8(0xFF); t.u8(0x25); t.u32(0); t.u64(hook_va + stolen);
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)tramp_va, t.b, t.n, &bw)) { printf("FAIL wpm tramp\n"); return 1; }
+
+    Emit d;
+    d.u8(0x9C);                                    // pushfq
+    d.u8(0x50); d.u8(0x51); d.u8(0x52);            // push rax rcx rdx
+    d.u8(0x41); d.u8(0x50); d.u8(0x41); d.u8(0x51); // push r8 r9
+    d.rax(flag_va);
+    d.u8(0x48); d.u8(0x83); d.u8(0x38); d.u8(0x00);   // cmp qword [rax],0
+    d.u8(0x0F); d.u8(0x85); { int at = d.n; d.u32(0); // jne skip
+        d.u8(0x48); d.u8(0xC7); d.u8(0x00); d.u32(1); // mov qword [rax],1
+        // (1) LoadLibraryA(path)
+        d.rcx((unsigned long long)(ULONG_PTR)ppath);
+        d.rax(loadlib_va);
+        d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+        d.u8(0xFF); d.u8(0xD0);                       // call rax
+        d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+        d.u8(0x48); d.u8(0xBA); d.u64(flag_va);       // mov rdx,flag
+        d.u8(0x48); d.u8(0x89); d.u8(0x42); d.u8(0x08); // mov [rdx+8],rax (HMODULE)
+        // (2) GetProcAddress(h, "DrHandlerInitAt")
+        d.u8(0x48); d.u8(0x89); d.u8(0xC1);           // mov rcx,rax
+        d.u8(0x48); d.u8(0xBA); d.u64((unsigned long long)(ULONG_PTR)pname);
+        d.rax(getproc_va);
+        d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+        d.u8(0xFF); d.u8(0xD0);                       // call rax
+        d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+        d.u8(0x48); d.u8(0x85); d.u8(0xC0);           // test rax,rax
+        d.u8(0x0F); d.u8(0x84); { int at2 = d.n; d.u32(0);  // jz skip
+            // (3) DrHandlerInitAt(shm_no_alvo)
+            d.rcx(shm_remote_va);
+            d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+            d.u8(0xFF); d.u8(0xD0);                   // call rax
+            d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+            int rel2 = d.n - (at2 + 4); memcpy(d.b + at2, &rel2, 4);
+        }
+        int rel = d.n - (at + 4); memcpy(d.b + at, &rel, 4);
+    }
+    d.u8(0x41); d.u8(0x59); d.u8(0x41); d.u8(0x58);   // pop r9 r8
+    d.u8(0x5A); d.u8(0x59); d.u8(0x58);               // pop rdx rcx rax
+    d.u8(0x9D);                                        // popfq
+    d.rax(tramp_va); d.u8(0xFF); d.u8(0xE0);          // jmp tramp
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)detour_va, d.b, d.n, &bw)) { printf("FAIL wpm detour\n"); return 1; }
+
+    unsigned char patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    memcpy(patch + 6, &detour_va, 8);
+    DWORD oldp = 0;
+    if (!VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &oldp)) {
+        printf("FAIL vprotect hook err=%lu\n", GetLastError()); return 1;
+    }
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, patch, 14, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, oldp, &oldp);
+    printf("MEASURE hook instalado rva=0x%llX stolen=%d detour=%d\n", u_rva, stolen, d.n);
+
+    // ---- 3. espera a DLL registrar o VEH
+    volatile long stop = 0;
+    struct P { volatile long* stop; DWORD pid; unsigned long long posts; } pa = { &stop, pid, 0 };
+    HANDLE th = pump ? CreateThread(NULL, 0, pump_thread, &pa, 0, NULL) : NULL;
+    unsigned long long t0 = GetTickCount64();
+    unsigned long long stage = 0;
+    while (GetTickCount64() - t0 < 8000) {
+        stage = shm->stage;
+        if (stage >= 2) break;
+        Sleep(20);
+    }
+    printf("MEASURE stage=%llu veh_token=0x%llX posts=%llu err=%llu\n", stage, shm->veh_token, pa.posts, shm->err);
+    { unsigned long long f[4] = {0,0,0,0}; SIZE_T g = 0;
+      if (ReadProcessMemory(hp, (void*)(ULONG_PTR)flag_va, f, 32, &g) && g == 32)
+          printf("MEASURE detour: entradas=%llu hmodule=0x%llX\n", f[2], f[1]); }
+    if (stage < 2) {
+        printf("DR=FAIL (VEH nao instalado: dll carregou? veja module list)\n");
+        stop = 1; if (th) { WaitForSingleObject(th, 1000); CloseHandle(th); }
+        return 1;
+    }
+    { unsigned long long lo = 0, hi = 0;
+      printf("MEASURE dll_no_alvo=%s\n", module_range(pid, "dr_interceptor.dll", &lo, &hi) ? "sim" : "nao"); }
+
+    // ---- 4. arma em todas as threads (dr e' por thread)
+    DWORD tids[128];
+    int nt = DrdListThreads(pid, tids, 128);
+    int armed = 0;
+    for (int i = 0; i < nt; i++) if (DrdArmThread(tids[i], targets, ntgt)) armed++;
+    printf("MEASURE threads=%d armadas=%d (Dr0..Dr%d, exec/byte, Dr7=0x%llX)\n",
+           nt, armed, ntgt - 1, (unsigned long long)((1ULL << (2 * ntgt)) - 1));
+
+    // ---- 5. espera hits
+    t0 = GetTickCount64();
+    unsigned long long hits = 0;
+    while (GetTickCount64() - t0 < (unsigned long long)seconds * 1000) {
+        hits = shm->hits;
+        if (hits > 0) break;
+        if (WaitForSingleObject(hp, 0) == WAIT_OBJECT_0) { printf("MEASURE alvo_morreu_ms=%llu\n", GetTickCount64() - t0); break; }
+        Sleep(20);
+    }
+    unsigned long long elapsed = GetTickCount64() - t0;
+    printf("MEASURE observado_ms=%llu hits=%llu veh_calls=%llu alvo_vivo=%s\n", elapsed, hits, shm->veh_calls,
+           (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "sim" : "nao");
+    printf("MEASURE veh: code=0x%llX npar=%llu info0=0x%llX info1=0x%llX\n",
+           shm->last_code, shm->last_npar, shm->last_i0, shm->last_i1);
+
+    // ---- 6. colhe slots + hexdump do rdx
+    for (int i = 0; i < 4; i++) {
+        DrSlotOut* s = &shm->slots[i];
+        if (!s->hits) continue;
+        unsigned char h16[16] = {0};
+        int ok = 0;
+        if (s->rdx) { SIZE_T g = 0; ok = ReadProcessMemory(hp, (void*)(ULONG_PTR)s->rdx, h16, 16, &g) && g == 16; }
+        printf("MEASURE slot[%d] dr=%llu hits=%llu addr=0x%llX rcx=0x%llX rdx=0x%llX r8=0x%llX r9=0x%llX rip=0x%llX\n",
+               i, s->dr_index, s->hits, s->addr, s->rcx, s->rdx, s->r8, s->r9, s->rip);
+        printf("MEASURE slot[%d] head@rdx=", i);
+        for (int k = 0; k < 16; k++) printf("%02X", h16[k]);
+        printf(" (ok=%d)\n", ok);
+    }
+
+    // ---- 7. desarma, retira hook, JSON
+    int dis = 0;
+    for (int i = 0; i < nt; i++) dis += DrdDisarmThread(tids[i]);
+    printf("MEASURE desarmadas=%d/%d\n", dis, nt);
+    DWORD o2 = 0;
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &o2);
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, stolen, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, o2, &o2);
+    printf("MEASURE hook.removido=1\n");
+    stop = 1;
+    if (th) { WaitForSingleObject(th, 2000); CloseHandle(th); }
+
+    FILE* jf = fopen(out_json, "wb");
+    if (jf) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
+                pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        fprintf(jf, "  \"veh_installed\": true,\n  \"veh_token\": %llu,\n", shm->veh_token);
+        fprintf(jf, "  \"threads\": %d,\n  \"threads_armed\": %d,\n", nt, armed);
+        fprintf(jf, "  \"observed_ms\": %llu,\n  \"hits\": %llu,\n  \"alive\": %s,\n",
+                elapsed, hits, (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
+        fprintf(jf, "  \"targets\": [");
+        for (int i = 0; i < ntgt; i++) fprintf(jf, "%s%llu", i ? "," : "", targets[i]);
+        fprintf(jf, "],\n  \"slots\": [\n");
+        int first = 1;
+        for (int i = 0; i < 4; i++) {
+            DrSlotOut* s = &shm->slots[i];
+            if (!s->hits) continue;
+            fprintf(jf, "%s    {\"dr\": %llu, \"hits\": %llu, \"addr\": %llu, \"rcx\": %llu, \"rdx\": %llu,"
+                        " \"r8\": %llu, \"r9\": %llu, \"rip\": %llu}", first ? "" : ",\n",
+                    s->dr_index, s->hits, s->addr, s->rcx, s->rdx, s->r8, s->r9, s->rip);
+            first = 0;
+        }
+        fprintf(jf, "\n  ]\n}\n");
+        fclose(jf);
+        printf("MEASURE json=%s\n", out_json);
+    }
+    CloseHandle(hp);
+    printf("DR=%s (veh=%s threads_armadas=%d hits=%llu)\n", hits ? "PASS" : "VAZIO",
+           shm->veh_token ? "ok" : "nao", armed, hits);
+    return hits ? 0 : 3;
+}

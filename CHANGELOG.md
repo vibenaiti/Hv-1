@@ -3,6 +3,17 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.16 — 2026-11-15 — DR interceptor (VEH in-process): controle PASS, cliente bloqueado por LoadLibraryA
+- Novos: `dr_interceptor.cpp` (DLL+VEH, export `DrHandlerInitAt`), `dr_manager.cpp/.h` (arm/disarm
+  por SetThreadContext), `hv_dr.cpp` (controlador), `drvictim.cpp` (controle), `build-hvdr.bat`,
+  `build-dri2.bat`.
+- Controle: `DR=PASS` — `rcx=0xA1A1A1A1`, `r8=0xC3C3`, `r9=0xD4D4`, `rdx`=buffer com `5A…`, alvo vivo,
+  4/4 DRs desarmados, hit em 0 ms.
+- Premissa refutada: `EXCEPTION_SINGLE_STEP` chega com `NumberParameters=0` — o DR vem de
+  `ContextRecord->Dr6`, não de `ExceptionInformation`.
+- Cliente: `LoadLibraryA` devolve NULL (`hmodule=0x0`) → sem VEH in-process; próximo passo é handler
+  em código cru na página própria.
+
 ## v3.5.15 — 2026-11-15 — hv_snoop: JSON válido (shm_name escapado) e `--abs` para VA absoluto
 - `hv_snoop` escrevia `"shm_name": "Global\hv1_snoop"` com barra crua → JSON inválido (`Invalid
   \escape`), pego pela verificação ad-hoc. Agora escapa como o `hv_b1`.
