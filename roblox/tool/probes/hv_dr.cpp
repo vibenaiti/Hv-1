@@ -679,14 +679,26 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         for (int i = 0; i < cv.n_cand; i++) {
             CvProbe* pr = &cv.probes[i];
             fprintf(jf, "%s    {\"rva\": %llu, \"va\": %llu, \"status\": \"%s\", \"called\": %s, \"faulted\": %s,"
-                        " \"rax\": %llu, \"ret\": \"%s\", \"ms\": %llu, \"error\": \"%s\"}",
+                        " \"rax\": %llu, \"exception_code\": %llu, \"exception_rip\": %llu,"
+                        " \"ret_tt\": %d, \"top_before\": %llu, \"top_after\": %llu, \"lua_state\": %llu,"
+                        " \"ret\": \"%s\", \"ms\": %llu, \"error\": \"%s\"}",
                     i ? ",\n" : "", pr->rva, pr->va,
                     (pr->status_lua_ok && pr->ret_is_string) ? "VALID" : "INVALID",
                     pr->called ? "true" : "false", pr->faulted ? "true" : "false",
-                    pr->rax, pr->ret_str, pr->ms, pr->note);
+                    pr->rax, pr->ex_code, pr->ex_rip, pr->ret_tt,
+                    pr->top_before, pr->top_after, state_va,
+                    pr->ret_str, pr->ms, pr->note);
         }
         fprintf(jf, "\n  ],\n");
         fprintf(jf, "  \"runtime_validation_ms\": %llu,\n", cv.total_ms);
+        // Fallback pedido pela diretiva. Medido: nesta build luaD_pcall NAO existe como corpo
+        // separado (os 13 chamadores de rawrun passam Pfunc constante = corpo inlinado), entao o
+        // fallback e' NOT_APPLICABLE com o motivo e o numero, nao uma chamada especulativa.
+        fprintf(jf, "  \"lua_d_pcall_fallback\": {\"applicable\": %s, \"rva\": %llu,"
+                    " \"reason\": \"%s\"},\n",
+                xs.luaD_pcall_rva ? "true" : "false", xs.luaD_pcall_rva,
+                xs.luaD_pcall_rva ? "corpo separado encontrado; probe nao executado nesta rodada"
+                                  : "corpo inlinado nos 13 chamadores (medido): nao ha alvo para chamar");
         fprintf(jf, "  \"validated_candidate_rva\": %llu,\n", cv.valid_rva);
         fprintf(jf, "  \"gate_relaxado\": {\"candidatos\": %d, \"na_faixa_38_40MB\": %d},\n",
                 cv.n_cand, cv.range_only_38_40mb);

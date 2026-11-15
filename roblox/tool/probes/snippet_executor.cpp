@@ -76,6 +76,12 @@ static int sx_scan_logs(const char* dir, const char* mark, char* out, size_t cap
 
 int sx_execute(RcEngine* e, unsigned long long L, unsigned long long gt, unsigned long long cand_va,
                const char* source, const char* log_dir, SxReport* out) {
+    return sx_execute_mod(e, "RobloxPlayerBeta.exe", L, gt, cand_va, source, log_dir, out);
+}
+
+int sx_execute_mod(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                   unsigned long long cand_va, const char* source, const char* log_dir, SxReport* out) {
+    if (!out) return 0;
     memset(out, 0, sizeof(*out));
     unsigned long long t0 = GetTickCount64();
     out->cand_va = cand_va;
@@ -83,7 +89,7 @@ int sx_execute(RcEngine* e, unsigned long long L, unsigned long long gt, unsigne
     out->source_len = (unsigned int)strlen(source);
 
     unsigned long long tv_load = 0, fv = 0; int ftt = 0;
-    int have_load = tobject_find_global(e->pid, "RobloxPlayerBeta.exe", gt, "loadstring", &tv_load, &fv, &ftt) && ftt == TV_FUNCTION;
+    int have_load = tobject_find_global(e->pid, module, gt, "loadstring", &tv_load, &fv, &ftt) && ftt == TV_FUNCTION;
     printf("MEASURE sx: global loadstring=%s (tt=%d, TValue=0x%llX)\n", have_load ? "sim" : "NAO", ftt, tv_load);
 
     // ---- 1. pagina com TString fabricada + TValue
@@ -176,7 +182,7 @@ int sx_execute(RcEngine* e, unsigned long long L, unsigned long long gt, unsigne
         // FALLBACK declarado: sem loader, executa um C function do próprio VM sobre a string que
         // nós fabricamos. Prova marshal de string + retorno legível, sem inventar sucesso de chunk.
         unsigned long long tv_ts = 0, v = 0; int vtt = 0;
-        if (tobject_find_global(e->pid, "RobloxPlayerBeta.exe", gt, "tostring", &tv_ts, &v, &vtt) && vtt == TV_FUNCTION) {
+        if (tobject_find_global(e->pid, module, gt, "tostring", &tv_ts, &v, &vtt) && vtt == TV_FUNCTION) {
             unsigned char a[16], b[16];
             sx_rpm(e->hp, tv_ts, a, 16);
             sx_rpm(e->hp, tvva, b, 16);

@@ -44,11 +44,17 @@ struct CvProbe {
     int called;                   // detour executou
     int faulted;                  // excecao capturada pela guarda
     unsigned long long rax;
+    unsigned long long ex_code;   // NTSTATUS da excecao (0 = nao houve)
+    unsigned long long ex_rip;    // onde faltou (dentro do callee, nao do nosso stub)
     int status_lua_ok;            // rax == 0
     int ret_is_string;            // TValue de retorno e' string
     char ret_str[64];             // conteudo do TValue de retorno
+    int ret_tt;                   // tag do TValue de retorno (-1 = ilegivel)
+    unsigned long long ret_raw0, ret_raw1;   // 16 bytes crus do TValue de retorno
+    unsigned long long top_before, top_after;
+    unsigned long long gt;
     unsigned long long ms;
-    char note[96];
+    char note[120];
 };
 
 struct CvReport {
@@ -64,7 +70,11 @@ struct CvReport {
 // Prova de fumaça: chama typeof(game) por cada candidato. Válido = rax==0 e retorno string.
 int cv_validate(RcEngine* e, const XsReport* xs, unsigned long long L, unsigned long long gt,
                 unsigned long long game_obj, CvReport* out);
-// only_rva != 0: sonda SO' aquele candidato (escolha deliberada, sem varredura cega)
+// only != NULL: sonda SO' os RVAs da lista (escolha deliberada, sem varredura cega)
 int cv_validate_ex(RcEngine* e, const XsReport* xs, unsigned long long L, unsigned long long gt,
                    unsigned long long game_obj, const unsigned long long* only, int n_only,
                    CvReport* out);
+// mesma coisa com o nome do modulo parametrizado (o alvo de controle nao e' Roblox)
+int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigned long long L,
+                    unsigned long long gt, unsigned long long game_obj,
+                    const unsigned long long* only, int n_only, CvReport* out);

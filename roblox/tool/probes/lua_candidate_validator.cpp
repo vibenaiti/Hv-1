@@ -385,21 +385,30 @@ int cv_validate(RcEngine* e, const XsReport* xs, unsigned long long L, unsigned 
 int cv_validate_ex(RcEngine* e, const XsReport* xs, unsigned long long L, unsigned long long gt,
                    unsigned long long game_obj, const unsigned long long* only, int n_only,
                    CvReport* out) {
+    return cv_validate_mod(e, xs, "RobloxPlayerBeta.exe", L, gt, game_obj, only, n_only, out);
+}
+
+// Diagnostico: cada sonda registra rax, codigo de excecao, L, top antes/depois, e os 16 bytes crus
+// do TValue de retorno. Foi assim que "fault=1" parou de ser caixa-preta (ver docs/P1.4 §8).
+int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigned long long L,
+                    unsigned long long gt, unsigned long long game_obj,
+                    const unsigned long long* only, int n_only, CvReport* out) {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     unsigned long long t0 = GetTickCount64();
     unsigned long long tv_typeof = 0, fnv = 0; int ftt = 0;
     unsigned long long tv_game = 0, gv = 0; int gtt = 0;
-    if (!tobject_find_global(e->pid, "RobloxPlayerBeta.exe", gt, "typeof", &tv_typeof, &fnv, &ftt)) {
+    if (!tobject_find_global(e->pid, module, gt, "typeof", &tv_typeof, &fnv, &ftt)) {
         snprintf(out->probes[0].note, sizeof(out->probes[0].note), "FAIL global 'typeof' ausente");
-        printf("MEASURE cv: global 'typeof' NAO encontrado -> sem sonda valida\n");
+        printf("MEASURE cv: global 'typeof' NAO encontrado em gt=0x%llX (modulo %s)\n", gt, module);
         return 0;
     }
-    if (!tobject_find_global(e->pid, "RobloxPlayerBeta.exe", gt, "game", &tv_game, &gv, &gtt)) {
+    if (!tobject_find_global(e->pid, module, gt, "game", &tv_game, &gv, &gtt)) {
         printf("MEASURE cv: global 'game' NAO encontrado\n");
         return 0;
     }
-    printf("MEASURE cv: sonda typeof tt=%d (TValue 0x%llX) | game tt=%d\n", ftt, tv_typeof, gtt);
+    printf("MEASURE cv: L=0x%llX gt=0x%llX | sonda typeof tt=%d (TValue 0x%llX) | game: TValue 0x%llX valor 0x%llX tt=%d\n",
+           L, gt, ftt, tv_typeof, tv_game, gv, gtt);
 
     // ordem: score desc (camada de API + status-check primeiro). Medido na tentativa anterior:
     // sondar em ordem de endereco gastou a unica chamada util no candidato MAIS improvavel.
@@ -428,27 +437,66 @@ int cv_validate_ex(RcEngine* e, const XsReport* xs, unsigned long long L, unsign
         out->n_cand++;
 
         unsigned long long saved_top = 0;
+        p->gt = gt;
         if (!cv_push_pair(e->hp, L, tv_typeof, tv_game, &saved_top)) {
-            snprintf(p->note, sizeof(p->note), "FAIL push na pilha do Lua");
+            snprintf(p->note, sizeof(p->note), "FAIL push na pilha do Lua (L->top ilegivel)");
+            printf("MEASURE cv[%02d] rva=0x%llX L=0x%llX PUSH-FALHOU %s\n", i, p->rva, L, p->note);
             continue;
         }
+        p->top_before = saved_top;
         RcResult r;
         rcm_call(e, p->va, L, 1, 1, 0, &r, 200);   // lua_pcall(L, nargs=1, nresults=1, errfunc=0)
         p->called = r.hits;
         p->faulted = r.faulted;
         p->rax = r.rax;
+        p->ex_code = r.ex_code;
+        p->ex_rip = r.ex_rip;
         p->ms = r.elapsed_ms;
+        {   // diagnostico do TValue de retorno: 16 bytes crus, sem interpretar antes de ler
+            unsigned char raw[16];
+            SIZE_T g = 0;
+            if (ReadProcessMemory(e->hp, (void*)(ULONG_PTR)saved_top, raw, 16, &g) && g == 16) {
+                memcpy(&p->ret_raw0, raw, 8);
+                memcpy(&p->ret_raw1, raw + 8, 8);
+                memcpy(&p->ret_tt, raw + 0x0C, 4);
+            } else p->ret_tt = -1;
+        }
+        rpm_u64(e->hp, L + L_TOP, &p->top_after);
         p->status_lua_ok = (r.hits && !r.faulted && r.rax == 0);
         if (p->status_lua_ok && cv_read_string(e->hp, saved_top, p->ret_str, sizeof(p->ret_str))) {
             p->ret_is_string = 1;
         }
-        if (p->faulted) snprintf(p->note, sizeof(p->note), "excecao capturada pela guarda");
-        else if (!p->called) snprintf(p->note, sizeof(p->note), "detour nao executou (timeout)");
-        else if (!p->status_lua_ok) snprintf(p->note, sizeof(p->note), "rax!=0 (status Luau)");
-        else if (!p->ret_is_string) snprintf(p->note, sizeof(p->note), "retorno nao e' string");
+        if (p->faulted) {
+            // classifica a excecao: AV em leitura/escrita e' assinatura errada; ILLEGAL_INSTRUCTION
+            // costuma ser salto para dado (Pfunc/continuacao lida como codigo).
+            const char* k = "excecao";
+            switch (p->ex_code) {
+            case 0xC0000005: k = "AV (acesso invalido)"; break;
+            case 0xC000001D: k = "ILLEGAL_INSTRUCTION (salto p/ dado)"; break;
+            case 0xC0000096: k = "PRIVILEGED_INSTRUCTION"; break;
+            case 0xC0000094: k = "INT_DIVIDE_BY_ZERO"; break;
+            case 0xC00000FD: k = "STACK_OVERFLOW"; break;
+            default: break;
+            }
+            snprintf(p->note, sizeof(p->note), "EXCECAO 0x%llX (%s) em 0x%llX", p->ex_code, k, p->ex_rip);
+        } else if (!p->called) snprintf(p->note, sizeof(p->note), "detour nao executou (timeout)");
+        else if (!p->status_lua_ok) snprintf(p->note, sizeof(p->note),
+                                            "RAX=0x%llX (status Luau != LUA_OK)", p->rax);
+        else if (!p->ret_is_string) snprintf(p->note, sizeof(p->note),
+                                            "RAX=0 mas retorno tt=%d (esperado 5=string)", p->ret_tt);
         else snprintf(p->note, sizeof(p->note), "OK");
-        printf("MEASURE cv[%02d] rva=0x%llX chamado=%d fault=%d rax=%llu ret=\"%s\" %llu ms %s\n",
-               i, p->rva, p->called, p->faulted, p->rax, p->ret_str, p->ms, p->note);
+        // log pedido pela diretiva: RAX, lua_State, topo da pilha, retorno cru e excecao
+        printf("MEASURE cv[%02d] rva=0x%llX L=0x%llX rax=0x%llX exc=0x%llX exc_rip=0x%llX "
+               "top:0x%llX->0x%llX ret_tt=%d ret_raw=%02X%02X%02X%02X%02X%02X%02X%02X..%02X%02X%02X%02X "
+               "ret=\"%s\" %llu ms %s\n",
+               i, p->rva, L, p->rax, p->ex_code, p->ex_rip, p->top_before, p->top_after, p->ret_tt,
+               (unsigned)((p->ret_raw0 >> 0) & 0xFF), (unsigned)((p->ret_raw0 >> 8) & 0xFF),
+               (unsigned)((p->ret_raw0 >> 16) & 0xFF), (unsigned)((p->ret_raw0 >> 24) & 0xFF),
+               (unsigned)((p->ret_raw0 >> 32) & 0xFF), (unsigned)((p->ret_raw0 >> 40) & 0xFF),
+               (unsigned)((p->ret_raw0 >> 48) & 0xFF), (unsigned)((p->ret_raw0 >> 56) & 0xFF),
+               (unsigned)((p->ret_raw1 >> 0) & 0xFF), (unsigned)((p->ret_raw1 >> 8) & 0xFF),
+               (unsigned)((p->ret_raw1 >> 16) & 0xFF), (unsigned)((p->ret_raw1 >> 24) & 0xFF),
+               p->ret_str, p->ms, p->note);
         if (p->faulted) {
             // excecao = este candidato nao aceita a assinatura. O checkpoint de sanidade acima ja'
             // confirmou que gt continua tabela; medido: o cliente SOBREVIVE ao fault quando paramos

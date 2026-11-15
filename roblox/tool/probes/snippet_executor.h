@@ -26,3 +26,6 @@ struct SxReport {
 // log_dir: pasta de logs do cliente (para capturar o print). Pode ser NULL.
 int sx_execute(RcEngine* e, unsigned long long L, unsigned long long gt, unsigned long long cand_va,
                const char* source, const char* log_dir, SxReport* out);
+// igual, com modulo parametrizado (alvo de controle)
+int sx_execute_mod(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                   unsigned long long cand_va, const char* source, const char* log_dir, SxReport* out);
