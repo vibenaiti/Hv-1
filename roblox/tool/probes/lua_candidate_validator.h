@@ -27,6 +27,10 @@ struct RcResult {
     unsigned long long elapsed_ms;
     unsigned long long ex_code;   // codigo NTSTATUS da excecao capturada
     unsigned long long ex_rip;    // RIP que faltou (dentro do cliente, nao do nosso stub)
+    unsigned long long ex_rcx, ex_rdx, ex_r8, ex_r9;   // registradores no instante da falha
+    unsigned long long ex_addr;                        // ExceptionInformation[1] (AV)
+    unsigned long long ex_nparams;                     // NumberParameters (0 = info nao preenchida)
+    unsigned long long ex_rax, ex_rbx, ex_rsi, ex_rdi, ex_rbp;
 };
 
 // Abre o motor (processo ja aberto por quem chama NAO e' reaproveitado: abrimos o nosso).

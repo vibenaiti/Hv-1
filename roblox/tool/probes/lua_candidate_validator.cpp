@@ -42,6 +42,17 @@
 #define DP_A6       0x80
 #define DP_EXCODE   0x88
 #define DP_EXRIP    0x90
+#define DP_EXRCX    0x98
+#define DP_EXRDX    0xA0
+#define DP_EXR8     0xA8
+#define DP_EXR9     0xB0
+#define DP_EXADDR   0xB8   // ExceptionInformation[1] (endereco inacessivel)
+#define DP_EXNPAR   0xC0   // NumberParameters
+#define DP_EXRAX    0xC8
+#define DP_EXRBX    0xD0
+#define DP_EXRSI    0xD8
+#define DP_EXRDI    0xE0
+#define DP_EXRBP    0xE8
 
 // ---- offsets dentro da pagina de codigo ----
 #define CO_TRAMP    0x000
@@ -102,6 +113,7 @@ static void emit_guard(Emitter* e, unsigned long long dp) {
     int fix[8]; int nf = 0;
     auto J = [&](int c1, int c2) { e->u8(c1); e->u8(c2); int at = e->n; e->u32(0); fix[nf] = at; return nf++; };
     auto BIND = [&](int id) { int rel = e->n - (fix[id] + 4); memcpy(e->b + fix[id], &rel, 4); };
+    e->u8(0x49); e->u8(0x89); e->u8(0xCB);                       // mov r11,rcx  (guarda o EXCEPTION_POINTERS*)
     e->u8(0x48); e->u8(0x8B); e->u8(0x01);                       // mov rax,[rcx]  ExceptionRecord
     e->u8(0x8B); e->u8(0x10);                                    // mov edx,[rax]  ExceptionCode
     e->u8(0x41); e->u8(0x89); e->u8(0xD0);                       // mov r8d,edx
@@ -125,8 +137,32 @@ static void emit_guard(Emitter* e, unsigned long long dp) {
     e->u8(0x49); e->u8(0xC7); e->u8(0x41); e->u8(DP_FAULT);
     e->u32(1);                                                   // mov qword [r9+FAULT],1
     e->u8(0x49); e->u8(0x89); e->u8(0x91); e->u32(DP_EXCODE);    // mov [r9+EXCODE],rdx (ExceptionCode)
+    // rcx JÁ foi reaproveitado no teste de janela de RSP, então recarrega o ExceptionRecord a
+    // partir do r11 (guardado na entrada). Ler [rax+0x28] com rax==saved_rsp dava addr=0 sempre.
+    e->u8(0x49); e->u8(0x8B); e->u8(0x03);                       // mov rax,[r11]  ExceptionRecord
+    e->u8(0x4C); e->u8(0x8B); e->u8(0x50); e->u8(0x28);          // mov r10,[rax+0x28] info[1]
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXADDR);    // mov [r9+EXADDR],r10
+    e->u8(0x4C); e->u8(0x8B); e->u8(0x50); e->u8(0x18);          // mov r10,[rax+0x18] NumberParameters
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXNPAR);
+    // Os demais GPRs: com eles o isolador calcula o endereço a partir da própria instrução quando
+    // o sistema não preenche ExceptionInformation (medido: veio NumberParameters=0 e info[1]=-1).
+    const unsigned int ctx[5] = { 0x78, 0x90, 0xA8, 0xB0, 0xA0 };   // Rax,Rbx,Rsi,Rdi,Rbp
+    const unsigned int dpo[5] = { DP_EXRAX, DP_EXRBX, DP_EXRSI, DP_EXRDI, DP_EXRBP };
+    for (int k = 0; k < 5; k++) {
+        e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(ctx[k]);    // mov r10,[r8+ctx]
+        e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(dpo[k]);    // mov [r9+dpo],r10
+    }
     e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(0xF8);         // mov r10,[r8+0xF8] Rip
     e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXRIP);     // mov [r9+EXRIP],r10
+    // registros no instante da falha: sem eles o isolador não sabe QUAL base estourou
+    e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(0x80);         // mov r10,[r8+0x80] Rcx
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXRCX);
+    e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(0x88);         // mov r10,[r8+0x88] Rdx
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXRDX);
+    e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(0xB8);         // mov r10,[r8+0xB8] R8
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXR8);
+    e->u8(0x4D); e->u8(0x8B); e->u8(0x90); e->u32(0xC0);         // mov r10,[r8+0xC0] R9
+    e->u8(0x4D); e->u8(0x89); e->u8(0x91); e->u32(DP_EXR9);
     e->u8(0x49); e->u8(0x8B); e->u8(0x41); e->u8(DP_RECOV);      // mov rax,[r9+RECOV]
     e->u8(0x49); e->u8(0x89); e->u8(0x80); e->u32(0xF8);         // mov [r8+0xF8],rax  Rip
     e->u8(0x49); e->u8(0x8B); e->u8(0x41); e->u8(DP_SAVEDRSP);   // mov rax,[r9+SAVEDRSP]
@@ -319,7 +355,19 @@ int rcm_call(RcEngine* e, unsigned long long fn, unsigned long long a1, unsigned
     }
     stop = 1; if (th) { WaitForSingleObject(th, 1000); CloseHandle(th); }
     if (!hit) { WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(e->dp + DP_FN), &zero, 8, &bw); }
-    unsigned long long rx = 0, fl = 0, ec = 0, er = 0;
+    unsigned long long rx = 0, fl = 0, ec = 0, er = 0, e1 = 0, e2 = 0, e3 = 0, e4 = 0;
+    rpm_u64(e->hp, e->dp + DP_EXRCX, &e1);
+    rpm_u64(e->hp, e->dp + DP_EXRDX, &e2);
+    rpm_u64(e->hp, e->dp + DP_EXR8, &e3);
+    rpm_u64(e->hp, e->dp + DP_EXR9, &e4);
+    out->ex_rcx = e1; out->ex_rdx = e2; out->ex_r8 = e3; out->ex_r9 = e4;
+    rpm_u64(e->hp, e->dp + DP_EXADDR, &out->ex_addr);
+    rpm_u64(e->hp, e->dp + DP_EXNPAR, &out->ex_nparams);
+    rpm_u64(e->hp, e->dp + DP_EXRAX, &out->ex_rax);
+    rpm_u64(e->hp, e->dp + DP_EXRBX, &out->ex_rbx);
+    rpm_u64(e->hp, e->dp + DP_EXRSI, &out->ex_rsi);
+    rpm_u64(e->hp, e->dp + DP_EXRDI, &out->ex_rdi);
+    rpm_u64(e->hp, e->dp + DP_EXRBP, &out->ex_rbp);
     rpm_u64(e->hp, e->dp + DP_RAX, &rx);
     rpm_u64(e->hp, e->dp + DP_FAULT, &fl);
     rpm_u64(e->hp, e->dp + DP_EXCODE, &ec);

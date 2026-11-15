@@ -7,6 +7,8 @@
 #include "lua_executor.h"
 #include "state_calibrator.h"
 #include "tobject_mapper.h"
+#include "abi_fault_isolator.h"
+#include "callinfo_fingerprinter.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -80,6 +82,13 @@ static void lx_write_calls(HANDLE hp, unsigned long long cs_va, unsigned long lo
 
 int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
                unsigned long long fcall_va, const char* source, const char* log_dir, LxReport* out) {
+    return lx_execute_derive(e, module, L, gt, fcall_va, source, log_dir, 0, out);
+}
+
+int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                      unsigned long long fcall_va, const char* source, const char* log_dir,
+                      int derive, LxReport* out) {
+    if (!out) return 0;
     memset(out, 0, sizeof(*out));
     out->f_call_va = fcall_va;
     unsigned long long t0 = GetTickCount64();
@@ -112,6 +121,31 @@ int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned l
     unsigned long long tv_src = pva + 0x400;
     unsigned long long cs_va = pva + 0x480;
     WriteProcessMemory(e->hp, (void*)(ULONG_PTR)tv_src, tv, 16, &bw);
+
+    // ---- derivação de ABI (opcional): descobre, por falha real, quais offsets de struct a função
+    // desconhecida desreferencia. Cada iteração é uma chamada de verdade — por isso fica atrás de
+    // flag e não no caminho padrão.
+    if (derive) {
+        out->abi_attempted = 1;
+        CifLayout lay; memset(&lay, 0, sizeof(lay));
+        unsigned long long ci = 0, cisz = 0;
+        if (cif_alloc(e, 0x100, &ci, &cisz)) {
+            lay.ci_va = ci; lay.ci_size = cisz; lay.func_offset = -1;
+            AfiReport rep; memset(&rep, 0, sizeof(rep));
+            int ok = afi_derive(e, fcall_va, L, ci, 2 /*rdx*/, L /*ponteiro plausível*/, 5, &rep);
+            out->abi_derived = ok;
+            out->abi_iterations = rep.iterations;
+            out->abi_ms = rep.ms;
+            snprintf(out->abi_status, sizeof(out->abi_status), "%s", rep.status);
+            for (int i = 0; i < rep.n_fill && i < 8; i++)
+                out->abi_offsets[out->n_abi_offsets++] = rep.fill[i].offset;
+            printf("MEASURE lx: abi derivada=%d iteracoes=%d offsets=%d %llu ms (%s)\n",
+                   ok, rep.iterations, out->n_abi_offsets, rep.ms, rep.status);
+            for (int i = 0; i < rep.n_fill; i++)
+                printf("MEASURE lx: layout ci+0x%X <- 0x%llX (%s)\n", rep.fill[i].offset,
+                       rep.fill[i].value, rep.fill[i].why);
+        }
+    }
 
     unsigned long long tv_load = 0, fv = 0; int ftt = 0;
     if (!tobject_find_global(e->pid, module, gt, "loadstring", &tv_load, &fv, &ftt) || ftt != TV_FUNCTION) {

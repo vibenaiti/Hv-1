@@ -21,8 +21,17 @@ struct LxReport {
     char  test_output[320];
     unsigned long long ms;
     unsigned long long stack_top;    // top ao final (para diagnóstico)
+    // derivação de ABI (opcional, --derive-abi): offsets descobertos por fault isolation
+    int abi_attempted, abi_derived, abi_iterations, n_abi_offsets;
+    unsigned int abi_offsets[8];
+    unsigned long long abi_ms;
+    char abi_status[128];
 };
 
 // e: motor de chamada; module: nome do executável alvo; fcall_va: VA de f_call
 int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
                unsigned long long fcall_va, const char* source, const char* log_dir, LxReport* out);
+// igual, com derivação de ABI antes da execução (cada iteração é uma chamada REAL em f_call)
+int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                      unsigned long long fcall_va, const char* source, const char* log_dir,
+                      int derive, LxReport* out);

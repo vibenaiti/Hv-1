@@ -23,6 +23,8 @@
 #include "tobject_mapper.h"
 #include "pfunc_resolver.h"
 #include "lua_executor.h"
+#include "abi_fault_isolator.h"
+#include "callinfo_fingerprinter.h"
 
 static volatile long long g_calls = 0;
 
@@ -39,6 +41,18 @@ __declspec(noinline) unsigned long long fault(void) {
 __declspec(noinline) unsigned long long ret(void) {
     g_calls++;
     return 0x1234;
+}
+
+// Função de teste com ABI CONHECIDA: exige ponteiros válidos em ci+0x18 e ci+0x28.
+// Serve para provar o isolador: ele tem de descobrir exatamente esses dois offsets e convergir.
+__declspec(noinline) unsigned long long afi_test_fn(unsigned long long L, unsigned long long ci,
+                                                    int a, int b) {
+    (void)a; (void)b;
+    volatile unsigned long long v = 0;
+    v += *(volatile unsigned long long*)*(volatile unsigned long long*)(ci + 0x18);
+    v += *(volatile unsigned long long*)*(volatile unsigned long long*)(ci + 0x28);
+    (void)L; (void)v;
+    return 0;                                  // chegou ao fim = ABI satisfeita
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -71,11 +85,12 @@ static int victim_mode(void) {
     RegisterClassA(&wc);
     CreateWindowExA(0, "RcmVictim", "rcm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     unsigned long long base = (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
-    printf("VICTIM pid=%lu base=0x%llX soma4=0x%llX fault=0x%llX ret=0x%llX\n",
+    printf("VICTIM pid=%lu base=0x%llX soma4=0x%llX fault=0x%llX ret=0x%llX afi=0x%llX\n",
            GetCurrentProcessId(), base,
            (unsigned long long)(ULONG_PTR)soma4 - base,
            (unsigned long long)(ULONG_PTR)fault - base,
-           (unsigned long long)(ULONG_PTR)ret - base);
+           (unsigned long long)(ULONG_PTR)ret - base,
+           (unsigned long long)(ULONG_PTR)afi_test_fn - base);
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -117,6 +132,47 @@ int main(int argc, char** argv) {
         if (!sx.ran) { printf("SX=FAIL chunk nao executou\n"); fails++; }
         if (sx.ret_tt != 3) { printf("SX=FAIL retorno tt=%d (esperado 3=number)\n", sx.ret_tt); fails++; }
         printf("SX=%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+
+    // --afi-drive <pid> <L> <rva_fi> : deriva a ABI de uma função de ABI CONHECIDA (2 campos)
+    if (!strcmp(argv[1], "--afi-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long fi = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("AFI=FAIL motor\n"); return 1; }
+        CifLayout lay; memset(&lay, 0, sizeof(lay));
+        unsigned long long ci = 0, cisz = 0;
+        int fails = 0;
+        if (!cif_alloc(&e, 0x100, &ci, &cisz)) { printf("AFI=FAIL alloc\n"); rcm_close(&e); return 1; }
+        lay.ci_va = ci; lay.ci_size = cisz; lay.func_offset = -1;
+        printf("AFI ci=0x%llX size=0x%llX fn=0x%llX\n", ci, cisz, e.base + fi);
+        // envenena os dois campos que a função de teste exige: valor canônico porém NÃO mapeado,
+        // para que a falha seja determinística e o endereço inacessível identifique o campo.
+        unsigned long long poison = 0x0000DEADBEEF0000ULL;
+        cif_set(&e, &lay, 0x18, poison, "poison(0x18)");
+        cif_set(&e, &lay, 0x28, poison, "poison(0x28)");
+        {   // leitura de conferência: sem isto, "o campo não foi envenenado" passa silencioso
+            unsigned long long rb1 = 0, rb2 = 0; SIZE_T g = 0;
+            ReadProcessMemory(e.hp, (void*)(ULONG_PTR)(ci + 0x18), &rb1, 8, &g);
+            ReadProcessMemory(e.hp, (void*)(ULONG_PTR)(ci + 0x28), &rb2, 8, &g);
+            printf("AFI poison_check ci+0x18=0x%llX ci+0x28=0x%llX (esperado 0x%llX)\n", rb1, rb2, poison);
+        }
+        lay.n = 0;                       // a lista acima é só preparação, não parte do layout
+        AfiReport rep; memset(&rep, 0, sizeof(rep));
+        int ok = afi_derive(&e, e.base + fi, L, ci, 2 /*rdx*/, L /*ponteiro válido*/, 5, &rep);
+        printf("AFI iterations=%d derived=%d fills=%d rax=0x%llX %llu ms status=\"%s\"\n",
+               rep.iterations, rep.derived, rep.n_fill, rep.rax_last, rep.ms, rep.status);
+        for (int i = 0; i < rep.n_fill; i++)
+            printf("AFI fill[%d] ci+0x%X = 0x%llX (%s)\n", i, rep.fill[i].offset, rep.fill[i].value, rep.fill[i].why);
+        // verificação contra a ABI conhecida: tem de achar 0x18 e 0x28, nessa ordem
+        if (!ok) { printf("AFI=FAIL derivacao\n"); fails++; }
+        if (rep.n_fill != 2) { printf("AFI=FAIL esperava 2 preenchimentos, veio %d\n", rep.n_fill); fails++; }
+        if (rep.n_fill >= 1 && rep.fill[0].offset != 0x18) { printf("AFI=FAIL 1o offset=%X\n", rep.fill[0].offset); fails++; }
+        if (rep.n_fill >= 2 && rep.fill[1].offset != 0x28) { printf("AFI=FAIL 2o offset=%X\n", rep.fill[1].offset); fails++; }
+        rcm_close(&e);
+        printf("AFI=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
         return fails ? 1 : 0;
     }
 

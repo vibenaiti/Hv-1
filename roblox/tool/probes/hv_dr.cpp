@@ -524,7 +524,7 @@ static int lua_exec_hook_call4(DWORD pid, const char* modname, unsigned long lon
 
 static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                         unsigned long long state_va, unsigned long long game_obj, int armed,
-                        int stub_check, unsigned long long* only_list, int n_only) {
+                        int stub_check, unsigned long long* only_list, int n_only, int derive_abi) {
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp) { printf("LUA-EXEC=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
     unsigned long long base = 0, bend = 0;
@@ -629,7 +629,8 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                 char logdir2[512] = "";
                 const char* la2 = getenv("LOCALAPPDATA");
                 if (la2) snprintf(logdir2, sizeof(logdir2), "%s\\Roblox\\logs", la2);
-                lx_execute(&eng, modname, state_va, gt, base + pr.f_call_rva, HV_SNIPPET, logdir2, &lx);
+                lx_execute_derive(&eng, modname, state_va, gt, base + pr.f_call_rva, HV_SNIPPET,
+                                  logdir2, derive_abi, &lx);
                 if (lx.loaded && lx.ran) snprintf(status, sizeof(status), "SUCCESS");
                 else if (!lx.loaded)
                     snprintf(status, sizeof(status), "ERROR: f_call(loadstring) nao devolveu funcao%s%s",
@@ -717,6 +718,16 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                 pr.f_call_rva ? "" : "nenhum Pfunc com assinatura de CallS",
                 pr.n);
         fprintf(jf, "  \"execution_ms\": %llu,\n", lx.ms);
+        fprintf(jf, "  \"abi_derivation\": {\"attempted\": %s, \"status\": \"%s\", \"iterations\": %d,"
+                    " \"offsets\": %d, \"ms\": %llu},\n",
+                lx.abi_attempted ? "true" : "false",
+                lx.abi_attempted ? (lx.abi_derived ? "DERIVED" : "FAILED") : "SKIPPED",
+                lx.abi_iterations, lx.n_abi_offsets, lx.abi_ms);
+        fprintf(jf, "  \"callinfo_layout\": [");
+        for (int i = 0; i < lx.n_abi_offsets; i++)
+            fprintf(jf, "%s{\"offset\": %u, \"field\": \"+0x%X\", \"value\": %llu}",
+                    i ? "," : "", lx.abi_offsets[i], lx.abi_offsets[i], 0ULL);
+        fprintf(jf, "],\n");
         fprintf(jf, "  \"state_calibration\": {\"lua_state\": \"%s\", \"gt\": \"%s\", \"tstring\": \"%s\","
                     " \"reason\": \"%s\", \"top\": %llu, \"ms\": %d},\n",
                 cv.cal_lua_state_ok ? "VALID" : "INVALID",
@@ -792,7 +803,7 @@ int main(int argc, char** argv) {
     unsigned long long victim_hot = 0;
     int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0, lua_scrape = 0;
     unsigned long long game_obj = 0, call_va = 0, arg1 = 0, arg2 = 0, vt_va = 0, state_va = 0;
-    int auto_state = 0, lua_exec = 0, exec_armed = 0, stub_check = 0;
+    int auto_state = 0, lua_exec = 0, exec_armed = 0, stub_check = 0, derive_abi = 0;
     unsigned long long only_list[8]; int n_only = 0;
 
     for (int i = 2; i < argc; i++) {
@@ -807,7 +818,8 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--lua-scrape")) lua_scrape = 1;   // hook + varredura de pilha, SEM DR
         if (!strcmp(argv[i], "--lua-exec")) lua_exec = 1;       // XREF + TObject + execucao do snippet
         if (!strcmp(argv[i], "--exec-armed")) exec_armed = 1;   // autoriza a chamada real a lua_pcall
-        if (!strcmp(argv[i], "--stub-check")) stub_check = 1;   // valida o transporte de 4 args sem tocar na VM
+        if (!strcmp(argv[i], "--stub-check")) stub_check = 1;
+        if (!strcmp(argv[i], "--derive-abi")) derive_abi = 1;   // deriva ABI por fault isolation   // valida o transporte de 4 args sem tocar na VM
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
@@ -858,7 +870,7 @@ int main(int argc, char** argv) {
     }
 
     if (call_va) return run_call2(pid, call_va, arg1, arg2, out_json, seconds, modname);
-    if (lua_exec) return run_lua_exec(pid, out_json, modname, state_va, game_obj, exec_armed, stub_check, only_list, n_only);
+    if (lua_exec) return run_lua_exec(pid, out_json, modname, state_va, game_obj, exec_armed, stub_check, only_list, n_only, derive_abi);
     if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname, game_obj);
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
