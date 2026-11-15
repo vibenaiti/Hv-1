@@ -15,7 +15,7 @@ BU="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-ui.bat"
 HOST="C:/hv/mo-rbx-host.exe"
 UI="C:/hv/mo-rbx-ui.exe"
 DLL="C:/hv/mo-client.dll"
-NOTES="${NOTES:-release-notes-v3.4.1.md}"
+NOTES="${NOTES:-release-notes-v3.4.2.md}"
 
 P=0; F=0
 ck() { # ck <nome> <got> <want>
@@ -60,8 +60,8 @@ echo "$O" | grep -q "P=137629355240872 W=Workspace C=1"; ck "game/workspace/Colo
 
 echo "== ledger de veredito =="
 "$PY" roblox/tool/corpus/verdict.py report --json \
-  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==28 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
-ck "ledger 28 scripts / FUNCIONA 0" $? 0
+  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==38 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
+ck "ledger 38 scripts / FUNCIONA 0" $? 0
 
 echo "== repo =="
 ck "tree limpa" "$(git status --porcelain | wc -l)" 0

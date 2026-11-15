@@ -95,6 +95,9 @@ static void jesc(const char* in, char* out, int outsz) {
 }
 
 // enfileira codigo para o worker de execucao (mesmo caminho do botao EXECUTE)
+// caminho do script enfileirado por execfile (vazio p/ exec/execurl): o bundle tem de
+// rodar na PASTA DO SCRIPT, senao require("./x") nao resolve (bug medido 2026-11-15)
+
 static int ui_queue_exec(const char* code, const char* why) {
     if (!code || !*code) return 0;
     size_t n = strlen(code);
@@ -163,6 +166,7 @@ static void ctl_dispatch(const char* req, char* resp, int respsz) {
         char* code = (char*)malloc(RBX_CTL_MAX);
         if (!code) { _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":false,\"error\":\"sem memoria\"}"); return; }
         int ok = jstr(req, "code", code, RBX_CTL_MAX);
+        g_execSrcPath[0] = 0;
         int q = ok ? ui_queue_exec(code, "code") : 0;
         _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":%s,\"queued\":%s,\"bytes\":%u}",
                     ok ? "true" : "false", q ? "true" : "false", (unsigned)strlen(code));
@@ -180,6 +184,7 @@ static void ctl_dispatch(const char* req, char* resp, int respsz) {
         ReadFile(f, buf, sz, &rd, NULL);
         buf[rd] = 0;
         CloseHandle(f);
+        strncpy_s(g_execSrcPath, sizeof(g_execSrcPath), path, _TRUNCATE);
         int q = ui_queue_exec(buf, path);
         _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":true,\"queued\":%s,\"bytes\":%lu,\"path\":\"%s\"}", q ? "true" : "false", (unsigned long)rd, path);
         free(buf);
@@ -191,6 +196,7 @@ static void ctl_dispatch(const char* req, char* resp, int respsz) {
         char* snippet = (char*)malloc(strlen(url) + 200);
         _snprintf_s(snippet, strlen(url) + 200, _TRUNCATE,
                     "local __s = game:HttpGet(\"%s\")\nlocal __f = loadstring(__s)\nif not __f then return print(\"[mcp] payload nao compilou\") end\n__f()", url);
+        g_execSrcPath[0] = 0;
         int q = ui_queue_exec(snippet, "url");
         _snprintf_s(resp, respsz, _TRUNCATE, "{\"ok\":true,\"queued\":%s,\"url\":\"%s\"}", q ? "true" : "false", url);
         free(snippet);

@@ -92,14 +92,14 @@ def cmd_freeze(a):
     entries = []
     for dirpath, _dirs, files in os.walk(root):
         for fn in sorted(files):
-            if not fn.lower().endswith(".lua"):
+            if not (fn.lower().endswith(".lua") or fn.lower().endswith(".luau")):   # .luau: projetos Wave usam
                 continue
             full = os.path.join(dirpath, fn)
             rel = os.path.relpath(full, root).replace("\\", "/")
             entries.append({"name": rel, "bytes": os.path.getsize(full), "sha256": sha256_file(full)})
     entries.sort(key=lambda e: e["name"])
     if not entries:
-        die("nenhum .lua em %s" % root)
+        die("nenhum .lua/.luau em %s" % root)
     os.makedirs(a.ledger, exist_ok=True)
     mp, _ = paths(a.ledger)
     doc = {"created": now(), "root": root, "count": len(entries),

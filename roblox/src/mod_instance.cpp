@@ -32,6 +32,8 @@ static int cf_push(lua_State* S, float x, float y, float z);
 static int cam_wtvp(lua_State* S);
 static int inst_getmodelcframe(lua_State* S);
 static int bc_push(lua_State* S, uint32_t n);
+static int cs_addtag(lua_State* S); static int cs_gettagged(lua_State* S);
+static int cs_removetag(lua_State* S); static int cs_gettags(lua_State* S); static int cs_hastag(lua_State* S);
 int push_vector3(lua_State* S, float x, float y, float z);
 void register_vector3(lua_State* S);
 void register_color3(lua_State* S);
@@ -760,6 +762,13 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "GetPlayerFromCharacter")){ lua_pushcfunction(S, inst_getplayerfromchar); return 1; }
         if (!strcmp(k, "LocalPlayer"))          { return pushinst(S, r64(r->va + OFF_PLAYERS_LOCAL)); }
     }
+    if (!_stricmp(cls, "CollectionService")) {
+        if (!strcmp(k,"AddTag"))     { lua_pushcfunction(S, cs_addtag);     return 1; }
+        if (!strcmp(k,"GetTagged"))  { lua_pushcfunction(S, cs_gettagged);  return 1; }
+        if (!strcmp(k,"RemoveTag"))  { lua_pushcfunction(S, cs_removetag);  return 1; }
+        if (!strcmp(k,"GetTags"))    { lua_pushcfunction(S, cs_gettags);    return 1; }
+        if (!strcmp(k,"HasTag"))     { lua_pushcfunction(S, cs_hastag);     return 1; }
+    }
     if (!_stricmp(cls, "Camera")) {
         if (!strcmp(k,"WorldToViewportPoint") || !strcmp(k,"WorldToScreenPoint")) { lua_pushcfunction(S, cam_wtvp); return 1; }
         if (!strcmp(k,"Position")) { float p[3]={0,0,0}; mem_read(r->va + OFF_CAM_POS, p, 12);
@@ -1099,6 +1108,82 @@ static int bc_index(lua_State* S) {
     return 1;
 }
 static int bc_tostring(lua_State* S) { BC* b = tobc(S, 1); lua_pushfstring(S, "BrickColor(%u)", b->n); return 1; }
+
+
+// ---- CollectionService: registro LOCAL de tags ----
+// Bloqueio medido no projeto do dono: `CollectionService:GetTagged` (main.luau:224). As tags do JOGO
+// nao sao visiveis por leitura de ponteiro (o registro de tags do engine nao esta mapeado), entao este
+// e' um registro NOSSO: AddTag/GetTagged/RemoveTag/GetTags/HasTag funcionam para tags criadas pelo
+// proprio script (que e' o uso real: marcar a GUI que ele criou). O limite vai para o log uma vez.
+#define MAX_TAGS 256
+struct TagRec { uint64_t inst; char tag[40]; };
+static TagRec g_tags[MAX_TAGS];
+static int g_ntags = 0;
+static int g_tag_warned = 0;
+static void tag_warn_once(void) {
+    if (!g_tag_warned) { g_tag_warned = 1; rbx::log("[gap] CollectionService: registro LOCAL (tags do jogo nao sao visiveis daqui)"); }
+}
+static int cs_addtag(lua_State* S) {              // self, inst, tag
+    tag_warn_once();
+    uint64_t i = instance_va(S, 2);
+    const char* t = luaL_checkstring(S, 3);
+    for (int k = 0; k < g_ntags; k++)
+        if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) { lua_pushboolean(S, 1); return 1; }
+    if (g_ntags < MAX_TAGS) {
+        g_tags[g_ntags].inst = i;
+        strncpy_s(g_tags[g_ntags].tag, sizeof(g_tags[0].tag), t, _TRUNCATE);
+        g_ntags++;
+    }
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int cs_gettagged(lua_State* S) {           // self, tag -> {inst...}
+    tag_warn_once();
+    const char* t = luaL_checkstring(S, 2);
+    lua_newtable(S);
+    int idx = 1;
+    for (int k = 0; k < g_ntags; k++)
+        if (!strcmp(g_tags[k].tag, t)) {
+            lua_pushinteger(S, idx++);
+            pushinst(S, g_tags[k].inst);
+            lua_settable(S, -3);
+        }
+    return 1;
+}
+static int cs_removetag(lua_State* S) {           // self, inst, tag
+    tag_warn_once();
+    uint64_t i = instance_va(S, 2);
+    const char* t = luaL_checkstring(S, 3);
+    for (int k = 0; k < g_ntags; k++)
+        if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) {
+            g_tags[k] = g_tags[--g_ntags];
+            break;
+        }
+    lua_pushboolean(S, 1);
+    return 1;
+}
+static int cs_gettags(lua_State* S) {             // self, inst -> {tag...}
+    tag_warn_once();
+    uint64_t i = instance_va(S, 2);
+    lua_newtable(S);
+    int idx = 1;
+    for (int k = 0; k < g_ntags; k++)
+        if (g_tags[k].inst == i) {
+            lua_pushinteger(S, idx++);
+            lua_pushstring(S, g_tags[k].tag);
+            lua_settable(S, -3);
+        }
+    return 1;
+}
+static int cs_hastag(lua_State* S) {              // self, inst, tag -> bool
+    tag_warn_once();
+    uint64_t i = instance_va(S, 2);
+    const char* t = luaL_checkstring(S, 3);
+    for (int k = 0; k < g_ntags; k++)
+        if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) { lua_pushboolean(S, 1); return 1; }
+    lua_pushboolean(S, 0);
+    return 1;
+}
 
 void register_instance(lua_State* S) {
     luaL_newmetatable(S, "RBX.Instance");

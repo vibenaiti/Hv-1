@@ -944,14 +944,29 @@ static DWORD WINAPI exec_worker(LPVOID p) {
 // ---------- compilador: bundle de require("./x") via rbxcc ----------
 // Só dispara quando o script realmente usa require de caminho; caso contrario
 // o custo do subprocesso nao existe.
+// caminho do script enfileirado por execfile (vazio p/ exec/execurl): o bundle tem de rodar
+// na PASTA DO SCRIPT, senao require("./x") nao resolve (bug medido 2026-11-15)
+static char g_execSrcPath[MAX_PATH] = {0};
+
 static char* maybe_bundle(const char* code) {
     if (!strstr(code, "require(\"./") && !strstr(code, "require('./") &&
         !strstr(code, "require(\"../") && !strstr(code, "require('../")) return NULL;
 
     // roda DENTRO da pasta de scripts: require("./x") e' resolvido relativo ao arquivo
         char in[MAX_PATH], out[MAX_PATH];
-        _snprintf(in, sizeof(in), "%s\\_ui_exec.luau", RBX_SCRIPTS_ROOT);
-        _snprintf(out, sizeof(out), "%s\\_ui_exec.bundle.lua", RBX_SCRIPTS_ROOT);
+        // Na pasta do PROPRIO script quando veio de arquivo: require("./x") e' relativo a ele.
+        // Sem isso o bundle roda em C:\hv\rbx-scripts e falha (rbxcc rc!=0) — bug medido.
+        char dir[MAX_PATH] = {0};
+        if (g_execSrcPath[0]) {
+            strncpy_s(dir, sizeof(dir), g_execSrcPath, _TRUNCATE);
+            char* bslash = strrchr(dir, '\\');   // caminho do pipe vem com '/' (C:/Users/...)
+            char* fslash = strrchr(dir, '/');
+            char* slash = (fslash && (!bslash || fslash > bslash)) ? fslash : bslash;
+            if (slash) *(slash + 1) = 0; else dir[0] = 0;
+        }
+        if (!dir[0]) strncpy_s(dir, sizeof(dir), RBX_SCRIPTS_ROOT "\\", _TRUNCATE);
+        _snprintf(in, sizeof(in), "%s_hv2_exec.luau", dir);
+        _snprintf(out, sizeof(out), "%s_hv2_exec.bundle.lua", dir);
 
         CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
         HANDLE f = CreateFileA(in, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
