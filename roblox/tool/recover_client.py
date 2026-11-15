@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""recover_client.py - Relanca o cliente Roblox via Fishstrap e VERIFICA se entrou numa partida.
+"""recover_client.py - Verifica (e, SO' com --launch, relanca) o cliente Roblox via Fishstrap.
 
 DIRETIVA DE RECUPERACAO (HV-2). Mecanismo = LANCAR (nao escreve no processo do cliente).
 
-GUARDA DE 1 INSTANCIA (o ponto principal): na MESMA CONTA, subir um segundo cliente
-DERRUBA o primeiro. Por isso, antes de lancar, o script CONTA os RobloxPlayerBeta.exe
-vivos por NOME e, se houver >= 1, RECUSA o lancamento com exit 2:
+OPT-IN DE LANCAMENTO (o ponto principal): lancar exige o flag explicito --launch.
+SEM --launch o script NUNCA lanca: apenas detecta e, se nada foi pedido, sai com
+exit 3, sem efeito nenhum no host:
+
+    RECOVER_NOOP: sem --launch nada foi lancado (clientes vivos=<n>)
+
+GUARDA DE 1 INSTANCIA: na MESMA CONTA, subir um segundo cliente DERRUBA o primeiro.
+Ela so' interessa quando se VAI lancar, entao roda apenas com --launch: o script
+CONTA os RobloxPlayerBeta.exe vivos por NOME e, se houver >= 1, RECUSA com exit 2:
 
     RECOVER_REFUSED: ja' existe cliente vivo (pid=<n> place_id=<n>) - subir outro derruba o primeiro
 
 O unico jeito de autorizar mesmo assim e' o flag explicito --force (imprime AVISO).
---verify-only NUNCA lanca, portanto nao e' bloqueado pela guarda.
+--verify-only NUNCA lanca nem e' bloqueado pela guarda.
 
 Handler de protocolo registrado:
   HKCU\\Software\\Classes\\roblox-player\\shell\\open\\command
@@ -29,12 +35,14 @@ e exige place_id != 0 dentro do timeout.
 Saida (uma linha final):
   RECOVER_OK place_id=<n> pid=<n>                          -> exit 0
   RECOVER_FAIL <motivo>                                    -> exit 1
-  RECOVER_REFUSED: ja' existe cliente vivo (...) ...       -> exit 2
+  RECOVER_REFUSED: ja' existe cliente vivo (...) ...       -> exit 2 (so' com --launch)
+  RECOVER_NOOP: sem --launch nada foi lancado (...)        -> exit 3 (sem --launch)
 
 Exemplos:
-  python recover_client.py --place-id 137629355240872 --game-id 239c9034-0904-48a7-a707-b3c6da4db41c
-  python recover_client.py --place-id 137629355240872 --no-job        # RequestPlay, sem job id
-  python recover_client.py --verify-only --timeout 10 --interval 5     # so' detecta, nao lanca
+  python recover_client.py                                                 # detecta, NAO lanca (exit 3)
+  python recover_client.py --launch --place-id 137629355240872 --game-id 239c9034-0904-48a7-a707-b3c6da4db41c
+  python recover_client.py --launch --place-id 137629355240872 --no-job   # RequestPlay, sem job id
+  python recover_client.py --verify-only --timeout 10 --interval 5        # so' detecta, nao lanca
 """
 import argparse
 import csv
@@ -117,6 +125,8 @@ def main():
     ap.add_argument("--probe", default=DEF_PROBE)
     ap.add_argument("--verify-only", action="store_true",
                     help="nao lanca; so roda a verificacao no cliente ja vivo (nunca bloqueado pela guarda)")
+    ap.add_argument("--launch", action="store_true",
+                    help="OPT-IN: sem este flag o script NUNCA lanca (so' detecta e sai com exit 3)")
     ap.add_argument("--force", action="store_true",
                     help="autoriza lancar MESMO com cliente vivo (AVISO: derruba o primeiro na mesma conta)")
     ap.add_argument("--fishstrap", default=DEF_FISHSTRAP)
@@ -126,9 +136,18 @@ def main():
     request = a.request if a.no_job else "RequestGameJob"
     uri = build_uri(a.place_id, game_id, request)
 
-    # GUARDA DE 1 INSTANCIA: roda antes de qualquer lancamento.
     live = pids_by_name()
-    if not a.verify_only:
+
+    # OPT-IN DE LANCAMENTO: sem --launch o script NUNCA lanca. So' detecta e sai
+    # com exit 3, sem nenhum efeito no host (nem guarda, nem fishstrap).
+    if not a.verify_only and not a.launch:
+        print("RECOVER_NOOP: sem --launch nada foi lancado (clientes vivos=%d)" % len(live))
+        for pid in live:
+            print("[recover] cliente vivo pid=%d (nada feito)" % pid)
+        return 3
+
+    # GUARDA DE 1 INSTANCIA: roda so' quando se VAI lancar (--launch). --verify-only nao lanca.
+    if a.launch and not a.verify_only:
         rc = guard_live_client(a, live)
         if rc is not None:
             return rc

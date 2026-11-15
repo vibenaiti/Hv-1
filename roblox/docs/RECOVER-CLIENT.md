@@ -34,17 +34,23 @@ RECOVER_REFUSED: ja' existe cliente vivo (pid=<n> place_id=<n>) - subir outro de
 O único jeito de lançar com cliente vivo é o flag explícito **`--force`**, que imprime AVISO.
 `--verify-only` nunca lança, então **não** é bloqueado pela guarda.
 
+> **OPT-IN de lançamento:** lançar exige `--launch`. **Sem `--launch` o script NUNCA lança** —
+> apenas detecta e sai com `RECOVER_NOOP: sem --launch nada foi lancado (clientes vivos=<n>)`
+> (exit 3), sem efeito nenhum no host. A guarda de 1 instância só roda com `--launch`.
+
 ## Script
 `roblox/tool/recover_client.py` (canônico, versionado). Ele:
 1. aceita `--place-id` e opcional `--game-id` (ou `--no-job` / `--request`);
-2. **aplica a guarda de 1 instância** (exit 2 se já houver cliente, salvo `--force`);
-3. lança via `Fishstrap.exe -player "<uri>"`;
-4. verifica por NOME (`tasklist`) e `aob_live.py <pid> dm`, exigindo `place_id != 0`;
-5. imprime `RECOVER_OK place_id=<n> pid=<n>` (exit 0), `RECOVER_FAIL <motivo>` (exit 1)
-   ou `RECOVER_REFUSED...` (exit 2).
+2. **sem `--launch` NUNCA lança**: detecta e sai com `RECOVER_NOOP ...` (exit 3);
+3. com `--launch`, **aplica a guarda de 1 instância** (exit 2 se já houver cliente, salvo `--force`);
+4. lança via `Fishstrap.exe -player "<uri>"`;
+5. verifica por NOME (`tasklist`) e `aob_live.py <pid> dm`, exigindo `place_id != 0`;
+6. imprime `RECOVER_OK place_id=<n> pid=<n>` (exit 0), `RECOVER_FAIL <motivo>` (exit 1),
+   `RECOVER_REFUSED...` (exit 2) ou `RECOVER_NOOP...` (exit 3).
 
 ```bat
-python roblox/tool/recover_client.py --place-id 137629355240872 --no-job --request RequestGame
+python roblox/tool/recover_client.py                                   # default = só detecta (exit 3)
+python roblox/tool/recover_client.py --launch --place-id 137629355240872 --no-job --request RequestGame
 python roblox/tool/recover_client.py --verify-only --timeout 10 --interval 5
 ```
 
