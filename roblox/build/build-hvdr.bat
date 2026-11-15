@@ -11,7 +11,7 @@ for /d %%i in ("%MSVC_ROOT%\*") do set "MSVC=%%i"
 set "SRC=%~dp0..\tool\probes"
 set "INC=/I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include""
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /W3 /wd4996 %INC% /I"%HV_ROOT%\hde64" ^
-  "%SRC%\hv_dr.cpp" "%SRC%\dr_manager.cpp" "%SRC%\luau_resolver.cpp" "%SRC%\luau_xref_scanner.cpp" "%SRC%\tobject_mapper.cpp" "%SRC%\call_stub.cpp" "%SRC%\vtable_walker.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_dr.exe" ^
+  "%SRC%\hv_dr.cpp" "%SRC%\dr_manager.cpp" "%SRC%\luau_resolver.cpp" "%SRC%\luau_xref_scanner.cpp" "%SRC%\tobject_mapper.cpp" "%SRC%\lua_candidate_validator.cpp" "%SRC%\snippet_executor.cpp" "%SRC%\call_stub.cpp" "%SRC%\vtable_walker.cpp" "%HV_ROOT%\hde64\hde64.c" /Fe"%HV_ROOT%\hv_dr.exe" ^
   /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib psapi.lib
 if errorlevel 1 ( echo BUILD-FAIL-HV_DR & exit /b 1 )
 echo BUILD-OK %HV_ROOT%\hv_dr.exe

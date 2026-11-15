@@ -93,7 +93,9 @@ def main():
         for x in ins:
             if x.address - base >= s: break
             if x.mnemonic == 'lea' and x.op_str.startswith('rdx, [rip'):
-                pfunc = x.address + x.size + int(x.op_str.split('+ ')[-1].rstrip(']'), 16) if '+ ' in x.op_str else None
+                # lea rdx,[rip+disp32] = 48 8D 15 dd dd dd dd -> disp e' o ultimo campo de 4 bytes
+                disp = struct.unpack_from('<i', x.bytes, len(x.bytes) - 4)[0]
+                pfunc = x.address + x.size + disp
         rec = {"node_rva": hex(fs), "call_rva": hex(s), "pfunc": hex(pfunc - base) if pfunc else None}
         if pfunc:
             code2 = rpm_pages(hp, pfunc, 0x40)

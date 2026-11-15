@@ -25,6 +25,8 @@
 #include "luau_resolver.h"
 #include "luau_xref_scanner.h"
 #include "tobject_mapper.h"
+#include "lua_candidate_validator.h"
+#include "snippet_executor.h"
 #include "call_stub.h"
 #include "vtable_walker.h"
 
@@ -431,6 +433,12 @@ static unsigned long long resolve_state_auto(DWORD pid) {
 }
 
 // ======================= modo --lua-exec (XREF) =======================
+// Snippet da diretiva. Fica literal para nao depender de arquivo externo.
+static const char HV_SNIPPET[] =
+    "print(\"[DeepHat] Runtime Validation OK. Game: \" .. game:GetFullName());\n"
+    "local players = game:GetService(\"Players\");\n"
+    "print(\"[DeepHat] Players Service: \" .. tostring(players));\n"
+    "return 1;\n";
 // Ordem obrigatoria: (1) lua_State medido/validado (nao presumido), (2) gt da tabela de globais,
 // (3) TObject do `game` pela propria tabela, (4) XREF da ancora medida, (5) layout do TObject,
 // (6) execucao — que so' acontece se o gate do XREF fechar; senao o JSON diz qual gate falhou e
@@ -514,7 +522,7 @@ static int lua_exec_hook_call4(DWORD pid, const char* modname, unsigned long lon
 
 static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                         unsigned long long state_va, unsigned long long game_obj, int armed,
-                        int stub_check) {
+                        int stub_check, unsigned long long* only_list, int n_only) {
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp) { printf("LUA-EXEC=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
     unsigned long long base = 0, bend = 0;
@@ -566,10 +574,18 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                        tm.f[i].off, tm.f[i].val, tm.f[i].kind, tm.f[i].ascii);
     } else printf("MEASURE tobject: NAO mapeado (game_object_addr=0x%llX)\n", game_obj);
 
-    // ---- 5. execucao: gate explicito, nenhuma chamada especulativa
+    // ---- 5. validacao em runtime de TODOS os candidatos + execucao do snippet
+    // A diretiva pede para relaxar o gate e validar em runtime. Relaxado o gate, a chamada e'
+    // intrinsecamente perigosa (12 dos 13 candidatos nao tem assinatura de pcall): por isso toda
+    // chamada roda com a guarda VEH do RcEngine armada, e a pilha do Lua e' restaurada sempre.
     unsigned long long stub_pcall = 0, stub_load = 0, rax = 0;
-    char status[192], test_out[64] = "";
+    char status[256], test_out[512] = "";
     unsigned long long transport_rax = 0;
+    CvReport cv; memset(&cv, 0, sizeof(cv));
+    SxReport sx; memset(&sx, 0, sizeof(sx));
+    RcEngine eng; memset(&eng, 0, sizeof(eng));
+    int rcm_ok = 0;
+
     if (stub_check) {
         unsigned long long klo = 0, khi = 0;
         HMODULE hk = GetModuleHandleA("kernel32.dll");
@@ -581,16 +597,41 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                    (long long)transport_rax - (long long)(GetTickCount() & 0xFFFFFFFFULL));
         }
     }
-    if (!state_ok) snprintf(status, sizeof(status), "BLOCKED_LUA_STATE: lua_State nao validado (0x%llX)", state_va);
-    else if (!xs.lua_pcall_rva) snprintf(status, sizeof(status),
-        "BLOCKED_XREF_GATE: lua_pcall nao resolvido (%d nos, gate api+status+nresults+pfunc = 0 hits unicos)",
-        xs.nodes);
-    else if (!armed) snprintf(status, sizeof(status),
-        "READY_NOT_ARMED: lua_pcall_rva=0x%llX resolvido; chamada exige --exec-armed", xs.lua_pcall_rva);
-    else {
-        stub_pcall = base + xs.lua_pcall_rva;
-        int hits = lua_exec_hook_call4(pid, modname, stub_pcall, state_va, 0, 0, 0, &rax, 5);
-        snprintf(status, sizeof(status), "CALLED rax=%llu hits=%d", rax, hits);
+
+    if (!state_ok) {
+        snprintf(status, sizeof(status), "ERROR: lua_State invalido (0x%llX)", state_va);
+    } else if (!armed) {
+        snprintf(status, sizeof(status), "READY_NOT_ARMED: use --exec-armed para sondar candidatos em runtime");
+    } else {
+        rcm_ok = rcm_open(&eng, pid, modname);
+        if (!rcm_ok) {
+            snprintf(status, sizeof(status), "ERROR: motor de chamada remota nao abriu");
+        } else {
+            cv_validate_ex(&eng, &xs, state_va, gt, game_obj, only_list, n_only, &cv);
+            if (!cv.valid_rva) {
+                int faults = 0;
+                for (int i = 0; i < cv.n_cand; i++) faults += cv.probes[i].faulted ? 1 : 0;
+                snprintf(status, sizeof(status),
+                         "ERROR: nenhum dos %d candidatos validou (sondados=%d, excecoes=%d) - nenhum tem semantica de lua_pcall",
+                         cv.n_cand, cv.n_probed, faults);
+            } else {
+                stub_pcall = base + cv.valid_rva;
+                char logdir[512] = "";
+                const char* la = getenv("LOCALAPPDATA");
+                if (la) snprintf(logdir, sizeof(logdir), "%s\\Roblox\\logs", la);
+                sx_execute(&eng, state_va, gt, stub_pcall, HV_SNIPPET, logdir, &sx);
+                snprintf(test_out, sizeof(test_out), "%s", sx.test_output);
+                if (sx.load_ok && sx.ran && sx.run_rax == 0)
+                    snprintf(status, sizeof(status), "SUCCESS");
+                else if (!sx.load_ok)
+                    snprintf(status, sizeof(status), "ERROR: loader (loadstring): %s",
+                             sx.load_err[0] ? sx.load_err : "sem mensagem");
+                else
+                    snprintf(status, sizeof(status), "ERROR: chunk rax=%llu fault=%d ret_tt=%d",
+                             sx.run_rax, sx.run_faulted, sx.ret_tt);
+            }
+            rcm_close(&eng);
+        }
     }
     printf("MEASURE lua_exec_status=%s\n", status);
 
@@ -634,6 +675,27 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         else fprintf(jf, "    \"name_offset\": %u,\n", tm.name_offset);
         fprintf(jf, "    \"name_str\": \"%s\",\n    \"sub_obj\": %llu,\n    \"sub_vtable_offset\": %u,\n    \"sub_vtable\": %llu\n  },\n",
                 tm.name_str, tm.sub_obj, tm.sub_vtable_offset, tm.sub_vtable);
+        fprintf(jf, "  \"candidate_validation\": [\n");
+        for (int i = 0; i < cv.n_cand; i++) {
+            CvProbe* pr = &cv.probes[i];
+            fprintf(jf, "%s    {\"rva\": %llu, \"va\": %llu, \"status\": \"%s\", \"called\": %s, \"faulted\": %s,"
+                        " \"rax\": %llu, \"ret\": \"%s\", \"ms\": %llu, \"error\": \"%s\"}",
+                    i ? ",\n" : "", pr->rva, pr->va,
+                    (pr->status_lua_ok && pr->ret_is_string) ? "VALID" : "INVALID",
+                    pr->called ? "true" : "false", pr->faulted ? "true" : "false",
+                    pr->rax, pr->ret_str, pr->ms, pr->note);
+        }
+        fprintf(jf, "\n  ],\n");
+        fprintf(jf, "  \"runtime_validation_ms\": %llu,\n", cv.total_ms);
+        fprintf(jf, "  \"validated_candidate_rva\": %llu,\n", cv.valid_rva);
+        fprintf(jf, "  \"gate_relaxado\": {\"candidatos\": %d, \"na_faixa_38_40MB\": %d},\n",
+                cv.n_cand, cv.range_only_38_40mb);
+        fprintf(jf, "  \"snippet\": {\"len\": %u, \"tstring_va\": %llu, \"load_attempted\": %s, \"load_ok\": %s,"
+                    " \"load_err\": \"%s\", \"load_ms\": %llu, \"ran\": %s, \"run_rax\": %llu, \"run_faulted\": %s,"
+                    " \"ret_tt\": %d, \"path\": \"%s\", \"exec_ms\": %llu},\n",
+                sx.source_len, sx.snippet_va, sx.load_attempted ? "true" : "false", sx.load_ok ? "true" : "false",
+                sx.load_err, sx.load_ms, sx.ran ? "true" : "false", sx.run_rax,
+                sx.run_faulted ? "true" : "false", sx.ret_tt, sx.fallback, sx.exec_ms);
         fprintf(jf, "  \"stubs\": {\"lua_pcall_stub\": %llu, \"lua_loadstring_stub\": %llu},\n", stub_pcall, stub_load);
         fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n", status, test_out);
         unsigned long long img = 0, iend = 0;
@@ -668,6 +730,7 @@ int main(int argc, char** argv) {
     int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0, lua_scrape = 0;
     unsigned long long game_obj = 0, call_va = 0, arg1 = 0, arg2 = 0, vt_va = 0, state_va = 0;
     int auto_state = 0, lua_exec = 0, exec_armed = 0, stub_check = 0;
+    unsigned long long only_list[8]; int n_only = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -682,6 +745,10 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--lua-exec")) lua_exec = 1;       // XREF + TObject + execucao do snippet
         if (!strcmp(argv[i], "--exec-armed")) exec_armed = 1;   // autoriza a chamada real a lua_pcall
         if (!strcmp(argv[i], "--stub-check")) stub_check = 1;   // valida o transporte de 4 args sem tocar na VM
+        if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
+            char* t = argv[++i];
+            while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
+        }
         if (!strcmp(argv[i], "--game-obj") && i + 1 < argc) game_obj = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--vtable") && i + 1 < argc) vt_va = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--state") && i + 1 < argc) {
@@ -728,7 +795,7 @@ int main(int argc, char** argv) {
     }
 
     if (call_va) return run_call2(pid, call_va, arg1, arg2, out_json, seconds, modname);
-    if (lua_exec) return run_lua_exec(pid, out_json, modname, state_va, game_obj, exec_armed, stub_check);
+    if (lua_exec) return run_lua_exec(pid, out_json, modname, state_va, game_obj, exec_armed, stub_check, only_list, n_only);
     if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname, game_obj);
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
