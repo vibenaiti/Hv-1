@@ -15,9 +15,46 @@ Este documento e' a fonte para a etapa P1.1 do handoff v4 ("obter o lua_State").
 | string `bytecode version mismatch` | RVA `0x7419604` | o literal esta' exatamente nesse RVA no processo vivo (`match: true`) |
 | string `RSB1` | RVA `0x68CD6B4` | idem (`match: true`) |
 
-Comando: `findstate.py <pid> --anchors`. Ele imprime `readable` por RVA — dois simbolos
-(`loadsafe` RVA `0x2691BD0`, `GetLuaStateForInstance` RVA `0x148E350`) caem em pagina NAO legivel
-nesta sessao: **nao foram medidos**, nao sao "confirmados" nem "refutados".
+Comando: `findstate.py <pid> --anchors`. Ele imprime `readable` por RVA.
+
+**A legibilidade de um RVA e' por SESSAO, nao por build** (medido, mesma build e mesma base
+`0x7FF6A8AE0000`, dois processos):
+
+```
+RVA  simbolo                   pid 13664      pid 20520
+0x42C8020  luaVM_load          legivel        PAGE_NOACCESS (Protect=0x1)
+0x2691BD0  loadsafe            PAGE_NOACCESS  legivel (prologo real: 48 89 54 24 10 48 89 4C 24 08 55 53 56 57 ...)
+0x148E350  GetLuaStateForInstance  NAO legivel  legivel (48 89 5C 24 10 48 89 74 24 20 55 57 ...)
+0x266A470  luaD_throw          legivel        legivel
+0x7419400  OpcodeLookupTable   legivel        legivel
+```
+
+Consequencia pratica: "esta pagina nao e' legivel" **nao** e' propriedade do simbolo — e' do processo.
+Releia `--anchors` a cada sessao; nunca marque um simbolo como inexistente por causa de uma leitura
+que falhou. E' tambem o argumento a favor da rota do heap (`findstate`): ela varre regioes que
+existem, entao funciona nos dois processos.
+
+**Instrumento de xref: `ReadProcessMemory` e' tudo-ou-nada entre paginas.** Um chunk de 0x1000 que
+cruza uma pagina NOACCESS devolve **0 bytes** e o varrimento fica cego sem avisar — foi assim que uma
+versao inicial deste teste concluiu, errado, que as funcoes "carregam a string por tabela". Leia
+respeitando a fronteira de pagina (`step = min(0x1000 - (va & 0xFFF), resto)`), ande com
+`VirtualQueryEx` e **sempre inclua um controle positivo**. Com o instrumento corrigido:
+
+```
+ScriptContext::Resume 0x4379900 -> "Can't resume script in this context" 0x7584590
+    ref 0x4379DBF (delta +0x4BF)   bytes lidos 16384   POSITIVO
+lua_newstate 0x2672AA0 -> "Failed to create Lua state" 0x75838C8     0 refs / 10944 B lidos
+GetLuaStateForInstance 0x148E350 -> mesma string                      0 refs / 11440 B lidos
+loadsafe 0x2691BD0 -> "bytecode version mismatch" 0x7419604 / "%s: bytecode corrupted" 0x7419680
+    0 refs / 1072 B lidos  <- negativo FRACO: so' 1072 de 36.864 B da janela sao legiveis
+controle negativo: luaD_throw 0x266A470 -> 0x75838C8                 0 refs / 10016 B lidos
+```
+
+**Container `RSB1`: a unica ocorrencia medida e' a string em `.rdata` (RVA `0x68CD6B4`).** Afirmacao
+externa de que o magic aparece em *codigo* na RVA `0x42C66BF` foi testada e **nao se reproduz**: essa
+pagina esta' `PAGE_NOACCESS` (Protect=0x1) e na janela `0x42C0000..0x42D0000` (16 paginas, 12 delas
+NOACCESS) nao existe a sequencia `52 53 42 31` nenhuma vez. Se o loader do engine quer o container
+`RSB1` ou o blob cru **continua nao decidido** — medir, nao supor.
 
 ## 2. Onde o `lua_State` vive (medido — a hipotese do v3 estava errada)
 

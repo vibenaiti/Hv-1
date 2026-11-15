@@ -23,14 +23,18 @@
 #define LUAU_RVA_lua_newstate          0x2672AA0
 #define LUAU_RVA_f_luaopen             0x2670A90
 #define LUAU_RVA_luau_execute          0x26A91B0
-#define LUAU_RVA_loadsafe              0x2691BD0  // luau_load interno. NAO medido legivel nesta sessao
-#define LUAU_RVA_luaVM_load            0x42C8020  // wrapper do engine (container de bytecode)
+#define LUAU_RVA_loadsafe              0x2691BD0  // luau_load interno. Legivel no pid 20520 (prologo real), NOACCESS no 13664: legibilidade e' POR SESSAO, releia antes de assumir
+#define LUAU_RVA_luaVM_load            0x42C8020  // wrapper do engine (container de bytecode). NOACCESS no pid 20520, legivel no 13664
 #define LUAU_RVA_lua_createtable       0x14B1640
-#define LUAU_RVA_GetLuaStateForInstance 0x148E350 // NAO medido legivel nesta sessao
-// tabelas de opcode: as DUAS janelas de 256 B sao permutacoes de 0..255 e NAO obedecem op*227
-// (medido, ver docs/VM-P1-lua_state.md §6). Existem aqui como ancora, nao como lei de encoding.
+#define LUAU_RVA_GetLuaStateForInstance 0x148E350 // rota alternativa ao lua_State. Legivel no pid 20520, NOACCESS no 13664
 #define LUAU_RVA_OpcodeLookupTable     0x7419400
 #define LUAU_RVA_OpcodeDecodeTable     0x7419500
+// LEI DE ENCODING (derivada e provada, ver docs/VM-P1-lua_state.md secao 6):
+//   encoded = OpcodeLookupTable[(op * 227) & 0xFF]      // bytecode nosso -> o que o cliente executa
+//   op      = OpcodeDecodeTable[encoded]                // bytecode do cliente -> opcode real
+// Prova: D[L[(op*227)&0xFF]] == op nos 256 opcodes, e 227 e' o UNICO multiplicador impar (1..255)
+// que fecha. As tabelas sao permutacoes de 0..255; NAO sao inversas uma da outra (a multiplicacao
+// esta no indice de L). Ler sempre do processo desta build: sao por-build.
 #define LUAU_RVA_str_bytecode_mismatch 0x7419604  // "bytecode version mismatch" (match byte a byte)
 #define LUAU_RVA_str_RSB1              0x68CD6B4  // "RSB1" (match byte a byte)
 #define LUAU_RVA_luaT_typenames        0x69919E0  // const char*[] : 9 == "thread" (calibra o tt)
