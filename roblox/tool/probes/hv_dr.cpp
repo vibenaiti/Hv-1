@@ -23,7 +23,10 @@
 #include "hde64.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
+#include "luau_xref_scanner.h"
+#include "tobject_mapper.h"
 #include "call_stub.h"
+#include "vtable_walker.h"
 
 static DWORD find_pid(const char* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -346,6 +349,302 @@ static int run_lua_scrape(DWORD pid, const char* out_json, int seconds, const ch
     return found ? 0 : 3;
 }
 
+// --state auto: roda o findstate.py (validado, T1..T5) e extrai a state_va do bloco cujo
+// "t4_game_vm": true. Nao reimplementamos o scan de 2,6 GiB em C++: seria divergencia garantida
+// com o instrumento que ja' passa 5/5, sem nenhuma informacao nova.
+static unsigned long long resolve_state_auto(DWORD pid) {
+    const char* py = "C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe";
+    const char* script = "C:\\Users\\Administrator\\work\\hv-1\\roblox\\tool\\probes\\findstate.py";
+    // _popen roda `cmd /c <cmd>` e come as aspas do PRIMEIRO termo quando ele comeca com aspas
+    // (medido: "'C:Program' is not recognized"). A saida e' usar o caminho 8.3 (sem espaco):
+    // nao existe quoting a escapar. Se o 8.3 estiver desabilitado no volume, cai no caminho longo
+    // e o erro do cmd aparece -- nao mascaramos isso.
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" %lu", py, script, pid);
+    static char buf[1 << 20];
+    size_t n = 0;
+    {   // CreateProcess com lpApplicationName e args em linha propria: NAO passa por cmd.exe, entao
+        // espaco no caminho nao precisa de quoting/8.3 (o _popen comia as aspas: medido 2x).
+        SECURITY_ATTRIBUTES sa; memset(&sa, 0, sizeof(sa));
+        sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+        HANDLE rd = NULL, wr = NULL;
+        if (!CreatePipe(&rd, &wr, &sa, 0x10000)) return 0;
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOA si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+        // SEM isto o filho herda o NOSSO console e o pipe fica vazio (medido: state_auto=0 sem
+        // erro nenhum — o pior tipo de falha, silenciosa).
+        HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, NULL);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = wr;
+        si.hStdError = wr;
+        si.hStdInput = (nul != INVALID_HANDLE_VALUE) ? nul : NULL;
+        PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+        BOOL ok = CreateProcessA(py, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+        CloseHandle(wr);
+        if (!ok) {
+            printf("MEASURE state_auto: CreateProcess err=%lu cmd=\"%s\"\n", GetLastError(), cmd);
+            CloseHandle(rd); return 0;
+        }
+        unsigned long long t0 = GetTickCount64();
+        for (;;) {
+            DWORD avail = 0;
+            if (PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL) && avail) {
+                DWORD got = 0;
+                if (n + avail > sizeof(buf) - 1) { CloseHandle(rd); break; }
+                if (!ReadFile(rd, buf + n, avail, &got, NULL) || !got) { CloseHandle(rd); break; }
+                n += got;
+                continue;
+            }
+            if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
+                // drena o que sobrou
+                for (;;) {
+                    DWORD got = 0;
+                    if (n + 0x1000 > sizeof(buf) - 1) break;
+                    if (!ReadFile(rd, buf + n, 0x1000, &got, NULL) || !got) break;
+                    n += got;
+                }
+                break;
+            }
+            if (GetTickCount64() - t0 > 180000) break;
+        }
+        CloseHandle(rd);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+    buf[n] = 0;
+    printf("MEASURE state_auto: capturados %llu B do findstate.py\n", (unsigned long long)n);
+    { FILE* df = fopen("C:\\hv\\state_capture.json", "wb"); if (df) { fwrite(buf, 1, n, df); fclose(df); } }
+    const char* key = "\"t4_game_vm\": true";
+    const char* at = strstr(buf, key);
+    if (!at) return 0;
+    // procura a state_va imediatamente anterior a esse bloco
+    const char* sv = "\"state_va\":";
+    const char* use = NULL;
+    // BUG medido: o laco comecava em `sv` (o proprio literal), nunca em `buf` -> strstr so'
+    // encontrava a si mesmo e `use` apontava para o literal, nao para o JSON. Comeca em buf.
+    for (const char* q = buf; (q = strstr(q, sv)) != NULL && q < at; q++) use = q;
+    if (!use) return 0;
+    return strtoull(use + strlen(sv), NULL, 10);
+}
+
+// ======================= modo --lua-exec (XREF) =======================
+// Ordem obrigatoria: (1) lua_State medido/validado (nao presumido), (2) gt da tabela de globais,
+// (3) TObject do `game` pela propria tabela, (4) XREF da ancora medida, (5) layout do TObject,
+// (6) execucao — que so' acontece se o gate do XREF fechar; senao o JSON diz qual gate falhou e
+// com que numero. Nenhum caminho inventa SUCCESS.
+static int lua_exec_hook_call4(DWORD pid, const char* modname, unsigned long long fn_va,
+                               unsigned long long a1, unsigned long long a2,
+                               unsigned long long a3, unsigned long long a4,
+                               unsigned long long* rax_out, int seconds) {
+    HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
+    if (!hp) { printf("MEASURE exec: OpenProcess err=%lu\n", GetLastError()); return 0; }
+    unsigned long long ulo = 0, uhi = 0;
+    if (!module_range(pid, "user32.dll", &ulo, &uhi)) { CloseHandle(hp); return 0; }
+    HMODULE hloc = LoadLibraryA("user32.dll");
+    unsigned long long u_rva = (unsigned long long)((ULONG_PTR)GetProcAddress(hloc, "PeekMessageW") - (ULONG_PTR)hloc);
+    unsigned long long hook_va = ulo + u_rva;
+    unsigned char pro[32]; SIZE_T rd = 0;
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, 32, &rd)) { CloseHandle(hp); return 0; }
+    int stolen = 0;
+    for (int i = 0; i < 12 && stolen < 14; i++) {
+        hde64s hs; memset(&hs, 0, sizeof(hs));
+        unsigned int len = hde64_disasm(pro + stolen, &hs);
+        if (!len || (hs.flags & F_ERROR)) { CloseHandle(hp); return 0; }
+        if ((hs.flags & F_DISP32) && (hs.modrm & 0xC7) == 0x05) { CloseHandle(hp); return 0; }
+        stolen += (int)len;
+    }
+    unsigned char* dp = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char* code = (unsigned char*)VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!dp || !code) { CloseHandle(hp); return 0; }
+    unsigned long long dp_va = (unsigned long long)(ULONG_PTR)dp, code_va = (unsigned long long)(ULONG_PTR)code;
+    unsigned long long tramp_va = code_va, stub_va = code_va + 0x100;
+    SIZE_T bw = 0;
+    Emit t; memcpy(t.b, pro, stolen); t.n = stolen;
+    t.u8(0xFF); t.u8(0x25); t.u32(0); t.u64(hook_va + stolen);
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)tramp_va, t.b, t.n, &bw)) { CloseHandle(hp); return 0; }
+    Emit d;
+    d.u8(0x9C);                                             // pushfq
+    d.u8(0x50); d.u8(0x51); d.u8(0x52);
+    d.u8(0x41); d.u8(0x50); d.u8(0x41); d.u8(0x51);         // salva rax rcx rdx r8 r9
+    d.rax(dp_va); d.u8(0x48); d.u8(0xFF); d.u8(0x00);       // inc qword [dp]
+    d.rcx(a1); d.rdx(a2);
+    d.u8(0x49); d.u8(0xB8); d.u64(a3);                      // mov r8, a3
+    d.u8(0x49); d.u8(0xB9); d.u64(a4);                      // mov r9, a4
+    d.u8(0x48); d.u8(0x83); d.u8(0xEC); d.u8(0x28);
+    d.rax(fn_va); d.u8(0xFF); d.u8(0xD0);                   // call rax
+    d.u8(0x48); d.u8(0x83); d.u8(0xC4); d.u8(0x28);
+    d.rdx(dp_va); d.u8(0x48); d.u8(0x89); d.u8(0x42); d.u8(0x08); // [dp+8]=rax
+    d.u8(0x41); d.u8(0x59); d.u8(0x41); d.u8(0x58);
+    d.u8(0x5A); d.u8(0x59); d.u8(0x58);
+    d.u8(0x9D);
+    d.rax(tramp_va); d.u8(0xFF); d.u8(0xE0);
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)stub_va, d.b, d.n, &bw)) { CloseHandle(hp); return 0; }
+    unsigned char patch[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    memcpy(patch + 6, &stub_va, 8);
+    DWORD oldp = 0;
+    if (!VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &oldp)) { CloseHandle(hp); return 0; }
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, patch, 14, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, oldp, &oldp);
+
+    volatile long stop = 0;
+    struct P { volatile long* stop; DWORD pid; unsigned long long posts; } pa = { &stop, pid, 0 };
+    HANDLE th = CreateThread(NULL, 0, pump_thread, &pa, 0, NULL);
+    unsigned long long t0 = GetTickCount64(), hits = 0, ret = 0;
+    unsigned char lb[0x20];
+    while (GetTickCount64() - t0 < (unsigned long long)seconds * 1000) {
+        SIZE_T g = 0;
+        if (ReadProcessMemory(hp, (void*)(ULONG_PTR)dp_va, lb, 0x20, &g) && g == 0x20) {
+            memcpy(&hits, lb, 8);
+            if (hits) { memcpy(&ret, lb + 8, 8); break; }
+        }
+        if (WaitForSingleObject(hp, 0) == WAIT_OBJECT_0) break;
+        Sleep(20);
+    }
+    stop = 1; if (th) { WaitForSingleObject(th, 2000); CloseHandle(th); }
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &oldp);
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, stolen, &bw);
+    VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, oldp, &oldp);
+    CloseHandle(hp);
+    if (rax_out) *rax_out = ret;
+    return (int)hits;
+}
+
+static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
+                        unsigned long long state_va, unsigned long long game_obj, int armed,
+                        int stub_check) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("LUA-EXEC=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
+    unsigned long long base = 0, bend = 0;
+    if (!module_range(pid, modname, &base, &bend)) { printf("FAIL modulo\n"); return 1; }
+
+    // ---- 1. lua_State: validado pelos offsets medidos (tt=9, global-L=0x90, mainthread back-ptr)
+    if (!state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
+    int state_ok = state_va ? is_lua_state(hp, state_va, NULL) : 0;
+    unsigned long long gt = 0;
+    if (state_ok) { SIZE_T g = 0; ReadProcessMemory(hp, (void*)(ULONG_PTR)(state_va + 0x78), &gt, 8, &g); }
+    printf("MEASURE lua_state=0x%llX valido=%d gt=0x%llX\n", state_va, state_ok, gt);
+
+    // ---- 2. TObject do `game`: pela tabela de globais (chave string medida), nao por pilha
+    unsigned long long tv_addr = 0, gval = 0; int gtt = -1;
+    if (!game_obj && state_ok && gt) {
+        if (tobject_find_global(pid, modname, gt, "game", &tv_addr, &gval, &gtt)) {
+            game_obj = gval;
+            printf("MEASURE global 'game': tvalue=0x%llX valor=0x%llX tt=%d\n", tv_addr, gval, gtt);
+        } else printf("MEASURE global 'game': NAO achado na tabela (gt=0x%llX)\n", gt);
+    }
+
+    // ---- 3. XREF
+    XsReport xs; memset(&xs, 0, sizeof(xs));
+    int ok_xs = luau_xref_scan(pid, modname, &xs);
+    printf("MEASURE xref ok=%d selftest_throw=%d .text=[0x%llX..0x%llX] varridos=%llu B em %llu ms\n",
+           ok_xs, xs.rawrun_selftest_ok, xs.text_rva, xs.text_rva + xs.text_size, xs.scanned, xs.scan_ms);
+    printf("MEASURE xref rawrun_va=0x%llX E8=%d callers=%d nos=%d arestas_l2=%d\n",
+           xs.rawrun_va, xs.e8_total, xs.sites, xs.nodes, xs.edges_l2);
+    printf("MEASURE xref luaD_pcall=%s lua_pcall_rva=0x%llX protectedparser=0x%llX verdict=\"%s\"\n",
+           xs.luaD_pcall_rva ? "separado" : "INLINADO", xs.lua_pcall_rva, xs.protectedparser_rva, xs.verdict);
+    for (int i = 0; i < xs.nodes; i++) {
+        XsNode* n = &xs.list[i];
+        printf("MEASURE no[%02d] rva=0x%llX sites=%d l2=%d api=%d status=%d nres=%d pfunc_const=%d score=%d\n",
+               i, n->func_rva, n->sites, n->callers_l2, n->api_checkstack, n->status_check,
+               n->store_arg_nresults, n->pfunc_const, n->score);
+    }
+
+    // ---- 4. layout do TObject
+    TmReport tm; memset(&tm, 0, sizeof(tm));
+    int ok_tm = game_obj ? tobject_map(pid, modname, game_obj, &tm) : 0;
+    if (ok_tm) {
+        printf("MEASURE tobject obj=0x%llX campos=%d vtable_offset=%d vtable=0x%llX entradas_na_imagem=%d\n",
+               tm.obj, tm.fields, (int)tm.vtable_offset, tm.vtable, tm.vt_in_image);
+        printf("MEASURE tobject name_offset=%d name=\"%s\" sub_obj=0x%llX sub_vt_off=%d sub_vtable=0x%llX\n",
+               (int)tm.name_offset, tm.name_str, tm.sub_obj, (int)tm.sub_vtable_offset, tm.sub_vtable);
+        for (int i = 0; i < tm.fields; i++)
+            if (tm.f[i].kind == 2 || tm.f[i].ascii[0])
+                printf("MEASURE campo +0x%02X = 0x%llX kind=%d ascii=\"%s\"\n",
+                       tm.f[i].off, tm.f[i].val, tm.f[i].kind, tm.f[i].ascii);
+    } else printf("MEASURE tobject: NAO mapeado (game_object_addr=0x%llX)\n", game_obj);
+
+    // ---- 5. execucao: gate explicito, nenhuma chamada especulativa
+    unsigned long long stub_pcall = 0, stub_load = 0, rax = 0;
+    char status[192], test_out[64] = "";
+    unsigned long long transport_rax = 0;
+    if (stub_check) {
+        unsigned long long klo = 0, khi = 0;
+        HMODULE hk = GetModuleHandleA("kernel32.dll");
+        unsigned long long gtc_rva = (unsigned long long)((ULONG_PTR)GetProcAddress(hk, "GetTickCount") - (ULONG_PTR)hk);
+        if (module_range(pid, "kernel32.dll", &klo, &khi)) {
+            int h = lua_exec_hook_call4(pid, modname, klo + gtc_rva, 0, 0, 0, 0, &transport_rax, 5);
+            printf("MEASURE transporte: GetTickCount@0x%llX hits=%d rax=%llu nos=%llu delta_ms=%lld\n",
+                   klo + gtc_rva, h, transport_rax, (unsigned long long)GetTickCount(),
+                   (long long)transport_rax - (long long)(GetTickCount() & 0xFFFFFFFFULL));
+        }
+    }
+    if (!state_ok) snprintf(status, sizeof(status), "BLOCKED_LUA_STATE: lua_State nao validado (0x%llX)", state_va);
+    else if (!xs.lua_pcall_rva) snprintf(status, sizeof(status),
+        "BLOCKED_XREF_GATE: lua_pcall nao resolvido (%d nos, gate api+status+nresults+pfunc = 0 hits unicos)",
+        xs.nodes);
+    else if (!armed) snprintf(status, sizeof(status),
+        "READY_NOT_ARMED: lua_pcall_rva=0x%llX resolvido; chamada exige --exec-armed", xs.lua_pcall_rva);
+    else {
+        stub_pcall = base + xs.lua_pcall_rva;
+        int hits = lua_exec_hook_call4(pid, modname, stub_pcall, state_va, 0, 0, 0, &rax, 5);
+        snprintf(status, sizeof(status), "CALLED rax=%llu hits=%d", rax, hits);
+    }
+    printf("MEASURE lua_exec_status=%s\n", status);
+
+    // ---- 6. JSON com o schema pedido
+    FILE* jf = fopen(out_json, "wb");
+    if (jf) {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
+                pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        fprintf(jf, "  \"mode\": \"lua-exec\",\n");
+        fprintf(jf, "  \"base_roblox\": %llu,\n  \"lua_state_addr\": %llu,\n  \"lua_state_valid\": %s,\n",
+                base, state_va, state_ok ? "true" : "false");
+        fprintf(jf, "  \"gt\": %llu,\n  \"game_tvalue\": %llu,\n  \"game_tag\": %d,\n",
+                gt, tv_addr, gtt);
+        fprintf(jf, "  \"game_object_addr\": %llu,\n", game_obj);
+        fprintf(jf, "  \"xref_analysis\": {\n    \"rawrun_protected_va\": %llu,\n    \"throw_va\": %llu,\n",
+                xs.rawrun_va, xs.throw_va);
+        fprintf(jf, "    \"ancora_selftest\": %s,\n", xs.rawrun_selftest_ok ? "true" : "false");
+        fprintf(jf, "    \"text_rva\": %llu,\n    \"text_size\": %llu,\n    \"bytes_lidos\": %llu,\n    \"scan_ms\": %llu,\n",
+                xs.text_rva, xs.text_size, xs.scanned, xs.scan_ms);
+        fprintf(jf, "    \"e8_total\": %d,\n    \"callers_found\": %d,\n    \"funcoes_chamadoras\": %d,\n    \"arestas_nivel2\": %d,\n",
+                xs.e8_total, xs.sites, xs.nodes, xs.edges_l2);
+        fprintf(jf, "    \"lua_d_pcall_rva\": %llu,\n    \"lua_pcall_rva\": %llu,\n    \"protectedparser_rva\": %llu,\n",
+                xs.luaD_pcall_rva, xs.lua_pcall_rva, xs.protectedparser_rva);
+        fprintf(jf, "    \"verdict\": \"%s\",\n    \"nos\": [\n", xs.verdict);
+        for (int i = 0; i < xs.nodes; i++) {
+            XsNode* n = &xs.list[i];
+            fprintf(jf, "%s      {\"rva\": %llu, \"sites\": %d, \"callers_l2\": %d, \"api_checkstack\": %s,"
+                        " \"status_check\": %s, \"store_arg_nresults\": %s, \"pfunc_const\": %s, \"score\": %d}",
+                    i ? ",\n" : "", n->func_rva, n->sites, n->callers_l2,
+                    n->api_checkstack ? "true" : "false", n->status_check ? "true" : "false",
+                    n->store_arg_nresults ? "true" : "false", n->pfunc_const ? "true" : "false", n->score);
+        }
+        fprintf(jf, "\n    ]\n  },\n");
+        fprintf(jf, "  \"tobject_layout\": {\n    \"mapped\": %s,\n    \"fields_scanned\": %d,\n",
+                ok_tm ? "true" : "false", ok_tm ? tm.fields : 0);
+        if (tm.vtable_offset == TM_NO_OFFSET) fprintf(jf, "    \"vtable_offset\": null,\n");
+        else fprintf(jf, "    \"vtable_offset\": %u,\n", tm.vtable_offset);
+        fprintf(jf, "    \"vtable_addr\": %llu,\n    \"vt_entries_in_image\": %d,\n", tm.vtable, tm.vt_in_image);
+        if (tm.name_offset == TM_NO_OFFSET) fprintf(jf, "    \"name_offset\": null,\n");
+        else fprintf(jf, "    \"name_offset\": %u,\n", tm.name_offset);
+        fprintf(jf, "    \"name_str\": \"%s\",\n    \"sub_obj\": %llu,\n    \"sub_vtable_offset\": %u,\n    \"sub_vtable\": %llu\n  },\n",
+                tm.name_str, tm.sub_obj, tm.sub_vtable_offset, tm.sub_vtable);
+        fprintf(jf, "  \"stubs\": {\"lua_pcall_stub\": %llu, \"lua_loadstring_stub\": %llu},\n", stub_pcall, stub_load);
+        fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n", status, test_out);
+        unsigned long long img = 0, iend = 0;
+        fprintf(jf, "  \"alive\": %s,\n  \"image_base_pos\": %llu,\n  \"magic\": \"%s\"\n}\n",
+                (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false", img, "hv1-lua-exec");
+        fclose(jf);
+        printf("MEASURE json=%s\n", out_json);
+        (void)iend;
+    }
+    printf("LUA-EXEC=%s\n", status);
+    CloseHandle(hp);
+    return xs.lua_pcall_rva ? 0 : 3;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         printf("uso: hv_dr.exe <pid|nome.exe> --dll C:/hv/dr_interceptor.dll --targets 0xVA[,0xVA...]\n"
@@ -364,7 +663,8 @@ int main(int argc, char** argv) {
     unsigned long long targets[4]; int ntgt = 0;
     unsigned long long victim_hot = 0;
     int seconds = 10, pump = 1, try_crt = 0, raw_veh = 0, lua_scrape = 0;
-    unsigned long long game_obj = 0, call_va = 0, arg1 = 0, arg2 = 0;
+    unsigned long long game_obj = 0, call_va = 0, arg1 = 0, arg2 = 0, vt_va = 0, state_va = 0;
+    int auto_state = 0, lua_exec = 0, exec_armed = 0, stub_check = 0;
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--dll") && i + 1 < argc) dllpath = argv[++i];
@@ -376,7 +676,16 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--try-crt")) try_crt = 1;   // fallback: CreateRemoteThread(LoadLibraryW)
         if (!strcmp(argv[i], "--raw-veh")) raw_veh = 1;   // VEH em codigo dinamico (sem imagem)
         if (!strcmp(argv[i], "--lua-scrape")) lua_scrape = 1;   // hook + varredura de pilha, SEM DR
+        if (!strcmp(argv[i], "--lua-exec")) lua_exec = 1;       // XREF + TObject + execucao do snippet
+        if (!strcmp(argv[i], "--exec-armed")) exec_armed = 1;   // autoriza a chamada real a lua_pcall
+        if (!strcmp(argv[i], "--stub-check")) stub_check = 1;   // valida o transporte de 4 args sem tocar na VM
         if (!strcmp(argv[i], "--game-obj") && i + 1 < argc) game_obj = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--vtable") && i + 1 < argc) vt_va = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--state") && i + 1 < argc) {
+            const char* v = argv[++i];
+            state_va = _stricmp(v, "auto") == 0 ? 0 : strtoull(v, NULL, 0);
+            if (_stricmp(v, "auto") == 0) auto_state = 1;
+        }
         if (!strcmp(argv[i], "--call2") && i + 1 < argc) call_va = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--arg1") && i + 1 < argc) arg1 = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--arg2") && i + 1 < argc) arg2 = strtoull(argv[++i], NULL, 0);
@@ -387,7 +696,36 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (auto_state && !state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
+
+    if (vt_va) {
+        VwReport vw; memset(&vw, 0, sizeof(vw));
+        int okv = vtable_walk(pid, modname, vt_va, &vw);
+        printf("MEASURE vtable: tvalue=0x%llX tag=%llu candidatos=%d achou_ponteiro_imagem=%d\n",
+               vt_va, vw.tt, vw.candidates, vw.vt_found);
+        printf("MEASURE vtable=%s 0x%llX entradas=%d na_imagem=%d\n",
+               okv ? "OK" : "NAO_ENCONTRADA", vw.vtable, vw.vt_count, vw.vt_in_module);
+        if (okv) for (int i = 0; i < vw.vt_count; i++)
+            if (vw.vt_entries[i] >= 0x10000) printf("MEASURE vt[%d] 0x%llX\n", i, vw.vt_entries[i]);
+        FILE* jf = fopen(out_json, "wb");
+        if (jf) {
+            SYSTEMTIME st; GetLocalTime(&st);
+            fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
+                    pid, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            fprintf(jf, "  \"mode\": \"vtable\",\n  \"tvalue\": %llu,\n  \"tag\": %llu,\n  \"candidates\": %d,\n",
+                    vt_va, vw.tt, vw.candidates);
+            fprintf(jf, "  \"vtable_addr\": %llu,\n  \"vt_entries\": %d,\n  \"vt_in_module\": %d,\n",
+                    vw.vtable, vw.vt_count, vw.vt_in_module);
+            fprintf(jf, "  \"mapped_methods\": [],\n  \"lua_exec_status\": \"BLOCKED: sem lua_pcall resolvido\",\n");
+            fprintf(jf, "  \"test_output\": \"\"\n}\n");
+            fclose(jf);
+            printf("MEASURE json=%s\n", out_json);
+        }
+        return okv ? 0 : 3;
+    }
+
     if (call_va) return run_call2(pid, call_va, arg1, arg2, out_json, seconds, modname);
+    if (lua_exec) return run_lua_exec(pid, out_json, modname, state_va, game_obj, exec_armed, stub_check);
     if (lua_scrape) return run_lua_scrape(pid, out_json, seconds, modname, game_obj);
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
