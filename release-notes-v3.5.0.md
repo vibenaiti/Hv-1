@@ -50,10 +50,12 @@ Color3, require, typeof, print` (256 nos).
 1. **O heap do Luau nao esta na imagem do modulo.** Varrer `[base, base+size)` devolve 0 candidatos
    legitimos. Sem escopo `MEM_PRIVATE` no espaco de endereco inteiro, P1.1 nao fecha. Isto invalida
    a rota "varrer ScriptContext+0..0x1000" como *unico* caminho.
-2. **A lei de encoding `finalOpcode = lookup[opcode*227]` nao descreve esta build.** As duas janelas
-   de 256 B em `0x7419400`/`0x7419500` sao permutacoes de `0..255`, nenhuma bate com `i*227` (14
-   multiplicadores testados, todos falsos) e as duas nao sao inversas uma da outra. P1.2 tem de
-   re-derivar a lei com teste de bytecode real, nao herdar a constante.
+2. ~~A lei de encoding `finalOpcode = lookup[opcode*227]` nao descreve esta build.~~ **ERRADO — ver
+   v3.5.1.** A lei FOI derivada e provada em `opcodes_verify.py`: `encoded = L[(op*227) & 0xFF]`,
+   `op = D[encoded]`, com unicidade de k=227 sobre todos os multiplicadores impares. O "negativo"
+   desta release veio de testar as duas formas ingenuas (`L[i]==(i*227)&0xFF`, `D[L[i]]==i`), que
+   dao falso porque a multiplicacao esta' no indice de L. Corrigido na v3.5.1, com o instrumento
+   que decide a questao.
 
 ## Dados de P1.3 ja medidos (deixa de ser chute)
 

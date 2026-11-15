@@ -50,7 +50,7 @@ ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 
 echo "== sintaxe dos artefatos Python (py_compile) =="
 "$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \
-  roblox/tool/probes/findstate.py roblox/tool/probes/hvwalk.py \
+  roblox/tool/probes/findstate.py roblox/tool/probes/opcodes_verify.py roblox/tool/probes/hvwalk.py \
   roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py
 ck "py_compile dos artefatos" $? 0
 

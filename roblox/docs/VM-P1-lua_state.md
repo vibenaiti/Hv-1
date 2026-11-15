@@ -131,20 +131,40 @@ Ou seja: **os valores-alvo de P1.3 nao sao mais chute** — identidade 3 e a mas
 (`state_va` selecionado) tem `identity.type = 0` e `capabilities = 0`, coerente com "a main thread
 nao e' um script".
 
-## 6. Negativo medido: a lei de encoding NAO e' `op*227` nesta build
+## 6. A lei de encoding de opcode — DERIVADA e PROVADA (P1.2 meio caminho)
 
-As duas janelas de 256 bytes perto do `OpcodeLookupTable` (RVA `0x7419400`) e
-`OpcodeDecodeTable` (RVA `0x7419500`) foram lidas do processo vivo:
+`python roblox/tool/probes/opcodes_verify.py <pid>` (read-only) le as duas janelas de 256 B
+(`OpcodeLookupTable` RVA `0x7419400` = **L**, `OpcodeDecodeTable` RVA `0x7419500` = **D**) e prova:
 
-- as duas sao **permutacoes** de `0..255` (`sorted(t) == range(256)`);
-- **nenhuma** delas bate com `i*227`, `i*203`, `i*201`, `i*53`, `i*29` ou qualquer multiplicador
-  testado (14 testados, todos `False`);
-- `decode[lookup[i]] == i` e' **falso** -> as duas tabelas nao sao inversas uma da outra.
+```
+L e D sao permutacoes de 0..255                                     true
+D[L[(op*227) & 0xFF]] == op    para TODO op em 0..255               true   <- sao inversos
+varredura de TODOS os multiplicadores impares k=1..255:
+    o unico k que satisfaz D[L[(i*k)&0xFF]] == i e' 227             [227]  <- lei UNICA
+round-trip pelos 256 opcodes                                        true
+```
 
-Consequencia: a frase "`finalOpcode = lookupTable[opcode * 227]`" que circula nos executores
-**nao descreve estas duas tabelas**. P1.2 tem de re-derivar a lei com teste de verdade (decodificar
-o bytecode de um ModuleScript real do cliente e exigir stream coerente), nao herdar a constante.
-Isto refuta a premissa do handoff v4 §3/P1.2 e a nota de `references/client-vm-hijack.md`.
+Lei, para o encoder do host:
+
+```c
+encoded = L[(op * 227) & 0xFF];   /* bytecode nosso -> bytecode que o cliente executa */
+op      = D[encoded];             /* bytecode do cliente -> opcode real do Luau        */
+```
+
+`opcodes_verify.py --emit-c` imprime as duas tabelas e os macros prontos.
+
+### Correcao de um erro desta sessao (fica registrado)
+
+A primeira conclusao desta sessao foi "a lei `op*227` NAO vale nesta build", e ela foi para a
+v3.5.0. Estava **errada**, e o erro foi de hipotese: testei `L[i] == (i*227)&0xFF` e
+`D[L[i]] == i` — as duas formas ingenuas — e as duas dao falso, porque a multiplicacao esta' no
+**indice de L**, nao no valor. Quem testar so essas formas reproduz o erro. O que decide e' a
+composicao mais a unicidade de k sobre todos os impares, e isso esta' no instrumento.
+
+Repetido no processo seguinte (pid 20520): `composite_identity=true`,
+`odd_multipliers_that_work=[227]`, `verify_roundtrip_all_256=true`.
+
+P1.2 fica reduzido a: **implementar o encoder no host** e **achar o endereco de `luau_load`**.
 
 ## 7. Comandos
 
