@@ -22,6 +22,7 @@
 #include "state_calibrator.h"
 #include "tobject_mapper.h"
 #include "pfunc_resolver.h"
+#include "lua_executor.h"
 
 static volatile long long g_calls = 0;
 
@@ -53,8 +54,8 @@ static int vmvictim_mode(void) {
     CreateWindowExA(0, "RcmVmVictim", "rcm vm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     VmLuaInfo vi; memset(&vi, 0, sizeof(vi));
     if (!vmlua_build(&vi)) { printf("VMVICTIM=FAIL vmlua_build\n"); return 1; }
-    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX\n",
-           GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault);
+    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX\n",
+           GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call);
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -116,6 +117,28 @@ int main(int argc, char** argv) {
         if (!sx.ran) { printf("SX=FAIL chunk nao executou\n"); fails++; }
         if (sx.ret_tt != 3) { printf("SX=FAIL retorno tt=%d (esperado 3=number)\n", sx.ret_tt); fails++; }
         printf("SX=%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+
+    // --lx-drive <pid> <L> <gt> <rva_f_call> : exercita o LuaExecutor ponta a ponta
+    if (!strcmp(argv[1], "--lx-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long gt = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        unsigned long long fc = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("LX=FAIL motor\n"); return 1; }
+        LxReport lx; memset(&lx, 0, sizeof(lx));
+        lx_execute(&e, "rcm_selftest.exe", L, gt, e.base + fc,
+                   "print(\"[DeepHat] Runtime Validation OK.\")\nreturn 1;\n", NULL, &lx);
+        rcm_close(&e);
+        int fails = 0;
+        printf("LX=cal:%d loaded:%d ran:%d ret_tt:%d output=\"%s\" %llu ms\n",
+               lx.cal_ok, lx.loaded, lx.ran, lx.ret_tt, lx.test_output, lx.ms);
+        if (!lx.cal_ok) { printf("LX=FAIL calibracao\n"); fails++; }
+        if (!lx.loaded) { printf("LX=FAIL loadstring nao devolveu funcao\n"); fails++; }
+        if (!lx.ran || lx.ret_tt != 3) { printf("LX=FAIL chunk sem retorno numerico\n"); fails++; }
+        printf("LX=%s\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
     }
 

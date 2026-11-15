@@ -112,6 +112,26 @@ static unsigned long long fake_chunk(unsigned long long L, int nargs, int nresul
     return 0;
 }
 
+// f_call sintético: assinatura real f_call(L, void* ud) -> void, com CallS{ StkId func; int nresults }.
+// O nargs é deduzido pela identidade da função (só no teste): loadstring consome 1 arg, o chunk 0.
+static unsigned long long fake_f_call(unsigned long long L, unsigned long long ud, int a, int b) {
+    (void)a; (void)b;
+    unsigned long long stkid = 0; int nres = 0;
+    memcpy(&stkid, (void*)(ULONG_PTR)ud, 8);          // CallS.func = slot do TValue (StkId)
+    memcpy(&nres, (void*)(ULONG_PTR)(ud + 8), 4);     // nresults
+    if (!stkid) return 0;
+    // O slot guarda um TValue{ptr,tt}; a função é o `ptr`, não o endereço do slot. Ler o slot como
+    // se fosse código (1ª versão) matava a vítima — o teste pegou.
+    unsigned long long fn = 0; int tt = -1;
+    memcpy(&fn, (void*)(ULONG_PTR)stkid, 8);
+    memcpy(&tt, (void*)(ULONG_PTR)(stkid + 0x0C), 4);
+    if (tt != 7 || !fn) return 0;
+    typedef unsigned long long (*Pfn)(unsigned long long, int, int, int);
+    int nargs = (fn == (unsigned long long)(ULONG_PTR)fake_loadstring) ? 1 : 0;
+    ((Pfn)(ULONG_PTR)fn)(L, nargs, nres, 0);
+    return 0;
+}
+
 static unsigned long long fake_pcall_fault(unsigned long long L, int a, int b, int c) {
     (void)L; (void)a; (void)b; (void)c;
     *(volatile unsigned long long*)(ULONG_PTR)0 = 1;
@@ -160,6 +180,7 @@ int vmlua_build(VmLuaInfo* info) {
     info->rva_fault = (unsigned long long)(ULONG_PTR)fake_pcall_fault - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     info->rva_loadstring = (unsigned long long)(ULONG_PTR)fake_loadstring - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     info->rva_chunk = (unsigned long long)(ULONG_PTR)fake_chunk - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
+    info->rva_f_call = (unsigned long long)(ULONG_PTR)fake_f_call - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     g_result_ts = ts_result;
     return 1;
 }

@@ -10,6 +10,7 @@ struct VmLuaInfo {
     unsigned long long rva_fault; // provoca AV
     unsigned long long rva_loadstring;  // "loadstring" sintetico
     unsigned long long rva_chunk;       // chunk compilado sintetico
+    unsigned long long rva_f_call;      // f_call sintetico (despacha CallS)
 };
 
 int vmlua_build(VmLuaInfo* info);
