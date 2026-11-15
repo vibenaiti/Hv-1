@@ -42,6 +42,7 @@ struct CvProbe {
     unsigned long long va;
     int score;                    // do scanner
     int called;                   // detour executou
+    int measured;                 // 0 = sem medicao (cliente nao bombeou PeekMessageW)
     int faulted;                  // excecao capturada pela guarda
     unsigned long long rax;
     unsigned long long ex_code;   // NTSTATUS da excecao (0 = nao houve)

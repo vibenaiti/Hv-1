@@ -455,7 +455,15 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
         p->top_before = saved_top;
         RcResult r;
         rcm_call(e, p->va, L, 1, 1, 0, &r, 200);   // lua_pcall(L, nargs=1, nresults=1, errfunc=0)
+        if (!r.hits) {
+            // o probe depende de o cliente chamar user32!PeekMessageW (o unico ponto gravavel).
+            // Medido: cliente ocupado (4.8 GB carregando) nao bombeia em 200 ms -> timeout.
+            // Uma segunda janela maior separa "candidato invalido" de "sem medicao".
+            printf("MEASURE cv[%02d] sem hit em 200 ms, repetindo com 800 ms\n", i);
+            rcm_call(e, p->va, L, 1, 1, 0, &r, 800);
+        }
         p->called = r.hits;
+        p->measured = r.hits ? 1 : 0;
         p->faulted = r.faulted;
         p->rax = r.rax;
         p->ex_code = r.ex_code;
@@ -488,7 +496,8 @@ int cv_validate_mod(RcEngine* e, const XsReport* xs, const char* module, unsigne
             default: break;
             }
             snprintf(p->note, sizeof(p->note), "EXCECAO 0x%llX (%s) em 0x%llX", p->ex_code, k, p->ex_rip);
-        } else if (!p->called) snprintf(p->note, sizeof(p->note), "detour nao executou (timeout)");
+        } else if (!p->called) snprintf(p->note, sizeof(p->note),
+                                        "SEM MEDICAO: cliente nao bombeou PeekMessageW (2 janelas)");
         else if (!p->status_lua_ok) snprintf(p->note, sizeof(p->note),
                                             "RAX=0x%llX (status Luau != LUA_OK)", p->rax);
         else if (!p->ret_is_string) snprintf(p->note, sizeof(p->note),

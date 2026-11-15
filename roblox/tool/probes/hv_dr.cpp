@@ -680,12 +680,14 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
             CvProbe* pr = &cv.probes[i];
             fprintf(jf, "%s    {\"rva\": %llu, \"va\": %llu, \"status\": \"%s\", \"called\": %s, \"faulted\": %s,"
                         " \"rax\": %llu, \"exception_code\": %llu, \"exception_rip\": %llu,"
-                        " \"ret_tt\": %d, \"top_before\": %llu, \"top_after\": %llu, \"lua_state\": %llu,"
+                        " \"ret_tt\": %d, \"measured\": %s, \"top_before\": %llu, \"top_after\": %llu, \"lua_state\": %llu,"
                         " \"ret\": \"%s\", \"ms\": %llu, \"error\": \"%s\"}",
                     i ? ",\n" : "", pr->rva, pr->va,
-                    (pr->status_lua_ok && pr->ret_is_string) ? "VALID" : "INVALID",
+                    (pr->status_lua_ok && pr->ret_is_string) ? "VALID"
+                        : (!pr->measured ? "NO_MEASURE" : "INVALID"),
                     pr->called ? "true" : "false", pr->faulted ? "true" : "false",
                     pr->rax, pr->ex_code, pr->ex_rip, pr->ret_tt,
+                    pr->measured ? "true" : "false",
                     pr->top_before, pr->top_after, state_va,
                     pr->ret_str, pr->ms, pr->note);
         }
