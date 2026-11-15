@@ -22,7 +22,14 @@ def rpm(hp, va, n):
 def main():
     pid = int(sys.argv[1]); gt = int(sys.argv[2], 0)
     hp = k32.OpenProcess(PROC, False, pid)
+    if not hp:
+        print(json.dumps({"error": "OpenProcess falhou", "pid": pid, "err": ctypes.get_last_error()}))
+        return 1
     hdr = rpm(hp, gt, 0x40)
+    if not hdr or hdr[0] != 6:
+        print(json.dumps({"error": "gt nao e' LuaTable", "gt": hex(gt),
+                          "tt": (hdr[0] if hdr else None)}))
+        return 1
     print("gt tt=%d lsizenode=%d node=0x%X sizearray=%d" % (
         hdr[0], hdr[5], struct.unpack_from('<Q', hdr, TBL_node)[0],
         struct.unpack_from('<i', hdr, 0x08)[0]))
