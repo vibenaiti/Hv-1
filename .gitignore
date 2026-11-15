@@ -11,6 +11,7 @@
 !/roblox/
 !/roblox/**
 !/release-notes-*.md
+!/release-notes-*.sha256
 !/CHANGELOG.md
 
 # Generated outputs and caches inside the canonical tree.

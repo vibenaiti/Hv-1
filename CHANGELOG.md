@@ -3,6 +3,24 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.33 — 2026-11-15 — ProductionRunner: ABI por sonda + execução numa passada (18/18 no controle)
+- Novos: `production_runner.{h,cpp}` (abrir → validar VM → resolver f_call → isolar ABI → executar
+  → JSON com estado parcial), `state_scanner.cpp` (lua_State sem RVA por build + AOB do Pfunc),
+  `roblox/tool/verify-prod.sh` (18 checagens).
+- `abi_fault_isolator` v2: `afi_isolate()` envenena/restaura um qword por vez na struct **semeada**,
+  atribui offset por janela de RIP ou proveniência, confere o decode contra
+  `ExceptionInformation[1]`, trata SIB e leitura/escrita, e marca `target_dead` preservando o laudo.
+- Medido no controle: isolamento 78 ms (1 sonda, 1 offset), passada completa 172 ms, `L->top`
+  idêntico, alvo vivo; derivação cega (regressão) 3 iterações / fills 0x18→0x28 / 141–172 ms;
+  morte na 1ª sonda → `ERROR_TARGET_DIED` com `partial_state` e 0 offsets inventados.
+- Bug pego pelo teste: proveniência repetia o primeiro offset com o mesmo veneno (fills=5 em 0x18,
+  266 ms); corrigido pulando offset já preenchido.
+- Cliente vivo (pid 22996) **não é a build calibrada** (0.746.0.7461267 / `version-f0ea5da9…`):
+  RVA 0x268D6F0 desta build não classifica como f_call (`score=0`), AOB `48 8B 32 8B 5A 08` = 0
+  ocorrências em 106.306.588 B, varredura estrutural 0 confirmados → `ERROR_NO_STATE` sem chamar nada.
+- Desvios declarados: sem Capstone (hde64 + conferência por `info[1]`), sem `LoadLibrary`
+  (detour em `PeekMessageW`), `nresults` nunca envenenado (entraria como `source: static`).
+
 ## v3.5.16 — 2026-11-15 — DR interceptor (VEH in-process): controle PASS, cliente bloqueado por LoadLibraryA
 - Novos: `dr_interceptor.cpp` (DLL+VEH, export `DrHandlerInitAt`), `dr_manager.cpp/.h` (arm/disarm
   por SetThreadContext), `hv_dr.cpp` (controlador), `drvictim.cpp` (controle), `build-hvdr.bat`,

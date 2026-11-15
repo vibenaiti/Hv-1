@@ -1,0 +1,237 @@
+// state_scanner.cpp — acha o lua_State de um cliente vivo SEM nenhuma RVA desta build, e classifica
+// candidatos a Pfunc por ASSINATURA DE BYTES. Existe porque o findstate.py depende de RVAs
+// calibradas por build: com uma build diferente instalada (medido: hash version-f0ea5da9412f4e35
+// contra version-4ea8e85481e34f46 que o script espera), todos os deslocamentos ficam inválidos e
+// luaT_typenames não decodifica.
+//
+// Filtros usados (todos estruturais, sem RVA):
+//   F1  tt de thread no byte 0 do lua_State (9)                    -- medido, estável
+//   F2  back-pointer: *(*(L+0x60)+0x1E0) == L  (global_State.mainthread)
+//   F3  *(L+0x78) é LuaTable: tt==6, 1<=lsizenode<=20, node legível
+//   F4  *(L+0x68) (top) é ponteiro legível e não nulo
+//
+// Uso:
+//   state_scanner.exe <pid> --scan            -> candidatos com o placar de F1..F4
+//   state_scanner.exe <pid> --aob-fcall       -> ocorrências da assinatura CallS no .text
+//   state_scanner.exe <pid> --probe-rva 0x... -> classifica os bytes em módulo+RVA
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "hde64.h"
+#include "pfunc_resolver.h"
+#include "tobject_mapper.h"
+
+typedef unsigned long long u64;
+
+static int rd(HANDLE hp, u64 va, void* b, size_t n) {
+    SIZE_T g = 0;
+    return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
+}
+static u64 rq(HANDLE hp, u64 va) { u64 v = 0; if (!rd(hp, va, &v, 8)) return 0; return v; }
+static int rb(HANDLE hp, u64 va) { unsigned char b = 0; if (!rd(hp, va, &b, 1)) return -1; return b; }
+
+static int mod_range(DWORD pid, const char* name, u64* lo, u64* hi) {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (s == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32 me; me.dwSize = sizeof(me);
+    int ok = 0;
+    if (Module32First(s, &me)) do {
+        if (!_stricmp(me.szModule, name)) {
+            *lo = (u64)(ULONG_PTR)me.modBaseAddr; *hi = *lo + me.modBaseSize; ok = 1; break;
+        }
+    } while (Module32Next(s, &me));
+    CloseHandle(s);
+    return ok;
+}
+
+// placar 0..4 + evidência textual
+static int validate_state(HANDLE hp, u64 L, char* why, size_t cap) {
+    int score = 0;
+    why[0] = 0;
+    int tt = rb(hp, L);
+    if (tt == 9) score++; else { snprintf(why, cap, "F1 fail tt=%d", tt); return 0; }
+    u64 gs = rq(hp, L + 0x60);
+    if (gs) {
+        u64 back = rq(hp, gs + 0x1E0);
+        if (back == L) score++; else snprintf(why, cap, "F2 fail back=0x%llX", back);
+    } else snprintf(why, cap, "F2 fail gs=0");
+    u64 gt = rq(hp, L + 0x78);
+    if (gt) {
+        int gtt = rb(hp, gt), lsz = rb(hp, gt + 0x05);
+        u64 node = rq(hp, gt + 0x28);
+        if (gtt == 6 && lsz >= 1 && lsz <= 20 && node) score++;
+        else snprintf(why, cap, "F3 fail tt=%d lsize=%d node=0x%llX", gtt, lsz, node);
+    } else snprintf(why, cap, "F3 fail gt=0");
+    u64 top = rq(hp, L + 0x68);
+    if (top && rb(hp, top) >= 0) score++; else snprintf(why, cap, "F4 fail top=0x%llX", top);
+    return score;
+}
+
+static int scan_states(DWORD pid, const char* module) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("SCAN=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
+    u64 lo = 0, hi = 0;
+    int have_img = module ? mod_range(pid, module, &lo, &hi) : 0;
+    printf("SCAN pid=%lu imagem=%s [0x%llX..0x%llX]\n", pid, have_img ? module : "-", lo, hi);
+    const size_t CH = 4u << 20;
+    unsigned char* buf = (unsigned char*)malloc(CH);
+    if (!buf) { printf("SCAN=FAIL malloc\n"); CloseHandle(hp); return 1; }
+    u64 addr = 0x10000, scanned = 0;
+    int found = 0, best = 0; long long hist1 = 0, strong = 0; u64 strong_va = 0, strong_gt = 0;
+    u64 best_va = 0, best_gs = 0, best_gt = 0, best_top = 0;
+    char why[160] = {0};
+    while (addr < 0x7FFFFFFE0000ULL) {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+        if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+        u64 rlo = (u64)(ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+        DWORD pr = mbi.Protect & 0xFF;
+        int readable = (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || pr == PAGE_READONLY ||
+                        pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_READ || pr == PAGE_EXECUTE_WRITECOPY);
+        int priv = (mbi.Type != MEM_IMAGE) && (mbi.State == MEM_COMMIT) && readable && !(mbi.Protect & PAGE_GUARD);
+        if (priv && mbi.RegionSize >= 0x1000) {
+            for (u64 off = 0; off < mbi.RegionSize; ) {
+                size_t want = (size_t)((mbi.RegionSize - off) < CH ? (mbi.RegionSize - off) : CH);
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(rlo + off), buf, want, &got) || !got) break;
+                scanned += got;
+                for (size_t i = 0; i + 8 <= got; i += 8) {
+                    if (buf[i] != 9) continue;
+                    u64 L = rlo + off + i;
+                    int sc = validate_state(hp, L, why, sizeof(why));
+                    if (sc == 1) hist1++;
+                    if (sc >= 2) {
+                        u64 gs = rq(hp, L + 0x60), gt2 = rq(hp, L + 0x78), top = rq(hp, L + 0x68);
+                        printf("SCAN cand L=0x%llX score=%d/4 gs=0x%llX gt=0x%llX top=0x%llX %s\n",
+                               L, sc, gs, gt2, top, sc < 4 ? why : "");
+                        found++;
+                        if (gt2) {
+                            u64 tv = 0, val = 0; int tt2 = -1;
+                            if (tobject_find_global(pid, module, gt2, "typeof", &tv, &val, &tt2)) {
+                                printf("SCAN STRONG L=0x%llX gt=0x%llX typeof_tvalue=0x%llX val=0x%llX tt=%d\n",
+                                       L, gt2, tv, val, tt2);
+                                strong++;
+                                if (!strong_va) { strong_va = L; strong_gt = gt2; }
+                                if (sc > best) { best = sc; best_va = L; best_gs = gs; best_gt = gt2; best_top = top; }
+                            }
+                        }
+                        if (sc > best) { best = sc; best_va = L; best_gs = gs; best_gt = gt2; best_top = top; }
+                    }
+                }
+                off += got;
+                if (got < want) break;
+            }
+        }
+        addr = rhi;
+        if (rhi <= addr && rhi < 0x10000) break;
+    }
+    free(buf);
+    printf("SCAN hist1=%lld (F1 so') strong=%lld\n", hist1, strong);
+    printf("SCAN bytes=%llu candidatos=%d melhor=0x%llX score=%d/4 gs=0x%llX gt=0x%llX top=0x%llX\n",
+           scanned, found, best_va, best, best_gs, best_gt, best_top);
+    if (strong_va)
+        printf("STATE=0x%llX gt=0x%llX (confirmado pela chave \"typeof\" no gt)\n", strong_va, strong_gt);
+    else if (best_va && best == 4)
+        printf("STATE=0x%llX gt=0x%llX top=0x%llX (4/4 filtros)\n", best_va, best_gt, best_top);
+    else
+        printf("STATE=0\n");
+    CloseHandle(hp);
+    return (strong_va || best == 4) ? 0 : 1;
+}
+
+// assinatura estrutural do Pfunc de f_call (CallS): mov rsi,[rdx] ; mov ebx,[rdx+8] ; jmp
+static const unsigned char AOB_CALLS[6] = {0x48, 0x8B, 0x32, 0x8B, 0x5A, 0x08};
+
+static int aob_fcall(DWORD pid, const char* module) {
+    u64 lo = 0, hi = 0;
+    if (!mod_range(pid, module, &lo, &hi)) { printf("AOB=FAIL modulo\n"); return 1; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("AOB=FAIL OpenProcess\n"); return 1; }
+    size_t sz = 0;
+    unsigned char* img = (unsigned char*)malloc((size_t)(hi - lo));
+    if (!img) { printf("AOB=FAIL malloc\n"); CloseHandle(hp); return 1; }
+    {   // o mapa do módulo tem páginas não legíveis entre seções: percorre por VirtualQueryEx
+        size_t total = (size_t)(hi - lo), lidas = 0;
+        unsigned long long a = lo;
+        while (a < hi) {
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)a, &mbi, sizeof(mbi))) break;
+            unsigned long long rlo = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
+            unsigned long long rhi = rlo + mbi.RegionSize;
+            if (rhi <= a) break;
+            DWORD pr = mbi.Protect & 0xFF;
+            int ok = mbi.State == MEM_COMMIT &&
+                     (pr == PAGE_READONLY || pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READ ||
+                      pr == PAGE_EXECUTE_READWRITE || pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_WRITECOPY);
+            if (ok && rlo < hi) {
+                unsigned long long from = rlo > lo ? rlo : lo;
+                unsigned long long to = rhi < hi ? rhi : hi;
+                SIZE_T got = 0;
+                if (ReadProcessMemory(hp, (void*)(ULONG_PTR)from, img + (from - lo), (SIZE_T)(to - from), &got) && got)
+                    lidas += got;
+            }
+            a = rhi;
+        }
+        printf("AOB imagem: %llu de %llu B legiveis em %d pagina(s) de tamanho diferente\n",
+               (unsigned long long)lidas, (unsigned long long)total, 0);
+        if (lidas < 0x100000) { printf("AOB=FAIL leitura insuficiente\n"); free(img); CloseHandle(hp); return 1; }
+    }
+    // .text pela tabela de seções (nunca "o módulo todo": reloc/rodata têm os mesmos bytes)
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)img;
+    PIMAGE_NT_HEADERS nt = (PIMAGE_NT_HEADERS)(img + dos->e_lfanew);
+    PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+    u64 tlo = 0, thi = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (!memcmp(sec[i].Name, ".text", 5)) { tlo = sec[i].VirtualAddress; thi = tlo + sec[i].Misc.VirtualSize; break; }
+    printf("AOB modulo=%s .text=[0x%llX..0x%llX] %llu B\n", module, tlo, thi, thi - tlo);
+    int hits = 0;
+    for (u64 a = tlo; a + sizeof(AOB_CALLS) < thi; a++) {
+        if (memcmp(img + a, AOB_CALLS, sizeof(AOB_CALLS)) != 0) continue;
+        PrEntry e; memset(&e, 0, sizeof(e));
+        pr_classify_bytes(img + a, 16, &e);
+        printf("AOB hit rva=0x%llX bytes=%02X%02X%02X%02X%02X%02X tail=%02X score=%d verdict=\"%s\"\n",
+               a, img[a], img[a+1], img[a+2], img[a+3], img[a+4], img[a+5], img[a+6], e.score, e.verdict);
+        hits++;
+        if (a > thi) break;
+    }
+    printf("AOB hits=%d assinatura=48 8B 32 8B 5A 08 (CallS: [rdx]=func, [rdx+8]=nresults)\n", hits);
+    free(img);
+    CloseHandle(hp);
+    return hits == 1 ? 0 : 2;
+}
+
+static int probe_rva(DWORD pid, const char* module, u64 rva) {
+    u64 lo = 0, hi = 0;
+    if (!mod_range(pid, module, &lo, &hi)) { printf("PROBE=FAIL modulo\n"); return 1; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("PROBE=FAIL OpenProcess\n"); return 1; }
+    unsigned char b[32] = {0};
+    if (!rd(hp, lo + rva, b, 32)) { printf("PROBE=FAIL rpm rva=0x%llX\n", rva); CloseHandle(hp); return 1; }
+    printf("PROBE rva=0x%llX bytes=", rva);
+    for (int i = 0; i < 32; i++) printf("%02X", b[i]);
+    printf("\n");
+    PrEntry e; memset(&e, 0, sizeof(e));
+    pr_classify_bytes(b, 32, &e);
+    printf("PROBE q0=%d d0=%d q8=%d d8=%d jmp=%d score=%d verdict=\"%s\"\n",
+           e.reads_qword_at_0, e.reads_dword_at_0, e.reads_qword_at_8, e.reads_dword_at_8,
+           e.tail_jmp, e.score, e.verdict);
+    CloseHandle(hp);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc < 3) {
+        printf("uso: state_scanner.exe <pid> --scan | --aob-fcall | --probe-rva 0xRVA [--module nome.exe]\n");
+        return 2;
+    }
+    DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
+    const char* module = "RobloxPlayerBeta.exe";
+    for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--module") && i + 1 < argc) module = argv[++i];
+    if (!strcmp(argv[2], "--scan")) return scan_states(pid, module);
+    if (!strcmp(argv[2], "--aob-fcall")) return aob_fcall(pid, module);
+    if (!strcmp(argv[2], "--probe-rva") && argc > 3) return probe_rva(pid, module, strtoull(argv[3], NULL, 0));
+    printf("modo desconhecido\n");
+    return 2;
+}

@@ -25,8 +25,20 @@
 #include "lua_executor.h"
 #include "abi_fault_isolator.h"
 #include "callinfo_fingerprinter.h"
+#include "production_runner.h"
 
 static volatile long long g_calls = 0;
+static volatile long long g_die_calls = 0;
+
+// Função que mata o próprio processo na SEGUNDA chamada: é o teste controlado do caminho
+// "alvo morreu durante a derivação" (a 1a chamada é a linha de base, a 2a é a 1a sonda).
+__declspec(noinline) unsigned long long afi_die_fn(unsigned long long L, unsigned long long ci,
+                                                  int a, int b) {
+    (void)L; (void)ci; (void)a; (void)b;
+    if (g_die_calls++ == 0) return 0;
+    ExitProcess(0);
+    return 0;
+}
 
 __declspec(noinline) unsigned long long soma4(unsigned long long a, unsigned long long b,
                                              unsigned long long c, unsigned long long d) {
@@ -68,8 +80,9 @@ static int vmvictim_mode(void) {
     CreateWindowExA(0, "RcmVmVictim", "rcm vm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     VmLuaInfo vi; memset(&vi, 0, sizeof(vi));
     if (!vmlua_build(&vi)) { printf("VMVICTIM=FAIL vmlua_build\n"); return 1; }
-    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX\n",
-           GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call);
+    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX\n",
+           GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call,
+           (unsigned long long)(ULONG_PTR)afi_die_fn - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL));
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -196,6 +209,97 @@ int main(int argc, char** argv) {
         if (!lx.ran || lx.ret_tt != 3) { printf("LX=FAIL chunk sem retorno numerico\n"); fails++; }
         printf("LX=%s\n", fails ? "FAIL" : "PASS");
         return fails ? 1 : 0;
+    }
+
+    // --afi-unit : decodificação pura (sem processo). Cada caso é um byte real de instrução
+    // x64 com o acesso esperado; se o decode errar, o isolador atribui o offset errado.
+    if (!strcmp(argv[1], "--afi-unit")) {
+        struct Case {
+            const char* name; unsigned char b[8]; int len; int base, index, scale;
+            long long disp; int write; int riprel;
+        } cases[] = {
+            { "mov r10,[rdx+0x18]", {0x4C,0x8B,0x52,0x18}, 4, 2, -1, 1, 0x18, 0, 0 },
+            { "mov rax,[rdx]",      {0x48,0x8B,0x02},      3, 2, -1, 1, 0,    0, 0 },
+            { "mov rbx,[rdx+8]",    {0x48,0x8B,0x5A,0x08}, 4, 2, -1, 1, 8,    0, 0 },
+            { "mov [rdx+0x20],rbx", {0x48,0x89,0x5A,0x20}, 4, 2, -1, 1, 0x20, 1, 0 },
+            { "mov rax,[rdx+rax*8]",{0x48,0x8B,0x04,0xC2}, 4, 2, 0,  8, 0,    0, 0 },
+            { "mov rax,[rip+0x10]", {0x48,0x8B,0x05,0x10,0,0,0}, 7, -1, -1, 1, 0x10, 0, 1 },
+            { "mov eax,[rcx+0x10]", {0x8B,0x41,0x10},      3, 1, -1, 1, 0x10, 0, 0 },
+        };
+        int fails = 0;
+        for (auto& c : cases) {
+            AfiFault f; memset(&f, 0, sizeof(f));
+            afi_decode(c.b, c.len, 0x1000, &f);
+            int ok = (f.base_reg == c.base && f.index_reg == c.index && f.scale == c.scale &&
+                      f.disp == c.disp && f.mem_write == c.write && f.is_rip_rel == c.riprel);
+            printf("AFIU[%s] base=%d idx=%d scale=%d disp=0x%llX write=%d riprel=%d text=%s -> %s\n",
+                   c.name, f.base_reg, f.index_reg, f.scale, (unsigned long long)f.disp,
+                   f.mem_write, f.is_rip_rel, f.text, ok ? "PASS" : "FAIL");
+            if (!ok) {
+                printf("AFIU esperado base=%d idx=%d scale=%d disp=0x%llX write=%d riprel=%d\n",
+                       c.base, c.index, c.scale, (unsigned long long)c.disp, c.write, c.riprel);
+                fails++;
+            }
+        }
+        printf("AFI-UNIT=%s (%d falhas de %d)\n", fails ? "FAIL" : "PASS", fails, (int)(sizeof(cases)/sizeof(cases[0])));
+        return fails ? 1 : 0;
+    }
+
+    // --afi-death <pid> <L> <rva_fn> : o alvo MORRE na 1a sonda (afi_die_fn). O relatório tem de
+    // preservar o que já foi medido, marcar target_dead e NÃO declarar offset derivado.
+    if (!strcmp(argv[1], "--afi-death")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long rva = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("AFI-DEATH=FAIL motor\n"); return 1; }
+        CifLayout lay; memset(&lay, 0, sizeof(lay));
+        unsigned long long ci = 0, cisz = 0;
+        if (!cif_alloc(&e, 0x100, &ci, &cisz)) { printf("AFI-DEATH=FAIL alloc\n"); rcm_close(&e); return 1; }
+        lay.ci_va = ci; lay.ci_size = cisz;
+        cif_set(&e, &lay, 0x18, L, "ptr18");
+        cif_set(&e, &lay, 0x28, L, "ptr28");
+        AfiReport rep; memset(&rep, 0, sizeof(rep));
+        int ok = afi_isolate(&e, e.base + rva, L, ci, 0x30, 0x80, 0x3Fu, &rep);
+        printf("AFI-DEATH derived=%d target_dead=%d iter=%d probes=%d offsets=%d ms=%llu status=\"%s\"\n",
+               rep.derived, rep.target_dead, rep.iterations, rep.n_probe, rep.n_derived_offsets,
+               rep.ms, rep.status);
+        for (int i = 0; i < rep.n_probe; i++)
+            printf("AFI-DEATH probe[%d] +0x%X faulted=%d status=%d \"%s\"\n", i, rep.probe[i].offset,
+                   rep.probe[i].faulted, rep.probe[i].status, rep.probe[i].attrib);
+        rcm_close(&e);
+        int fails = 0;
+        if (!rep.target_dead) { printf("AFI-DEATH=FAIL alvo nao foi marcado como morto\n"); fails++; }
+        if (ok || rep.derived) { printf("AFI-DEATH=FAIL derivou com alvo morto\n"); fails++; }
+        if (rep.n_derived_offsets != 0) { printf("AFI-DEATH=FAIL inventou offset\n"); fails++; }
+        printf("AFI-DEATH=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
+    }
+
+    // --prod-drive <pid> <L> <gt> <rva_f_call> [out.json] : exercita o ProductionRunner ponta a
+    // ponta contra a VM sintetica (mesmo caminho: validar VM -> f_call -> isolar ABI -> executar).
+    if (!strcmp(argv[1], "--prod-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        ProdOpts o; memset(&o, 0, sizeof(o));
+        o.pid = vpid;
+        o.module = "rcm_selftest.exe";
+        o.state_va = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        o.f_call_rva = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
+        o.snippet = "print(\"[DeepHat] production ok\")\nreturn 1\n";
+        o.out_json = argc > 6 ? argv[6] : "C:\\hv\\prod_control.json";
+        o.armed = 1;
+        o.derive_abi = 1;
+        o.poison_mask = 1u;               // só ci+0x00 (o ponteiro de função)
+        o.window = 0x80;
+        ProdReport r; memset(&r, 0, sizeof(r));
+        int ok = prod_run(&o, &r);
+        printf("PROD status=%s error=%s abi=%s offsets=%d probes=%d exec=\"%s\" out=\"%s\" "
+               "alive=%d stack_intact=%d total=%llu ms\n",
+               r.status, r.error, r.abi_derived ? "DERIVED" : "FAILED", r.abi.n_derived_offsets,
+               r.abi.n_probe, r.lua_exec_status, r.test_output, r.target_alive,
+               r.abi.stack_intact, r.total_ms);
+        printf("PROD=%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
     }
 
     // --pr-selftest : classificação do Pfunc com padrões de bytes conhecidos (sem processo)

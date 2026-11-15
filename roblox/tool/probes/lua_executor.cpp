@@ -88,6 +88,17 @@ int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned l
 int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
                       unsigned long long fcall_va, const char* source, const char* log_dir,
                       int derive, LxReport* out) {
+    return lx_execute_abi(e, module, L, gt, fcall_va, source, log_dir, 0, 0, 0, NULL, out);
+}
+
+// modo único: derive = preenchimento cego (struct descartável); isolate = sonda sobre a CallS
+// real. Os dois podem coexistir; isolate é o caminho de produção.
+int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                   unsigned long long fcall_va, const char* source, const char* log_dir,
+                   int isolate, unsigned int poison_mask, unsigned long long window,
+                   AfiReport* abi_out, LxReport* out) {
+    int derive = (abi_out == NULL && isolate == 0) ? 0 : 0;   // derive cego não é mais default
+    (void)derive;
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
     out->f_call_va = fcall_va;
@@ -125,27 +136,8 @@ int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, uns
     // ---- derivação de ABI (opcional): descobre, por falha real, quais offsets de struct a função
     // desconhecida desreferencia. Cada iteração é uma chamada de verdade — por isso fica atrás de
     // flag e não no caminho padrão.
-    if (derive) {
-        out->abi_attempted = 1;
-        CifLayout lay; memset(&lay, 0, sizeof(lay));
-        unsigned long long ci = 0, cisz = 0;
-        if (cif_alloc(e, 0x100, &ci, &cisz)) {
-            lay.ci_va = ci; lay.ci_size = cisz; lay.func_offset = -1;
-            AfiReport rep; memset(&rep, 0, sizeof(rep));
-            int ok = afi_derive(e, fcall_va, L, ci, 2 /*rdx*/, L /*ponteiro plausível*/, 5, &rep);
-            out->abi_derived = ok;
-            out->abi_iterations = rep.iterations;
-            out->abi_ms = rep.ms;
-            snprintf(out->abi_status, sizeof(out->abi_status), "%s", rep.status);
-            for (int i = 0; i < rep.n_fill && i < 8; i++)
-                out->abi_offsets[out->n_abi_offsets++] = rep.fill[i].offset;
-            printf("MEASURE lx: abi derivada=%d iteracoes=%d offsets=%d %llu ms (%s)\n",
-                   ok, rep.iterations, out->n_abi_offsets, rep.ms, rep.status);
-            for (int i = 0; i < rep.n_fill; i++)
-                printf("MEASURE lx: layout ci+0x%X <- 0x%llX (%s)\n", rep.fill[i].offset,
-                       rep.fill[i].value, rep.fill[i].why);
-        }
-    }
+    // derive cego por preenchimento: aposentado do caminho de producao (preencher o ponteiro de
+    // funcao com um valor inventado corromperia a execucao). O laudo por sonda vem abaixo.
 
     unsigned long long tv_load = 0, fv = 0; int ftt = 0;
     if (!tobject_find_global(e->pid, module, gt, "loadstring", &tv_load, &fv, &ftt) || ftt != TV_FUNCTION) {
@@ -168,6 +160,39 @@ int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, uns
 
     // ---- 2. f_call(L, CallS{func=top0, nresults=2})  -> (funcao, nil)
     lx_write_calls(e->hp, cs_va, top0, 2);
+
+    // ---- 2b. ISOLAMENTO DA ABI (sonda) — mesma CallS da chamada real. Um qword por vez é
+    // envenenado e restaurado; a atribuição é por janela de RIP (falhou dentro do Pfunc) ou por
+    // proveniência (o endereço inacessível é o veneno). Nenhum valor é inventado no campo.
+    if (isolate) {
+        out->abi_attempted = 1;
+        if (!abi_out) { AfiReport tmp; memset(&tmp, 0, sizeof(tmp)); abi_out = &tmp; }
+        afi_isolate(e, fcall_va, L, cs_va, 0x10, window ? window : 0x80, poison_mask, abi_out);
+        out->abi_derived = abi_out->derived;
+        out->abi_iterations = abi_out->iterations;
+        out->abi_ms = abi_out->ms;
+        snprintf(out->abi_status, sizeof(out->abi_status), "%s", abi_out->status);
+        out->n_abi_offsets = 0;
+        for (int i = 0; i < abi_out->n_probe && out->n_abi_offsets < 8; i++)
+            if (abi_out->probe[i].status == 1)
+                out->abi_offsets[out->n_abi_offsets++] = abi_out->probe[i].offset;
+        lx_write_calls(e->hp, cs_va, top0, 2);      // restaura o CallS da execução
+        WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(L + L_TOP), &top, 8, &bw);
+        printf("MEASURE lx: isolamento offsets=%d sondas=%d iteracoes=%d %llu ms top=%s (%s)\n",
+               abi_out->n_derived_offsets, abi_out->n_probe, abi_out->iterations, abi_out->ms,
+               abi_out->stack_intact == 0 ? "ALTERADO" : "intacto", abi_out->status);
+        if (abi_out->target_dead) {
+            printf("MEASURE lx: alvo morreu durante o isolamento; JSON parcial preservado\n");
+            out->ms = GetTickCount64() - t0;
+            return 0;
+        }
+        if (abi_out->stack_intact == 0) {
+            printf("MEASURE lx: ABORTA - a sonda deixou L->top diferente (nao executo snippet assim)\n");
+            out->ms = GetTickCount64() - t0;
+            return 0;
+        }
+    }
+
     RcResult r; memset(&r, 0, sizeof(r));
     out->load_called = rcm_call(e, fcall_va, L, cs_va, 0, 0, &r, 800);
     printf("MEASURE lx: f_call(loadstring) chamado=%d fault=%d rax=0x%llX exc=0x%llX\n",

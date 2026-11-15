@@ -7,6 +7,7 @@
 #pragma once
 #include <windows.h>
 #include "lua_candidate_validator.h"
+#include "abi_fault_isolator.h"
 
 struct LxReport {
     unsigned long long f_call_va;
@@ -35,3 +36,11 @@ int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned l
 int lx_execute_derive(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
                       unsigned long long fcall_va, const char* source, const char* log_dir,
                       int derive, LxReport* out);
+// Derivar-por-sonda e executar na MESMA passada: a CallS é montada com a chamada real
+// (func = slot da função), então a sonda de envenenamento só mexe em campos da struct — nunca na
+// VM — e o resultado é atribuído por janela de RIP ou proveniência. abi_out recebe o laudo.
+// poison_mask: bit n libera sondar ci+8n; window: tamanho do Pfunc para atribuição in-window.
+int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                   unsigned long long fcall_va, const char* source, const char* log_dir,
+                   int isolate, unsigned int poison_mask, unsigned long long window,
+                   AfiReport* abi_out, LxReport* out);

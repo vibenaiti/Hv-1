@@ -1,0 +1,315 @@
+// production_runner.cpp — ver production_runner.h.
+#include "production_runner.h"
+#include "state_calibrator.h"
+#include "pfunc_resolver.h"
+#include "luau_xref_scanner.h"
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+static int pr_module_range(DWORD pid, const char* dll, unsigned long long* lo, unsigned long long* hi) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32 me; me.dwSize = sizeof(me);
+    int found = 0;
+    if (Module32First(snap, &me)) do {
+        if (!_stricmp(me.szModule, dll)) {
+            *lo = (unsigned long long)(ULONG_PTR)me.modBaseAddr;
+            *hi = *lo + me.modBaseSize;
+            found = 1;
+            break;
+        }
+    } while (Module32Next(snap, &me));
+    CloseHandle(snap);
+    return found;
+}
+
+static void pr_stage(ProdReport* r, const char* name, int ok, unsigned long long ms, const char* note) {
+    if (r->n_st >= PROD_MAX_STAGE) return;
+    ProdStage* s = &r->st[r->n_st++];
+    s->name = name; s->ok = ok; s->ms = ms;
+    snprintf(s->note, sizeof(s->note), "%s", note ? note : "");
+}
+
+static int pr_rpm(HANDLE hp, unsigned long long va, void* b, size_t n) {
+    SIZE_T g = 0;
+    return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
+}
+
+static void pr_add_layout(ProdReport* r, unsigned int off, unsigned long long val,
+                          const char* field, const char* src, const char* ev) {
+    if (r->n_layout >= PROD_MAX_LAYOUT) return;
+    ProdLayoutField* f = &r->layout[r->n_layout++];
+    f->offset = off; f->value = val; f->field = field; f->source = src;
+    snprintf(f->evidence, sizeof(f->evidence), "%s", ev ? ev : "");
+}
+
+int prod_run(const ProdOpts* o, ProdReport* R) {
+    if (!R) return 0;
+    memset(R, 0, sizeof(*R));
+    R->pid = o->pid;
+    R->target_alive = 1;
+    R->stack_intact = -1;             // desconhecido até a sonda dizer (0 = alterado, 1 = intacto)
+    unsigned long long t0 = GetTickCount64();
+    HANDLE hp = NULL;
+    RcEngine eng; memset(&eng, 0, sizeof(eng));
+    int engine_open = 0;
+
+    // ---------- estágio 1: processo e módulo
+    unsigned long long st = GetTickCount64();
+    hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
+                     PROCESS_VM_OPERATION | SYNCHRONIZE, FALSE, o->pid);
+    char note[160];
+    if (!hp) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_OPEN_PROCESS);
+        snprintf(note, sizeof(note), "OpenProcess err=%lu", GetLastError());
+        pr_stage(R, "open_process", 0, GetTickCount64() - st, note);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        prod_write_json(o, R);
+        return 0;
+    }
+    unsigned long long bend = 0;
+    if (!pr_module_range(o->pid, o->module, &R->base, &bend)) R->base = 0;
+    if (!R->base) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_MODULE);
+        pr_stage(R, "open_process", 0, GetTickCount64() - st, "modulo alvo nao encontrado");
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
+    }
+    snprintf(note, sizeof(note), "base=0x%llX", R->base);
+    pr_stage(R, "open_process", 1, GetTickCount64() - st, note);
+
+    // ---------- estágio 2: lua_State
+    st = GetTickCount64();
+    if (!o->state_va) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_STATE);
+        pr_stage(R, "lua_state", 0, GetTickCount64() - st, "state_va=0 (nao resolvido pelo chamador)");
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
+    }
+    R->state_va = o->state_va;
+    ScReport sc; memset(&sc, 0, sizeof(sc));
+    R->state_valid = sc_validate(hp, R->state_va, &sc);
+    unsigned long long gtv = 0;
+    if (pr_rpm(hp, R->state_va + 0x78, &gtv, 8)) R->gt = gtv;
+    snprintf(note, sizeof(note), "lua_state=%d gt=%d tstring=%d (%s) top=0x%llX",
+             sc.lua_state_ok, sc.gt_ok, sc.tstring_ok, sc.reason[0] ? sc.reason : "ok", sc.top);
+    pr_stage(R, "lua_state", R->state_valid, GetTickCount64() - st, note);
+    if (!R->state_valid) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_INVALID_VM);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
+    }
+
+    // ---------- estágio 3: resolver f_call
+    st = GetTickCount64();
+    if (o->f_call_rva) {
+        R->f_call_rva = o->f_call_rva;
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "explicit");
+        snprintf(R->fcall_why, sizeof(R->fcall_why), "RVA fornecido pelo chamador (alvo de controle)");
+        pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, R->fcall_why);
+    } else {
+        XsReport xs; memset(&xs, 0, sizeof(xs));
+        int ok_xs = luau_xref_scan(o->pid, o->module, &xs);
+        PrReport prn; memset(&prn, 0, sizeof(prn));
+        pr_resolve(o->pid, o->module, &xs, &prn);
+        R->f_call_rva = prn.f_call_rva;
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "pfunc_resolver");
+        for (int i = 0; i < prn.n; i++) {
+            if (prn.e[i].pfunc_rva != prn.f_call_rva) continue;
+            R->static_qword_0 = prn.e[i].reads_qword_at_0;
+            R->static_dword_8 = prn.e[i].reads_dword_at_8;
+            snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", prn.e[i].verdict);
+        }
+        snprintf(note, sizeof(note), "xref_ok=%d nos=%d f_call_rva=0x%llX (%s) q0=%d d8=%d",
+                 ok_xs, prn.n, prn.f_call_rva, R->fcall_why, R->static_qword_0, R->static_dword_8);
+        pr_stage(R, "resolve_f_call", prn.f_call_rva ? 1 : 0, GetTickCount64() - st, note);
+        if (!R->f_call_rva) {
+            snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_PFUNC);
+            snprintf(R->status, sizeof(R->status), "FAILED");
+            CloseHandle(hp);
+            prod_write_json(o, R);
+            return 0;
+        }
+    }
+    R->f_call_va = R->base + R->f_call_rva;
+
+    // ---------- estágio 4: motor de chamada
+    st = GetTickCount64();
+    engine_open = rcm_open(&eng, o->pid, o->module);
+    pr_stage(R, "call_engine", engine_open, GetTickCount64() - st,
+             engine_open ? "detour em user32!PeekMessageW armado" : "rcm_open falhou");
+    if (!engine_open) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_ENGINE);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
+    }
+
+    if (!o->armed) {
+        snprintf(R->status, sizeof(R->status), "READY_NOT_ARMED");
+        pr_stage(R, "lua_exec", 0, 0, "sem --exec-armed: nenhuma chamada feita");
+        rcm_close(&eng);
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        R->total_ms = GetTickCount64() - t0;
+        return 0;
+    }
+
+    // ---------- estágio 5+6: isolar ABI e executar o snippet (mesma passada, mesma CallS)
+    st = GetTickCount64();
+    unsigned int mask = o->poison_mask ? o->poison_mask : 1u;       // default: só ci+0x00
+    unsigned long long window = o->window ? o->window : 0x80;
+    LxReport lx; memset(&lx, 0, sizeof(lx));
+    AfiReport abi; memset(&abi, 0, sizeof(abi));
+    int exec_ret = lx_execute_abi(&eng, o->module, R->state_va, R->gt, R->f_call_va, o->snippet,
+                                 o->log_dir, o->derive_abi, mask, window, &abi, &lx);
+    R->abi = abi;
+    R->abi_attempted = lx.abi_attempted;
+    R->abi_derived = abi.derived;
+    R->abi_iterations = abi.iterations;
+    R->abi_probes = abi.n_probe;
+    R->abi_ms = abi.ms;
+    snprintf(R->abi_status, sizeof(R->abi_status), "%s", abi.status[0] ? abi.status : lx.abi_status);
+    snprintf(note, sizeof(note), "offsets=%d sondas=%d top=%s derivada=%d",
+             abi.n_derived_offsets, abi.n_probe,
+             abi.stack_intact == 0 ? "ALTERADO" : (abi.stack_intact == 1 ? "intacto" : "desconhecido"), abi.derived);
+    pr_stage(R, "derive_abi", abi.derived || !o->derive_abi, R->abi_ms, note);
+
+    R->target_dead = abi.target_dead;
+    R->stack_intact = abi.stack_intact;
+    R->loaded = lx.loaded; R->ran = lx.ran; R->ret_tt = lx.ret_tt;
+    R->lx_ok = (lx.loaded && lx.ran) ? 1 : 0;
+    R->exec_ms = lx.ms;
+    snprintf(R->test_output, sizeof(R->test_output), "%s", lx.test_output);
+    if (R->lx_ok) snprintf(R->lua_exec_status, sizeof(R->lua_exec_status), "SUCCESS");
+    else if (abi.target_dead)
+        snprintf(R->lua_exec_status, sizeof(R->lua_exec_status),
+                 "ERROR: alvo morreu durante o isolamento da ABI (chamada de execucao nao feita)");
+    else if (!lx.loaded)
+        snprintf(R->lua_exec_status, sizeof(R->lua_exec_status), "ERROR: f_call(loadstring) nao devolveu funcao%s%s",
+                 lx.load_err[0] ? ": " : "", lx.load_err);
+    else
+        snprintf(R->lua_exec_status, sizeof(R->lua_exec_status),
+                 "ERROR: chunk executou sem retorno legivel (ret_tt=%d)", lx.ret_tt);
+    pr_stage(R, "lua_exec", R->lx_ok, lx.ms, R->lua_exec_status);
+
+    // ---------- layout: sonda (fault) + classificação estática do Pfunc
+    for (int i = 0; i < abi.n_probe; i++) {
+        if (abi.probe[i].status != 1) continue;
+        unsigned int off = abi.probe[i].offset;
+        const char* field = (off == 0 && R->static_qword_0) ? "func (StkId)"
+                          : (off == 8 && R->static_dword_8) ? "nresults (int)"
+                          : "+0x00 (ponteiro desreferenciado)";
+        char ev[96];
+        snprintf(ev, sizeof(ev), "%s", abi.probe[i].attrib);
+        pr_add_layout(R, off, abi.probe[i].orig, field, "fault", ev);
+    }
+    if (R->static_qword_0 && !abi.n_derived_offsets)
+        pr_add_layout(R, 0, 0, "func (StkId)", "static", "classificacao do Pfunc: le [rdx] como ponteiro");
+    if (R->static_dword_8)
+        pr_add_layout(R, 8, 0, "nresults (int)", "static", "classificacao do Pfunc: le [rdx+8] como dword");
+
+    // ---------- sobrevivência e veredito
+    HANDLE hz = OpenProcess(SYNCHRONIZE, FALSE, o->pid);
+    R->target_alive = hz ? (WaitForSingleObject(hz, 0) == WAIT_TIMEOUT) : 0;
+    if (hz) CloseHandle(hz);
+    if (!R->target_alive) {
+        R->target_dead = 1;
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_TARGET_DIED);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+    } else if (abi.stack_intact == 0) {
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_STACK_DIRTY);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+    } else {
+        snprintf(R->status, sizeof(R->status), "%s", R->lx_ok ? "SUCCESS" : "FAILED");
+    }
+    rcm_close(&eng);
+    CloseHandle(hp);
+    R->total_ms = GetTickCount64() - t0;
+    if (o->timeout_ms && R->total_ms > o->timeout_ms)
+        printf("MEASURE prod: AVISO total %llu ms > teto %llu ms\n", R->total_ms, o->timeout_ms);
+    prod_write_json(o, R);
+    printf("MEASURE prod: pid=%lu lua_state=0x%llX f_call=0x%llX(%s) abi=%s offsets=%d fills=%d "
+           "exec=%s out=\"%s\" alive=%d total=%llu ms ms=%d\n",
+           R->pid, R->state_va, R->f_call_va, R->fcall_source,
+           R->abi_derived ? "DERIVED" : (R->abi_attempted ? "FAILED" : "SKIPPED"),
+           abi.n_derived_offsets, abi.n_fill, R->lua_exec_status, R->test_output,
+           R->target_alive, R->total_ms, exec_ret);
+    return R->lx_ok && R->target_alive;
+}
+
+int prod_write_json(const ProdOpts* o, const ProdReport* r) {
+    if (!o->out_json) return 0;
+    FILE* jf = fopen(o->out_json, "wb");
+    if (!jf) return 0;
+    fprintf(jf, "{\n");
+    fprintf(jf, "  \"production_run\": {\n");
+    fprintf(jf, "    \"pid\": %lu,\n    \"module\": \"%s\",\n", r->pid, o->module);
+    fprintf(jf, "    \"lua_state\": \"0x%llX\",\n    \"gt\": \"0x%llX\",\n", r->state_va, r->gt);
+    fprintf(jf, "    \"base\": \"0x%llX\",\n", r->base);
+    fprintf(jf, "    \"f_call_rva\": \"0x%llX\",\n    \"f_call_va\": \"0x%llX\",\n",
+            r->f_call_rva, r->f_call_va);
+    fprintf(jf, "    \"f_call_source\": \"%s\",\n    \"f_call_verdict\": \"%s\",\n",
+            r->fcall_source, r->fcall_why);
+    fprintf(jf, "    \"state_calibration\": \"%s\",\n", r->state_valid ? "VALID" : "INVALID");
+    fprintf(jf, "    \"armed\": %s,\n    \"status\": \"%s\",\n    \"error\": \"%s\",\n",
+            o->armed ? "true" : "false", r->status, r->error);
+    fprintf(jf, "    \"target_alive\": %s,\n    \"stages\": [\n", r->target_alive ? "true" : "false");
+    for (int i = 0; i < r->n_st; i++)
+        fprintf(jf, "%s      {\"name\": \"%s\", \"ok\": %s, \"ms\": %llu, \"note\": \"%s\"}",
+                i ? ",\n" : "", r->st[i].name, r->st[i].ok ? "true" : "false", r->st[i].ms, r->st[i].note);
+    fprintf(jf, "\n    ]\n  },\n");
+
+    fprintf(jf, "  \"abi_derivation\": {\"attempted\": %s, \"iterations\": %d, \"fills\": %d,"
+                " \"probes\": %d, \"offsets_derived\": %d, \"status\": \"%s\", \"ms\": %llu,"
+                " \"stack_intact\": %s, \"target_dead\": %s, \"note\": \"%s\"},\n",
+            r->abi_attempted ? "true" : "false", r->abi_iterations, r->abi.n_fill,
+            r->abi_probes, r->abi.n_derived_offsets,
+            r->abi_attempted ? (r->abi_derived ? "DERIVED" : "FAILED") : "SKIPPED",
+            r->abi_ms, (r->abi_attempted && r->abi.stack_intact == 0) ? "false" : "true",
+            r->target_dead ? "true" : "false", r->abi_status);
+
+    fprintf(jf, "  \"callinfo_layout\": [");
+    for (int i = 0; i < r->n_layout; i++)
+        fprintf(jf, "%s\n    {\"offset\": \"0x%02X\", \"field\": \"%s\", \"value\": \"0x%llX\","
+                    " \"source\": \"%s\", \"evidence\": \"%s\"}",
+                i ? "," : "", r->layout[i].offset, r->layout[i].field, r->layout[i].value,
+                r->layout[i].source, r->layout[i].evidence);
+    fprintf(jf, "%s],\n", r->n_layout ? "\n  " : "");
+
+    fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n",
+            r->lua_exec_status, r->test_output);
+    fprintf(jf, "  \"execution_ms\": %llu,\n  \"total_ms\": %llu,\n", r->exec_ms, r->total_ms);
+    // estado parcial explícito: o que foi medido até a falha
+    fprintf(jf, "  \"partial_state\": {\"inflight\": %s, \"probes\": [",
+            (r->status[0] && strcmp(r->status, "SUCCESS") && strcmp(r->status, "READY_NOT_ARMED")) ? "true" : "false");
+    for (int i = 0; i < r->abi.n_probe; i++) {
+        AfiProbe* p = (AfiProbe*)&r->abi.probe[i];   // acesso somente-leitura
+        fprintf(jf, "%s{\"offset\": %u, \"faulted\": %s, \"status\": %d, \"rip\": \"0x%llX\","
+                    " \"addr\": \"0x%llX\", \"attrib\": \"%s\"}",
+                i ? "," : "", p->offset, p->faulted ? "true" : "false", p->status, p->rip, p->addr, p->attrib);
+    }
+    fprintf(jf, "], \"fills\": [");
+    for (int i = 0; i < r->abi.n_fill; i++)
+        fprintf(jf, "%s{\"offset\": %u, \"value\": \"0x%llX\", \"why\": \"%s\"}",
+                i ? "," : "", r->abi.fill[i].offset, r->abi.fill[i].value, r->abi.fill[i].why);
+    fprintf(jf, "], \"last_fault\": ");
+    if (r->abi.n_fault) {
+        AfiFault* f = (AfiFault*)&r->abi.fault[r->abi.n_fault - 1];
+        fprintf(jf, "{\"code\": \"0x%llX\", \"rip\": \"0x%llX\", \"access\": \"%s\", \"addr\": \"0x%llX\"}",
+                f->code, f->rip, f->text, f->addr);
+    } else fprintf(jf, "null");
+    fprintf(jf, "},\n  \"magic\": \"hv1-production\"\n}\n");
+    fclose(jf);
+    printf("MEASURE json=%s\n", o->out_json);
+    return 1;
+}

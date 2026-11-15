@@ -31,6 +31,7 @@
 #include "lua_executor.h"
 #include "call_stub.h"
 #include "vtable_walker.h"
+#include "production_runner.h"
 
 static DWORD find_pid(const char* name) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -441,6 +442,34 @@ static const char HV_SNIPPET[] =
     "local players = game:GetService(\"Players\");\n"
     "print(\"[DeepHat] Players Service: \" .. tostring(players));\n"
     "return 1;\n";
+
+// ---- modo produção: uma passada (state -> f_call -> ABI por falha -> execução -> JSON).
+// Usa o mesmo motor validado (detour em PeekMessageW); não injeta DLL porque a chamada tem de
+// acontecer na thread de mensagem do cliente — LoadLibrary não dá isso.
+static int run_production(DWORD pid, const char* out_json, const char* modname,
+                          unsigned long long state_va, const char* log_dir) {
+    ProdOpts o; memset(&o, 0, sizeof(o));
+    o.pid = pid;
+    o.module = modname;
+    o.state_va = state_va;
+    o.snippet = HV_SNIPPET;
+    o.log_dir = log_dir;
+    o.out_json = out_json;
+    o.f_call_rva = 0;                 // resolver por pfunc_resolver (ERROR_NO_PFUNC se não achar)
+    o.armed = 1;
+    o.derive_abi = 1;
+    o.poison_mask = 1u;               // só o ponteiro de função (CallS+0x00) — nresults não se envenena
+    o.window = 0x60;
+    o.timeout_ms = 0;
+    ProdReport r; memset(&r, 0, sizeof(r));
+    int ok = prod_run(&o, &r);
+    printf("PRODUCTION status=%s error=%s f_call=0x%llX(%s) abi=%s offsets=%d exec=%s out=\"%s\" "
+           "alive=%d total=%llu ms\n",
+           r.status, r.error, r.f_call_va, r.fcall_source,
+           r.abi_derived ? "DERIVED" : (r.abi_attempted ? "FAILED" : "SKIPPED"),
+           r.abi.n_derived_offsets, r.lua_exec_status, r.test_output, r.target_alive, r.total_ms);
+    return ok ? 0 : 1;
+}
 // Ordem obrigatoria: (1) lua_State medido/validado (nao presumido), (2) gt da tabela de globais,
 // (3) TObject do `game` pela propria tabela, (4) XREF da ancora medida, (5) layout do TObject,
 // (6) execucao — que so' acontece se o gate do XREF fechar; senao o JSON diz qual gate falhou e
@@ -525,6 +554,18 @@ static int lua_exec_hook_call4(DWORD pid, const char* modname, unsigned long lon
 static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
                         unsigned long long state_va, unsigned long long game_obj, int armed,
                         int stub_check, unsigned long long* only_list, int n_only, int derive_abi) {
+    // ---- modo PRODUÇÃO: --exec-armed + --derive-abi = uma passada pelo ProductionRunner
+    // (validar VM -> resolver f_call -> isolar ABI por falha real -> executar -> JSON, inclusive
+    // parcial se o cliente morrer). O caminho antigo (XREF/TObject/candidatos) fica para
+    // diagnóstico; produção não paga esse custo.
+    if (armed && derive_abi) {
+        char logdir[512] = "";
+        const char* la = getenv("LOCALAPPDATA");
+        if (la) snprintf(logdir, sizeof(logdir), "%s\\Roblox\\logs", la);
+        if (!state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
+        printf("MEASURE modo=producao (state -> f_call -> ABI por falha -> execucao)\n");
+        return run_production(pid, out_json, modname, state_va, logdir);
+    }
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp) { printf("LUA-EXEC=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
     unsigned long long base = 0, bend = 0;
@@ -820,6 +861,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--exec-armed")) exec_armed = 1;   // autoriza a chamada real a lua_pcall
         if (!strcmp(argv[i], "--stub-check")) stub_check = 1;
         if (!strcmp(argv[i], "--derive-abi")) derive_abi = 1;   // deriva ABI por fault isolation   // valida o transporte de 4 args sem tocar na VM
+        if (!strcmp(argv[i], "--production")) { lua_exec = 1; exec_armed = 1; derive_abi = 1; }   // fluxo de produção numa passada
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
