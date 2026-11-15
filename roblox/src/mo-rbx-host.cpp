@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
     const char* inline_  = NULL;
     int         attach   = 0;
     int         um       = 0;
+    int         hv       = 0;
     uint32_t    want_pid = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -161,6 +162,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
         else if (!strcmp(argv[i], "--attach")) { attach = 1; if (i + 1 < argc && argv[i+1][0] != '-') want_pid = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (!strcmp(argv[i], "--um"))     { um = 1; }
+        else if (!strcmp(argv[i], "--hv"))     { hv = 1; }
         else if (!strcmp(argv[i], "--no-tick")) { /* ignora ontick loop */ }
         else if (argv[i][0] != '-') { if (!mode) { mode = "run"; file = argv[i]; } }
     }
@@ -196,10 +198,24 @@ int main(int argc, char** argv) {
     if (attach) {
         uint32_t pid = want_pid ? want_pid : find_rbx_pid();
         if (!pid) { printf("FAIL: RobloxPlayerBeta.exe nao encontrado\n"); return 1; }
-        if (!rbx::chan_open(um ? rbx::CHAN_UM : rbx::CHAN_HV, pid)) {
-            printf("FAIL: canal %s indisponivel: %s\n", um ? "UM" : "HV", rbx::last_error());
+        // Ordem corrigida em 2026-11-14: user-mode primeiro. O host abria CHAN_HV (DeviceIoControl)
+        // num host sem driver e devolvia err=1 (ERROR_INVALID_FUNCTION) com o cliente vivo -
+        // mesmo defeito que o hv2ctl tinha. --um forca user-mode; --hv forca driver.
+        char e_um[220] = "nao tentado", e_hv[220] = "nao tentado";
+        const char* live = NULL;
+        if (!hv) {
+            if (rbx::chan_open(rbx::CHAN_UM, pid)) live = "UM";
+            else { strncpy_s(e_um, sizeof(e_um), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
+        }
+        if (!live && !um) {
+            if (rbx::chan_open(rbx::CHAN_HV, pid)) live = "HV";
+            else { strncpy_s(e_hv, sizeof(e_hv), rbx::last_error() ? rbx::last_error() : "?", _TRUNCATE); }
+        }
+        if (!live) {
+            printf("FAIL: nenhum canal abriu (pid=%u) UM=\"%s\" HV=\"%s\"\n", pid, e_um, e_hv);
             return 1;
         }
+        printf("canal=%s pid=%u\n", live, pid);
     } else {
         rbx::chan_open(rbx::CHAN_NULL, 0);
     }
