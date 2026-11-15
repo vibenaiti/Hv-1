@@ -93,11 +93,13 @@ ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 echo "== sintaxe dos artefatos Python (py_compile) =="
 "$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \
   roblox/tool/probes/findstate.py roblox/tool/probes/opcodes_verify.py roblox/tool/probes/verify_vm.py \
-  roblox/tool/probes/hvwalk.py roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py
+  roblox/tool/probes/hvwalk.py roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py \
+  roblox/tool/gen_bytecode_enc.py roblox/tool/audit_encoder_text.py
 ck "py_compile dos artefatos" $? 0
 
 echo "== suite e artefato =="
-"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
+# 88 = 83 da suite Luau + 5 testes NATIVOS do encoder de opcode (P1.2a, em rbx_compiler.cpp)
+"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "88 pass, 0 fail"; ck "selftest 88/0 (83 luau + 5 encoder)" $? 0
 if client_live; then
   "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
   O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)

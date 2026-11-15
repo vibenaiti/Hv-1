@@ -61,8 +61,17 @@ void set_log(LogFn fn);
 void log(const char* fmt, ...);
 
 // ---- execucao de script (Luau: texto -> bytecode -> load) ----
-// compila texto em bytecode; devolve 0 e preenche blob (malloc) ou erro negativo
+// compila texto em bytecode; devolve 0 e preenche blob (malloc) ou erro negativo.
+// Blob CRU: e' este que a NOSSA VM consome (o Luau open-source pinado nao decodifica opcode).
 int  compile_source(const char* src, size_t len, char** blob, size_t* bloblen);
+// Blob CODIFICADO pela lei do cliente (RbxEncoder no 4o argumento de Luau::compile). E' o que o
+// luau_load do cliente espera (P1.2b). Nao carregar isto na nossa VM.
+int  compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen);
+// lei por palavra (byte baixo = opcode). Tabelas geradas em rbx_bytecode_enc.h.
+uint32_t rbx_encode_word(uint32_t w);
+uint32_t rbx_decode_word(uint32_t w);
+// selftest do encoder: roda DENTRO do binario (--selftest) e soma pass/fail ao total da suite.
+int  enc_selftest(int* pass, int* fail);
 // retorna 0 em sucesso; em erro, a mensagem fica no topo da pilha.
 int  exec_source(lua_State* L, const char* src, size_t len, const char* chunkname);
 // apenas compila (nao executa): 0 = sintaxe ok. Usado por `--check`.

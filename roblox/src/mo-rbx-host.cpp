@@ -138,8 +138,14 @@ static int selftest(const char* path) {
     lua_getfield(L, -1, "pass"); int pass = (int)lua_tointeger(L, -1); lua_pop(L, 1);
     lua_getfield(L, -1, "fail"); int fail = (int)lua_tointeger(L, -1); lua_pop(L, 1);
     lua_getfield(L, -1, "ms");   double ms = lua_tonumber(L, -1);      lua_pop(L, 1);
-    printf("\nRESULT: %d pass / %d fail  (%.1f ms)\n", pass, fail, ms);
-    return fail == 0 ? 0 : 1;
+    // Testes NATIVOS do encoder de opcode (P1.2a) entram no MESMO total: eles provam a lei no
+    // codigo do binario (tabelas + macro), coisa que a suite Luau nao alcanca.
+    int ep = 0, ef = 0;
+    rbx::enc_selftest(&ep, &ef);
+    printf("\nRESULT: %d pass / %d fail  (%.1f ms)\n", pass + ep, fail + ef, ms);
+    printf("selftest: %d pass, %d fail, %.1f ms (luau %d/%d + encoder %d/%d)\n",
+           pass + ep, fail + ef, ms, pass, fail, ep, ef);
+    return (fail + ef) == 0 ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
