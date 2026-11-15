@@ -161,6 +161,40 @@ def main():
        sc in [x["scriptContext"] for x in s["script_contexts"]["whsj"] if x["is_game_vm"]], True)
     ck("tt == LUA_T_VAL_THREAD no estado", rd(Lva + mac["LS_OFF_tt"], 1)[0], mac["LUA_T_VAL_THREAD"])
 
+    # 5. TSTR_OFF_len/data: decodifica as chaves de gt (a via que de fato usa esses campos). Nao
+    # exija "workspace": as chaves de gt mudam com o estado do cliente (medido: na tela inicial nao
+    # ha "workspace"); exija um nome que a VM do jogo sempre registra.
+    lsz = rd(gt + mac["TBL_OFF_lsizenode"], 1)[0]
+    node = rq(gt + mac["TBL_OFF_node"])
+    blob = rd(node, mac["NODE_SIZE"] * (1 << lsz))
+    names = set()
+    for i in range(1 << lsz):
+        b = i * mac["NODE_SIZE"]
+        if struct.unpack_from("<i", blob, b + 0x10 + mac["TV_OFF_tt"])[0] != mac["LUA_T_VAL_STRING"]:
+            continue
+        ts = struct.unpack_from("<Q", blob, b + 0x10)[0]
+        d = rd(ts + mac["TSTR_OFF_len"], 4) if ts else b""
+        ln = struct.unpack("<I", d)[0] if len(d) == 4 else 0
+        if 0 < ln < 64:
+            names.add(rd(ts + mac["TSTR_OFF_data"], ln).decode("latin1"))
+    ck("TSTR_OFF_len/data decodificam as chaves de gt (>=8 nomes, com 'game')",
+       ("game" in names, len(names) >= 8), (True, True))
+
+    # 6. invariantes do header: separado do rbx_offsets.h de proposito -> nenhum fonte compilado o
+    # inclui (senao o hash do binario publicado muda). Guarda contra regressao dessa regra.
+    inc = []
+    for dp, _, fn in os.walk(os.path.join(REPO, "roblox")):
+        for f in fn:
+            if f.endswith((".c", ".cpp", ".h")) and f != "rbx_offsets_luau.h":
+                p = os.path.join(dp, f)
+                if "rbx_offsets_luau.h" in open(p, encoding="utf-8", errors="replace").read():
+                    inc.append(os.path.relpath(p, REPO))
+    ck("nenhum fonte do build inclui rbx_offsets_luau.h", sorted(inc), [])
+    raw = open(HEADER, "rb").read()
+    ck("header sem CR solto e sem macro duplicada",
+       (sum(1 for i, c in enumerate(raw) if c == 13 and (i + 1 >= len(raw) or raw[i + 1] != 10)),
+        len(re.findall(r"#define\s+(\w+)", hdr)) - len(set(re.findall(r"#define\s+(\w+)", hdr)))), (0, 0))
+
     bad = rows.count(False)
     print("\n%d PASS / %d FAIL" % (len(rows) - bad, bad))
     return 1 if bad else 0
