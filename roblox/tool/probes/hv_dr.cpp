@@ -261,6 +261,17 @@ int main(int argc, char** argv) {
       if (ReadProcessMemory(hp, (void*)(ULONG_PTR)flag_va, f, 32, &g) && g == 32)
           printf("MEASURE detour: entradas=%llu hmodule=0x%llX\n", f[2], f[1]); }
     if (stage < 2) {
+        // DEFEITO da versao anterior: este return saia SEM restaurar o prologo -> o hook ficava
+        // instalado no alvo para sempre (medido: proxima execucao falhava em "prologo RIP-relativo"
+        // porque lia FF 25 ...). Restaurar aqui e' obrigatorio.
+        DWORD od = 0;
+        if (VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, PAGE_EXECUTE_READWRITE, &od)) {
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)hook_va, pro, stolen, &bw);
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)hook_va, 16, od, &od);
+            printf("MEASURE hook.restaurado=1 (caminho de falha)\n");
+        } else {
+            printf("MEASURE hook.restaurado=0 vprotect err=%lu\n", GetLastError());
+        }
         printf("DR=FAIL (VEH nao instalado: dll carregou? veja module list)\n");
         stop = 1; if (th) { WaitForSingleObject(th, 1000); CloseHandle(th); }
         return 1;
