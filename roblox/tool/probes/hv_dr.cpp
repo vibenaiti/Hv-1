@@ -27,6 +27,8 @@
 #include "tobject_mapper.h"
 #include "lua_candidate_validator.h"
 #include "snippet_executor.h"
+#include "pfunc_resolver.h"
+#include "lua_executor.h"
 #include "call_stub.h"
 #include "vtable_walker.h"
 
@@ -583,6 +585,8 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
     unsigned long long transport_rax = 0;
     CvReport cv; memset(&cv, 0, sizeof(cv));
     SxReport sx; memset(&sx, 0, sizeof(sx));
+    PrReport pr; memset(&pr, 0, sizeof(pr));
+    LxReport lx; memset(&lx, 0, sizeof(lx));
     RcEngine eng; memset(&eng, 0, sizeof(eng));
     int rcm_ok = 0;
 
@@ -598,6 +602,19 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         }
     }
 
+    // ---- PfuncResolver (só leitura; roda mesmo sem --exec-armed)
+    if (state_ok) {
+        pr_resolve(pid, modname, &xs, &pr);
+        printf("MEASURE pr: nos=%d f_call=%s rva=0x%llX\n", pr.n,
+               pr.f_call_rva ? pr.best_why : "NAO RESOLVIDO", pr.f_call_rva);
+        for (int pi = 0; pi < pr.n; pi++) {
+            PrEntry* e = &pr.e[pi];
+            printf("MEASURE pr[%02d] no=0x%llX pfunc=0x%llX q0=%d d0=%d q8=%d d8=%d jmp=%d score=%d %s\n",
+                   pi, e->node_rva, e->pfunc_rva, e->reads_qword_at_0, e->reads_dword_at_0,
+                   e->reads_qword_at_8, e->reads_dword_at_8, e->tail_jmp, e->score, e->verdict);
+        }
+    }
+
     if (!state_ok) {
         snprintf(status, sizeof(status), "ERROR: lua_State invalido (0x%llX)", state_va);
     } else if (!armed) {
@@ -607,7 +624,23 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         if (!rcm_ok) {
             snprintf(status, sizeof(status), "ERROR: motor de chamada remota nao abriu");
         } else {
-            cv_validate_ex(&eng, &xs, state_va, gt, game_obj, only_list, n_only, &cv);
+            // ---- LuaExecutor via f_call: executa o snippet de verdade
+            if (pr.f_call_rva) {
+                char logdir2[512] = "";
+                const char* la2 = getenv("LOCALAPPDATA");
+                if (la2) snprintf(logdir2, sizeof(logdir2), "%s\\Roblox\\logs", la2);
+                lx_execute(&eng, modname, state_va, gt, base + pr.f_call_rva, HV_SNIPPET, logdir2, &lx);
+                if (lx.loaded && lx.ran) snprintf(status, sizeof(status), "SUCCESS");
+                else if (!lx.loaded)
+                    snprintf(status, sizeof(status), "ERROR: f_call(loadstring) nao devolveu funcao%s%s",
+                             lx.load_err[0] ? ": " : "", lx.load_err);
+                else
+                    snprintf(status, sizeof(status), "ERROR: chunk executou mas sem retorno legivel (tt=%d)", lx.ret_tt);
+                snprintf(test_out, sizeof(test_out), "%s", lx.test_output);
+            }
+            // se o caminho f_call já executou, não sonda candidato nenhum (evita gastar o VM)
+            if (!(lx.loaded && lx.ran))
+                cv_validate_ex(&eng, &xs, state_va, gt, game_obj, only_list, n_only, &cv);
             printf("MEASURE cal: resumo lua_state=%d gt=%d tstring=%d (%s) %d ms\n",
                    cv.cal_lua_state_ok, cv.cal_gt_ok, cv.cal_tstring_ok,
                    cv.cal_reason[0] ? cv.cal_reason : "ok", cv.cal_ms);
@@ -678,6 +711,12 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         else fprintf(jf, "    \"name_offset\": %u,\n", tm.name_offset);
         fprintf(jf, "    \"name_str\": \"%s\",\n    \"sub_obj\": %llu,\n    \"sub_vtable_offset\": %u,\n    \"sub_vtable\": %llu\n  },\n",
                 tm.name_str, tm.sub_obj, tm.sub_vtable_offset, tm.sub_vtable);
+        fprintf(jf, "  \"pfunc_resolution\": {\"f_call_rva\": %llu, \"status\": \"%s\", \"error\": \"%s\","
+                    " \"nos_analisados\": %d},\n",
+                pr.f_call_rva, pr.f_call_rva ? "VALID" : "INVALID",
+                pr.f_call_rva ? "" : "nenhum Pfunc com assinatura de CallS",
+                pr.n);
+        fprintf(jf, "  \"execution_ms\": %llu,\n", lx.ms);
         fprintf(jf, "  \"state_calibration\": {\"lua_state\": \"%s\", \"gt\": \"%s\", \"tstring\": \"%s\","
                     " \"reason\": \"%s\", \"top\": %llu, \"ms\": %d},\n",
                 cv.cal_lua_state_ok ? "VALID" : "INVALID",

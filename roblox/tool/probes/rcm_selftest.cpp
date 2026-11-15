@@ -21,6 +21,7 @@
 #include "snippet_executor.h"
 #include "state_calibrator.h"
 #include "tobject_mapper.h"
+#include "pfunc_resolver.h"
 
 static volatile long long g_calls = 0;
 
@@ -115,6 +116,34 @@ int main(int argc, char** argv) {
         if (!sx.ran) { printf("SX=FAIL chunk nao executou\n"); fails++; }
         if (sx.ret_tt != 3) { printf("SX=FAIL retorno tt=%d (esperado 3=number)\n", sx.ret_tt); fails++; }
         printf("SX=%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+
+    // --pr-selftest : classificação do Pfunc com padrões de bytes conhecidos (sem processo)
+    if (!strcmp(argv[1], "--pr-selftest")) {
+        int fails = 0;
+        struct Case { const char* name; unsigned char b[16]; const char* want; int score_pos; };
+        Case cases[] = {
+            // CallS: mov rsi,[rdx] (48 8B 32) + mov ebx,[rdx+8] (8B 5A 08) + tail jmp (E9)
+            { "CallS (f_call)",  {0x48,0x8B,0x32,0x8B,0x5A,0x08,0xE9,0,0,0,0,0,0,0,0,0}, "f_call? (CallS: [rdx]=func, [rdx+8]=nresults)", 1 },
+            // closepaux: mov ecx,[rdx] (8B 0A) -- inteiro no topo da struct
+            { "closepaux",       {0x8B,0x0A,0x48,0x8B,0xC1,0xC3,0xCC,0,0,0,0,0,0,0,0,0}, "closepaux? ([rdx]=nivel inteiro)", 0 },
+            // só ponteiro em [rdx], sem [rdx+8]
+            // ptr-only: q0=1 dá score 4 (>0) — a expectativa anterior (<=0) estava errada
+            { "ptr-only",        {0x48,0x8B,0x32,0xC3,0xCC,0,0,0,0,0,0,0,0,0,0,0}, "struct com ponteiro em [rdx]", 1 },
+            // sem acesso a rdx
+            { "sem-[rdx]",       {0x48,0x83,0xEC,0x28,0x33,0xC0,0xC3,0,0,0,0,0,0,0,0,0}, "desconhecido", 0 },
+        };
+        for (auto& c : cases) {
+            PrEntry e; memset(&e, 0, sizeof(e));
+            pr_classify_bytes(c.b, 16, &e);
+            int score_ok = c.score_pos ? (e.score > 0) : (e.score <= 0);
+            printf("PR[%s] q0=%d d0=%d q8=%d d8=%d jmp=%d score=%d verdict=\"%s\" (esperado \"%s\")\n",
+                   c.name, e.reads_qword_at_0, e.reads_dword_at_0, e.reads_qword_at_8,
+                   e.reads_dword_at_8, e.tail_jmp, e.score, e.verdict, c.want);
+            if (strcmp(e.verdict, c.want) != 0 || !score_ok) { printf("PR=FAIL %s\n", c.name); fails++; }
+        }
+        printf("PR=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
         return fails ? 1 : 0;
     }
 

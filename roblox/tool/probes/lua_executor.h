@@ -1,0 +1,28 @@
+// lua_executor.h — execução de chunk Lua via f_call (dispatch), sem lua_pcall.
+//
+// Por que f_call e não lua_pcall: medido (P1.4/P1.5) — nenhum dos 12–13 nós aceita a assinatura
+// de lua_pcall, e luaD_pcall não existe como corpo separado. O Pfunc do nó 0x268EC90 lê
+// [rdx]=ponteiro e [rdx+8]=inteiro, que é a struct CallS{StkId func; int nresults}: f_call.
+// Chamar f_call(L, &CallS) é chamar a função que está no slot, sem proteção — o que dá execução.
+#pragma once
+#include <windows.h>
+#include "lua_candidate_validator.h"
+
+struct LxReport {
+    unsigned long long f_call_va;
+    int   cal_ok;
+    char  cal_reason[96];
+    int   load_called;               // f_call(loadstring, src) executou
+    int   loaded;                    // retornou função (tt=7)
+    char  load_err[128];
+    int   run_called;                // f_call(chunk) executou
+    int   ran;                       // chunk devolveu algo
+    int   ret_tt;
+    char  test_output[320];
+    unsigned long long ms;
+    unsigned long long stack_top;    // top ao final (para diagnóstico)
+};
+
+// e: motor de chamada; module: nome do executável alvo; fcall_va: VA de f_call
+int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+               unsigned long long fcall_va, const char* source, const char* log_dir, LxReport* out);

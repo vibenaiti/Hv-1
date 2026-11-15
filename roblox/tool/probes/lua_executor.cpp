@@ -1,0 +1,193 @@
+// lua_executor.cpp — executa o chunk com f_call(L, CallS*).
+//
+// Sequência: f_call(loadstring, fonte) -> (função, nil) -> f_call(função) -> roda o chunk.
+// Nada de lua_pcall: o dispatch do f_call chama o que estiver no slot. Isso NÃO tem proteção de
+// erro (é o preço de não ter pcall): o chunk é inofensivo de propósito, e qualquer AV continua
+// coberta pela guarda do RcEngine.
+#include "lua_executor.h"
+#include "state_calibrator.h"
+#include "tobject_mapper.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define L_TOP       0x68
+#define TS_OFF_TT   0x00
+#define TS_OFF_LEN  0x14
+#define TS_OFF_DATA 0x18
+#define TV_STRING   5
+#define TV_FUNCTION 7
+#define TV_NUMBER   3
+
+static int lx_rpm(HANDLE hp, unsigned long long va, void* b, size_t n) {
+    SIZE_T g = 0;
+    return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
+}
+static int lx_read_tv(HANDLE hp, unsigned long long tv, unsigned long long* p, int* tt) {
+    unsigned char b[16];
+    if (!lx_rpm(hp, tv, b, 16)) return 0;
+    memcpy(p, b, 8); memcpy(tt, b + 0x0C, 4);
+    return 1;
+}
+
+// captura as linhas com a marca do snippet no log mais recente do cliente
+static int lx_scan_logs(const char* dir, const char* mark, char* out, size_t cap) {
+    if (!dir) return 0;
+    char pat[512];
+    snprintf(pat, sizeof(pat), "%s\\*.log", dir);
+    WIN32_FIND_DATAA fd; memset(&fd, 0, sizeof(fd));
+    HANDLE hf = FindFirstFileA(pat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    char newest[512] = {0}; FILETIME best = {0, 0};
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) {
+            best = fd.ftLastWriteTime;
+            snprintf(newest, sizeof(newest), "%s\\%s", dir, fd.cFileName);
+        }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+    if (!newest[0]) return 0;
+    FILE* f = fopen(newest, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long sz = ftell(f);
+    long from = sz > 0x40000 ? sz - 0x40000 : 0;
+    fseek(f, from, SEEK_SET);
+    char* buf = (char*)malloc((size_t)(sz - from) + 1);
+    size_t got = fread(buf, 1, (size_t)(sz - from), f);
+    buf[got] = 0; fclose(f);
+    char* hit = NULL, *q = buf;
+    while ((q = strstr(q, mark)) != NULL) { hit = q; q++; }
+    int ok = 0;
+    if (hit) {
+        char* eol = strpbrk(hit, "\r\n");
+        size_t n = eol ? (size_t)(eol - hit) : strlen(hit);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, hit, n); out[n] = 0; ok = 1;
+    }
+    free(buf);
+    return ok;
+}
+
+// CallS { StkId func; int nresults } — 16 bytes, exatamente o que o Pfunc lê
+static void lx_write_calls(HANDLE hp, unsigned long long cs_va, unsigned long long func_stkid, int nresults) {
+    unsigned char b[16]; memset(b, 0, sizeof(b));
+    memcpy(b, &func_stkid, 8);
+    memcpy(b + 8, &nresults, 4);
+    SIZE_T bw = 0;
+    WriteProcessMemory(hp, (void*)(ULONG_PTR)cs_va, b, 16, &bw);
+}
+
+int lx_execute(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+               unsigned long long fcall_va, const char* source, const char* log_dir, LxReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->f_call_va = fcall_va;
+    unsigned long long t0 = GetTickCount64();
+
+    ScReport sc; memset(&sc, 0, sizeof(sc));
+    out->cal_ok = sc_validate(e->hp, L, &sc);
+    snprintf(out->cal_reason, sizeof(out->cal_reason), "%s", sc.reason[0] ? sc.reason : "ok");
+    printf("MEASURE lx: calibracao lua_state=%d gt=%d (%s) %llu ms\n",
+           sc.lua_state_ok, sc.gt_ok, out->cal_reason, sc.ms);
+    if (!out->cal_ok) { out->ms = GetTickCount64() - t0; return 0; }
+
+    // ---- página RWX: TString da fonte + TValue dela + struct CallS
+    size_t slen = strlen(source);
+    if (slen > 0xF00) slen = 0xF00;
+    unsigned char* page = (unsigned char*)VirtualAllocEx(e->hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE,
+                                                        PAGE_EXECUTE_READWRITE);
+    if (!page) { printf("MEASURE lx: FAIL valloc err=%lu\n", GetLastError()); return 0; }
+    unsigned long long pva = (unsigned long long)(ULONG_PTR)page;
+    unsigned char hdr[0x18];
+    memset(hdr, 0, sizeof(hdr));
+    hdr[TS_OFF_TT] = TV_STRING;
+    unsigned int len = (unsigned int)slen;
+    memcpy(hdr + TS_OFF_LEN, &len, 4);
+    SIZE_T bw = 0;
+    WriteProcessMemory(e->hp, page, hdr, 0x18, &bw);
+    WriteProcessMemory(e->hp, page + TS_OFF_DATA, source, slen, &bw);
+    unsigned char tv[16]; memset(tv, 0, sizeof(tv));
+    memcpy(tv, &pva, 8);
+    int tvtt = TV_STRING; memcpy(tv + 0x0C, &tvtt, 4);
+    unsigned long long tv_src = pva + 0x400;
+    unsigned long long cs_va = pva + 0x480;
+    WriteProcessMemory(e->hp, (void*)(ULONG_PTR)tv_src, tv, 16, &bw);
+
+    unsigned long long tv_load = 0, fv = 0; int ftt = 0;
+    if (!tobject_find_global(e->pid, module, gt, "loadstring", &tv_load, &fv, &ftt) || ftt != TV_FUNCTION) {
+        snprintf(out->load_err, sizeof(out->load_err), "global 'loadstring' ausente (tt=%d)", ftt);
+        printf("MEASURE lx: %s\n", out->load_err);
+        out->ms = GetTickCount64() - t0;
+        return 0;
+    }
+    unsigned char a[16], b[16];
+    lx_rpm(e->hp, tv_load, a, 16);
+    lx_rpm(e->hp, tv_src, b, 16);
+
+    // ---- 1. push [loadstring][fonte], top += 0x20
+    unsigned long long top0 = 0;
+    if (!lx_rpm(e->hp, L + L_TOP, &top0, 8) || !top0) { out->ms = GetTickCount64() - t0; return 0; }
+    WriteProcessMemory(e->hp, (void*)(ULONG_PTR)top0, a, 16, &bw);
+    WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(top0 + 16), b, 16, &bw);
+    unsigned long long top = top0 + 32;
+    WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(L + L_TOP), &top, 8, &bw);
+
+    // ---- 2. f_call(L, CallS{func=top0, nresults=2})  -> (funcao, nil)
+    lx_write_calls(e->hp, cs_va, top0, 2);
+    RcResult r; memset(&r, 0, sizeof(r));
+    out->load_called = rcm_call(e, fcall_va, L, cs_va, 0, 0, &r, 800);
+    printf("MEASURE lx: f_call(loadstring) chamado=%d fault=%d rax=0x%llX exc=0x%llX\n",
+           r.hits, r.faulted, r.rax, r.ex_code);
+    unsigned long long rp = 0; int rtt = -1;
+    lx_read_tv(e->hp, top0, &rp, &rtt);
+    unsigned long long ep = 0; int ett = -1;
+    lx_read_tv(e->hp, top0 + 16, &ep, &ett);
+    unsigned long long top_after_load = 0;
+    lx_rpm(e->hp, L + L_TOP, &top_after_load, 8);
+    printf("MEASURE lx: ret1 tt=%d 0x%llX | ret2 tt=%d | top=0x%llX\n", rtt, rp, ett, top_after_load);
+    if (r.faulted) { out->ms = GetTickCount64() - t0; return 0; }
+
+    if (rtt == TV_FUNCTION) {
+        out->loaded = 1;
+        // ---- 3. f_call(L, CallS{func=top0, nresults=1}) -> executa o chunk
+        WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(L + L_TOP), &top0, 8, &bw);
+        unsigned long long t1 = top0 + 16;
+        WriteProcessMemory(e->hp, (void*)(ULONG_PTR)(L + L_TOP), &t1, 8, &bw);
+        lx_write_calls(e->hp, cs_va, top0, 1);
+        RcResult r2; memset(&r2, 0, sizeof(r2));
+        out->run_called = rcm_call(e, fcall_va, L, cs_va, 0, 0, &r2, 1500);
+        printf("MEASURE lx: f_call(chunk) chamado=%d fault=%d rax=0x%llX exc=0x%llX\n",
+               r2.hits, r2.faulted, r2.rax, r2.ex_code);
+        unsigned long long rr = 0; int rt = -1;
+        lx_read_tv(e->hp, top0, &rr, &rt);
+        out->ret_tt = rt;
+        out->ran = (rt >= 0);
+        lx_rpm(e->hp, L + L_TOP, &out->stack_top, 8);
+        printf("MEASURE lx: retorno do chunk tt=%d 0x%llX | top=0x%llX\n", rt, rr, out->stack_top);
+        if (rt == TV_NUMBER) {
+            double d = 0; memcpy(&d, &rr, 8);
+            snprintf(out->test_output, sizeof(out->test_output), "chunk retornou numero %g", d);
+        } else if (rt == TV_STRING && rr) {
+            unsigned int ln = 0;
+            if (lx_rpm(e->hp, rr + TS_OFF_LEN, &ln, 4) && ln < sizeof(out->test_output)) {
+                if (lx_rpm(e->hp, rr + TS_OFF_DATA, out->test_output, ln)) out->test_output[ln] = 0;
+            }
+        }
+    } else if (ett == TV_STRING && ep) {
+        unsigned int ln = 0;
+        if (lx_rpm(e->hp, ep + TS_OFF_LEN, &ln, 4) && ln < sizeof(out->load_err)) {
+            if (lx_rpm(e->hp, ep + TS_OFF_DATA, out->load_err, ln)) out->load_err[ln] = 0;
+        }
+        printf("MEASURE lx: loadstring devolveu erro: \"%s\"\n", out->load_err);
+    }
+
+    char logline[320];
+    if (lx_scan_logs(log_dir, "[DeepHat]", logline, sizeof(logline))) {
+        snprintf(out->test_output, sizeof(out->test_output), "%s", logline);
+        printf("MEASURE lx: log do cliente -> \"%s\"\n", logline);
+    }
+    out->ms = GetTickCount64() - t0;
+    printf("MEASURE lx: exec_ms=%llu loaded=%d ran=%d ret_tt=%d output=\"%s\"\n",
+           out->ms, out->loaded, out->ran, out->ret_tt, out->test_output);
+    return out->loaded && out->ran;
+}
