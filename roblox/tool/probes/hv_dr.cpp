@@ -360,7 +360,10 @@ static unsigned long long resolve_state_auto(DWORD pid) {
     // nao existe quoting a escapar. Se o 8.3 estiver desabilitado no volume, cai no caminho longo
     // e o erro do cmd aparece -- nao mascaramos isso.
     char cmd[1200];
-    snprintf(cmd, sizeof(cmd), "\"%s\" \"%s\" %lu", py, script, pid);
+    // -I (isolated): o filho herda o NOSSO ambiente. Medido: com PYTHONPATH apontando para um venv
+    // do host, o findstate.py morria em `import numpy` (numpy cp314 vs python 3.13 do Blender) e o
+    // hv_dr reportava state_auto=0 com 2915 B de traceback no pipe. -I ignora PYTHON* e user-site.
+    snprintf(cmd, sizeof(cmd), "\"%s\" -I \"%s\" %lu", py, script, pid);
     static char buf[1 << 20];
     size_t n = 0;
     {   // CreateProcess com lpApplicationName e args em linha propria: NAO passa por cmd.exe, entao
