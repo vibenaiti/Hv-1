@@ -3,6 +3,13 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.15 — 2026-11-15 — hv_snoop: JSON válido (shm_name escapado) e `--abs` para VA absoluto
+- `hv_snoop` escrevia `"shm_name": "Global\hv1_snoop"` com barra crua → JSON inválido (`Invalid
+  \escape`), pego pela verificação ad-hoc. Agora escapa como o `hv_b1`.
+- `--abs`: `--sites` passa a aceitar VA absoluto (permite espionar export de DLL de sistema sem
+  rebase pelo módulo do alvo). Medido: `user32!PeekMessageW` = **7.936–11.324 hits/3 s**;
+  `kernel32!GetTickCount64` recusado com 87 (página não protegivível).
+
 ## v3.5.14 — 2026-11-15 — snoop: instrumento validado (1796 capturas) e hook inline no cliente refutado por proteção de página
 - `callee_abi.py` v2: corrige leitura em `image_base+rva` (todo `head16` saía vazio) e passa a emitir
   RVA, VA, hexdump+ASCII dos 16 primeiros bytes, marcas de ABI por padrão de bytes e deref por arg.

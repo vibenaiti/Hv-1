@@ -152,6 +152,16 @@ static DWORD WINAPI pump_thread(LPVOID lp) {
     return 0;
 }
 
+// JSON precisa de '\' escapado (o nome da secao e' "Global\hv1_snoop"); sem isso o proprio tool
+// escreve JSON invalido e o consumidor morre em "Invalid \escape" -- pego na verificacao ad-hoc.
+static void json_esc(FILE* f, const char* v) {
+    for (const char* p = v; *p; p++) {
+        if (*p == '\\' || *p == '"') { fputc('\\', f); fputc(*p, f); }
+        else if ((unsigned char)*p < 0x20) fprintf(f, "\\u%04x", (unsigned)(unsigned char)*p);
+        else fputc(*p, f);
+    }
+}
+
 static int read_remote(HANDLE hp, unsigned long long va, unsigned char* buf, int n) {
     if (!va) return 0;
     SIZE_T got = 0;
@@ -175,7 +185,7 @@ int main(int argc, char** argv) {
     const char* modname = "RobloxPlayerBeta.exe";
     unsigned long long rvas[MAX_SITES];
     int nrva = 0;
-    int seconds = 10, pump = 0, peek = 0;
+    int seconds = 10, pump = 0, peek = 0, abs_va = 0;   // --abs: --sites ja' sao VA absolutos
 
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--sites") && i + 1 < argc) {
@@ -192,6 +202,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = atoi(argv[++i]);
         if (!strcmp(argv[i], "--pump")) pump = 1;
         if (!strcmp(argv[i], "--peek")) peek = 1;
+        if (!strcmp(argv[i], "--abs")) abs_va = 1;
     }
 
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
@@ -211,7 +222,7 @@ int main(int argc, char** argv) {
     } else {
         if (!module_range(pid, modname, &base, &end)) { printf("FAIL modulo %s nao enumerado\n", modname); return 1; }
         printf("MEASURE module=%s base=0x%llX sites=%d\n", modname, base, nrva);
-        for (int i = 0; i < nrva; i++) rvas[i] += base;
+        if (!abs_va) for (int i = 0; i < nrva; i++) rvas[i] += base;   // --abs dispensa o rebase
     }
     if (!nrva) { printf("FAIL nenhum site\n"); return 1; }
 
@@ -248,7 +259,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < nrva; i++) {
         Site* s = &sites[i];
         s->va = rvas[i];
-        s->rva = peek ? rvas[i] : (rvas[i] - base);
+        s->rva = (peek || abs_va) ? rvas[i] : (rvas[i] - base);
         s->slot_va = rview_va + HDR_SIZE + (unsigned long long)i * SLOT_SIZE;
         { unsigned long long tag = s->rva; SIZE_T bw = 0;
           WriteProcessMemory(hp, (void*)(ULONG_PTR)(s->slot_va + S_RVA), &tag, 8, &bw); }
@@ -356,8 +367,9 @@ int main(int argc, char** argv) {
         SYSTEMTIME stt; GetLocalTime(&stt);
         fprintf(jf, "{\n  \"pid\": %lu,\n  \"timestamp\": \"%04d-%02d-%02dT%02d:%02d:%02d.%03d-03:00\",\n",
                 pid, stt.wYear, stt.wMonth, stt.wDay, stt.wHour, stt.wMinute, stt.wSecond, stt.wMilliseconds);
-        fprintf(jf, "  \"module\": \"%s\",\n  \"base\": %llu,\n  \"shm_name\": \"%s\",\n  \"shm_mode\": \"%s\",\n",
-                modname, base, shm_name, shm_mode);
+        fprintf(jf, "  \"module\": \"%s\",\n  \"base\": %llu,\n  \"shm_name\": \"", modname, base);
+        json_esc(jf, shm_name);
+        fprintf(jf, "\",\n  \"shm_mode\": \"%s\",\n", shm_mode);
         fprintf(jf, "  \"observed_ms\": %llu,\n  \"hits_total\": %llu,\n  \"alive\": %s,\n  \"sites\": [\n",
                 elapsed, total, (WaitForSingleObject(hp, 0) != WAIT_OBJECT_0) ? "true" : "false");
         for (int i = 0; i < nrva; i++) {
