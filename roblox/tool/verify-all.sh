@@ -94,12 +94,19 @@ echo "== sintaxe dos artefatos Python (py_compile) =="
 "$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \
   roblox/tool/probes/findstate.py roblox/tool/probes/opcodes_verify.py roblox/tool/probes/verify_vm.py \
   roblox/tool/probes/hvwalk.py roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py \
-  roblox/tool/gen_bytecode_enc.py roblox/tool/audit_encoder_text.py
+  roblox/tool/gen_bytecode_enc.py roblox/tool/audit_encoder_text.py \
+  roblox/tool/gen_canary.py roblox/tool/probes/probe_aux_scope.py
 ck "py_compile dos artefatos" $? 0
 
+echo "== canario de AUX (TS-003 / P1.2b) =="
+# Regenera e VERIFICA o canario: 14 checagens internas (lei, contiguidade das palavras, disjuncao
+# opcode/AUX, decode(W)==raw e os dois mundos da execucao-sombra). Nao toca o cliente.
+"$PY" roblox/tool/gen_canary.py --quiet >/dev/null 2>&1; CAN=$?
+ck "canario AUX discrimina (14 checagens, execucao-sombra)" $CAN 0
+
 echo "== suite e artefato =="
-# 88 = 83 da suite Luau + 5 testes NATIVOS do encoder de opcode (P1.2a, em rbx_compiler.cpp)
-"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "88 pass, 0 fail"; ck "selftest 88/0 (83 luau + 5 encoder)" $? 0
+# 89 = 83 da suite Luau + 6 testes NATIVOS do encoder de opcode (P1.2a/P1.2b, em rbx_compiler.cpp)
+"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0 (83 luau + 6 encoder)" $? 0
 if client_live; then
   "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
   O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)

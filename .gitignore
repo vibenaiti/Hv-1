@@ -48,3 +48,5 @@
 
 # Saidas de medicao dos probes (dados, nao codigo).
 /roblox/tool/probes/*.json
+# Blobs e manifestos do canario (regeneraveis por roblox/tool/gen_canary.py).
+/roblox/tool/canary/out/

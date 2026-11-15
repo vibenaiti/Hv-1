@@ -28,6 +28,7 @@
 #include "Luau/Compiler.h"
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Bytecode.h"
+#include "Luau/BytecodeUtils.h"   // Luau::getOpLength (comprimento de instrucao, inclui AUX)
 #include "rbx_bytecode_enc.h"
 
 #include <windows.h>
@@ -57,6 +58,91 @@ class RbxEncoder : public Luau::BytecodeEncoder {
 public:
     void encode(uint32_t* data, size_t count) override {
         for (size_t i = 0; i < count; i++) data[i] = rbx_encode_word(data[i]);
+    }
+};
+
+// Encoder SELETIVO (variante "O" do A/B de P1.2b): codifica SO' o byte de opcode da PRIMEIRA
+// palavra de cada instrucao; as palavras AUX (segunda palavra de GETIMPORT/NEWTABLE/SETLIST/...) e
+// os 3 bytes altos de A/B/C ficam intactos. O comprimento de cada instrucao vem de
+// Luau::getOpLength, ou seja, da MESMA tabela que o compilador usa -- nao de uma copia nossa.
+namespace {
+struct EncCensus {
+    size_t inst_words = 0;
+    size_t aux_words = 0;
+};
+
+class AuxScopeEncoder : public Luau::BytecodeEncoder {
+public:
+    EncCensus* census;
+    explicit AuxScopeEncoder(EncCensus* c) : census(c) {}
+
+    void encode(uint32_t* data, size_t count) override {
+        size_t i = 0;
+        while (i < count) {
+            // o opcode e' lido ANTES da mutacao: getOpLength consulta a tabela do Luau cru
+            unsigned op = data[i] & 0xFFu;
+            data[i] = rbx_encode_word(data[i]);
+            if (census) census->inst_words++;
+            size_t len = (size_t)Luau::getOpLength((LuauOpcode)op);
+            if (len < 1 || len > 3) len = 1;      // opcode desconhecido: avanca 1, nao confia
+            if (len > 1) {
+                if (census) census->aux_words += len - 1;
+                i += len - 1;                     // AUX: intocado por desenho
+            }
+            i++;
+        }
+    }
+};
+
+// Variante W com censo (mesma lei da producao, so' conta as palavras).
+class WordScopeEncoder : public Luau::BytecodeEncoder {
+public:
+    EncCensus* census;
+    explicit WordScopeEncoder(EncCensus* c) : census(c) {}
+
+    void encode(uint32_t* data, size_t count) override {
+        size_t i = 0;
+        while (i < count) {
+            unsigned op = data[i] & 0xFFu;
+            data[i] = rbx_encode_word(data[i]);
+            if (census) census->inst_words++;
+            size_t len = (size_t)Luau::getOpLength((LuauOpcode)op);
+            if (len < 1 || len > 3) len = 1;
+            // variante W: percorre as palavras AUX para conta-las, e as codifica (comportamento atual)
+            for (size_t k = 1; k < len; k++) {
+                if (i + k >= count) break;
+                data[i + k] = rbx_encode_word(data[i + k]);
+                if (census) census->aux_words++;
+            }
+            i += len;
+        }
+    }
+};
+} // namespace
+
+// CONTROLE NEGATIVO (variante "a"): codifica SO' as palavras AUX e deixa o byte de opcode CRU.
+// E' isomorfo ao mundo "o decoder do cliente decodifica opcode e ignora AUX": o resultado e' um
+// blob que a NOSSA VM carrega (opcodes validos) com os indices AUX corrompidos -- o unico jeito
+// de medir a divergencia sem um cliente vivo.
+class AuxOnlyEncoder : public Luau::BytecodeEncoder {
+public:
+    EncCensus* census;
+    explicit AuxOnlyEncoder(EncCensus* c) : census(c) {}
+
+    void encode(uint32_t* data, size_t count) override {
+        size_t i = 0;
+        while (i < count) {
+            unsigned op = data[i] & 0xFFu;
+            if (census) census->inst_words++;
+            size_t len = (size_t)Luau::getOpLength((LuauOpcode)op);
+            if (len < 1 || len > 3) len = 1;
+            for (size_t k = 1; k < len; k++) {
+                if (i + k >= count) break;
+                data[i + k] = rbx_encode_word(data[i + k]);
+                if (census) census->aux_words++;
+            }
+            i += len;
+        }
     }
 };
 
@@ -108,14 +194,27 @@ int compile_source(const char* src, size_t len, char** blob, size_t* bloblen) {
 }
 
 int compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen) {
+    return compile_source_variant(src, len, 1, blob, bloblen, NULL, NULL);
+}
+
+int compile_source_variant(const char* src, size_t len, int variant, char** blob, size_t* bloblen,
+                           size_t* inst_words, size_t* aux_words) {
     if (!src || !blob || !bloblen) return -1;
-    RbxEncoder enc;                        // vida >= a chamada de compile
+    if (inst_words) *inst_words = 0;
+    if (aux_words) *aux_words = 0;
+    EncCensus census;
     std::string out;
-    if (!compile_impl(src, len, &enc, &out)) {
-        *blob = NULL;
-        *bloblen = 0;
-        return -2;
+    bool ok;
+    switch (variant) {
+    case 0: ok = compile_impl(src, len, NULL, &out); break;
+    case 1: { WordScopeEncoder enc(&census); ok = compile_impl(src, len, &enc, &out); break; }
+    case 2: { AuxScopeEncoder enc(&census);  ok = compile_impl(src, len, &enc, &out); break; }
+    case 3: { AuxOnlyEncoder enc(&census);   ok = compile_impl(src, len, &enc, &out); break; }
+    default: *blob = NULL; *bloblen = 0; return -1;
     }
+    if (!ok) { *blob = NULL; *bloblen = 0; return -2; }
+    if (inst_words) *inst_words = census.inst_words;
+    if (aux_words)  *aux_words  = census.aux_words;
     return copy_out(out, blob, bloblen);
 }
 
@@ -261,6 +360,17 @@ int enc_selftest(int* pass, int* fail) {
     }
     eck(okk && tk.changed_bytes > 0 && tk.bad_bytes > 0 && !tk.byte_equal,
         "test_encoding_mutation_k1_not_inverse");
+
+    // (5) EQUIVALENCIA DE PRODUCAO: compile_source_client() usa WordScopeEncoder; os testes acima
+    // usam RbxEncoder (mapeia toda palavra, cego). Se os dois divergirem, o blob de producao deixa
+    // de ser o que os testes provam. Sem este teste a classe que produz o blob do cliente tem zero
+    // cobertura (achado da revisao de 2026-11-15).
+    char* pub = NULL; size_t publen = 0;
+    int rcp = compile_source_client(kChunk, sizeof(kChunk) - 1, &pub, &publen);
+    bool same = (rcp == 0 && pub && publen == enc.size() && memcmp(pub, enc.data(), publen) == 0);
+    if (pub) free(pub);
+    printf("  [enc] compile_source_client == RbxEncoder: %s (%zu B)\n", same ? "identico" : "DIVERGENTE", publen);
+    eck(same, "test_encoding_client_path_equals_blind_encoder");
 
     if (pass) *pass = g_ep;
     if (fail) *fail = g_ef;

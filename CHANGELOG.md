@@ -3,6 +3,24 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v3.5.8 — 2026-11-15 — P1.2b: canario de escopo de AUX + A/B de encoder (host recompilado)
+- `rbx_compiler.cpp`: `compile_source_variant()` com 4 variantes (raw / W palavra inteira / O so
+  opcode / a so AUX = controle negativo) e censo `inst_words`/`aux_words` por `Luau::getOpLength`.
+- CLI do host: `--emit-bytecode <f> --enc raw|w|o|a --out <dst>` e `--run-bc <f>`.
+- `roblox/tool/canary/canary_aux.luau` + `roblox/tool/gen_canary.py`: 14 checagens; medido 3514 B,
+  286 palavras de instrucao, 21 AUX, W altera 307 bytes (286+21), 0 sem inverso, `decode(W)==raw`;
+  sombra `cru -> CANARY_OK`, `a -> CANARY_DIFF` (AUX corrompido **nao** falha no load), `W cru ->
+  0x80000003`.
+- `roblox/tool/probes/probe_aux_scope.py`: leitura pagina-a-pagina do loader com codigo de erro
+  (medido 1024/1024 B em `luaVM_load` e `loadsafe`, 0 paginas com erro).
+- `verify-all`: novo check do canario; total 17 -> **18**.
+- Refutado: "ret != 0 discrimina escopo" (o `luau_load` nao valida AUX) e "LOADK carrega AUX"
+  (`getOpLength(LOADK) == 1`).
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` (hash identico ao binario em uso) /
+  mo-client.dll `a46c86d1…63bb3` (inalterado).
+- Risco aberto: o escopo de AUX **do cliente** segue nao medido; instrumento e predicao prontos
+  (`roblox/docs/TASKSPEC-003-P1.2b.md`, §B1/B2). `compile_source_client()` sem chamador.
+
 ## v3.5.7 — 2026-11-15 — P1.2a: lei de encoding materializada no caminho de compilacao
 - `rbx_bytecode_enc.h` (gerado por `gen_bytecode_enc.py`): tabelas `kOpLookup`/`kOpDecode` (sha256
   do par `7ff2d7f1…c4b70`) + `RBX_ENC_WORD`.

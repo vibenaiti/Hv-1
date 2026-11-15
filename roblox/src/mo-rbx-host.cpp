@@ -155,6 +155,8 @@ int main(int argc, char** argv) {
     const char* mode     = NULL;
     const char* file     = NULL;
     const char* inline_  = NULL;
+    const char* enc      = "raw";
+    const char* outpath  = NULL;
     int         attach   = 0;
     int         um       = 0;
     int         hv       = 0;
@@ -166,6 +168,10 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--check"))  { mode = "check";  if (i + 1 < argc) file = argv[++i]; }
         else if (!strcmp(argv[i], "--run"))    { mode = "run";    if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
         else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
+        else if (!strcmp(argv[i], "--emit-bytecode")) { mode = "emit"; if (i + 1 < argc) file = argv[++i]; }
+        else if (!strcmp(argv[i], "--run-bc"))  { mode = "runbc"; if (i + 1 < argc) file = argv[++i]; }
+        else if (!strcmp(argv[i], "--enc"))     { if (i + 1 < argc) enc = argv[++i]; }
+        else if (!strcmp(argv[i], "--out"))     { if (i + 1 < argc) outpath = argv[++i]; }
         else if (!strcmp(argv[i], "--attach")) { attach = 1; if (i + 1 < argc && argv[i+1][0] != '-') want_pid = (uint32_t)strtoul(argv[++i], NULL, 10); }
         else if (!strcmp(argv[i], "--um"))     { um = 1; }
         else if (!strcmp(argv[i], "--hv"))     { hv = 1; }
@@ -173,7 +179,7 @@ int main(int argc, char** argv) {
         else if (argv[i][0] != '-') { if (!mode) { mode = "run"; file = argv[i]; } }
     }
     if (!mode) {
-        printf("HV-2 host\n  --selftest [arquivo]\n  --status\n  --check <arquivo>\n  --run <arquivo> [--attach [pid]]\n  --exec \"<codigo>\"\n");
+        printf("HV-2 host\n  --selftest [arquivo]\n  --status\n  --check <arquivo>\n  --run <arquivo> [--attach [pid]]\n  --exec \"<codigo>\"\n  --emit-bytecode <arquivo> [--enc raw|w|o|a] [--out <destino>]\n  --run-bc <arquivo>\n");
         return 2;
     }
 
@@ -223,6 +229,61 @@ int main(int argc, char** argv) {
         free(src);
         if (r != 0) { printf("SYNTAX-FAIL: %s\n", lua_tostring(L, -1)); return 1; }
         printf("SYNTAX-OK %s\n", file);
+        return 0;
+    }
+
+    if (strcmp(mode, "emit") == 0) {
+        if (!file) { printf("FAIL: --emit-bytecode exige arquivo\n"); return 2; }
+        char* src = NULL; size_t len = 0;
+        if (!read_file_all(file, &src, &len)) { printf("FAIL: nao foi possível ler %s (err=%lu)\n", file, GetLastError()); return 2; }
+        int variant = !strcmp(enc, "w") ? 1 : !strcmp(enc, "o") ? 2 : !strcmp(enc, "a") ? 3 : !strcmp(enc, "raw") ? 0 : -1;
+        if (variant < 0) { printf("FAIL: --enc desconhecido %s (raw|w|o|a)\n", enc); free(src); return 2; }
+        char* blob = NULL; size_t bloblen = 0, iw = 0, aw = 0;
+        int rc = rbx::compile_source_variant(src, len, variant, &blob, &bloblen, &iw, &aw);
+        free(src);
+        if (rc != 0 || !blob) { printf("FAIL: compile rc=%d\n", rc); return 1; }
+        char dest[512];
+        if (outpath) snprintf(dest, sizeof(dest), "%s", outpath);
+        else snprintf(dest, sizeof(dest), "%s.luac", file);
+        HANDLE f = CreateFileA(dest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) { printf("FAIL: nao foi possível criar %s (err=%lu)\n", dest, GetLastError()); free(blob); return 2; }
+        DWORD wr = 0;
+        BOOL okw = WriteFile(f, blob, (DWORD)bloblen, &wr, NULL);
+        CloseHandle(f);
+        free(blob);
+        if (!okw || wr != bloblen) { printf("FAIL: escrita parcial %lu/%zu\n", (unsigned long)wr, bloblen); return 2; }
+        printf("EMIT enc=%s bytes=%zu inst_words=%zu aux_words=%zu out=%s\n",
+               enc, bloblen, iw, aw, dest);
+        return 0;
+    }
+
+    if (strcmp(mode, "runbc") == 0) {
+        if (!file) { printf("FAIL: --run-bc exige arquivo\n"); return 2; }
+        char* bc = NULL; size_t blen = 0;
+        if (!read_file_all(file, &bc, &blen)) { printf("FAIL: nao foi possível ler %s (err=%lu)\n", file, GetLastError()); return 2; }
+        // Guarda de sanidade: luau_load NAO valida o container. Um blob truncado faz a VM abortar
+        // (medido na revisao: rc=3 em 3400/3505/3500/2000 B, SIGSEGV em 3000/100 B). Recusar antes
+        // de entrar no loader e' o unico jeito de o modo nao matar o processo sem diagnostico.
+        if (blen < 32 || ((unsigned char)bc[0]) == 0 || ((unsigned char)bc[0]) > 64) {
+            printf("FAIL: %s nao parece bytecode Luau (bytes=%zu, primeiro=0x%02x)\n",
+                   file, blen, blen ? (unsigned char)bc[0] : 0);
+            free(bc);
+            return 2;
+        }
+        int r = luau_load(L, file, bc, blen, 0);
+        free(bc);
+        if (r != 0) {
+            const char* e = lua_tostring(L, -1);
+            printf("BC-LOAD status=%d erro=%s\n", r, e ? e : "?");
+            return 1;
+        }
+        int c = lua_pcall(L, 0, 1, 0);
+        if (c != 0) {
+            const char* e = lua_tostring(L, -1);
+            printf("BC-RUN status=%d erro=%s\n", c, e ? e : "?");
+            return 1;
+        }
+        printf("BC-RESULT type=%s value=%s\n", luaL_typename(L, -1), lua_tostring(L, -1) ? lua_tostring(L, -1) : "nil");
         return 0;
     }
 

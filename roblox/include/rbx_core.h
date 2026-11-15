@@ -64,9 +64,19 @@ void log(const char* fmt, ...);
 // compila texto em bytecode; devolve 0 e preenche blob (malloc) ou erro negativo.
 // Blob CRU: e' este que a NOSSA VM consome (o Luau open-source pinado nao decodifica opcode).
 int  compile_source(const char* src, size_t len, char** blob, size_t* bloblen);
-// Blob CODIFICADO pela lei do cliente (RbxEncoder no 4o argumento de Luau::compile). E' o que o
-// luau_load do cliente espera (P1.2b). Nao carregar isto na nossa VM.
+// Blob CODIFICADO pela lei do cliente (WordScopeEncoder: byte baixo de cada palavra). E' o que o
+// luau_load do cliente espera (P1.2b). Nao carregar isto na nossa VM. Equivalencia com o encoder
+// cego (RbxEncoder) e' verificada no --selftest por test_encoding_client_path_equals_blind_encoder.
 int  compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen);
+// Encoder SELETIVO (P1.2b): o A/B que decide a que palavras o decoder do cliente aplica D.
+// variant: 0 = raw, 1 = W (toda palavra; producao), 2 = O (so posicoes de opcode, AUX intacta),
+// 3 = a (so palavras AUX; controle negativo do mundo "decoder ignora AUX").
+// Se inst_words/aux_words nao forem NULL, devolve o censo medido DENTRO do encoder (palavras de
+// instrucao e palavras AUX pelo comprimento de opcode do proprio Luau). O lado Python
+// (roblox/tool/gen_canary.py) NAO parseia o container: ele classifica posicoes por DIFERENCA entre
+// as variantes (W-O = AUX, O = opcode) e cruza a contagem com este censo.
+int  compile_source_variant(const char* src, size_t len, int variant, char** blob, size_t* bloblen,
+                            size_t* inst_words, size_t* aux_words);
 // lei por palavra (byte baixo = opcode). Tabelas geradas em rbx_bytecode_enc.h.
 uint32_t rbx_encode_word(uint32_t w);
 uint32_t rbx_decode_word(uint32_t w);
