@@ -8,6 +8,11 @@ empilhado ([rsp+0x28] / [rsp+0x20+0x8]). Um leitor de bytecode le r8 (ponteiro) 
 formatador de string le rdx/r8 como char*; um erro-report le rcx (estado).
 
 uso: <python> callee_abi.py <pid> <rva> [--len 0x800] [--head 0x60]
+
+LIMITE medido: o corpo de um callee costuma cair em pagina NAO legivel (guarda por pagina da
+protecao do cliente). Quando `first` sai vazio e todos os `deref` sao 0, a leitura do callee FALHOU —
+nao e' "funcao sem argumento". O tamanho lido da funcao-alvo aparece em `bytes` (ex.: 1072 de 1536
+quando a pagina seguinte e' ilegivel).
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -49,10 +54,23 @@ def module_base(pid, name="RobloxPlayerBeta.exe"):
 
 
 def read(hp, va, n):
-    buf = ctypes.create_string_buffer(n)
-    got = ctypes.c_size_t(0)
-    ok = k32.ReadProcessMemory(wt.HANDLE(hp), ctypes.c_void_p(va), buf, n, ctypes.byref(got))
-    return buf.raw[:got.value] if ok else b""
+    """Le paginas de 4 KB separadamente: ReadProcessMemory e' tudo-ou-nada entre paginas e o cliente
+    tem guarda por pagina (uma faixa que cruza pagina ilegivel voltaria vazia inteira)."""
+    out = b""
+    off = 0
+    while off < n:
+        # alinha no fim da pagina corrente: uma leitura que CRUZA pagina ilegivel volta vazia inteira
+        chunk = min(0x1000 - ((va + off) & 0xFFF), n - off)
+        buf = ctypes.create_string_buffer(chunk)
+        got = ctypes.c_size_t(0)
+        ok = k32.ReadProcessMemory(wt.HANDLE(hp), ctypes.c_void_p(va + off), buf, chunk, ctypes.byref(got))
+        if not ok:
+            break
+        out += buf.raw[:got.value]
+        if got.value < chunk:
+            break
+        off += chunk
+    return out
 
 
 def main(argv):

@@ -8,7 +8,8 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
   com esperado calculado em runtime; cliente pid 25540 respondeu `0x1BAEA110` == esperado
   (`PREDICT_EQ`, cenario A, `FLASH=PASS`, exit 0, poll 15 ms, alvo vivo).
 - `callee_abi.py`: censo de ABI dos callees de uma funcao viva (quais de rcx/rdx/r8/r9 sao
-  derreferenciados) — usado para recusar chamada de assinatura desconhecida.
+  derreferenciados) — usado para recusar chamada de assinatura desconhecida. Leitura alinhada a
+  pagina: uma faixa que cruza pagina ilegivel voltava VAZIA inteira (medido: 0 B em `--len 0x600`).
 - 16 xrefs a `OpcodeLookupTable` medidas; site de decode troca so' o byte baixo da palavra de 32 bits.
 
 ## v3.5.12 — 2026-11-15 — correcao de JSON no flash (`null`, nao `null_0`) achada pela verificacao ad-hoc
