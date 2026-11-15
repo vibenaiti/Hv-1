@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# verify-all.sh - comando canonico de verificacao do HV-2 (rodar da raiz do repo).
+#
+#   bash roblox/tool/verify-all.sh [--no-build]
+#
+# Verifica o que a entrega afirma: build reproduzivel (e o hash que a propria build imprime),
+# hashes das notas vs binarios, suite selftest, canal do CLI e o ledger de veredito.
+# Exit 0 = tudo passou. Cada FAIL sai com got/want para nao existir "quase certo".
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+
+PY="C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
+BH="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-host.bat"
+BU="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-ui.bat"
+HOST="C:/hv/mo-rbx-host.exe"
+UI="C:/hv/mo-rbx-ui.exe"
+DLL="C:/hv/mo-client.dll"
+NOTES="release-notes-v3.2.2.md"
+
+P=0; F=0
+ck() { # ck <nome> <got> <want>
+  if [ "$2" = "$3" ]; then P=$((P+1)); echo "PASS $1 ($2)"; else F=$((F+1)); echo "FAIL $1 got=$2 want=$3"; fi
+}
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+if [ "${1:-}" != "--no-build" ]; then
+  echo "== build (caminho absoluto: relativo faz o cmd.exe nao rodar) =="
+  M0=$(stat -c %Y "$HOST" 2>/dev/null || echo 0)
+  O=$(cmd.exe /c "$BH" 2>&1); RC=$?
+  ck "build-host exit" "$RC" 0
+  ck "host reescrito (mtime mudou)" "$([ "$M0" != "$(stat -c %Y "$HOST")" ] && echo sim)" sim
+  HB=$(echo "$O" | tail -1 | tr -d '\r')
+  ck "host: hash impresso == sha256sum" "$HB" "$(sha "$HOST")"
+  OU=$(cmd.exe /c "$BU" 2>&1); RC=$?
+  ck "build-ui exit" "$RC" 0
+  HU=$(echo "$OU" | tail -1 | tr -d '\r')
+  ck "ui: hash impresso == sha256sum" "$HU" "$(sha "$UI")"
+fi
+
+echo "== notas: hash afirmado == hash real =="
+ck "nota host" "$(grep -o 'f4c5ef06[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$HOST")"
+ck "nota ui"   "$(grep -o '4dd5b549[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$UI")"
+ck "nota mo-client.dll" "$(grep -o 'a46c86d1[a-f0-9]*' "$NOTES" | head -1)" "$(sha "$DLL")"
+
+echo "== suite e artefato =="
+"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "83 pass, 0 fail"; ck "selftest 83/0" $? 0
+"$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
+O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
+echo "$O" | grep -q "P=137629355240872 W=Workspace C=1"; ck "game/workspace/Color3 no CLI" $? 0
+
+echo "== ledger de veredito =="
+"$PY" roblox/tool/corpus/verdict.py report --json \
+  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==24 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
+ck "ledger 24 scripts / FUNCIONA 0" $? 0
+
+echo "== repo =="
+ck "tree limpa" "$(git status --porcelain | wc -l)" 0
+ck "HEAD == origin/main" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"
+
+echo
+echo "localizacao: mod_instance.cpp=$(wc -l < roblox/src/mod_instance.cpp) linhas | corpus $(ls C:/hv/corpus/*.lua C:/hv/corpus/lib/*.lua 2>/dev/null | wc -l) scripts"
+echo "RESULTADO: $P PASS / $F FAIL"
+[ "$F" -eq 0 ]
