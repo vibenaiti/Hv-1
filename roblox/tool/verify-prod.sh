@@ -34,6 +34,7 @@ start_victim() {
   FLT=$(grep -o 'fault=0x[0-9A-F]*' "$LOG" | cut -d= -f2)   # candidato que sempre falha (RVA muda com a build)
   ANC=$(grep -o 'anchor=0x[0-9A-F]*' "$LOG" | cut -d= -f2)  # fixture: 16 B do prologo de luaD_throw
   PRF=$(grep -o 'profile=0x[0-9A-F]*' "$LOG" | cut -d= -f2) # fixture: 32 B com perfil CallS
+  LD5=$(grep -o 'load5=0x[0-9A-F]*' "$LOG" | cut -d= -f2)   # fixture: "luau_load" de 5 argumentos
   DIE=$(grep -o 'die=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   AFI=0x1380
 }
@@ -149,6 +150,19 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abi_c2.json'));a=d['ab
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abi_c2.json'));p=d['production_run'];print(p['status'],d['test_output'])" 2>&1)" "SUCCESS chunk retornou numero 1" "com o cache de layout a execução segue produzindo a saída"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abi_c2.json'));l=d['luau_load_resolution'];print(l['status'] in ('FAILED','CANDIDATE'), len(l['why'])>10)" 2>&1)" "True True" "bloco luau_load_resolution presente com motivo"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abi_c2.json'));v=d['rva_cache_validation'];print('base_ok' in v,'calibration_ms' in v,'build_version' in v)" 2>&1)" "True True True" "bloco rva_cache_validation com build_version/base_ok/calibration_ms"
+
+echo "== 5h. validacao sintetica offline (bytecode real, sem DataModel) =="
+# blob compilado pelo hv_compile (ponte rbx_compiler): 'return 42'
+ck "$("$HV/hv_compile.exe" C:/hv/s42.lua C:/hv/s42.luac client 2>&1 | grep -c 'COMPILE=OK')" 1 "hv_compile gera o blob do cliente (return 42)"
+OUT=$("$SELFTEST" --bridge-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 2>&1)
+echo "$OUT" | grep -E 'MEASURE lb: (shim5|luau_load chamado|topo|f_call|OK)' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'LB=PASS')" 1 "bridge: luau_load via shim de 5 args + execucao devolve 42"
+ck "$(echo "$OUT" | grep -q 'pilha=restaurada' && echo 1 || echo 0)" 1 "disciplina de pilha: topo restaurado"
+
+echo "== 5i. bait de aquecimento: fiacao + medida de .text =="
+OUT=$("$SELFTEST" --bait-drive "$PID" "$L" "$FC" 1 "C:/Users/Administrator/work/hv-1/roblox/tool/baits/vm_warm.lua" 2>&1)
+echo "$OUT" | grep -E 'MEASURE bait|BAIT status' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'BAIT=PASS')" 1 "bait executa e mede .text antes/depois"
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)

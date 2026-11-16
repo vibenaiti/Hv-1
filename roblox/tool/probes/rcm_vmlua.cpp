@@ -112,6 +112,37 @@ static unsigned long long fake_chunk(unsigned long long L, int nargs, int nresul
     return 0;
 }
 
+// Fixture para a validação sintética: "luau_load" de 5 argumentos. Se o shim de 5 args estiver
+// certo, env chega 0 e os bytes do blob chegam intactos; a função empurrada devolve 42.
+static volatile unsigned long long g_load5_calls = 0, g_load5_env = ~0ULL, g_load5_len = 0;
+static volatile int g_load5_first = -1;
+static unsigned long long fake_chunk42(unsigned long long L, int nargs, int nresults, int errfunc) {
+    (void)nresults; (void)errfunc;
+    unsigned long long* top = (unsigned long long*)(ULONG_PTR)(L + 0x68);
+    unsigned long long t = *top;
+    unsigned char* slot = (unsigned char*)(ULONG_PTR)(t - (unsigned long long)(nargs + 1) * 16);
+    memset(slot, 0, 16);
+    double v = 42.0; memcpy(slot, &v, 8);
+    int tt = 3; memcpy(slot + 0x0C, &tt, 4);
+    *top = t - 16;
+    return 0;
+}
+static unsigned long long fake_luau_load5(unsigned long long L, const char* name, const char* data,
+                                          unsigned long long size, unsigned long long env) {
+    (void)name;
+    g_load5_calls++;
+    g_load5_env = env;
+    g_load5_len = size;
+    g_load5_first = (size && data) ? (unsigned char)data[0] : -1;
+    if (env != 0) return 7;                                  // env != 0 => o shim esta' errado
+    if (!size || !data || (unsigned char)data[0] != 0x0D) return 8;   // nao parece bytecode do cliente
+    unsigned long long* top = (unsigned long long*)(ULONG_PTR)(L + 0x68);
+    unsigned long long t = *top;
+    put_tv((unsigned char*)(ULONG_PTR)t, (unsigned long long)(ULONG_PTR)fake_chunk42, 7);
+    *top = t + 16;                                            // luau_load empurra a funcao
+    return 0;
+}
+
 // f_call sintético: assinatura real f_call(L, void* ud) -> void, com CallS{ StkId func; int nresults }.
 // O nargs é deduzido pela identidade da função (só no teste): loadstring consome 1 arg, o chunk 0.
 static unsigned long long fake_f_call(unsigned long long L, unsigned long long ud, int a, int b) {
@@ -181,6 +212,7 @@ int vmlua_build(VmLuaInfo* info) {
     info->rva_loadstring = (unsigned long long)(ULONG_PTR)fake_loadstring - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     info->rva_chunk = (unsigned long long)(ULONG_PTR)fake_chunk - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     info->rva_f_call = (unsigned long long)(ULONG_PTR)fake_f_call - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
+    info->rva_load5 = (unsigned long long)(ULONG_PTR)fake_luau_load5 - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL);
     g_result_ts = ts_result;
     return 1;
 }

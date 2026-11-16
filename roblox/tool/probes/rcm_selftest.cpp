@@ -26,6 +26,8 @@
 #include "abi_fault_isolator.h"
 #include "callinfo_fingerprinter.h"
 #include "production_runner.h"
+#include "luau_load_bridge.h"
+#include "luau_bait.h"
 
 static volatile long long g_calls = 0;
 
@@ -100,11 +102,12 @@ static int vmvictim_mode(void) {
     CreateWindowExA(0, "RcmVmVictim", "rcm vm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     VmLuaInfo vi; memset(&vi, 0, sizeof(vi));
     if (!vmlua_build(&vi)) { printf("VMVICTIM=FAIL vmlua_build\n"); return 1; }
-    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX anchor=0x%llX profile=0x%llX\n",
+    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX anchor=0x%llX profile=0x%llX load5=0x%llX\n",
            GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call,
            (unsigned long long)(ULONG_PTR)afi_die_fn - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
            (unsigned long long)(ULONG_PTR)g_selftest_anchor - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
-           (unsigned long long)(ULONG_PTR)g_selftest_calls_profile - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL));
+           (unsigned long long)(ULONG_PTR)g_selftest_calls_profile - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
+           vi.rva_load5);
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -336,6 +339,68 @@ int main(int argc, char** argv) {
                r.abi.stack_intact, r.total_ms);
         printf("PROD=%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
+    }
+
+    // --bridge-drive <pid> <L> <fcall_rva> <load5_rva> [blob.luac] : validação SEMÂNTICA offline —
+    // carrega bytecode pelo shim de 5 args, executa pelo dispatcher e confere o retorno (42).
+    if (!strcmp(argv[1], "--bridge-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long fc = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        unsigned long long ld = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
+        const char* blobpath = argc > 6 ? argv[6] : "C:/hv/s42.luac";
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("LB=FAIL motor\n"); return 1; }
+        unsigned char blob[4096]; int blen = 0; unsigned long long dig = 0; char sha[80] = {0};
+        if (!lb_load_blob_file(blobpath, blob, sizeof(blob), &blen, &dig, sha, sizeof(sha))) {
+            printf("LB=FAIL blob %s ilegivel\n", blobpath); rcm_close(&e); return 1;
+        }
+        printf("LB blob=%s %d B digest=%s\n", blobpath, blen, sha);
+        // shim de 5 args numa area livre da pagina de codigo do motor (o motor usa o inicio)
+        unsigned long long shim = 0;
+        if (!lb_emit_shim5(&e, e.code + 0xE00, e.base + ld, &shim)) { rcm_close(&e); return 1; }
+        LbReport rep; memset(&rep, 0, sizeof(rep));
+        int ok = lb_run_blob(&e, L, shim, e.base + fc, blob, blen, 42.0, &rep);
+        rcm_close(&e);
+        printf("LB load_rax=%llu tt_funcao=%d call_rax=%llu ret_tt=%d valor=%g pilha=%d %llu ms\n",
+               rep.load_rax, rep.func_tt, rep.call_rax, rep.ret_tt, rep.ret_num,
+               rep.stack_restored, rep.ms);
+        printf("LB status=\"%s\"\n", rep.status);
+        int fails = 0;
+        if (!rep.load_called || rep.load_rax != 0) { printf("LB=FAIL luau_load\n"); fails++; }
+        if (rep.func_tt != 7) { printf("LB=FAIL luau_load nao empurrou funcao (tt=%d)\n", rep.func_tt); fails++; }
+        if (rep.ret_tt != 3 || rep.ret_num != 42.0) { printf("LB=FAIL retorno tt=%d valor=%g\n", rep.ret_tt, rep.ret_num); fails++; }
+        if (!rep.stack_restored) { printf("LB=FAIL pilha nao restaurada\n"); fails++; }
+        printf("LB=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
+        (void)ok;
+        return fails ? 1 : 0;
+    }
+
+    // --bait-drive <pid> <L> <fcall_rva> [mode] [bait.lua] : aquecimento do VM + medida de páginas
+    if (!strcmp(argv[1], "--bait-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long fc = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        int mode = argc > 5 ? atoi(argv[5]) : 1;
+        char src[4096] = "return 1\n";
+        if (argc > 6) {
+            FILE* f = fopen(argv[6], "rb");
+            if (f) { size_t n = fread(src, 1, sizeof(src) - 1, f); src[n] = 0; fclose(f); }
+        }
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("BAIT=FAIL motor\n"); return 1; }
+        LbaitReport rep; memset(&rep, 0, sizeof(rep));
+        lbait_run(&e, "rcm_selftest.exe", L, e.base + fc, src, mode, &rep);
+        rcm_close(&e);
+        printf("BAIT bait_called=%d retorno tt=%d valor=%g | .text %llu -> %llu de %llu B | estavel=%d %llu ms\n",
+               rep.bait_called, rep.ret_tt, rep.bait_return, rep.readable_before, rep.readable_after,
+               rep.module_text_size, rep.stable, rep.ms);
+        printf("BAIT status=\"%s\"\n", rep.status);
+        int fails = 0;
+        if (!rep.bait_called) { printf("BAIT=FAIL chunk nao executou\n"); fails++; }
+        if (rep.readable_after == 0) { printf("BAIT=FAIL leitura de .text zerada\n"); fails++; }
+        printf("BAIT=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
     }
 
     // --pr-selftest : classificação do Pfunc com padrões de bytes conhecidos (sem processo)
