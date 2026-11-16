@@ -15,6 +15,9 @@
 namespace rbx {
 int compile_source(const char* src, size_t len, char** blob, size_t* bloblen);
 int compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen);
+// devolve 0 ok | -2 falha | -3 erro de sintaxe com linha/coluna/mensagem preenchidos
+int compile_source_client_ex(const char* src, size_t len, char** blob, size_t* bloblen,
+                             int* err_line, int* err_col, char* errmsg, size_t errcap);
 }
 
 static unsigned long long fnv1a(const unsigned char* p, size_t n) {
@@ -40,13 +43,17 @@ int main(int argc, char** argv) {
     src[got] = 0; fclose(f);
 
     size_t size = 0;
-    char* blob = NULL;
-    int rc = client ? rbx::compile_source_client(src, got, &blob, &size)
-                    : rbx::compile_source(src, got, &blob, &size);
-    if (rc != 0 || !blob || size == 0) {
-        printf("COMPILE=FAIL rc=%d blob=%p size=%zu (fonte %zu B)\n", rc, (void*)blob, size, got);
-        free(src); return 1;
-    }
+        char* blob = NULL;
+        int err_line = 0, err_col = 0; char errmsg[512] = {0};
+        int rc = client ? rbx::compile_source_client_ex(src, got, &blob, &size, &err_line, &err_col,
+                                                        errmsg, sizeof(errmsg))
+                        : rbx::compile_source(src, got, &blob, &size);
+        if (rc != 0 || !blob || size == 0) {
+            // erro de sintaxe localizado (rc=-3) traz linha/coluna do Parser do Luau
+            printf("COMPILE=FAIL rc=%d line=%d col=%d msg=\"%s\" blob=%p size=%zu (fonte %zu B)\n",
+                   rc, err_line, err_col, errmsg, (void*)blob, size, got);
+            free(src); return 1;
+        }
     FILE* o = fopen(out, "wb");
     if (!o) { printf("COMPILE=FAIL saida nao escrita %s\n", out); free(src); return 1; }
     fwrite(blob, 1, size, o);

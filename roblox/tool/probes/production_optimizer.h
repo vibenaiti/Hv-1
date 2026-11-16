@@ -214,3 +214,18 @@ unsigned long long po_place_id_from_log(const char* log_dir, int* found, char* w
 // desconhecido = 5000 ms (conservador). A regra existe porque no lobby o LocalPlayer pode demorar
 // mais que num join ja iniciado, onde o servidor ja mandou o Player.
 unsigned long long po_debounce_timeout_for(unsigned long long place_id, int place_known);
+
+// ---- place_id lido da MEMORIA do DataModel (fonte de verdade) ----
+// Descoberta do offset: quando ha' um valor de referencia (log), varre os primeiros 0x400 B do
+// DataModel e mede em que offset ele aparece — e' o unico jeito de PROVAR o offset sem tabela por
+// build. Depois de medido, `po_set_place_off()` guarda o offset e as leituras seguintes vao direto
+// nele, sem log. Sem referencia e sem offset medido, devolve 0 com motivo (nao inventa offset).
+int  po_place_id_from_memory(DWORD pid, const char* module, unsigned long long dm, unsigned long long hint,
+                             unsigned long long* out_value, unsigned int* out_off, char* why, size_t cap);
+void po_set_place_off(unsigned int off);
+unsigned int po_get_place_off(void);
+// cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
+// referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
+// ficaria indetectavel (medido: 2a execucao sem hint caia no log).
+int  po_place_off_save(const char* module, unsigned int off);
+int  po_place_off_load(const char* module, unsigned int* off);

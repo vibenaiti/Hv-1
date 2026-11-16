@@ -273,6 +273,9 @@ int vmlua_build(VmLuaInfo* info) {
         memcpy(g_page + OFF_LP + 0x40, &pl_va, 8);
         unsigned long long uid = 4242424242ULL;
         memcpy(g_page + OFF_LP + 0x48, &uid, 8);
+        // placeId falso em DM+0x1A0 (valor distinto do log do cliente, para provar a fonte de memoria)
+        unsigned long long fake_place = 987654321ULL;
+        memcpy(g_page + OFF_DM + 0x1A0, &fake_place, 8);
         // vetores de filhos: DM tem 3 servicos (Players, Workspace, ReplicatedStorage)
                 fake_vec_at(OFF_VEC_DM, OFF_ARR_DM, 3);
                 fake_vec_at(OFF_VEC_PL, OFF_ARR_PL, 1);

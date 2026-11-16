@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include "rbx_bytecode_enc.h"   // RBX_DECODE_OP: o blob do cliente tem opcode CODIFICADO
 
 #define L_TOP       0x68
 #define TS_OFF_TT   0x00
@@ -670,7 +671,142 @@ int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport*
                          }
                          static unsigned char blob[0x10000];
                          size_t n = fread(blob, 1, sizeof(blob), f);
-                         fclose(f);
-                         printf("MEASURE lv: blob %s %zu B\n", blob_path, n);
-                         return lx_validate_luau_load_internal(e, L, load_va, fcall_va, blob, (int)n, expect, win_cap, out);
-                     }
+                                                  fclose(f);
+                                                  printf("MEASURE lv: blob %s %zu B\n", blob_path, n);
+                                                  return lx_validate_luau_load_internal(e, L, load_va, fcall_va, blob, (int)n, expect, win_cap, out);
+                                              }
+
+                         // ================= oraculo de CONCATENACAO (string montada em runtime) =================
+                         // "Lo" .. "calPlayer" nao existe na string table como chave: existem duas constantes parciais e uma
+                         // instrucao LOP_CONCAT. Aqui o blob e' lido NO NIVEL DO BYTECODE com rastreador de registradores por
+                         // proto: LOADK/MOVE alimentam o registrador com a constante, qualquer outra escrita o invalida, e no
+                         // LOP_CONCAT os registradores B..B+C-1 sao unidos. Se o resultado for uma chave, e' dependencia.
+                         // Opcodes do Luau pinado (C:\hv\luau, build 745): LOP_LOADK=5, LOP_MOVE=6, LOP_LOADKX=66, LOP_CONCAT=49.
+                         #define LD_MAX_REG  256
+                         #define LD_MAX_CODE 65536
+
+                         static int ld_key_index(const char* s) {
+                             for (int j = 0; j < LD_NKEYS; j++) if (!strcmp(s, LD_KEYS[j])) return j;
+                             return -1;
+                         }
+
+                         int lx_check_concat_dependency(const unsigned char* blob, int len, LdConcatReport* out) {
+                             memset(out, 0, sizeof(*out));
+                             LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c0);
+                             if (!blob || len < 3) { out->dep = -1; out->parse_error = 1; return -1; }
+                             LdReader r; r.b = blob; r.len = len; r.i = 0; r.err = 0;
+                             (void)ld_byte(&r); (void)ld_byte(&r);
+                             unsigned long long nstr = ld_varint(&r);
+                             if (r.err || nstr > 1000000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+                             struct { const unsigned char* p; unsigned long long n; } str[LD_MAX_STR];
+                             unsigned long long keep = nstr < LD_MAX_STR ? nstr : LD_MAX_STR;
+                             for (unsigned long long k = 0; k < nstr; k++) {
+                                 unsigned long long ln = ld_varint(&r);
+                                 if (r.err || ln > (unsigned long long)(r.len - r.i)) { out->dep = -1; out->parse_error = 1; return -1; }
+                                 if (k < keep) { str[k].p = r.b + r.i; str[k].n = ln; }
+                                 r.i += (int)ln;
+                             }
+                             while (!r.err) { int idx = ld_byte(&r); if (r.err || idx == 0) break; (void)ld_varint(&r); }
+                             unsigned long long nfunc = ld_varint(&r);
+                             if (r.err || nfunc > 100000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+                             static unsigned int code[LD_MAX_CODE];
+                             static const char* reg[LD_MAX_REG];
+                             static char regbuf[LD_MAX_REG][64];
+                             for (unsigned long long fi = 0; fi < nfunc && !r.err; fi++) {
+                                 unsigned long long sz = ld_varint(&r);
+                                 if (r.err || sz > (unsigned long long)(r.len - r.i)) { out->dep = -1; out->parse_error = 1; return -1; }
+                                 int end = r.i + (int)sz;
+                                 (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r);
+                                 unsigned long long tin = ld_varint(&r);
+                                 if (!r.err) r.i += (int)tin;
+                                 unsigned long long ninsn = ld_varint(&r);
+                                 if (r.err || ninsn > LD_MAX_CODE) { out->dep = -1; out->parse_error = 1; return -1; }
+                                 for (unsigned long long k = 0; k < ninsn && !r.err; k++) code[k] = ld_u32(&r);
+                                 unsigned long long nk = ld_varint(&r);
+                                 if (r.err || nk > 1000000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+                                 static const unsigned char* kstrp[4096];
+                                 static unsigned long long kstrn[4096];
+                                 unsigned long long nk_keep = nk < 4096 ? nk : 4096;
+                                 for (unsigned long long ci = 0; ci < nk && !r.err; ci++) {
+                                     int t = ld_byte(&r);
+                                     if (t == 3) {                                   // STRING
+                                         unsigned long long si = ld_varint(&r);
+                                         if (!r.err && si >= 1 && si <= keep && ci < nk_keep) { kstrp[ci] = str[si - 1].p; kstrn[ci] = str[si - 1].n; }
+                                     } else if (t == 1) (void)ld_byte(&r);
+                                     else if (t == 2) r.i += 8;
+                                     else if (t == 4) (void)ld_u32(&r);
+                                     else if (t == 5 || t == 8) {
+                                         unsigned long long n = ld_varint(&r);
+                                         if (n > 1000000ULL) { r.err = 1; break; }
+                                         for (unsigned long long e = 0; e < n && !r.err; e++) { (void)ld_varint(&r); if (t == 8) (void)ld_u32(&r); }
+                                     } else if (t == 6) (void)ld_varint(&r);
+                                     else if (t == 7) r.i += 16;
+                                     else if (t == 9) { (void)ld_byte(&r); (void)ld_varint(&r); }
+                                     else if (t == 10) (void)ld_varint(&r);
+                                     else if (t != 0) { r.err = 1; break; }
+                                 }
+                                 unsigned long long np = ld_varint(&r);
+                                 if (!r.err) r.i += (int)(np * 4);
+                                 r.i = end;
+
+                                 // O blob do CLIENTE tem o byte de opcode codificado (RBX_ENCODE_OP = kOpLookup[op*227]).
+                                         // Luau tem 96 opcodes (0..95), entao um byte > 95 so' pode ser opcode codificado: deteccao
+                                         // por dominio, nao por flag do chamador (a mesma rotina serve para o blob cru e o do cliente).
+                                         int encoded = 0;
+                                         for (unsigned long long k = 0; k < ninsn; k++) if ((code[k] & 0xFF) > 95) { encoded = 1; break; }
+                                         if (encoded && fi == 0) printf("MEASURE concat: opcodes CODIFICADOS (decodificando com kOpDecode)\n");
+                                         for (int i = 0; i < LD_MAX_REG; i++) reg[i] = NULL;
+                                         for (unsigned long long k = 0; k < ninsn; k++) {
+                                             unsigned int w = code[k];
+                                             int rawop = (int)(w & 0xFF);
+                                             int op = encoded ? (int)RBX_DECODE_OP(rawop) : rawop;
+                                     int A = (int)((w >> 8) & 0xFF);
+            int B = (int)((w >> 16) & 0xFF), C = (int)((w >> 24) & 0xFF);
+                                     if (op == 5) {                                  // LOADK A D(const)
+                                         unsigned int kidx = (w >> 16) & 0xFFFF;
+                                         if (A < LD_MAX_REG) {
+                                             if (kidx < nk_keep && kstrp[kidx] && kstrn[kidx] < sizeof(regbuf[0])) {
+                                                 memcpy(regbuf[A], kstrp[kidx], (size_t)kstrn[kidx]);
+                                                 regbuf[A][kstrn[kidx]] = 0;
+                                                 reg[A] = regbuf[A];
+                                             } else reg[A] = NULL;
+                                         }
+                                     } else if (op == 6) {                           // MOVE A B
+                                         if (A < LD_MAX_REG) reg[A] = (B < LD_MAX_REG) ? reg[B] : NULL;
+                                     } else if (op == 49) {                          // CONCAT A B C
+                                         out->sites++;
+                                         size_t need = 0; int all_known = 1;
+                                         for (int i = 0; i < C; i++) {
+                                             int rb = B + i;
+                                             if (rb >= LD_MAX_REG || !reg[rb]) { all_known = 0; break; }
+                                             need += strlen(reg[rb]);
+                                         }
+                                         if (all_known && need > 0 && need < 256) {
+                                             char joined[256]; joined[0] = 0;
+                                             for (int i = 0; i < C; i++) strcat(joined, reg[B + i]);
+                                             int ki = ld_key_index(joined);
+                                             if (ki >= 0) {
+                                                 out->dep = 1; out->matched_sites++;
+                                                 size_t used = strlen(out->keys);
+                                                 snprintf(out->keys + used, sizeof(out->keys) - used, "%sconcat:%s",
+                                                          used ? "," : "", LD_KEYS[ki]);
+                                             }
+                                             if (A < LD_MAX_REG && strlen(joined) < sizeof(regbuf[0])) {
+                                                 memcpy(regbuf[A], joined, strlen(joined) + 1); reg[A] = regbuf[A];
+                                             }
+                                         } else if (A < LD_MAX_REG) reg[A] = NULL;
+                                     } else if (op == 66) {                          // LOADKX: indice vem em AUX
+                                         if (A < LD_MAX_REG) reg[A] = NULL;          // conservador: AUX nao e' seguido
+                                     } else if (A < LD_MAX_REG && op != 22) {        // RETURN nao escreve registrador
+                                         reg[A] = NULL;
+                                     }
+                                 }
+                             }
+                             QueryPerformanceCounter(&c1);
+                             out->us = (unsigned long long)(((c1.QuadPart - c0.QuadPart) * 1000000ULL) / (f.QuadPart ? f.QuadPart : 1));
+                             if (r.err) { out->dep = -1; out->parse_error = 1; }
+                             if (!out->keys[0]) snprintf(out->keys, sizeof(out->keys), "%s", out->dep == 1 ? "?" : "-");
+                             printf("MEASURE concat: dep=%d parse_error=%d sites=%d matched=%d keys=\"%s\" %llu us (blob %d B)\n",
+                                    out->dep, out->parse_error, out->sites, out->matched_sites, out->keys, out->us, len);
+                             return out->dep;
+                         }

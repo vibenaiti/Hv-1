@@ -543,6 +543,67 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --concat-unit : prova o rastreador de registradores do oraculo de CONCATENACAO com um blob
+    // SINTETICO montado aqui (LOADK R1 "Lo"; LOADK R2 "calPlayer"; CONCAT R0 R1 2).
+    // Por que sintetico: o compilador do Luau (optLevel=1) DOBRA concatenacao de literais — medido em
+    // 5 variantes de fonte: o texto "LocalPlayer" aparece na string table e NAO existe LOP_CONCAT.
+    // O blob sintetico e' o unico jeito de exercitar o caminho LOADK+CONCAT sem depender do folder.
+    if (!strcmp(argv[1], "--concat-unit")) {
+        unsigned char b[128]; int n = 0;
+        unsigned int code[4] = { 0x00000105u, 0x00010205u, 0x02010031u, 0x00010016u };
+        b[n++] = 0x0D; b[n++] = 0x03;
+        b[n++] = 3;                                   // 3 strings
+        b[n++] = 2; memcpy(b + n, "Lo", 2); n += 2;
+        b[n++] = 9; memcpy(b + n, "calPlayer", 9); n += 9;
+        b[n++] = 7; memcpy(b + n, "Players", 7); n += 7;
+        b[n++] = 0;                                   // fim do mapa de userdata
+        b[n++] = 1;                                   // 1 proto
+        int sizepos = n; b[n++] = 0;                  // tamanho (preenchido depois)
+        int protostart = n;
+        b[n++] = 3; b[n++] = 0; b[n++] = 0; b[n++] = 1; b[n++] = 0;   // maxstk/params/nups/vararg/flags
+        b[n++] = 0;                                   // typeinfo size
+        b[n++] = 4;                                   // 4 instrucoes
+        for (int k = 0; k < 4; k++) { memcpy(b + n, &code[k], 4); n += 4; }
+        b[n++] = 2;                                   // 2 constantes
+        b[n++] = 3; b[n++] = 1;                       // STRING idx 1 ("Lo")
+        b[n++] = 3; b[n++] = 2;                       // STRING idx 2 ("calPlayer")
+        b[n++] = 0;                                   // 0 protos filhos
+        b[sizepos] = (unsigned char)(n - protostart);
+        b[n++] = 0;                                   // main function id
+        LdConcatReport d; memset(&d, 0, sizeof(d));
+        int rc = lx_check_concat_dependency(b, n, &d);
+        printf("CONCAT-UNIT blob=%d B dep=%d sites=%d matched=%d keys=\"%s\"\n",
+               n, d.dep, d.sites, d.matched_sites, d.keys);
+        // controle: MESMO tamanho de codigo, CONCAT trocado por RETURN (nao pode casar)
+                unsigned int code2[4] = { 0x00000105u, 0x00010205u, 0x00010016u, 0x00010016u };
+                unsigned char c[128]; memcpy(c, b, (size_t)n);
+                int off = protostart + 7;                     // primeira instrucao (ninsn=fica em +6)
+                memcpy(c + off, code2, 16);                   // 4 instrucoes, sem CONCAT
+        LdConcatReport d2; memset(&d2, 0, sizeof(d2));
+        int rc2 = lx_check_concat_dependency(c, n, &d2);
+        printf("CONCAT-UNIT sem concat: dep=%d sites=%d (esperado 0/0)\n", d2.dep, d2.sites);
+        int fails = 0;
+        if (rc != 1) { printf("CONCAT-UNIT=FAIL nao casou a concatenacao\n"); fails++; }
+        if (rc2 != 0) { printf("CONCAT-UNIT=FAIL controle negativo casou\n"); fails++; }
+        printf("CONCAT-UNIT=%s\n", fails ? "FAIL" : "PASS");
+        return fails ? 1 : 0;
+    }
+
+    // --concat-scan <blob> : oraculo de CONCATENACAO (registradores + LOP_CONCAT) com tempo em us
+    if (!strcmp(argv[1], "--concat-scan")) {
+        const char* path = argc > 2 ? argv[2] : "C:/hv/dep_concat.luac";
+        FILE* f = fopen(path, "rb");
+        if (!f) { printf("CONCAT=FAIL blob ilegivel %s\n", path); return 1; }
+        static unsigned char buf[0x100000];
+        int n = (int)fread(buf, 1, sizeof(buf), f); fclose(f);
+        LdConcatReport d; memset(&d, 0, sizeof(d));
+        int rc = lx_check_concat_dependency(buf, n, &d);
+        printf("CONCAT blob=%d B dep=%d parse_error=%d sites=%d matched=%d keys=\"%s\" us=%llu\n",
+               n, d.dep, d.parse_error, d.sites, d.matched_sites, d.keys, d.us);
+        printf("CONCAT=%s\n", rc == 1 ? "YES" : (rc == 0 ? "NO" : "PARSE_ERROR"));
+        return rc;
+    }
+
     // --dep-scan <blob> : oraculo de dependencia no blob (tabela de constantes) + tempo em us
     if (!strcmp(argv[1], "--dep-scan")) {
         const char* path = argc > 2 ? argv[2] : "C:/hv/dep_no.luac";
@@ -575,8 +636,13 @@ int main(int argc, char** argv) {
         const char* mod = argc > 3 ? argv[3] : "RobloxPlayerBeta.exe";
         unsigned long long st = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
         unsigned long long uid = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
-        PoCensusReport rep; memset(&rep, 0, sizeof(rep));
-        int go = po_census_validation(vpid, mod, st, 0, uid, &rep);
+                unsigned long long phint = argc > 6 ? strtoull(argv[6], NULL, 0) : 0;
+                PoCensusReport rep; memset(&rep, 0, sizeof(rep));
+                int go = po_census_validation(vpid, mod, st, 0, uid, &rep);
+                unsigned long long mval = 0; unsigned int moff = 0; char mwhy[220] = {0};
+                int mok = po_place_id_from_memory(vpid, mod, rep.dm, phint, &mval, &moff, mwhy, sizeof(mwhy));
+                printf("CENSUS place_mem ok=%d value=%llu off=0x%X hint=%llu why=\"%s\" timeout_ms=%llu\n",
+                       mok, mval, moff, phint, mwhy, po_debounce_timeout_for(mval, mok));
         printf("CENSUS status=%s go=%d state=0x%llX gt=0x%llX dm=0x%llX players=0x%llX lp=0x%llX\n",
                rep.status, go, rep.state, rep.gt, rep.dm, rep.players, rep.localplayer);
         printf("CENSUS dm_class=\"%s\" players_name=\"%s\" lp_class=\"%s\" lp_name=\"%s\" kids=%d/%d\n",

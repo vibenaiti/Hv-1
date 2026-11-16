@@ -415,6 +415,48 @@ ua=int(re.search(r'us=(\d+)',a).group(1)); ub=int(re.search(r'us=(\d+)',b).group
 sa=int(re.search(r'blob=(\d+)',a).group(1)); sb=int(re.search(r'blob=(\d+)',b).group(1))
 print(ua>=1, ub>=ua, ub<5000, sb>5*sa)" 2>&1)" "True True True True" "scanner: us>0, cresce com o blob e fica abaixo de 5 ms"
 
+echo "== 5q. place_id por memoria, oraculo de concatenacao e localizacao de erro =="
+# (a) place_id da MEMORIA: descoberta do offset por igualdade com a referencia, depois leitura direta
+rm -f C:/hv/place_off.json
+start_victim
+"$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 > C:/hv/pid_mem.txt 2>&1
+grep -E '^CENSUS place_mem' C:/hv/pid_mem.txt | sed 's/^/    /'
+ck "$(grep -c 'ok=1 value=987654321 off=0x1A0' C:/hv/pid_mem.txt)" 1 "place_id lido da memoria do DataModel (offset +0x1A0 medido)"
+ck "$(grep -c 'timeout_ms=2000' C:/hv/pid_mem.txt)" 1 "mem_place_id>0 -> timeout 2000 ms"
+ck "$(test -f C:/hv/place_off.json && echo 1 || echo 0)" 1 "offset medido foi cacheado (place_off.json)"
+# divergencia: hint diferente do valor da memoria -> memoria vence e div=1
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --place-id 111 \
+    --out C:/hv/pid_div.json 2>&1 | grep -E 'RUN place_id=' | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/pid_div.json'));print(d['place_id'],d['mem_place_id'],d['place_id_source'],d['place_id_divergence'],d['applied_timeout_ms'])" 2>&1)" \
+   "987654321 987654321 memory True 2000" "memoria vence o hint e a divergencia e' publicada"
+# (b) oraculo de CONCATENACAO: unit test com blob sintetico (LOADK+CONCAT) e controle negativo
+"$SELFTEST" --concat-unit > C:/hv/concat_unit.txt 2>&1; CU=$?
+grep -E 'CONCAT-UNIT' C:/hv/concat_unit.txt | sed 's/^/    /'
+ck "$CU" 0 "concat-unit: LOADK+CONCAT casa 'concat:LocalPlayer' e o controle negativo nao casa"
+# achado medido: o compilador DOBRA concatenacao de literais -> vira constante (o scanner de constantes ja' pega)
+printf 'local a, b = "Lo", "calPlayer"\nif #a > 0 then return a .. b end\nreturn 0\n' > C:/hv/fold.lua
+"$HV/hv_compile.exe" C:/hv/fold.lua C:/hv/fold.luac client >/dev/null 2>&1
+ck "$("$SELFTEST" --dep-scan C:/hv/fold.luac 2>&1 | grep -m1 '^DEP ' | grep -c 'dep=1 parse_error=0 keys="LocalPlayer"')" 1 "literal 'Lo'..'calPlayer' e' dobrado: aparece como CONSTANTE LocalPlayer"
+ck "$("$SELFTEST" --concat-scan C:/hv/fold.luac 2>&1 | grep -m1 '^CONCAT ' | grep -c 'sites=0')" 1 "literal dobrado nao gera LOP_CONCAT (sites=0)"
+# (c) erro de sintaxe: linha/coluna do Parser do Luau, JSON valido
+printf 'local a = 1\nlocal b = = a\nreturn b\n' > C:/hv/bad_syn.luau
+"$HVDR" "$PID" --run C:/hv/bad_syn.luau --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --out C:/hv/parse_loc.json >/dev/null 2>&1
+ck "$?" 1 "erro de sintaxe: exit 1"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/parse_loc.json'));print(d['error'],d['parse_error_line'],d['parse_error_col'],len(d['parse_error_msg'])>10)" 2>&1)" \
+   "ERROR_COMPILE 2 10 True" "JSON valido com linha=2 coluna=10 e mensagem"
+# (d) overhead do scanner de concatenacao (blob ~100 KB gerado aqui)
+"$PY" -c "
+n=2700
+open(r'C:/hv/big_concat.lua','w').write('local t = {}\n' + ''.join('t[%d] = \"hv_pad_%05d\"\n' % (i,i) for i in range(n)) + 'return #t\n')"
+"$HV/hv_compile.exe" C:/hv/big_concat.lua C:/hv/big_concat.luac client >/dev/null 2>&1
+ck "$("$SELFTEST" --concat-scan C:/hv/big_concat.luac 2>&1 | grep -cE 'us=[0-9]+')" 1 "concat-scan roda em blob de 100 KB"
+CONCAT_US=$("$SELFTEST" --concat-scan C:/hv/big_concat.luac 2>&1 | grep -oE 'us=[0-9]+' | cut -d= -f2)
+CONST_US=$("$SELFTEST" --dep-scan C:/hv/big_concat.luac 2>&1 | grep -oE 'us=[0-9]+' | cut -d= -f2)
+echo "    concat_us=$CONCAT_US const_us=$CONST_US (blob $(stat -c%s C:/hv/big_concat.luac) B)"
+ck "$([ "${CONCAT_US:-0}" -ge 1 ] && [ "${CONCAT_US:-0}" -lt 5000 ] && echo 1 || echo 0)" 1 "overhead do concat < 5 ms em 100 KB"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

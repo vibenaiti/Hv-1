@@ -491,31 +491,64 @@ static int target_is_fixture(DWORD pid) {
 }
 
 // Roda hv_compile.exe (mesmo diretorio deste binario) e exige o blob resultante: primeiro byte 0x0D
-// (versao do cliente) e tamanho >= 8 B. Nao confia no exit code: confere o ARTEFATO.
-static int run_compile(const char* src, char* blob_out, size_t cap, char* why, size_t why_cap) {
+// (versao do cliente) e tamanho >= 8 B. Nao confia no exit code: confere o ARTEFATO. Captura o stdout
+// em arquivo para poder reportar erro de SINTAXE com linha/coluna (o compilador as imprime).
+static int run_compile(const char* src, char* blob_out, size_t cap, char* why, size_t why_cap,
+                       int* err_line, int* err_col) {
+    if (err_line) *err_line = 0;
+    if (err_col) *err_col = 0;
     char self[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, self, sizeof(self));
     if (!n) { snprintf(why, why_cap, "GetModuleFileName err=%lu", GetLastError()); return 0; }
     char* slash = strrchr(self, '\\');
     if (slash) slash[1] = 0; else self[0] = 0;
     snprintf(blob_out, cap, "%s.luac", src);
+    char logp[MAX_PATH + 16];
+    snprintf(logp, sizeof(logp), "%s.compile.log", src);
     char cmd[MAX_PATH * 4];
     snprintf(cmd, sizeof(cmd), "\"%shv_compile.exe\" \"%s\" \"%s\" client", self, src, blob_out);
+    SECURITY_ATTRIBUTES sa; memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+    HANDLE hl = CreateFileA(logp, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    if (hl != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = hl; si.hStdError = hl; si.hStdInput = NULL;
+    }
     memset(&pi, 0, sizeof(pi));
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    BOOL started = CreateProcessA(NULL, cmd, NULL, NULL, hl != INVALID_HANDLE_VALUE,
+                                  CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!started) {
         snprintf(why, why_cap, "CreateProcess hv_compile err=%lu", GetLastError());
+        if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
         return 0;
     }
     DWORD w = WaitForSingleObject(pi.hProcess, 30000);
     DWORD ec = 0xFFFFFFFF; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (hl != INVALID_HANDLE_VALUE) CloseHandle(hl);
+    // le' a saida do compilador (linha/coluna do erro de sintaxe, se houver)
+    char outbuf[2048] = {0};
+    FILE* ol = fopen(logp, "rb");
+    if (ol) { size_t g = fread(outbuf, 1, sizeof(outbuf) - 1, ol); outbuf[g] = 0; fclose(ol); }
+    const char* lp = strstr(outbuf, "line=");
+    const char* cp = strstr(outbuf, "col=");
+    if (lp && err_line) *err_line = atoi(lp + 5);
+    if (cp && err_col) *err_col = atoi(cp + 4);
     if (w != WAIT_OBJECT_0) { snprintf(why, why_cap, "hv_compile timeout (wait=%lu)", w); return 0; }
     FILE* f = fopen(blob_out, "rb");
-    if (!f) { snprintf(why, why_cap, "blob %s ausente (hv_compile exit=%lu)", blob_out, ec); return 0; }
+    if (!f) {
+        snprintf(why, why_cap, "blob %s ausente (hv_compile exit=%lu); %s", blob_out, ec,
+                 outbuf[0] ? outbuf : "sem saida");
+        return 0;
+    }
     unsigned char h[8]; size_t g = fread(h, 1, sizeof(h), f); fseek(f, 0, SEEK_END);
     long sz = ftell(f); fclose(f);
-    if (g < 8 || sz < 8) { snprintf(why, why_cap, "blob %s truncado (%ld B)", blob_out, sz); return 0; }
+    if (g < 8 || sz < 8) {
+        snprintf(why, why_cap, "blob %s truncado (%ld B); %s", blob_out, sz, outbuf[0] ? outbuf : "sem saida");
+        return 0;
+    }
     if (h[0] != 0x0D) { snprintf(why, why_cap, "blob %s nao e' bytecode do cliente (byte0=0x%02X)", blob_out, h[0]); return 0; }
     snprintf(why, why_cap, "hv_compile exit=%lu blob=%ld B byte0=0x0D", ec, sz);
     return 1;
@@ -549,41 +582,79 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         // O scanner tem de rodar antes de decidir o regime de contexto: se o bytecode usa LocalPlayer,
         // --no-player-dep e' invalido e o regime volta a estrito (ALLOW_GO obrigatorio).
         char blob[MAX_PATH + 8]; char why[256] = {0};
-        if (!run_compile(src, blob, sizeof(blob), why, sizeof(why))) {
-            printf("RUN=FAIL compilacao: %s\n", why);
-            return 1;
-        }
-        printf("RUN compilado: %s\n", why);
-        LdScanReport dep; memset(&dep, 0, sizeof(dep));
-        {
-            FILE* bf = fopen(blob, "rb");
-            static unsigned char scanbuf[0x40000];
-            int slen = 0;
-            if (bf) { slen = (int)fread(scanbuf, 1, sizeof(scanbuf), bf); fclose(bf); }
-            lx_check_player_dependency(scanbuf, slen, &dep);
-        }
-        int dep_override = 0;
-        if (g_no_player_dep && dep.dep != 0) {
-            // dep=-1 (blob ilegivel) tambem conta: nao se prova ausencia com blob que nao se le.
-            dep_override = 1;
-            g_no_player_dep = 0;
-            printf("WARNING: Player dependency detected in bytecode; overriding --no-player-dep\n");
-            printf("RUN dep keys=\"%s\" (parse_error=%d) -> modo estrito (ALLOW_GO obrigatorio)\n",
-                   dep.keys, dep.parse_error);
-        } else {
-            printf("RUN dep dep=%d keys=\"%s\" strings=%u consts=%u %llu us (override=%d)\n",
-                   dep.dep, dep.keys, dep.strings, dep.consts, dep.us, dep_override);
-        }
+            int cerr_line = 0, cerr_col = 0;
+            if (!run_compile(src, blob, sizeof(blob), why, sizeof(why), &cerr_line, &cerr_col)) {
+                printf("RUN=FAIL compilacao (line=%d col=%d): %s\n", cerr_line, cerr_col, why);
+                if (out_json) {
+                            FILE* jf = fopen(out_json, "wb");
+                            if (jf) {
+                                // mensagem saneada (uma linha, sem aspas) e cortada no fim da linha do compilador
+                                char msg[300]; size_t mo = 0;
+                                for (const char* p = why; *p && mo + 1 < sizeof(msg); p++) {
+                                                                    if (*p == 10 || *p == 13) break;
+                                                                    msg[mo++] = (*p == '"' || *p == '\\') ? '\'' : *p;
+                                                                }
+                                msg[mo] = 0;
+                                fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"FAILED\",\n"
+                                            "  \"error\": \"ERROR_COMPILE\",\n  \"src\": \"%s\",\n  \"module\": \"%s\",\n"
+                                            "  \"pid\": %lu,\n  \"parse_error_line\": %d,\n  \"parse_error_col\": %d,\n"
+                                            "  \"parse_error_msg\": \"%s\",\n  \"dep\": -1,\n"
+                                            "  \"note\": \"linha/coluna vem do Parser do Luau (ParseError.Location, 1-based)\"\n}\n",
+                                        src, modname ? modname : "?", pid, cerr_line, cerr_col, msg);
+                                fclose(jf);
+                            }
+                        }
+                return 1;
+            }
+            printf("RUN compilado: %s\n", why);
+            LdScanReport dep; memset(&dep, 0, sizeof(dep));
+            LdConcatReport cdep; memset(&cdep, 0, sizeof(cdep));
+            {
+                static unsigned char scanbuf[0x40000];
+                FILE* bf = fopen(blob, "rb");
+                int slen = 0;
+                if (bf) { slen = (int)fread(scanbuf, 1, sizeof(scanbuf), bf); fclose(bf); }
+                lx_check_player_dependency(scanbuf, slen, &dep);
+                // oraculo de concatenacao: so' quando o de constantes nao achou nada (custo maior)
+                if (dep.dep == 0) lx_check_concat_dependency(scanbuf, slen, &cdep);
+                else printf("RUN concat: pulado (scanner de constantes ja' marcou dep=%d)\n", dep.dep);
+            }
+            int dep_eff = (dep.dep != 0) ? dep.dep : cdep.dep;
+            int dep_override = 0;
+            char dep_keys[160];
+            snprintf(dep_keys, sizeof(dep_keys), "%s%s%s", dep.keys, (dep.n_keys && cdep.dep == 1) ? "," : "",
+                     (cdep.dep == 1) ? cdep.keys : "");
+            if (g_no_player_dep && dep_eff != 0) {
+                // dep=-1 (blob ilegivel) tambem conta: nao se prova ausencia com blob que nao se le.
+                dep_override = 1;
+                g_no_player_dep = 0;
+                printf("WARNING: Player dependency detected in bytecode; overriding --no-player-dep\n");
+                printf("RUN dep keys=\"%s\" (const=%d concat=%d parse_error=%d) -> modo estrito (ALLOW_GO obrigatorio)\n",
+                       dep_keys, dep.dep, cdep.dep, dep.parse_error | cdep.parse_error);
+            } else {
+                printf("RUN dep dep=%d/-1 keys=\"%s\" strings=%u consts=%u %llu us | concat=%d sites=%d %llu us (override=%d)\n",
+                       dep.dep, dep.keys, dep.strings, dep.consts, dep.us, cdep.dep, cdep.sites, cdep.us, dep_override);
+            }
 
-        // ---- place_id (do log do cliente) + timeout adaptativo do debounce ----
-        unsigned long long place_id = 0; int place_known = 0; char pwhy[200] = {0};
-        if (g_place_id_set) { place_id = g_place_id; place_known = 1; snprintf(pwhy, sizeof(pwhy), "explicito (--place-id)"); }
-        else place_id = po_place_id_from_log(NULL, &place_known, pwhy, sizeof(pwhy));
-        unsigned long long applied_timeout = g_debounce_ms ? g_debounce_ms
-                                            : po_debounce_timeout_for(place_id, place_known);
-        printf("RUN place_id=%llu (%s: %s) -> timeout do debounce=%llu ms%s\n", place_id,
-               place_known ? "conhecido" : "desconhecido", pwhy, applied_timeout,
-               g_debounce_ms ? " (--debounce-ms explicito)" : "");
+        // ---- place_id: LOG serve so' de REFERENCIA (hint). Ele e' assincrono e so' vale para o cliente
+            // Roblox; para qualquer outro modulo fica desconhecido (o log do cliente nao descreve o alvo).
+            unsigned long long place_id = 0; int place_known = 0; char pwhy[200] = {0};
+                unsigned long long hint_pid = 0; int hint_known = 0; int hint_is_log = 0;
+                if (g_place_id_set) {
+                    hint_pid = g_place_id; hint_known = 1;
+                    snprintf(pwhy, sizeof(pwhy), "explicito (--place-id)");
+                } else if (is_protected_module(modname)) {
+                    int lk = 0; char lw[180] = {0};
+                    unsigned long long lv = po_place_id_from_log(NULL, &lk, lw, sizeof(lw));
+                    if (lk) { hint_pid = lv; hint_known = 1; hint_is_log = 1; }
+                    snprintf(pwhy, sizeof(pwhy), "log(%s): %s", lk ? "ok" : "sem linha", lw);
+                } else {
+                snprintf(pwhy, sizeof(pwhy), "log ignorado: modulo %s nao e' cliente Roblox", modname ? modname : "?");
+            }
+            unsigned long long mem_pid = 0; unsigned int mem_off = 0; int mem_ok = 0;
+            char mwhy[200] = {0};
+            unsigned long long applied_timeout = 0;
+            int place_divergence = 0;
     // ---- CENSUS_VALIDATION + GATE (antes de qualquer chamada): sem contexto provado, wave nao roda.
     // Excecao UNICA e explicita: alvo de CONTROLE (rcm_selftest.exe), que e' nossa bancada.
     PoCensusReport crep; memset(&crep, 0, sizeof(crep));
@@ -591,10 +662,39 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         po_census_validation(pid, modname, state_va, 0, g_expect_user_id, &crep);
         unsigned long long census_us_total = qpc_us() - c_us0;
     PoCensusGate gate; memset(&gate, 0, sizeof(gate));
-    po_census_gate(&crep, g_vm_status, &gate);
+        po_census_gate(&crep, g_vm_status, &gate);
+
+        // ---- place_id da MEMORIA do DataModel (fonte de verdade) + timeout adaptativo ----
+        // A memoria vence o log: o log so' entra como hint para MEDIR o offset uma vez. Divergencia entre
+        // os dois e' publicada em vez de escondida.
+        mem_ok = po_place_id_from_memory(pid, modname, crep.dm, hint_known ? hint_pid : 0, &mem_pid, &mem_off,
+                                         mwhy, sizeof(mwhy));
+        if (mem_ok) {
+            place_id = mem_pid; place_known = 1;
+            if (hint_known && hint_pid && hint_pid != mem_pid) place_divergence = 1;
+        } else if (hint_known) {
+            place_id = hint_pid; place_known = 1;
+        }
+        applied_timeout = g_debounce_ms ? g_debounce_ms : po_debounce_timeout_for(place_id, place_known);
+        printf("RUN place_id=%llu fonte=%s off=%s hint=%llu(%s) timeout=%llu ms div=%d\n",
+                   place_id, mem_ok ? "memoria" : (hint_known ? (hint_is_log ? "log" : "explicito") : "desconhecido"),
+               mem_ok ? "medido" : "-", hint_pid, hint_known ? "conhecido" : "nao", applied_timeout,
+               place_divergence);
+        printf("RUN place_id memoria: %s | hint: %s\n", mem_ok ? mwhy : (mem_ok ? "" : mwhy), pwhy);
+
+        // bloco extra do JSON: place_id/concat/parse localizados. Uma string = uma conversao: foi assim
+    // que a lista de argumentos deixou de desalinhar (medido: JSON vazio por %s recebendo inteiro).
+    char extra[640];
+    snprintf(extra, sizeof(extra),
+             "  \"mem_place_id\": %llu,\n  \"place_id_off\": \"0x%X\",\n  \"place_id_source\": \"%s\",\n"
+             "  \"place_id_divergence\": %s,\n  \"place_id_hint\": %llu,\n"
+             "  \"concat_dep\": %d,\n  \"concat_sites\": %d,\n  \"concat_us\": %llu,\n"
+             "  \"dep\": %d,\n  \"dep_keys\": \"%s\",\n  \"parse_error_line\": 0,\n  \"parse_error_col\": 0,\n",
+             mem_pid, mem_off, mem_ok ? "memory" : (hint_known ? (hint_is_log ? "log" : "explicit") : "none"),
+             place_divergence ? "true" : "false", hint_pid, cdep.dep, cdep.sites, cdep.us, dep_eff, dep_keys);
     int fixture = target_is_fixture(pid);
-            printf("CENSUS status=%s gate=%s allow=%d fixture=%d (imagem real do pid)\n", crep.status, gate.status,
-                   gate.allow, fixture);
+                printf("CENSUS status=%s gate=%s allow=%d fixture=%d (imagem real do pid)\n", crep.status, gate.status,
+                       gate.allow, fixture);
         printf("CENSUS why=\"%s\"\n", gate.why);
 
         // ---- IDENTITY DEBOUNCE ----------------------------------------------------------------
@@ -696,8 +796,8 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
             if (out_json) {
                 FILE* jf = fopen(out_json, "wb");
                 if (jf) {
-                    fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
-                                "  \"error\": \"%s\",\n  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
+                    fprintf(jf, "{\n%s  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
+                                                    "  \"error\": \"%s\",\n  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
                                 "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
                                                                 "  \"census_promoted\": false,\n  \"min_context\": %d,\n"
                                                                                                 "  \"place_id\": %llu,\n  \"applied_timeout_ms\": %llu,\n"
@@ -705,17 +805,19 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                                                                                                 "  \"dep_scan_us\": %llu,\n"
                                                                                                 "  \"module\": \"%s\",\n  \"pid\": %lu,\n"
                                 "  \"note\": \"nenhuma chamada feita ao alvo (debounce sem prova de identidade)\"\n}\n",
-                            err, crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us,
+                            extra, err, crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us,
                                                         crep.debounce_ms, po_census_min_context(&crep), place_id, applied_timeout,
-                                                        dep_override ? "true" : "false", dep.keys, dep.us, modname, pid);
+                                                        dep_override ? "true" : "false", dep_keys, dep.us, modname, pid);
                     fclose(jf);
                 }
             }
             return 4;
         }
-    RcEngine eng; memset(&eng, 0, sizeof(eng));
-        if (!rcm_open(&eng, pid, modname)) { printf("RUN=FAIL motor (rcm_open)\n"); return 1; }
-        LvReport lv; memset(&lv, 0, sizeof(lv));
+    // bloco extra do JSON: place_id/concat/parse localizados (uma string = uma conversao, sem risco de
+            // desalinhar a lista de argumentos)
+            RcEngine eng; memset(&eng, 0, sizeof(eng));
+            if (!rcm_open(&eng, pid, modname)) { printf("RUN=FAIL motor (rcm_open)\n"); return 1; }
+            LvReport lv; memset(&lv, 0, sizeof(lv));
     int ok = lx_run_blob_file(&eng, state_va, eng.base + load_rva, eng.base + fcall_rva, blob, -1.0, 4096, &lv);
     int alive = eng.hp ? 1 : 0;
     rcm_close(&eng);
@@ -726,7 +828,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
     if (out_json) {
         FILE* jf = fopen(out_json, "wb");
         if (jf) {
-            fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"%s\",\n  \"src\": \"%s\",\n"
+            fprintf(jf, "{\n%s  \"mode\": \"run\",\n  \"status\": \"%s\",\n  \"src\": \"%s\",\n"
                                     "  \"blob\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
                                     "  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
                                     "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
@@ -745,6 +847,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                         "  \"load_error\": \"%s\",\n"
                         "  \"note\": \"expect<0: criterio = chunk produziu resultado; erro de RUNTIME nao "
                         "tem pcall (o projeto nao tem luaD_pcall separado)\"\n}\n",
+                    extra,
                     lv.ok ? "SUCCESS" : "FAILED", src, blob, modname ? modname : "?", pid,
                                         crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us, crep.debounce_ms,
                                         crep.promoted ? "true" : "false", po_census_min_context(&crep),

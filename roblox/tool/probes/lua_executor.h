@@ -114,3 +114,20 @@ struct LvReport {
         unsigned long long us;
     };
     int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport* out);
+
+// ---------------- oraculo de CONCATENACAO (string montada em runtime) ----------------
+// "Lo" .. "calPlayer" nao aparece na string table como chave: aparecem duas constantes parciais e uma
+// instrucao LOP_CONCAT. Aqui o blob e' lido NO NIVEL DO BYTECODE com um rastreador de registradores
+// por proto: LOADK/MOVE alimentam o registrador com a constante, qualquer outra escrita o invalida, e
+// no LOP_CONCAT os registradores B..B+C-1 sao unidos. Se o resultado for uma chave, e' dependencia.
+// Roda so' quando o scanner de constantes devolveu 0 (o chamador decide), porque e' mais caro.
+// Numeros de opcode: LOP_LOADK=5, LOP_MOVE=6, LOP_CONCAT=49 (Luau pinado em C:\hv\luau, build 745).
+struct LdConcatReport {
+    int dep;                 // 1 = a concatenacao forma uma chave
+    int parse_error;
+    int sites;               // quantas LOP_CONCAT foram vistas
+    int matched_sites;       // quantas formaram chave
+    char keys[96];
+    unsigned long long us;
+};
+int lx_check_concat_dependency(const unsigned char* blob, int len, LdConcatReport* out);

@@ -29,6 +29,11 @@
 #include "Luau/BytecodeBuilder.h"
 #include "Luau/Bytecode.h"
 #include "Luau/BytecodeUtils.h"   // Luau::getOpLength (comprimento de instrucao, inclui AUX)
+#include "Luau/Parser.h"          // pre-parse: localiza erro de sintaxe com linha/coluna
+#include "Luau/ParseResult.h"
+#include "Luau/ParseOptions.h"
+#include "Luau/Allocator.h"
+#include "Luau/Lexer.h"           // AstNameTable
 #include "rbx_bytecode_enc.h"
 
 #include <windows.h>
@@ -194,6 +199,49 @@ int compile_source(const char* src, size_t len, char** blob, size_t* bloblen) {
 }
 
 int compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen) {
+    return compile_source_variant(src, len, 1, blob, bloblen, NULL, NULL);
+}
+
+// Igual ao compile_source_client(), mas quando o fonte tem erro de SINTAXE devolve a localizacao:
+// linha/coluna vem do Parser do Luau (ParseError guarda Location), nao de heuristica de texto. O
+// compile() engole a excecao e devolve so' string, por isso o pre-parse aqui e' necessario.
+//   retorno: 0 = ok | -2 = falha de compilacao sem localizacao | -3 = erro de sintaxe localizado
+int compile_source_client_ex(const char* src, size_t len, char** blob, size_t* bloblen,
+                             int* err_line, int* err_col, char* errmsg, size_t errcap) {
+    if (err_line) *err_line = 0;
+    if (err_col) *err_col = 0;
+    if (errmsg && errcap) errmsg[0] = 0;
+    try {
+        Luau::Allocator alloc;
+        Luau::AstNameTable names(alloc);
+        Luau::ParseResult pr = Luau::Parser::parse(src, len, names, alloc, Luau::ParseOptions());
+        if (!pr.errors.empty()) {
+            const Luau::ParseError& e = pr.errors[0];
+            const Luau::Location& loc = e.getLocation();
+            // Luau reporta linha 0-based no Location (medido: erro na 3a linha veio como line=2),
+            // entao publica 1-based, que e' o que o editor do usuario usa.
+            if (err_line) *err_line = (int)loc.begin.line + 1;
+            if (err_col) *err_col = (int)loc.begin.column;
+            if (errmsg && errcap) {
+                // mensagem em UMA linha e sem aspas/escape: ela vai para JSON e para stdout
+                size_t o = 0;
+                for (const char* p = e.getMessage().c_str(); *p && o + 2 < errcap; p++) {
+                    if (*p == '\n' || *p == '\r') { errmsg[o++] = ' '; continue; }
+                    if (*p == '"' || *p == '\\') errmsg[o++] = '\'';
+                    else errmsg[o++] = *p;
+                }
+                errmsg[o] = 0;
+            }
+            if (blob) *blob = NULL;
+            if (bloblen) *bloblen = 0;
+            return -3;
+        }
+    } catch (const std::exception& e) {
+        if (errmsg && errcap) snprintf(errmsg, errcap, "%s", e.what());
+        if (blob) *blob = NULL;
+        if (bloblen) *bloblen = 0;
+        return -2;
+    }
     return compile_source_variant(src, len, 1, blob, bloblen, NULL, NULL);
 }
 

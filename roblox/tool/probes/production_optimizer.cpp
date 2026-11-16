@@ -970,6 +970,102 @@ int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_pa
                 return place_id ? 2000 : 5000;        // join iniciado x lobby/boot
             }
 
+// ---------------- place_id da MEMORIA do DataModel ----------------
+// O OFFSET e' derivado (nunca constante por build): medido por igualdade com uma referencia (log ou
+// --place-id), validado (valor plausivel) e cacheado por modulo. O que fica no cache e' o OFFSET,
+// nunca o valor: valor de sessao anterior nao vale para a proxima.
+static unsigned int g_place_off = 0;
+void po_set_place_off(unsigned int off) { g_place_off = off; }
+unsigned int po_get_place_off(void) { return g_place_off; }
+
+static void po_place_off_path(char* out, size_t cap) {
+    const char* p = getenv("HV_PLACE_OFF");
+    snprintf(out, cap, "%s", (p && p[0]) ? p : "C:/hv/place_off.json");
+}
+
+int po_place_off_save(const char* module, unsigned int off) {
+    char path[MAX_PATH]; po_place_off_path(path, sizeof(path));
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fprintf(f, "{\n  \"module\": \"%s\",\n  \"place_off\": %u,\n"
+               "  \"note\": \"offset MEDIDO por igualdade com referencia; valor do placeId NAO e' cacheado\"\n}\n",
+            module ? module : "?", off);
+    fclose(f);
+    return 1;
+}
+
+int po_place_off_load(const char* module, unsigned int* off) {
+    char path[MAX_PATH]; po_place_off_path(path, sizeof(path));
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    char buf[512]; size_t n = fread(buf, 1, sizeof(buf) - 1, f); fclose(f); buf[n] = 0;
+    char* m = strstr(buf, "\"module\"");
+    char* o = strstr(buf, "\"place_off\"");
+    if (!m || !o) return 0;
+    char* q = strchr(m, ':'); q = q ? strchr(q, '"') : NULL;
+    char* e = q ? strchr(q + 1, '"') : NULL;
+    if (!q || !e) return 0;
+    char modv[128] = {0};
+    size_t L = (size_t)(e - q - 1); if (L >= sizeof(modv)) L = sizeof(modv) - 1;
+    memcpy(modv, q + 1, L); modv[L] = 0;
+    if (module && _stricmp(modv, module)) return 0;
+    char* colon = strchr(o, ':');
+    if (!colon) return 0;
+    unsigned int v = (unsigned)strtoul(colon + 1, NULL, 0);
+    // um offset de campo no DataModel e' pequeno; fora disso o cache esta' corrompido -> refuta
+    if (!v || v > 0x3FF) return 0;
+    if (off) *off = v;
+    return 1;
+}
+
+int po_place_id_from_memory(DWORD pid, const char* module, unsigned long long dm, unsigned long long hint,
+                            unsigned long long* out_value, unsigned int* out_off, char* why, size_t cap) {
+    if (out_value) *out_value = 0;
+    if (out_off) *out_off = 0;
+    if (why && cap) why[0] = 0;
+    if (!dm) { if (why) snprintf(why, cap, "sem DataModel: nao ha' de onde ler place_id"); return 0; }
+    if (!g_place_off && module) {
+        unsigned int cached = 0;
+        if (po_place_off_load(module, &cached)) g_place_off = cached;
+    }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { if (why) snprintf(why, cap, "OpenProcess err=%lu", GetLastError()); return 0; }
+    if (!g_place_off && hint) {                       // descoberta: mede o offset por igualdade
+        unsigned char win[0x400];
+        if (po_rd(hp, dm, win, sizeof(win))) {
+            for (int off = 0; off + 8 <= 0x400; off += 8) {
+                unsigned long long q = 0; memcpy(&q, win + off, 8);
+                if (q == hint) { g_place_off = (unsigned)off; break; }
+            }
+        }
+        if (g_place_off && module) po_place_off_save(module, g_place_off);
+        if (!g_place_off) {
+            CloseHandle(hp);
+            if (why) snprintf(why, cap, "referencia 0x%llX nao aparece nos primeiros 0x400 B do DM 0x%llX",
+                              hint, dm);
+            return 0;
+        }
+    }
+    if (!g_place_off) {
+        CloseHandle(hp);
+        if (why) snprintf(why, cap, "offset do placeId ainda nao medido (precisa de 1 referencia)");
+        return 0;
+    }
+    unsigned long long v = 0;
+    int ok = po_rd(hp, dm + g_place_off, &v, 8);
+    CloseHandle(hp);
+    if (!ok) { if (why) snprintf(why, cap, "campo +0x%X ilegivel no DM 0x%llX", g_place_off, dm); return 0; }
+    if (!v || v > (1ULL << 53)) {                     // valor implausivel = offset errado: refuta
+        if (why) snprintf(why, cap, "campo +0x%X = %llu nao parece placeId (offset errado?)", g_place_off, v);
+        return 0;
+    }
+    if (out_value) *out_value = v;
+    if (out_off) *out_off = g_place_off;
+    if (why) snprintf(why, cap, "DM 0x%llX campo +0x%X = %llu%s", dm, g_place_off, v,
+                      hint ? (v == hint ? " (igual a referencia)" : " (DIVERGE da referencia)") : "");
+    return 1;
+}
+
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {
