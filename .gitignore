@@ -8,6 +8,8 @@
 !/post_reboot_validate_h5.ps1
 !/src/
 !/src/**
+!/scripts/
+!/scripts/**
 !/roblox/
 !/roblox/**
 !/release-notes-*.md
