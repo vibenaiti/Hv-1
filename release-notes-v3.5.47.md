@@ -109,6 +109,6 @@ Binários (`sha256`; rebuild muda o timestamp do PE — fonte: `release-notes-v3
 - `hv_compile.exe`    963d3fcada5e2611a23033addf3e82cfd6eb41775afb8ccfff6d2b4b9276ba28
 
 Artefatos do produto (inalterados; exigidos pelo `verify-all.sh`):
-- `mo-rbx-host.exe`  6c1f33e849078adfe06a0f57778a0a2ede71829f012422c8d932bdfac443486f
-- `mo-rbx-ui.exe`    07295a7e39d32ba16d9c0c33f33cfb04aeb34caf9f1325dfa33851c660cf18af
+- `mo-rbx-host.exe`  2d26c1cb19dd5456e4d423d61424dfce9bce65f84bf1b1e111c5eafe9d5d157d
+- `mo-rbx-ui.exe`    1d0d3544e3debed2382b4203d99b44f8c7151c5ee892630995ac571cdc1516f6
 - `mo-client.dll`    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
