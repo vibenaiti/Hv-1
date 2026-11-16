@@ -68,10 +68,11 @@ PIN do controle  61 páginas = 0,235 % das páginas do cliente e 0,709 % das leg
 `lua_executor.{h,cpp}`, `production_optimizer.{h,cpp}`, `production_runner.cpp`, `rcm_selftest.cpp`,
 `verify-prod.sh`.
 
-Binários (`sha256` dos executáveis shipados desta rodada):
-- `hv_dr.exe`         ab748192f9067b03daf649e15672b2bb09f664543878984b5c91a815206c718f
-- `rcm_selftest.exe`  7af3776b1de8cf1e6b1f1d492e0301068b1114611c7688fc67da4297623522a0
-- `state_scanner.exe` d2719e067b695a74298bff07566cb04646ed58861a63387d7e895b8fffd589a2
+Binários (`sha256` — mudam a cada rebuild por causa do timestamp do PE; a fonte é
+`release-notes-v3.5.43.sha256`, regenerado no MESMO commit em que os binários foram construídos):
+- `hv_dr.exe`         33b88b8e9b5c0726ed3ff50c1f912fdca287b34b8cfbe1e818e5399eb928212a
+- `rcm_selftest.exe`  485e68fe36c91dcf13af3fddcd0675add6d231f24e6b6c0d364c7e3a93ade7f3
+- `state_scanner.exe` aa742a4866743ff7c8ff4a579621811cc9d6302be8a50ecf48a4d2eab79a4f11
 
 Artefatos do produto (inalterados nesta rodada, exigidos pelo `verify-all.sh`):
 - `mo-rbx-host.exe`  6c1f33e849078adfe06a0f57778a0a2ede71829f012422c8d932bdfac443486f
