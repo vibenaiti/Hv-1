@@ -328,6 +328,139 @@ int main(int argc, char** argv) {
     DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
     const char* module = "RobloxPlayerBeta.exe";
     for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--module") && i + 1 < argc) module = argv[++i];
+    if (!strcmp(argv[2], "--regions")) {
+        // mapa de protecao: agrega por (tipo, protecao) e lista as maiores regioes. Sem ler nada —
+        // responde "existe heap que eu nao consigo ler?" (o que separa layout de bloqueio real).
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!hp) { printf("REG=FAIL OpenProcess\n"); return 1; }
+        struct Agg { int type; DWORD prot; long long n; unsigned long long bytes; };
+        static Agg ag[64]; int nag = 0;
+        struct Big { unsigned long long lo, size; int type; DWORD prot; };
+        static Big big[10]; int nbig = 0;
+        unsigned long long addr = 0x10000, total = 0;
+        while (addr < 0x7FFFFFFE0000ULL) {
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+            unsigned long long rlo = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
+            unsigned long long rhi = rlo + mbi.RegionSize;
+            if (mbi.State == MEM_COMMIT) {
+                total += mbi.RegionSize;
+                int found = 0;
+                for (int i = 0; i < nag; i++)
+                    if (ag[i].type == (int)mbi.Type && ag[i].prot == mbi.Protect) {
+                        ag[i].n++; ag[i].bytes += mbi.RegionSize; found = 1; break;
+                    }
+                if (!found && nag < 64) {
+                    ag[nag].type = (int)mbi.Type; ag[nag].prot = mbi.Protect;
+                    ag[nag].n = 1; ag[nag].bytes = mbi.RegionSize; nag++;
+                }
+                if (mbi.RegionSize >= 0x1000000) {      // >= 16 MB: candidato a heap grande
+                    if (nbig < 10) {
+                        big[nbig].lo = rlo; big[nbig].size = mbi.RegionSize;
+                        big[nbig].type = (int)mbi.Type; big[nbig].prot = mbi.Protect; nbig++;
+                    } else {
+                        int m = 0;
+                        for (int i = 1; i < 10; i++) if (big[i].size < big[m].size) m = i;
+                        if (mbi.RegionSize > big[m].size) {
+                            big[m].lo = rlo; big[m].size = mbi.RegionSize;
+                            big[m].type = (int)mbi.Type; big[m].prot = mbi.Protect;
+                        }
+                    }
+                }
+            }
+            if (rhi <= addr) break;
+            addr = rhi;
+        }
+        printf("REG commit_total=%llu B\n", total);
+        for (int i = 0; i < nag; i++)
+            printf("REG tipo=%s prot=0x%03lX regioes=%lld bytes=%llu (%.1f MB)\n",
+                   ag[i].type == MEM_IMAGE ? "IMAGE" : (ag[i].type == MEM_MAPPED ? "MAPPED" : "PRIVATE"),
+                   (unsigned long)ag[i].prot, ag[i].n, ag[i].bytes, (double)ag[i].bytes / 1048576.0);
+        for (int i = 0; i < nbig; i++)
+            printf("REG big 0x%llX +%.1f MB tipo=%s prot=0x%03lX\n", big[i].lo,
+                   (double)big[i].size / 1048576.0,
+                   big[i].type == MEM_IMAGE ? "IMAGE" : (big[i].type == MEM_MAPPED ? "MAPPED" : "PRIVATE"),
+                   (unsigned long)big[i].prot);
+        CloseHandle(hp);
+        return 0;
+    }
+    if (!strcmp(argv[2], "--discover-tstring") && argc > 3) {
+        // Descobre o layout REAL do TString sem assumir tag/offset: para cada ocorrencia da string,
+        // procura um byte de tag (1..12) ate' 0x40 antes dos dados e um comprimento (u32 ou u64) que
+        // bata com o tamanho. Conta as combinacoes (tag, data_off, len_off, largura).
+        const char* needle = argv[3];
+        int cap1 = argc > 4 ? atoi(argv[4]) : 64;
+        size_t nl = strlen(needle);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (!hp) { printf("DISC=FAIL OpenProcess\n"); return 1; }
+        struct Combo { int tag, data_off, len_off, wide; long long n; };
+        static Combo cb[128]; int ncb = 0;
+        const size_t CH = 4u << 20;
+        unsigned char* buf = (unsigned char*)malloc(CH + 64);
+        u64 addr = 0x10000; int shown = 0; long long occ = 0;
+        static const int LENOFF[5] = {0x08, 0x0C, 0x10, 0x14, 0x18};
+        while (addr < 0x7FFFFFFE0000ULL && shown < cap1) {
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+            u64 rlo = (u64)(ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+            DWORD pr = mbi.Protect & 0xFF;
+            int ok = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                     (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || pr == PAGE_READONLY ||
+                      pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_READ);
+            if (ok && mbi.RegionSize >= 0x1000) {
+                for (u64 off = 0; off < mbi.RegionSize && shown < cap1; ) {
+                    size_t want = (size_t)((mbi.RegionSize - off) < CH ? (mbi.RegionSize - off) : CH);
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(rlo + off), buf, want, &got) || !got) break;
+                    for (size_t i = 0; i + nl <= got && shown < cap1; i++) {
+                        if (buf[i] != (unsigned char)needle[0]) continue;
+                        if (memcmp(buf + i, needle, nl)) continue;
+                        occ++;
+                        u64 D = rlo + off + i;
+                        unsigned char hdr[0x60];
+                        if (!rd(hp, D - 0x40, hdr, sizeof(hdr))) continue;
+                        for (int r = 0; r <= 0x40; r++) {
+                            unsigned char tag = hdr[0x40 - r];
+                            if (tag < 1 || tag > 12) continue;
+                            for (int k = 0; k < 5; k++) {
+                                for (int wide = 0; wide < 2; wide++) {
+                                    unsigned long long v = 0;
+                                    int lo = r + 0x40 + LENOFF[k];
+                                    if (lo + 8 > (int)sizeof(hdr)) {
+                                        // campo fora do buffer: le direto no alvo
+                                        if (!rd(hp, D - 0x40 + lo, &v, wide ? 4 : 8)) continue;
+                                    } else if (wide) {
+                                        unsigned int v32 = 0; memcpy(&v32, hdr + lo, 4); v = v32;
+                                    } else memcpy(&v, hdr + lo, 8);
+                                    if (v != nl) continue;
+                                    int di = -r;                      // dados deste TString
+                                    int found = 0;
+                                    for (int c = 0; c < ncb; c++)
+                                        if (cb[c].tag == tag && cb[c].data_off == di &&
+                                            cb[c].len_off == LENOFF[k] && cb[c].wide == wide) { cb[c].n++; found = 1; break; }
+                                    if (!found && ncb < 128) {
+                                        cb[ncb].tag = tag; cb[ncb].data_off = di;
+                                        cb[ncb].len_off = LENOFF[k]; cb[ncb].wide = wide; cb[ncb].n = 1;
+                                        ncb++;
+                                    }
+                                }
+                            }
+                        }
+                        shown++;
+                    }
+                    off += got;
+                    if (got < want) break;
+                }
+            }
+            addr = rhi;
+        }
+        free(buf); CloseHandle(hp);
+        printf("DISC needle=\"%s\" ocorrencias=%lld analisadas=%d combos=%d\n", needle, occ, shown, ncb);
+        for (int c = 0; c < ncb; c++)
+            printf("DISC combo tag=%d (tt_off=0) data_off=0x%X len_off=0x%X len=%s n=%lld\n",
+                   cb[c].tag, cb[c].data_off, cb[c].len_off, cb[c].wide ? "u32" : "u64", cb[c].n);
+        return ncb ? 0 : 1;
+    }
     if (!strcmp(argv[2], "--count-str") && argc > 3) {
         // conta ocorrencias de VARIAS strings numa passada: mede se o heap Lua tem as chaves do
         // ambiente global (e quantas), em vez de assumir que a VM esta' viva
@@ -460,7 +593,7 @@ int main(int argc, char** argv) {
         printf("WAITDM verdict=\"%s\"\n", b.verdict);
         if (!ok) {
             SfReport sf; memset(&sf, 0, sizeof(sf));
-            sf_diagnose(pid, module, NULL, NULL, 0, 0, &sf);
+            sf_diagnose(pid, module, NULL, NULL, 0, 0, 0, &sf);
             printf("FINGERPRINT diagnosis=%s note=\"%s\"\n", sf.diagnosis, sf.note);
         }
         return ok ? 0 : 1;

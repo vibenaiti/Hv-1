@@ -16,11 +16,12 @@ static void sf_fill(SfReport* out, const CaReport* ca) {
 }
 
 int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* needle2,
-                int dm_present, int gt_ok, SfReport* out) {
+                int dm_present, int gt_ok, int state_valid, SfReport* out) {
     memset(out, 0, sizeof(*out));
     unsigned long long t0 = GetTickCount64();
     out->dm_present = dm_present;
     out->gt_ok = gt_ok;
+    out->state_valid = state_valid;
     out->needle2 = needle2 ? needle2 : "print";
 
     CaReport local; memset(&local, 0, sizeof(local));
@@ -42,16 +43,18 @@ int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* n
     }
 
     if (gt_ok) snprintf(out->diagnosis, sizeof(out->diagnosis), "OK");
+    else if (state_valid && out->valid_tstrings == 0)
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "VM_SEM_ANCORA");
     else if (!dm_present) snprintf(out->diagnosis, sizeof(out->diagnosis), "NO_VM");
     else if (out->valid_tstrings == 0) snprintf(out->diagnosis, sizeof(out->diagnosis), "GT_LAYOUT");
     else snprintf(out->diagnosis, sizeof(out->diagnosis), "RECONSTRUCTION_ERROR");
 
     snprintf(out->note, sizeof(out->note),
              "needle=\"%s\" hits=%llu valid_tstrings=%d layouts=%d matches=%d | \"%s\" hits=%llu valid=%d | "
-             "dm=%d gt_ok=%d -> %s (varredura=%s)",
+             "dm=%d gt_ok=%d state_valido=%d -> %s (varredura=%s)",
              ca->needle ? ca->needle : "?", out->needle_hits, out->valid_tstrings, out->n_layout,
              out->layout_matches_total, out->needle2, out->needle2_hits, out->needle2_valid_tstrings,
-             dm_present, gt_ok, out->diagnosis, out->ca_ran ? "propria" : "reaproveitada");
+             dm_present, gt_ok, state_valid, out->diagnosis, out->ca_ran ? "propria" : "reaproveitada");
     out->ms = GetTickCount64() - t0;
     printf("MEASURE sf: %s\n", out->note);
     return strcmp(out->diagnosis, "OK") == 0;

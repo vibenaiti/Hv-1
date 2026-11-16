@@ -22,8 +22,10 @@ struct BdEntry {
 };
 
 struct BdReport {
-    char version[32];              // resultado principal
-    char hash[48];
+    char version[32];              // melhor valor conhecido (recurso do módulo OU log, ver version_source)
+    char version_source[12];       // "resource" | "log" | "none"
+    int  version_trusted;          // 1 = a versão veio do PRÓPRIO módulo (pode casar a tabela)
+    char hash[48];                 // hash do caminho, sem prefixo "version-"
     char module_path[512];
     int  from_version_resource;    // 1 = versão veio do recurso PE
     int  from_path;                // 1 = hash veio do caminho

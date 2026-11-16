@@ -24,6 +24,7 @@ struct LxReport {
     unsigned long long stack_top;    // top ao final (para diagnóstico)
     // derivação de ABI (opcional, --derive-abi): offsets descobertos por fault isolation
     int abi_attempted, abi_derived, abi_iterations, n_abi_offsets;
+    int abi_abort;                   // 1 = execucao abortada porque o isolamento nao validou a CallS
     unsigned int abi_offsets[8];
     unsigned long long abi_ms;
     char abi_status[128];

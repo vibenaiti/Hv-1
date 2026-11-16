@@ -188,6 +188,17 @@ int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsign
         }
         if (abi_out->stack_intact == 0) {
             printf("MEASURE lx: ABORTA - a sonda deixou L->top diferente (nao executo snippet assim)\n");
+            out->abi_abort = 1;
+            out->ms = GetTickCount64() - t0;
+            return 0;
+        }
+        // isolamento que NAO derivou (linha de base falhou): a CallS nao foi validada, e chamar
+        // f_call com struct nao validada e' justamente o que pode corromper a VM. Medido no cliente
+        // vivo em bootstrapping: baseline falhou em [rbx-4] e o caminho antigo seguiu e chamou.
+        if (!abi_out->derived) {
+            printf("MEASURE lx: ABORTA - isolamento nao validou a CallS (%s); nenhuma chamada feita\n",
+                   abi_out->status);
+            out->abi_abort = 1;
             out->ms = GetTickCount64() - t0;
             return 0;
         }

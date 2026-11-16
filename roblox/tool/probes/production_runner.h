@@ -91,6 +91,7 @@ struct ProdReport {
     int table_entry;                 // índice usado (-1 = nenhum)
     int fallback_used;               // 1 = usou RVA da tabela
     int fallback_profile_ok;         // 1 = a RVA da tabela re-classificou como CallS
+    int fallback_anchor_match;       // 1 = a AOB de luaD_throw casa na RVA da tabela (mesmo binario)
     // ---- reconstrução do gt por âncora de conteúdo (quando o lua_State não veio resolvido)
     GtReport gtrep;                 // laudo completo da reconstrução do gt
     BwReport bw;                    // espera do DataModel
@@ -108,6 +109,7 @@ struct ProdReport {
     ProdLayoutField layout[PROD_MAX_LAYOUT];
     int n_layout;
     int lx_ok;                       // 1 = chunk carregou E executou
+    int exec_aborted;                // 1 = abortado por seguranca (CallS nao validada)
     int loaded, ran, ret_tt;
     char lua_exec_status[288];
     char test_output[512];

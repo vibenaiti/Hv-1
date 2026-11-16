@@ -71,7 +71,7 @@ ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['callinfo_layout'][
 
 echo "== 5b. calibração de RVA: alvo de controle não tem âncoras Luau =="
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(d['rva_calibration']['status'])")" "SKIPPED" "com RVA explícita a calibração é dispensada (SKIPPED)"
-ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));bd=d['build_detection'];print(bool(bd['version']), bd['rva_table_loaded'])" 2>&1)" "True False" "build_detection preenchido e sem entrada de tabela"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));bd=d['build_detection'];print(bd['version_source'],bd['rva_table_loaded'])" 2>&1)" "log False" "alvo não-Roblox: versão só do log (não confiável) e NENHUMA tabela aplicada"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['rva_calibration']['status'],d['rva_calibration']['error'])")" "FAILED ERROR_RVA_CALIBRATION" "sem âncoras: calibração falha com ERROR_RVA_CALIBRATION"
 
 echo "== 5c. reconstrução do gt decide o lua_State (state=0 na entrada) =="
@@ -84,6 +84,14 @@ ck "$("$PY" -c "import json;d=json.load(open(r'$J'));g=d['gt_reconstruction'];pr
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));b=d['bootstrap_wait'];print(b['dm_present'],b['polls']>=1,b['how'])" 2>&1)" "True True gt_chain_game_tt8" "bootstrap_wait: DM detectado pela cadeia do gt (game tt=8)"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));s=d['state_scanner'];print(s['status'],s['source'])" 2>&1)" "VALID gt_reconstructor" "state_scanner: VALID e fonte gt_reconstructor"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['production_run']['status'],d['lua_exec_status'],d['test_output'])" 2>&1)" "SUCCESS SUCCESS chunk retornou numero 1" "execução do snippet após a reconstrução"
+
+echo "== 5d. aborto por segurança quando a CallS não valida =="
+# f_call apontando para o candidato que sempre falha (rva 0x35E0 no alvo de controle): a linha de
+# base do isolamento falha e o runner NÃO pode chamar f_call com struct não validada.
+OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0x35E0 C:/hv/prod_abort.json 2>&1)
+ck "$(echo "$OUT" | grep -c 'ABORTA - isolamento nao validou a CallS')" 1 "isolamento que não valida a CallS aborta a chamada"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['exec_aborted'],d['lua_exec_status'].startswith('ERROR: execucao abortada'),d['test_output']=='')" 2>&1)" "True True True" "JSON: exec_aborted=true, sem saída de teste"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['production_run']['target_alive'])" 2>&1)" "True" "alvo sobrevive ao aborto"
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)

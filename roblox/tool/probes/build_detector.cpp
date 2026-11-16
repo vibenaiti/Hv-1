@@ -20,9 +20,12 @@ const BdEntry* bd_table_get(int idx) {
 }
 
 int bd_table_find(const BdReport* r) {
+    // casa por versão SÓ quando ela veio do próprio módulo: o nome do log do Roblox não diz nada
+    // sobre um alvo que não é o cliente (medido: rcm_selftest.exe sem recurso de versão casava a
+    // tabela da 0.747 pelo log e o fallback era aplicado ao alvo errado)
     for (int i = 0; i < bd_table_count(); i++) {
-        if (r->version[0] && !strcmp(g_table[i].version, r->version)) return i;
-        if (r->hash[0] && !_stricmp(g_table[i].hash, r->hash)) return i;
+        if (r->version_trusted && r->version[0] && !strcmp(g_table[i].version, r->version)) return i;
+        if (r->from_path && r->hash[0] && !_stricmp(g_table[i].hash, r->hash)) return i;
     }
     return -1;
 }
@@ -60,7 +63,8 @@ static int bd_version_from_resource(const char* path, char* out, size_t cap) {
     return ok;
 }
 
-// hash "version-..." do caminho do módulo
+// hash do caminho do módulo, SEM o prefixo "version-" (a tabela guarda o hash puro; comparar com o
+// prefixo dava tabela=-1 numa build que estava na tabela — medido no cliente 0.747.0.377)
 static int bd_hash_from_path(const char* path, char* out, size_t cap) {
     const char* p = path;
     while (*p) p++;
@@ -69,10 +73,12 @@ static int bd_hash_from_path(const char* path, char* out, size_t cap) {
         if ((q == path || q[-1] == '\\') && !_strnicmp(q, "version-", 8)) {
             const char* e = q;
             while (*e && *e != '\\') e++;
-            size_t n = (size_t)(e - q);
+            const char* h = q;
+            if (!_strnicmp(q, "version-", 8)) h = q + 8;      // descarta o prefixo
+            size_t n = (size_t)(e - h);
             if (n >= cap) n = cap - 1;
-            memcpy(out, q, n); out[n] = 0;
-            return 1;
+            memcpy(out, h, n); out[n] = 0;
+            return n > 0;
         }
     }
     (void)p;
@@ -118,9 +124,13 @@ int bd_detect(DWORD pid, const char* module, BdReport* out) {
     }
     snprintf(out->module_path, sizeof(out->module_path), "%s", me.szExePath);
     out->from_version_resource = bd_version_from_resource(me.szExePath, out->version, sizeof(out->version));
+    out->version_trusted = out->from_version_resource ? 1 : 0;
+    snprintf(out->version_source, sizeof(out->version_source), "%s",
+             out->from_version_resource ? "resource" : "none");
     out->from_path = bd_hash_from_path(me.szExePath, out->hash, sizeof(out->hash));
     if (!out->version[0]) {
         out->from_log = bd_version_from_log(out->version, sizeof(out->version));
+        if (out->from_log) snprintf(out->version_source, sizeof(out->version_source), "log");
     }
     out->table_matches = (bd_table_find(out) >= 0) ? 1 : 0;
     out->table_entry = bd_table_find(out);

@@ -120,6 +120,14 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         if (R->cal_ok && R->cal.f_call_rva) {   // publica já aqui: o JSON não depende do estágio seguinte
             R->f_call_rva = R->cal.f_call_rva;
             R->f_call_va = R->base + R->f_call_rva;
+    // estado valido mas gt nao reconstruido: diagnostico informativo (caso medido no 0.747 em
+    // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
+    if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
+        unsigned long long ts = GetTickCount64();
+        sf_diagnose(o->pid, o->module, NULL, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
+        snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
+        pr_stage(R, "state_fingerprint", 1, GetTickCount64() - ts, R->sf.note);
+    }
             snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
             snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->cal.verdict);
         }
@@ -141,7 +149,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
             // timeout: o cliente segue sem DataModel. Roda o diagnóstico mesmo assim — as métricas
             // (ocorrências, contagens por layout) são o que separa "sem VM" de "cabeçalho mudou".
             st = GetTickCount64();
-            sf_diagnose(o->pid, o->module, NULL, NULL, 0, 0, &R->sf);
+            sf_diagnose(o->pid, o->module, NULL, NULL, 0, 0, 0, &R->sf);
             snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
             pr_stage(R, "state_fingerprint", 1, R->sf.ms, R->sf.note);
             snprintf(R->error, sizeof(R->error), "%s", PROD_E_BOOTSTRAP);
@@ -182,7 +190,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     if (!state_eff) {
         st = GetTickCount64();
         sf_diagnose(o->pid, o->module, R->gt_attempted ? &R->gtrep.ca : NULL, NULL,
-                    R->bootstrap_present, R->gt_ok, &R->sf);
+                    R->bootstrap_present, R->gt_ok, R->state_valid, &R->sf);
         snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
         pr_stage(R, "state_fingerprint", strcmp(R->sf.diagnosis, "OK") == 0, R->sf.ms, R->sf.note);
         if (!strcmp(R->sf.diagnosis, "NO_VM")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_DM);
@@ -253,12 +261,31 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
             }
             if (h2) CloseHandle(h2);
         }
+        // evidência estrutural extra: a AOB de luaD_throw casando na RVA da tabela prova que é o
+        // MESMO binário (medido no cliente vivo: AOB em 0x266A470 = valor da tabela)
+        {
+            static const unsigned char AOB_TH[16] = {0x48,0x83,0xEC,0x58,0x44,0x8B,0xC2,0x48,0x8B,0xD1,
+                                                     0x48,0x8D,0x4C,0x24,0x20,0xE8};
+            unsigned char b16[16] = {0};
+            HANDLE h3 = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, o->pid);
+            SIZE_T g3 = 0;
+            R->fallback_anchor_match = (h3 && ReadProcessMemory(h3, (void*)(ULONG_PTR)(R->base + ent->throw_rva),
+                                                               b16, 16, &g3) && g3 == 16 &&
+                                        !memcmp(b16, AOB_TH, 16)) ? 1 : 0;
+            if (h3) CloseHandle(h3);
+        }
         snprintf(R->fcall_source, sizeof(R->fcall_source), "table_fallback");
-        snprintf(R->fcall_why, sizeof(R->fcall_why), "build %s na tabela (%s); perfil re-conferido=%d",
-                 ent->version, ent->source, R->fallback_profile_ok);
+        snprintf(R->fcall_why, sizeof(R->fcall_why),
+                 "build %s/%s na tabela (%s); perfil re-conferido=%d; AOB de luaD_throw em 0x%llX casa=%d",
+                 ent->version, ent->hash, ent->source, R->fallback_profile_ok, ent->throw_rva,
+                 R->fallback_anchor_match);
         if (!R->fallback_profile_ok) {
             snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_VALID_RVA);
-            pr_stage(R, "resolve_f_call", 0, GetTickCount64() - st, "fallback nao re-classificou como CallS");
+            char hint[160];
+            snprintf(hint, sizeof(hint),
+                     "fallback nao re-classificou como CallS (bytes em 0x%llX nao legiveis? ancora AOB casa=%d)",
+                     ent->f_call_rva, R->fallback_anchor_match);
+            pr_stage(R, "resolve_f_call", 0, GetTickCount64() - st, hint);
             snprintf(R->status, sizeof(R->status), "FAILED");
             CloseHandle(hp);
             prod_write_json(o, R);
@@ -300,6 +327,14 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         return 0;
     }
     R->f_call_va = R->base + R->f_call_rva;
+    // estado valido mas gt nao reconstruido: diagnostico informativo (caso medido no 0.747 em
+    // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
+    if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
+        unsigned long long ts = GetTickCount64();
+        sf_diagnose(o->pid, o->module, NULL, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
+        snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
+        pr_stage(R, "state_fingerprint", 1, GetTickCount64() - ts, R->sf.note);
+    }
 
     // ---------- estágio 4: motor de chamada
     st = GetTickCount64();
@@ -348,9 +383,14 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     R->stack_intact = abi.stack_intact;
     R->loaded = lx.loaded; R->ran = lx.ran; R->ret_tt = lx.ret_tt;
     R->lx_ok = (lx.loaded && lx.ran) ? 1 : 0;
+    R->exec_aborted = lx.abi_abort;
     R->exec_ms = lx.ms;
     snprintf(R->test_output, sizeof(R->test_output), "%s", lx.test_output);
     if (R->lx_ok) snprintf(R->lua_exec_status, sizeof(R->lua_exec_status), "SUCCESS");
+    else if (lx.abi_abort)
+        snprintf(R->lua_exec_status, sizeof(R->lua_exec_status),
+                 "ERROR: execucao abortada - isolamento da ABI nao validou a CallS (%s)",
+                 lx.abi_status[0] ? lx.abi_status : "sem detalhe");
     else if (abi.target_dead)
         snprintf(R->lua_exec_status, sizeof(R->lua_exec_status),
                  "ERROR: alvo morreu durante o isolamento da ABI (chamada de execucao nao feita)");
@@ -437,10 +477,12 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
     }
     fprintf(jf, "\n    ]\n  },\n");
 
-    fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"hash\": \"%s\", \"rva_table_loaded\": %s,"
+    fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"version_source\": \"%s\","
+                " \"version_trusted\": %s, \"hash\": \"%s\", \"rva_table_loaded\": %s,"
                 " \"rva_table_entry\": %d, \"from_version_resource\": %s, \"from_path\": %s, \"from_log\": %s,"
                 " \"ms\": %llu, \"module_path\": \"%s\"},\n",
-            r->bd.version, r->bd.hash, r->table_loaded ? "true" : "false", r->bd.table_entry,
+            r->bd.version, r->bd.version_source, r->bd.version_trusted ? "true" : "false",
+            r->bd.hash, r->table_loaded ? "true" : "false", r->bd.table_entry,
             r->bd.from_version_resource ? "true" : "false", r->bd.from_path ? "true" : "false",
             r->bd.from_log ? "true" : "false", r->bd.ms, esc_path);
 
@@ -528,8 +570,8 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 r->layout[i].source, r->layout[i].evidence);
     fprintf(jf, "%s],\n", r->n_layout ? "\n  " : "");
 
-    fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n",
-            esc_status, esc_out);
+    fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n  \"exec_aborted\": %s,\n",
+            esc_status, esc_out, r->exec_aborted ? "true" : "false");
     fprintf(jf, "  \"execution_ms\": %llu,\n  \"total_ms\": %llu,\n", r->exec_ms, r->total_ms);
     // estado parcial explícito: o que foi medido até a falha
     fprintf(jf, "  \"partial_state\": {\"inflight\": %s, \"probes\": [",
