@@ -668,7 +668,7 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 sc->loaded ? "true" : "false", sc->valid ? "true" : "false", sc->used ? "true" : "false",
                 sc->tt_ok ? "true" : "false", sc->gt_field_ok ? "true" : "false",
                 sc->key_typeof_ok ? "true" : "false", sc->state, sc->gt, sc->ms_validate, e2,
-                r->snip.name, r->snip.src_len, r->snip.sha256,
+                r->snip.name, r->snip.src_len, r->snip.digest,
                 r->snip.bytecode_available ? "true" : "false", r->snip.why);
         ShReport* sh = (ShReport*)&r->sh;
         char e3[300]; pr_esc(sh->reason, e3, sizeof(e3));
@@ -696,7 +696,7 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
         in.diagnosis = r->sf_status;
         in.rva_cache_used = r->rvaca.used;
         in.gt_cache_used = r->stca.used;
-        in.snippet_digest = r->snip.sha256;
+        in.snippet_digest = r->snip.digest;
         tc_fill((Telemetry*)&r->tele, &in);
         Telemetry* t = (Telemetry*)&r->tele;
         char e4[220]; pr_esc(t->note, e4, sizeof(e4));

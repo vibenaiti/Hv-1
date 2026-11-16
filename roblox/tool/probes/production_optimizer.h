@@ -12,7 +12,7 @@
 // tem o compilador (rbx_compiler.cpp, `compile_source_client()`), mas o cliente tem de consumir o
 // blob pelo PRÓPRIO `luau_load`, cuja RVA não está na tabela (e o candidato já medido, 0x2691BD0,
 // foi refutado por dump). Sem essa RVA não há como carregar bytecode — e no estado de bootstrapping
-// nem `loadstring` existe. O cache de snippet existe só para (fonte, sha256) e isso é registrado.
+// nem `loadstring` existe. Do snippet o otimizador registra só (fonte, digest) e isso é publicado.
 #pragma once
 #include <windows.h>
 #include "rva_calibrator.h"
@@ -52,11 +52,11 @@ int  po_state_cache_validate(DWORD pid, const char* module, PoStateCache* c);
 int  po_state_cache_save(const char* path, DWORD pid, const char* module, const char* version,
                          unsigned long long base, unsigned long long state, unsigned long long gt);
 
-// ---- snippet (fonte, sha256): registro para telemetria; bytecode fica marcado como indisponivel
+// ---- snippet (fonte, digest): registro para telemetria; bytecode fica marcado como indisponivel
 struct PoSnippet {
     char name[64];
     unsigned long long src_len;
-    char sha256[65];
+    char digest[80];      // FNV-1a de 128 bits (nao e' sha256: o nome diz o que e')
     int bytecode_available;      // sempre 0 nesta build, com motivo medido
     char why[160];
 };

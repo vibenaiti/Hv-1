@@ -215,13 +215,13 @@ int po_snippet_register(const char* name, const char* source, PoSnippet* out) {
         h1 = (h1 ^ (unsigned char)*p) * 1099511628211ULL;
         h2 = (h2 * 31ULL) + (unsigned char)*p;
     }
-    snprintf(out->sha256, sizeof(out->sha256), "fnv64-%016llx-%016llx", h1, h2);
+    snprintf(out->digest, sizeof(out->digest), "fnv64-%016llx-%016llx", h1, h2);
     out->bytecode_available = 0;
     snprintf(out->why, sizeof(out->why),
              "bytecode indisponivel: falta a RVA de luau_load do cliente (0x2691BD0 refutado por dump) e "
              "no bootstrapping nao existe loadstring; fonte vai em texto (%llu B)",
              out->src_len);
-    printf("MEASURE po: snippet \"%s\" %llu B hash=%s bytecode=%d\n", out->name, out->src_len,
-           out->sha256, out->bytecode_available);
+    printf("MEASURE po: snippet \"%s\" %llu B digest=%s bytecode=%d\n", out->name, out->src_len,
+           out->digest, out->bytecode_available);
     return 1;
 }
