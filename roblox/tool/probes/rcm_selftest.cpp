@@ -28,6 +28,26 @@
 #include "production_runner.h"
 
 static volatile long long g_calls = 0;
+
+// Fixture de TESTE: os MESMOS 16 bytes do prólogo de luaD_throw, num objeto de dados deste alvo.
+// Serve para exercitar a validação do cache de RVAs (que exige a AOB casando na RVA do cache) sem
+// depender de um cliente Roblox vivo. Não é código: é dado lido por ReadProcessMemory.
+// Fixture de TESTE 2: 32 bytes com o PERFIL CallS (lê [rdx] como ponteiro e [rdx+8] como inteiro),
+// que é o que a validação do cache exige re-conferir. Dado, não código.
+const unsigned char g_selftest_calls_profile[] = {
+    0x48, 0x8B, 0x32,                    // mov rsi,[rdx]
+    0x8B, 0x5A, 0x08,                    // mov ebx,[rdx+8]
+    0x48, 0x8B, 0x02,                    // mov rax,[rdx]
+    0xE9, 0x00, 0x00, 0x00, 0x00,        // jmp rel32
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90
+};
+
+const unsigned char g_selftest_anchor[16] = {
+    0x48, 0x83, 0xEC, 0x58, 0x44, 0x8B, 0xC2, 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x4C, 0x24, 0x20, 0xE8
+};
 static volatile long long g_die_calls = 0;
 
 // Função que mata o próprio processo na SEGUNDA chamada: é o teste controlado do caminho
@@ -80,9 +100,11 @@ static int vmvictim_mode(void) {
     CreateWindowExA(0, "RcmVmVictim", "rcm vm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     VmLuaInfo vi; memset(&vi, 0, sizeof(vi));
     if (!vmlua_build(&vi)) { printf("VMVICTIM=FAIL vmlua_build\n"); return 1; }
-    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX\n",
+    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX anchor=0x%llX profile=0x%llX\n",
            GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call,
-           (unsigned long long)(ULONG_PTR)afi_die_fn - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL));
+           (unsigned long long)(ULONG_PTR)afi_die_fn - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
+           (unsigned long long)(ULONG_PTR)g_selftest_anchor - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
+           (unsigned long long)(ULONG_PTR)g_selftest_calls_profile - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL));
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -293,6 +315,8 @@ int main(int argc, char** argv) {
         o.window = 0x80;
         o.use_pfunc_resolver = (o.f_call_rva == 0) ? 1 : 0;   // sem RVA: exercita o caminho XREF/pfunc
         o.fp_needle = getenv("HV_FP_NEEDLE");                // teste do classificador (default "typeof")
+        o.rva_cache_path = getenv("HV_RVA_CACHE");           // caminho do cache de RVAs no teste
+        o.state_cache_path = getenv("HV_STATE_CACHE");       // caminho do cache de estado no teste
         ProdReport r; memset(&r, 0, sizeof(r));
         int ok = prod_run(&o, &r);
         printf("PROD cal=%s build=%s hash=%s f_call=0x%llX fonte=%s fallback=%d abi=%s\n",

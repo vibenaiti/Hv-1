@@ -59,6 +59,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     if (!R) return 0;
     memset(R, 0, sizeof(*R));
     R->pid = o->pid;
+    po_snippet_register(o->snippet_name ? o->snippet_name : "hv_snippet", o->snippet, &R->snip);
     R->target_alive = 1;
     R->stack_intact = -1;             // desconhecido até a sonda dizer (0 = alterado, 1 = intacto)
     unsigned long long t0 = GetTickCount64();
@@ -101,11 +102,39 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
              R->bd.version[0] ? R->bd.version : "?", R->bd.hash[0] ? R->bd.hash : "?", R->bd.table_entry);
     pr_stage(R, "build_detect", 1, GetTickCount64() - st, note);
 
+    // ---------- estágio 2b2: cache de RVAs (só vale depois de re-validado por leitura) ----------
+    st = GetTickCount64();
+    if (!o->f_call_rva && o->use_cache >= 0) {
+        po_rva_cache_load(o->rva_cache_path ? o->rva_cache_path : PO_PATH_RVA, &R->rvaca);
+        if (R->rvaca.loaded && po_rva_cache_validate(o->pid, o->module, &R->rvaca)) {
+            R->rvaca.used = 1;
+            snprintf(note, sizeof(note), "%s -> throw=0x%llX f_call=0x%llX", R->rvaca.reason,
+                     R->rvaca.throw_rva, R->rvaca.f_call_rva);
+            pr_stage(R, "rva_cache", 1, R->rvaca.ms_load + R->rvaca.ms_validate, note);
+        } else {
+            snprintf(note, sizeof(note), "%s", R->rvaca.loaded ? R->rvaca.reason : "sem cache");
+            pr_stage(R, "rva_cache", 0, R->rvaca.ms_load, note);
+        }
+    }
+
     // ---------- estágio 2c: calibração estrutural das RVAs ----------
     st = GetTickCount64();
     if (o->f_call_rva) {
         snprintf(R->cal_status, sizeof(R->cal_status), "SKIPPED");
+        snprintf(R->rva_source, sizeof(R->rva_source), "explicit");
         pr_stage(R, "rva_calibration", 1, GetTickCount64() - st, "RVA explícita fornecida: calibração dispensada");
+    } else if (R->rvaca.used) {
+        R->cal_ok = 1;
+        R->cal_ms = 0;                                  // não gastou calibração nesta execução
+        R->cal_anchors_found = 1; R->cal_anchors_validated = 1;
+        snprintf(R->cal_status, sizeof(R->cal_status), "CALIBRATED");
+        snprintf(R->rva_source, sizeof(R->rva_source), "cache");
+        R->f_call_rva = R->rvaca.f_call_rva;
+        R->f_call_va = R->base + R->f_call_rva;
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_cache");
+        snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->rvaca.reason);
+        R->static_qword_0 = 1; R->static_dword_8 = 1;
+        pr_stage(R, "rva_calibration", 1, 0, "dispensada: cache validado por AOB da ancora + perfil CallS");
     } else {
         R->cal_attempted = 1;
         R->cal_ok = rva_calibrate(o->pid, o->module, &R->cal);
@@ -117,32 +146,22 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
                  R->cal_anchors_found, R->cal_anchors_validated, R->cal.f_call_rva,
                  R->cal.delta_rawrun_throw, R->cal.error[0] ? R->cal.error : "ok", (double)R->cal_ms);
         pr_stage(R, "rva_calibration", R->cal_ok, R->cal_ms, note);
+        if (!R->cal_ok) R->cal_failures++;
+        if (R->cal_ok && o->use_cache >= 0 && R->cal.f_call_rva && R->cal.rawrun_rva)
+            po_rva_cache_save(o->rva_cache_path ? o->rva_cache_path : PO_PATH_RVA, &R->cal, &R->bd, o->module);
         if (R->cal_ok && R->cal.f_call_rva) {   // publica já aqui: o JSON não depende do estágio seguinte
             R->f_call_rva = R->cal.f_call_rva;
             R->f_call_va = R->base + R->f_call_rva;
-    // estado valido mas gt nao reconstruido: diagnostico informativo (caso medido no 0.747 em
-    // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
-    if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
-        unsigned long long ts = GetTickCount64();
-        sf_diagnose(o->pid, o->module, NULL, o->fp_needle, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
-        snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
-        pr_stage(R, "state_fingerprint", !R->sf.abort, GetTickCount64() - ts, R->sf.note);
-        if (R->sf.abort) {
-            // VM viva sem âncora de conteúdo (ex.: bootstrapping): não há ambiente global para
-            // carregar chunk nenhum. Aborta aqui, antes de tocar em f_call.
-            snprintf(R->error, sizeof(R->error), "%s",
-                     !strcmp(R->sf.diagnosis, "VM_SEM_ANCORA") ? PROD_E_NO_ANCORA :
-                     !strcmp(R->sf.diagnosis, "NO_VM") ? PROD_E_NO_DM :
-                     !strcmp(R->sf.diagnosis, "GT_LAYOUT") ? PROD_E_GT_LAYOUT : PROD_E_NO_VALID_GT);
-            snprintf(R->status, sizeof(R->status), "FAILED");
-            CloseHandle(hp);
-            prod_write_json(o, R);
-            return 0;
-        }
-    }
             snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
             snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->cal.verdict);
+            if (!R->rva_source[0]) snprintf(R->rva_source, sizeof(R->rva_source), "calibrator");
         }
+    }
+
+    // ---------- cenário parcial: com o RVA resolvido ou não, já se sabe se a build é conhecida
+    {
+        int build_known_pre = (o->f_call_rva != 0) || R->cal_ok || R->rvaca.used || (R->table_entry >= 0);
+        sh_detect(build_known_pre, 0, &R->sh.net, &R->sh);
     }
 
     // ---------- estágio 2: lua_State
@@ -150,9 +169,42 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     unsigned long long state_eff = o->state_va;
     int state_from_caller = (o->state_va != 0);
     int gt_done = 0;
+    // cache de estado (gt + lua_State): só usa depois de re-validar por leitura no MESMO processo
+    if (!state_eff && o->use_cache >= 0) {
+        unsigned long long cs = GetTickCount64();
+        po_state_cache_load(o->state_cache_path ? o->state_cache_path : PO_PATH_STATE, &R->stca);
+        if (R->stca.loaded && po_state_cache_validate(o->pid, o->module, &R->stca)) {
+            R->stca.used = 1;
+            state_eff = R->stca.state;
+            R->state_va = R->stca.state;
+            R->gt = R->stca.gt;
+            R->gt_ok = 1; gt_done = 1;
+            snprintf(R->gt_status, sizeof(R->gt_status), "RECONSTRUCTED");
+            snprintf(R->state_source, sizeof(R->state_source), "state_cache");
+            pr_stage(R, "state_cache", 1, GetTickCount64() - cs, R->stca.reason);
+        } else {
+            pr_stage(R, "state_cache", 0, GetTickCount64() - cs,
+                     R->stca.loaded ? R->stca.reason : "sem cache de estado");
+        }
+    }
     if (!state_eff && o->wait_dm != -1) {
         // espera o DataModel: num cliente em bootstrapping não existe ambiente global, logo não há
         // âncora de conteúdo. O waiter consulta o estado e só desiste no teto, com erro nomeado.
+        // cenário de rede ANTES de esperar o DM: o log do cliente é a fonte de "rede instável"
+        unsigned long long ns = GetTickCount64();
+        ShNet net; memset(&net, 0, sizeof(net));
+        sh_net_probe(o->log_dir, 60000, 5, &net);
+        R->sh = ShReport{};                                  // zera; classificação final no fim
+        pr_stage(R, "network_probe", !net.unstable, GetTickCount64() - ns, net.reason);
+        R->sh.net = net;
+        if (net.unstable) {
+            unsigned long long wt = o->net_wait_ms ? o->net_wait_ms : 30000;
+            int stok = sh_wait_net_stable(o->log_dir, 60000, 5, wt, 3000, &net);
+            R->net_waited = 1;
+            R->sh.net = net;
+            pr_stage(R, "network_wait", stok, GetTickCount64() - ns,
+                     stok ? "rede estabilizou dentro do teto" : "teto da espera de rede atingido");
+        }
         unsigned long long gtw = 0, stw = 0;
         int okw = bw_wait_dm(o->pid, o->module, o->dm_timeout_ms, o->dm_poll_ms, &gtw, &stw, &R->bw);
         R->bootstrap_present = okw;
@@ -244,12 +296,21 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     }
 
     // ---------- estágio 3: resolver f_call
+    unsigned long long t_chain0 = GetTickCount64();
     st = GetTickCount64();
     if (o->f_call_rva) {
         R->f_call_rva = o->f_call_rva;
         snprintf(R->fcall_source, sizeof(R->fcall_source), "explicit");
         snprintf(R->fcall_why, sizeof(R->fcall_why), "RVA fornecido pelo chamador (alvo de controle)");
         pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, R->fcall_why);
+    } else if (R->rvaca.used && R->rvaca.f_call_rva) {
+        // RVA do cache (já re-validada por AOB + perfil no processo vivo)
+        R->f_call_rva = R->rvaca.f_call_rva;
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_cache");
+        snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->rvaca.reason);
+        R->static_qword_0 = 1;
+        R->static_dword_8 = 1;
+        pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, "RVA do cache (ancora + perfil re-conferidos)");
     } else if (R->cal_ok && R->cal.f_call_rva) {
         R->f_call_rva = R->cal.f_call_rva;
         snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
@@ -340,6 +401,16 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         return 0;
     }
     R->f_call_va = R->base + R->f_call_rva;
+    // cenário final (fatos medidos) + gravação do cache de estado quando o gt/estado existem
+    {
+        int build_known = R->f_call_rva != 0;
+        int dm_present = (R->bw.dm_present == 1) || (R->gtrep.has_game) || R->stca.used;
+        if (R->state_valid || state_eff) dm_present = dm_present || 1;
+        sh_detect(build_known, dm_present, &R->sh.net, &R->sh);
+        if (R->gtrep.gt && state_eff && o->use_cache >= 0 && !R->stca.used)
+            po_state_cache_save(o->state_cache_path ? o->state_cache_path : PO_PATH_STATE, o->pid,
+                                o->module, R->bd.version, R->base, state_eff, R->gtrep.gt);
+    }
     // estado valido mas gt nao reconstruido: diagnostico informativo (caso medido no 0.747 em
     // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
     if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
@@ -457,6 +528,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     } else {
         snprintf(R->status, sizeof(R->status), "%s", R->lx_ok ? "SUCCESS" : "FAILED");
     }
+    R->chain_ms = GetTickCount64() - t_chain0;
     rcm_close(&eng);
     CloseHandle(hp);
     R->total_ms = GetTickCount64() - t0;
@@ -572,6 +644,76 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 f->layout_matches_total, f->valid_tstrings, f->needle2 ? f->needle2 : "print",
                 f->needle2_hits, f->needle2_valid_tstrings, f->dm_present ? "true" : "false",
                 f->gt_ok ? "true" : "false", f->diagnosis[0] ? f->diagnosis : "SKIPPED", f->ms, ev);
+    }
+    {
+        PoRvaCache* rc = (PoRvaCache*)&r->rvaca;
+        PoStateCache* sc = (PoStateCache*)&r->stca;
+        char e1[260], e2[260];
+        pr_esc(rc->reason, e1, sizeof(e1));
+        pr_esc(sc->reason, e2, sizeof(e2));
+        fprintf(jf, "  \"production_optimizer\": {\"cache_loaded\": %s, \"cache_valid\": %s,"
+                    " \"rva_cache\": {\"loaded\": %s, \"valid\": %s, \"used\": %s, \"anchor_ok\": %s,"
+                    " \"profile_ok\": %s, \"throw_rva\": \"0x%llX\", \"f_call_rva\": \"0x%llX\","
+                    " \"ms_load\": %llu, \"ms_validate\": %llu, \"note\": \"%s\"},"
+                    " \"state_cache\": {\"loaded\": %s, \"valid\": %s, \"used\": %s, \"tt_ok\": %s,"
+                    " \"gt_field_ok\": %s, \"key_typeof_ok\": %s, \"state\": \"0x%llX\", \"gt\": \"0x%llX\","
+                    " \"ms_validate\": %llu, \"note\": \"%s\"},"
+                    " \"snippet\": {\"name\": \"%s\", \"src_len\": %llu, \"digest\": \"%s\","
+                    " \"bytecode_available\": %s, \"why\": \"%s\"}},\n",
+                (rc->loaded || sc->loaded) ? "true" : "false",
+                (rc->valid || rc->used || sc->valid || sc->used) ? "true" : "false",
+                rc->loaded ? "true" : "false", rc->valid ? "true" : "false", rc->used ? "true" : "false",
+                rc->anchor_ok ? "true" : "false", rc->profile_ok ? "true" : "false",
+                rc->throw_rva, rc->f_call_rva, rc->ms_load, rc->ms_validate, e1,
+                sc->loaded ? "true" : "false", sc->valid ? "true" : "false", sc->used ? "true" : "false",
+                sc->tt_ok ? "true" : "false", sc->gt_field_ok ? "true" : "false",
+                sc->key_typeof_ok ? "true" : "false", sc->state, sc->gt, sc->ms_validate, e2,
+                r->snip.name, r->snip.src_len, r->snip.sha256,
+                r->snip.bytecode_available ? "true" : "false", r->snip.why);
+        ShReport* sh = (ShReport*)&r->sh;
+        char e3[300]; pr_esc(sh->reason, e3, sizeof(e3));
+        fprintf(jf, "  \"scenario_handler\": {\"scenario\": \"%s\", \"status\": \"%s\","
+                    " \"net_errors_recent\": %d, \"net_window_ms\": %llu, \"net_unstable\": %s,"
+                    " \"net_waited\": %s, \"ms\": %llu, \"note\": \"%s\"},\n",
+                sh->scenario[0] ? sh->scenario : "UNKNOWN", sh->status[0] ? sh->status : "UNKNOWN",
+                sh->net.errors_recent, sh->net.window_ms, sh->net.unstable ? "true" : "false",
+                r->net_waited ? "true" : "false", sh->ms, e3);
+        // telemetria: monta a partir do que cada estágio mediu (nada estimado)
+        TcInput in; memset(&in, 0, sizeof(in));
+        in.cal_ms = r->cal_ms;
+        in.gt_ms = r->gtrep.ms;
+        in.abi_ms = r->abi_ms;
+        in.exec_ms = r->exec_ms;
+        in.total_ms = r->total_ms;
+        in.abi_iterations = r->abi_iterations;
+        in.abi_probes = r->abi_probes;
+        in.cal_failures = r->cal_failures;
+        in.gt_failures = r->gt_failures;
+        in.exec_aborted = r->exec_aborted;
+        in.dm_polls = r->bw.polls;
+        in.needle_hits = r->sf.needle_hits;
+        in.valid_tstrings = r->sf.valid_tstrings;
+        in.diagnosis = r->sf_status;
+        in.rva_cache_used = r->rvaca.used;
+        in.gt_cache_used = r->stca.used;
+        in.snippet_digest = r->snip.sha256;
+        tc_fill((Telemetry*)&r->tele, &in);
+        Telemetry* t = (Telemetry*)&r->tele;
+        char e4[220]; pr_esc(t->note, e4, sizeof(e4));
+        fprintf(jf, "  \"telemetry\": {\"calibration_ms\": %llu, \"gt_reconstruction_ms\": %llu,"
+                    " \"abi_derivation_ms\": %llu, \"lua_execution_ms\": %llu, \"total_ms\": %llu,"
+                    " \"chain_ms\": %llu, \"latency_sum_ms\": %llu,"
+                    " \"abi_iterations\": %d, \"abi_probes\": %d, \"calibration_failures\": %d,"
+                    " \"gt_failures\": %d, \"exec_aborted\": %s, \"dm_polls\": %d,"
+                    " \"needle_hits\": %llu, \"valid_tstrings\": %llu, \"diagnosis\": \"%s\","
+                    " \"rva_cache_used\": %s, \"gt_cache_used\": %s, \"snippet_digest\": \"%s\","
+                    " \"note\": \"%s\"},\n",
+                t->calibration_ms, t->gt_reconstruction_ms, t->abi_derivation_ms, t->lua_execution_ms,
+                t->total_ms, r->chain_ms, t->latency_sum_ms, t->abi_iterations, t->abi_probes,
+                t->calibration_failures, t->gt_failures, t->exec_aborted ? "true" : "false",
+                t->dm_polls, t->needle_hits, t->valid_tstrings, t->diagnosis,
+                t->rva_cache_used ? "true" : "false", t->gt_cache_used ? "true" : "false",
+                t->snippet_digest, e4);
     }
     fprintf(jf, "  \"state_scanner\": {\"lua_state\": \"0x%llX\", \"status\": \"%s\", \"source\": \"%s\","
                 " \"gt\": \"0x%llX\"},\n",

@@ -32,6 +32,8 @@ start_victim() {
   GT=$(grep -o 'gt=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   FC=$(grep -o 'fcall=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   FLT=$(grep -o 'fault=0x[0-9A-F]*' "$LOG" | cut -d= -f2)   # candidato que sempre falha (RVA muda com a build)
+  ANC=$(grep -o 'anchor=0x[0-9A-F]*' "$LOG" | cut -d= -f2)  # fixture: 16 B do prologo de luaD_throw
+  PRF=$(grep -o 'profile=0x[0-9A-F]*' "$LOG" | cut -d= -f2) # fixture: 32 B com perfil CallS
   DIE=$(grep -o 'die=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   AFI=0x1380
 }
@@ -102,6 +104,39 @@ OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FLT" C:/hv/prod_abort.json 2>
 ck "$(echo "$OUT" | grep -c 'ABORTA - isolamento nao validou a CallS')" 1 "isolamento que não valida a CallS aborta a chamada"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['exec_aborted'],d['lua_exec_status'].startswith('ERROR: execucao abortada'),d['test_output']=='')" 2>&1)" "True True True" "JSON: exec_aborted=true, sem saída de teste"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['production_run']['target_alive'])" 2>&1)" "True" "alvo sobrevive ao aborto"
+
+echo "== 5e. otimizador: cache de RVAs (validado por leitura) e de estado =="
+# cache de RVA apontando para as fixtures do alvo (ancora AOB + perfil CallS)
+"$PY" -c "
+import json
+json.dump({'module':'rcm_selftest.exe','version':'fixture','hash':'','text_size':0,
+           'throw_rva':int('$ANC',16),'rawrun_rva':0,'f_call_rva':int('$PRF',16)},
+          open(r'C:/hv/rva_cache_test.json','w'))"
+rm -f C:/hv/gt_cache_vfy.json
+HV_RVA_CACHE=C:/hv/none.json HV_STATE_CACHE=C:/hv/gt_cache_vfy.json "$SELFTEST" --prod-drive "$PID" 0 "$GT" "$FC" C:/hv/prod_opt_cold.json >/dev/null 2>&1
+HV_RVA_CACHE=C:/hv/none.json HV_STATE_CACHE=C:/hv/gt_cache_vfy.json "$SELFTEST" --prod-drive "$PID" 0 "$GT" "$FC" C:/hv/prod_opt_warm.json >/dev/null 2>&1
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));o=d['production_optimizer'];print(o['state_cache']['valid'],o['state_cache']['used'])" 2>&1)" "True True" "cache de estado: validado por leitura e usado no mesmo processo"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));t=d['telemetry'];print(t['gt_reconstruction_ms'],t['gt_cache_used'])" 2>&1)" "0 True" "com cache de estado a reconstrução do gt é 0 ms"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));p=d['production_run'];print(p['status'],d['test_output'])" 2>&1)" "SUCCESS chunk retornou numero 1" "mesmo com cache a execução produz a saída do chunk"
+OUT=$(HV_RVA_CACHE=C:/hv/rva_cache_test.json HV_STATE_CACHE=C:/hv/gt_cache_vfy.json "$SELFTEST" --prod-drive "$PID" 0 "$GT" 0 C:/hv/prod_opt_rva.json 2>&1)
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_rva.json'));o=d['production_optimizer']['rva_cache'];p=d['production_run'];t=d['telemetry'];print(o['valid'],o['used'],o['anchor_ok'],o['profile_ok'],p['f_call_source'],t['calibration_ms'])" 2>&1)" "True True True True rva_cache 0" "cache de RVA aceito por AOB+perfil e a calibração é dispensada (0 ms)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_rva.json'));print(d['exec_aborted'])" 2>&1)" "True" "fixture é dado, não código: a execução aborta (rede de segurança)"
+# cache adulterado: a AOB não casa na RVA do cache -> rejeitado
+"$PY" -c "
+import json
+json.dump({'module':'rcm_selftest.exe','version':'fixture','hash':'','text_size':0,
+           'throw_rva':int('$ANC',16)+8,'rawrun_rva':0,'f_call_rva':int('$PRF',16)},
+          open(r'C:/hv/rva_cache_bad.json','w'))"
+OUT=$(HV_RVA_CACHE=C:/hv/rva_cache_bad.json HV_STATE_CACHE=C:/hv/gt_cache_vfy.json "$SELFTEST" --prod-drive "$PID" 0 "$GT" 0 C:/hv/prod_opt_bad.json 2>&1)
+ck "$(echo "$OUT" | grep -c 'cache rejeitado: ancora AOB casa=0')" 1 "cache adulterado é rejeitado (AOB não casa)"
+
+echo "== 5f. cenário e telemetria no JSON =="
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));print(d['scenario_handler']['scenario'],d['scenario_handler']['status'])" 2>&1)" "DM_PRESENT SUCCESS" "cenário DM_PRESENT no alvo de controle"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_bad.json'));print(d['scenario_handler']['scenario'])" 2>&1)" "UNKNOWN_BUILD" "sem RVA válida o cenário é UNKNOWN_BUILD"
+ck "$("$PY" -c "
+import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));t=d['telemetry']
+print(t['lua_execution_ms']>0, t['chain_ms']>0, t['latency_sum_ms']>=t['lua_execution_ms'], t['dm_polls']>=0)" 2>&1)" "True True True True" "telemetria coerente (execução/chain/soma/contadores)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_opt_warm.json'));print(d['production_optimizer']['snippet']['src_len']>0, d['production_optimizer']['snippet']['bytecode_available'])" 2>&1)" "True False" "snippet registrado; bytecode marcado como indisponível (motivo no JSON)"
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
