@@ -454,6 +454,19 @@ static const char* g_run_file = NULL;                        // --run <script.lu
 static unsigned long long g_load_rva = 0, g_fcall_rva = 0;   // --load-rva / --f-call-rva
 static unsigned long long g_expect_user_id = 0;              // --user-id (prova de identidade do censo)
 static const char* g_vm_status = NULL;                       // --vm-status VM_COM_ANCORA|...
+static unsigned long long g_debounce_ms = 3000;              // --debounce-ms (budget total)
+static unsigned long long g_debounce_interval = 100;         // --debounce-interval
+static int g_no_player_dep = 0;                              // --no-player-dep (fallback de contexto minimo)
+// relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
+// censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
+static unsigned long long qpc_us(void) {
+    static LARGE_INTEGER f = {0};
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (unsigned long long)((c.QuadPart * 1000000ULL) / (f.QuadPart ? f.QuadPart : 1));
+}
+
 static int is_protected_module(const char* m) {
     return m && (!_stricmp(m, "RobloxPlayerBeta.exe") || !_stricmp(m, "RobloxPlayer.exe") ||
                  !_stricmp(m, "Windows10Universal.exe") || !_stricmp(m, "RobloxStudioBeta.exe"));
@@ -533,28 +546,128 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
     // ---- CENSUS_VALIDATION + GATE (antes de qualquer chamada): sem contexto provado, wave nao roda.
     // Excecao UNICA e explicita: alvo de CONTROLE (rcm_selftest.exe), que e' nossa bancada.
     PoCensusReport crep; memset(&crep, 0, sizeof(crep));
-    po_census_validation(pid, modname, state_va, 0, g_expect_user_id, &crep);
+        unsigned long long c_us0 = qpc_us();
+        po_census_validation(pid, modname, state_va, 0, g_expect_user_id, &crep);
+        unsigned long long census_us_total = qpc_us() - c_us0;
     PoCensusGate gate; memset(&gate, 0, sizeof(gate));
     po_census_gate(&crep, g_vm_status, &gate);
     int fixture = target_is_fixture(pid);
-        printf("CENSUS status=%s gate=%s allow=%d fixture=%d (imagem real do pid)\n", crep.status, gate.status,
-               gate.allow, fixture);
-    printf("CENSUS why=\"%s\"\n", gate.why);
-    if (!gate.allow && !fixture) {
-        printf("RUN=REFUSED %s (gate do contexto fechado)\n", gate.status);
-        if (out_json) {
-            FILE* jf = fopen(out_json, "wb");
-            if (jf) {
-                fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
-                            "  \"error\": \"ERROR_CENSUS_GATE\",\n  \"census_status\": \"%s\",\n"
-                            "  \"gate_status\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
-                            "  \"note\": \"censo sem GO e vm_status != VM_COM_ANCORA: nenhuma chamada feita\"\n}\n",
-                        crep.status, gate.status, modname, pid);
-                fclose(jf);
+            printf("CENSUS status=%s gate=%s allow=%d fixture=%d (imagem real do pid)\n", crep.status, gate.status,
+                   gate.allow, fixture);
+        printf("CENSUS why=\"%s\"\n", gate.why);
+
+        // ---- IDENTITY DEBOUNCE ----------------------------------------------------------------
+        // ALLOW_BY_VM_STATUS e' PRESUNCAO: o ScriptContext existe, mas o LocalPlayer pode ainda nao ter
+        // sido populado (os primeiros ~200 ms do join). Em vez de executar, o loader re-caminha o censo
+        // ate' a prova de identidade aparecer, com teto de tempo. O "relogio" da espera e' o PROPRIO
+        // censo mais uma espera EVENTUAL no handle do alvo (acorda no exit do processo) — nao Sleep cego.
+        unsigned long long vms = 0;
+            unsigned long long v_us = census_us_total;
+            int attempts = 1;
+            int debounced = 0;
+            if (gate.allow && !crep.go) {
+                debounced = 1;
+            unsigned long long budget = g_debounce_ms ? g_debounce_ms : 3000;
+            unsigned long long interval = g_debounce_interval ? g_debounce_interval : 100;
+            printf("CENSUS gate=%s -> DEBOUNCING (budget=%llu ms, intervalo=%llu ms, no_player_dep=%d)\n",
+                   gate.status, budget, interval, g_no_player_dep);
+            HANDLE hw = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            unsigned long long t0 = GetTickCount64();
+            int promoted = 0, minctx = 0, alive = 1;
+            while (1) {
+                unsigned long long el = GetTickCount64() - t0;
+                if (el >= budget) break;
+                unsigned long long wait = interval;
+                if (el + wait > budget) wait = budget - el;
+                if (hw && wait) {
+                    DWORD w = WaitForSingleObject(hw, (DWORD)wait);
+                    if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) { alive = 0; break; }
+                }
+                unsigned long long c0 = qpc_us();
+                            attempts++;
+                            PoCensusReport r2; memset(&r2, 0, sizeof(r2));
+                            po_census_validation(pid, modname, state_va, 0, g_expect_user_id, &r2);
+                            census_us_total += qpc_us() - c0;
+                crep = r2;
+                if (r2.go) { promoted = 1; break; }
+                if (g_no_player_dep && po_census_min_context(&r2)) { minctx = 1; break; }
+                printf("CENSUS DEBOUNCING tentativa=%d t=%llu ms status=%s min_ctx=%d parent_hits=%d user_hits=%d lp=0x%llX\n",
+                                   attempts, GetTickCount64() - t0, r2.status, po_census_min_context(&r2),
+                                   r2.parent_hits, r2.user_hits, r2.localplayer);
             }
+            if (hw) CloseHandle(hw);
+            crep.attempts = attempts;
+            crep.validation_us = census_us_total; crep.validation_ms = census_us_total / 1000;
+            crep.debounce_ms = GetTickCount64() - t0;
+            if (!alive) {
+                gate.allow = 0;
+                snprintf(gate.status, sizeof(gate.status), "DENY_TARGET_DIED");
+                snprintf(gate.why, sizeof(gate.why), "alvo morreu durante o debounce (t=%llu ms, tentativas=%d)",
+                         crep.debounce_ms, attempts);
+                printf("CENSUS %s\n", gate.why);
+            } else if (promoted) {
+                gate.allow = 1;
+                snprintf(gate.status, sizeof(gate.status), "ALLOW_GO");
+                crep.promoted = 1;
+                snprintf(gate.why, sizeof(gate.why),
+                         "PROMOVIDO: ALLOW_BY_VM_STATUS -> ALLOW_GO em %llu ms e %d tentativa(s); "
+                         "LocalPlayer 0x%llX validado (parent +0x%llX unico, userId +0x%llX)",
+                         crep.debounce_ms, attempts, crep.localplayer, crep.parent_off, crep.user_off);
+                printf("CENSUS %s\n", gate.why);
+            } else if (minctx) {
+                gate.allow = 1;
+                snprintf(gate.status, sizeof(gate.status), "ALLOW_MIN_CONTEXT");
+                snprintf(gate.why, sizeof(gate.why),
+                         "fallback --no-player-dep: contexto minimo validado em %llu ms (DataModel=0x%llX "
+                         "Workspace=0x%llX ReplicatedStorage=0x%llX, LocalPlayer=%s)",
+                         crep.debounce_ms, crep.dm, crep.workspace, crep.replicated,
+                         crep.localplayer ? "presente" : "AUSENTE");
+                printf("CENSUS %s\n", gate.why);
+            } else {
+                gate.allow = 0;
+                snprintf(gate.status, sizeof(gate.status), "DENY_TIMEOUT");
+                snprintf(gate.why, sizeof(gate.why),
+                         "timeout do debounce: %llu ms / %d tentativa(s) sem GO (ultimo status=%s, "
+                         "min_ctx=%d, LocalPlayer=0x%llX)", crep.debounce_ms, attempts, crep.status,
+                         po_census_min_context(&crep), crep.localplayer);
+                printf("CENSUS %s\n", gate.why);
+            }
+            printf("CENSUS debounce attempts=%d census_us=%llu census_ms=%llu debounce_ms=%llu promoted=%d gate=%s\n",
+                           crep.attempts, crep.validation_us, crep.validation_ms, crep.debounce_ms, crep.promoted, gate.status);
+        } else {
+            crep.attempts = 1;
+            crep.validation_us = census_us_total; crep.validation_ms = census_us_total / 1000;
+            crep.debounce_ms = 0;
+            printf("CENSUS debounce attempts=1 census_us=%llu census_ms=%llu debounce_ms=0 promoted=0 gate=%s (GO imediato)\n",
+                           crep.validation_us, crep.validation_ms, gate.status);
         }
-        return 4;
-    }
+        printf("CENSUS min_context=%d dm=0x%llX workspace=0x%llX replicated=0x%llX\n",
+               po_census_min_context(&crep), crep.dm, crep.workspace, crep.replicated);
+        // A isencao do alvo de CONTROLE vale so' para "sem contexto nenhum" (censo sem GO e sem vm_status).
+    // Um debounce que terminou em DENY_TIMEOUT/DENY_TARGET_DIED e' veredito DEFINITIVO: nao pode ser
+    // ignorado por ser a bancada — era exatamente o buraco que deixava o chunk rodar com gate fechado
+    // (medido: status=SUCCESS com gate=DENY_TIMEOUT).
+    if (!gate.allow && !(fixture && !debounced)) {
+            const char* err = !strcmp(gate.status, "DENY_TIMEOUT") ? "ERROR_CENSUS_TIMEOUT"
+                            : !strcmp(gate.status, "DENY_TARGET_DIED") ? "ERROR_TARGET_DIED"
+                            : "ERROR_CENSUS_GATE";
+            printf("RUN=REFUSED %s (%s)\n", gate.status, err);
+            if (out_json) {
+                FILE* jf = fopen(out_json, "wb");
+                if (jf) {
+                    fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
+                                "  \"error\": \"%s\",\n  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
+                                "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
+                                                                "  \"census_promoted\": false,\n  \"min_context\": %d,\n"
+                                "  \"module\": \"%s\",\n  \"pid\": %lu,\n"
+                                "  \"note\": \"nenhuma chamada feita ao alvo (debounce sem prova de identidade)\"\n}\n",
+                            err, crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us,
+                                                        crep.debounce_ms, po_census_min_context(&crep), modname, pid);
+                    fclose(jf);
+                }
+            }
+            return 4;
+        }
     char blob[MAX_PATH + 8]; char why[256] = {0};
     if (!run_compile(src, blob, sizeof(blob), why, sizeof(why))) {
         printf("RUN=FAIL compilacao: %s\n", why);
@@ -575,8 +688,13 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         FILE* jf = fopen(out_json, "wb");
         if (jf) {
             fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"%s\",\n  \"src\": \"%s\",\n"
-                        "  \"blob\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
-                        "  \"load_va\": \"0x%llX\",\n  \"f_call_va\": \"0x%llX\",\n"
+                                    "  \"blob\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
+                                    "  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
+                                    "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
+                                                                        "  \"census_promoted\": %s,\n  \"min_context\": %d,\n"
+                                    "  \"workspace\": \"0x%llX\",\n  \"replicated_storage\": \"0x%llX\",\n"
+                                    "  \"localplayer\": \"0x%llX\",\n  \"parent_off\": \"0x%llX\",\n  \"user_off\": \"0x%llX\",\n"
+                                    "  \"load_va\": \"0x%llX\",\n  \"f_call_va\": \"0x%llX\",\n"
                         "  \"load_rax\": %llu,\n  \"func_tt\": %d,\n  \"ret_tt\": %d,\n  \"ret_num\": %g,\n"
                         "  \"top_before\": \"0x%llX\",\n  \"top_after\": \"0x%llX\",\n"
                         "  \"stack_restored\": %s,\n  \"slots_restored\": %d,\n  \"window_bytes\": %d,\n"
@@ -585,7 +703,10 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                         "  \"note\": \"expect<0: criterio = chunk produziu resultado; erro de RUNTIME nao "
                         "tem pcall (o projeto nao tem luaD_pcall separado)\"\n}\n",
                     lv.ok ? "SUCCESS" : "FAILED", src, blob, modname ? modname : "?", pid,
-                    eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
+                                        crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us, crep.debounce_ms,
+                                                            crep.promoted ? "true" : "false", po_census_min_context(&crep), crep.workspace,
+                                        crep.replicated, crep.localplayer, crep.parent_off, crep.user_off,
+                                        eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
                     lv.top_before, lv.top_after, lv.stack_restored ? "true" : "false", lv.slots_restored,
                     lv.window_bytes, lv.gt_intact, alive ? "true" : "false", lv.ms, lv.err_msg);
             fclose(jf);
@@ -1029,7 +1150,10 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--load-rva") && i + 1 < argc) g_load_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--f-call-rva") && i + 1 < argc) g_fcall_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
-        if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
+                if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
+                if (!strcmp(argv[i], "--debounce-ms") && i + 1 < argc) g_debounce_ms = strtoull(argv[++i], NULL, 0);
+                if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
+                if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }

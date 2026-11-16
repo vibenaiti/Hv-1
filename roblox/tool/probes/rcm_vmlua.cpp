@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "rcm_vmlua.h"
 
 static unsigned char* g_page = NULL;       // bloco unico: tabela, strings, pilha, L
@@ -41,6 +42,13 @@ static unsigned long long g_result_ts = 0;   // TString do resultado (alocada po
 #define OFF_STR_DM  0x2800
 #define OFF_STR_PL  0x2840
 #define OFF_STR_LP  0x2880
+#define OFF_WS      0x2A00
+#define OFF_RS      0x2C00
+#define OFF_STR_WS  0x2E00
+#define OFF_STR_RS  0x2E40
+#define OFF_CD_WS   0x2E80
+#define OFF_CD_RS   0x2EC0
+#define OFF_VEC_EMPTY 0x26C0                 // vetor vazio compartilhado (servicos sem filhos na fixture)
 
 static unsigned long long fake_ts(const char* s) {
     // TString sintetica: tt=5, len, data. Sem hash (nao entra na string table).
@@ -176,13 +184,21 @@ static unsigned long long fake_pcall_fault(unsigned long long L, int a, int b, i
     return 0;
 }
 
-// std::string sintetica da MSVC: len (<16) em +0x10, bytes inline em +0x00
+// std::string sintetica da MSVC: len em +0x10; len < 16 => bytes inline em +0x00; senao o primeiro
+// qword e' PONTEIRO para o heap (mesma regra do cliente). A 1a versao truncava em 15 chars e
+// "ReplicatedStorage" virava "ReplicatedStora" — a fixture mentia sobre a propria classe.
 static void fake_msvc_str_at(unsigned long long off, const char* s) {
     unsigned char* p = g_page + off;
     size_t n = strlen(s);
-    if (n >= 16) n = 15;                       // a fixture so' exercita o caso INLINE de proposito
     memset(p, 0, 0x40);
-    memcpy(p, s, n);
+    if (n < 16) {
+        memcpy(p, s, n);
+    } else {
+        unsigned long long data = g_base + off + 0x100;      // area de dados ao lado da cabeca
+        memcpy(p, &data, 8);
+        memset(g_page + off + 0x100, 0, 0x40);
+        memcpy(g_page + off + 0x100, s, n);
+    }
     unsigned long long len = n;
     memcpy(p + 0x10, &len, 8);
 }
@@ -212,6 +228,18 @@ static void fake_cd_at(unsigned long long cd_off, unsigned long long str_off) {
     memset(p, 0, 0x40);
     unsigned long long sp = g_base + str_off;
     memcpy(p + 0x08, &sp, 8);
+}
+
+// thread do "LocalPlayer tardio": popula pai e userId N ms depois do build, para exercitar o
+// debounce de identidade de verdade (primeiro censo sem prova, segundo com prova).
+struct LateLp { unsigned long long off_lp, pl, uid, delay; };
+static DWORD WINAPI late_lp_thread(LPVOID p) {
+    LateLp* x = (LateLp*)p;
+    Sleep((DWORD)(x->delay > 60000 ? 60000 : x->delay));
+    memcpy(g_page + x->off_lp + 0x40, &x->pl, 8);
+    memcpy(g_page + x->off_lp + 0x48, &x->uid, 8);
+    free(x);
+    return 0;
 }
 
 int vmlua_build(VmLuaInfo* info) {
@@ -245,13 +273,40 @@ int vmlua_build(VmLuaInfo* info) {
         memcpy(g_page + OFF_LP + 0x40, &pl_va, 8);
         unsigned long long uid = 4242424242ULL;
         memcpy(g_page + OFF_LP + 0x48, &uid, 8);
-        // vetores de filhos
-        fake_vec_at(OFF_VEC_DM, OFF_ARR_DM, 1);
-        fake_vec_at(OFF_VEC_PL, OFF_ARR_PL, 1);
-        memcpy(g_page + OFF_ARR_DM, &pl_va, 8);      // DM -> Players
-        memcpy(g_page + OFF_ARR_PL, &lp_va, 8);      // Players -> LocalPlayer
-        (void)dm_va;
-    }
+        // vetores de filhos: DM tem 3 servicos (Players, Workspace, ReplicatedStorage)
+                fake_vec_at(OFF_VEC_DM, OFF_ARR_DM, 3);
+                fake_vec_at(OFF_VEC_PL, OFF_ARR_PL, 1);
+                fake_vec_at(OFF_VEC_EMPTY, OFF_VEC_EMPTY + 0x10, 0);   // vazio (end>start exigido? nao p/ estes)
+                {
+                    unsigned long long ws_va = g_base + OFF_WS, rs_va = g_base + OFF_RS;
+                    unsigned long long st = g_base + OFF_VEC_EMPTY + 0x10;
+                    memcpy(g_page + OFF_VEC_EMPTY, &st, 8);
+                    memcpy(g_page + OFF_VEC_EMPTY + 8, &st, 8);
+                    fake_msvc_str_at(OFF_STR_WS, "Workspace");
+                    fake_msvc_str_at(OFF_STR_RS, "ReplicatedStorage");
+                    fake_cd_at(OFF_CD_WS, OFF_STR_WS);
+                    fake_cd_at(OFF_CD_RS, OFF_STR_RS);
+                    fake_inst_at(OFF_WS, OFF_CD_WS, OFF_STR_WS, OFF_VEC_EMPTY);
+                    fake_inst_at(OFF_RS, OFF_CD_RS, OFF_STR_RS, OFF_VEC_EMPTY);
+                    memcpy(g_page + OFF_ARR_DM, &pl_va, 8);        // [0] Players
+                    memcpy(g_page + OFF_ARR_DM + 8, &ws_va, 8);    // [1] Workspace
+                    memcpy(g_page + OFF_ARR_DM + 16, &rs_va, 8);   // [2] ReplicatedStorage
+                }
+                memcpy(g_page + OFF_ARR_PL, &lp_va, 8);      // Players -> LocalPlayer
+                (void)dm_va;
+                // "LocalPlayer tardio": HV_LATE_LP_MS=N apaga pai/userId agora e popula depois de N ms.
+                const char* late = getenv("HV_LATE_LP_MS");
+                if (late && atoi(late) > 0) {
+                    memset(g_page + OFF_LP + 0x40, 0, 8);
+                    memset(g_page + OFF_LP + 0x48, 0, 8);
+                    LateLp* x = (LateLp*)malloc(sizeof(LateLp));
+                    if (x) {
+                        x->off_lp = OFF_LP; x->pl = pl_va; x->uid = uid; x->delay = (unsigned long long)atoi(late);
+                        HANDLE th = CreateThread(NULL, 0, late_lp_thread, x, 0, NULL);
+                        if (th) CloseHandle(th); else free(x);
+                    }
+                }
+            }
 
     // ---- LuaTable (2^2 = 4 nos)
     unsigned char* tbl = g_page + OFF_TABLE;

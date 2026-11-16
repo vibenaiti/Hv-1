@@ -790,17 +790,27 @@ int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_pa
                     return 0;
                 }
                 out->n_children_dm = (int)((e - s) / 8);
-                for (int i = 0; i < out->n_children_dm; i++) {
-                    unsigned long long kid = 0;
-                    if (!po_rd(hp, s + (unsigned long long)i * 8, &kid, 8) || kid < 0x10000) continue;
-                    char nm[32] = {0};
-                    if (!po_name_of(hp, kid, nm, sizeof(nm))) continue;
-                    if (!strcmp(nm, "Players")) {
-                        out->players = kid;
-                        snprintf(out->players_name, sizeof(out->players_name), "%s", nm);
-                        break;
+                    for (int i = 0; i < out->n_children_dm; i++) {
+                        unsigned long long kid = 0;
+                        if (!po_rd(hp, s + (unsigned long long)i * 8, &kid, 8) || kid < 0x10000) continue;
+                        char nm[32] = {0}, cl[32] = {0};
+                        int have_name = po_name_of(hp, kid, nm, sizeof(nm));
+                        int have_class = po_class_of(hp, kid, cl, sizeof(cl));
+                        if (!out->players && have_name && !strcmp(nm, "Players")) {
+                            out->players = kid;
+                            snprintf(out->players_name, sizeof(out->players_name), "%s", nm);
+                        }
+                        // contexto minimo na MESMA passada (nao ha' segunda varredura do DM)
+                        if (!out->workspace && have_class && !strcmp(cl, "Workspace")) {
+                            out->workspace = kid;
+                            snprintf(out->ws_class, sizeof(out->ws_class), "%s", cl);
+                        }
+                        if (!out->replicated && have_class && !strcmp(cl, "ReplicatedStorage")) {
+                            out->replicated = kid;
+                            snprintf(out->rs_class, sizeof(out->rs_class), "%s", cl);
+                        }
                     }
-                }
+                    out->min_context = (out->dm && out->workspace && out->replicated) ? 1 : 0;
                 if (!out->players) {
                     snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_PLAYERS);
                     snprintf(out->why, sizeof(out->why),
@@ -890,7 +900,12 @@ int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_pa
                 return out->go;
             }
 
-            int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
+            int po_census_min_context(const PoCensusReport* rep) {
+    if (!rep) return 0;
+    return (rep->dm && rep->workspace && rep->replicated) ? 1 : 0;
+}
+
+int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {
                     out->allow = 1;

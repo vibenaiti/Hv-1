@@ -24,9 +24,14 @@ for expr,want in $2:
         print('MISMATCH',expr,got,want); sys.exit(1)
 " 2>&1; }
 start_victim() {
+  # $1 (opcional) = HV_LATE_LP_MS: apaga pai/userId do LocalPlayer e popula depois de N ms
   MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
   sleep 1
-  ( "$SELFTEST" --vm-victim > "$LOG" 2>&1 & )
+  if [ -n "${1:-}" ]; then
+    ( HV_LATE_LP_MS="$1" "$SELFTEST" --vm-victim > "$LOG" 2>&1 & )
+  else
+    ( "$SELFTEST" --vm-victim > "$LOG" 2>&1 & )
+  fi
   sleep 2
   PID=$(grep -o 'pid=[0-9]*' "$LOG" | cut -d= -f2)
   L=$(grep -o 'L=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
@@ -294,6 +299,46 @@ ck "$(grep -c 'gate_allow=0' C:/hv/census_ctl_bad.txt)" 1 "userId errado -> gate
 # gt inexistente -> NO_GT (ramo distinto, com motivo proprio)
 "$SELFTEST" --census "$PID" rcm_selftest.exe 0x10 > C:/hv/census_gate_nogt.txt 2>&1
 ck "$(grep -c 'status=NO_GT' C:/hv/census_gate_nogt.txt)" 1 "gt ilegivel -> NO_GT"
+
+echo "== 5o. Identity Debounce: ALLOW_BY_VM_STATUS -> ALLOW_GO com prova de identidade =="
+# (a) GO imediato: fixture com LocalPlayer pronto -> 1 tentativa, debounce 0
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
+    --out C:/hv/db_go.json >/dev/null 2>&1
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_go.json'));print(d['gate_status'],d['census_attempts'],d['debounce_ms'],d['census_promoted'])" 2>&1)" \
+   "ALLOW_GO 1 0 False" "GO imediato: 1 tentativa, sem debounce"
+
+# (b) PROMOCAO: LocalPlayer tardio -> o debounce re-caminha o censo e promove
+start_victim 4000
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
+    --out C:/hv/db_promo.json 2>&1 | grep -E 'CENSUS (DEBOUNCING tentativa=1 |PROMOVIDO|debounce)' | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_promo.json'));print(d['status'],d['gate_status'],d['census_promoted'],d['census_attempts']>1,d['debounce_ms']>500,d['census_us']>0)" 2>&1)" \
+   "SUCCESS ALLOW_GO True True True True" "promocao: ALLOW_BY_VM_STATUS -> ALLOW_GO com N tentativas e census_us>0"
+
+# (c) TIMEOUT: LocalPlayer nunca chega -> DENY_TIMEOUT e nenhuma chamada ao alvo
+start_victim 60000
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
+    --debounce-ms 1200 --out C:/hv/db_timeout.json >/dev/null 2>&1
+ck "$?" 4 "timeout do debounce: exit 4 (nao executa)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_timeout.json'));print(d['error'],d['gate_status'],d['census_attempts']>=8,d['census_promoted'])" 2>&1)" \
+   "ERROR_CENSUS_TIMEOUT DENY_TIMEOUT True False" "timeout: erro nomeado, >=8 tentativas, sem promocao"
+ck "$(tasklist | grep -c 'rcm_selftest')" 1 "alvo vivo apos o timeout"
+
+# (d) FALLBACK: sem LocalPlayer, --no-player-dep aceita contexto minimo (DM+Workspace+ReplicatedStorage)
+start_victim 60000
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --vm-status VM_COM_ANCORA --no-player-dep \
+    --debounce-ms 1500 --out C:/hv/db_minctx.json 2>&1 | grep -E 'CENSUS (fallback|min_context)' | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_minctx.json'));print(d['status'],d['gate_status'],d['min_context'],d['census_promoted'],d['parent_off']=='0x0')" 2>&1)" \
+   "SUCCESS ALLOW_MIN_CONTEXT 1 False True" "fallback: ALLOW_MIN_CONTEXT com identidade AUSENTE (parent_off=0)"
+# sem a flag o mesmo cenario NAO passa (o fallback tem de ser opt-in)
+start_victim 60000
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --vm-status VM_COM_ANCORA --debounce-ms 800 \
+    --out C:/hv/db_nofallback.json >/dev/null 2>&1
+ck "$?" 4 "sem --no-player-dep o mesmo cenario e' recusado"
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)

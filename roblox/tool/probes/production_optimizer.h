@@ -170,6 +170,16 @@ struct PoCensusReport {
     int game_tt;
     int n_children_dm, n_children_players;
     char dm_class[32], players_name[32], lp_name[32], lp_class[40];
+    // servicos de CONTEXTO MINIMO (varridos na MESMA passada do DM, custo ~0):
+    unsigned long long workspace, replicated;
+    char ws_class[24], rs_class[24];
+    int min_context;                                   // dm && workspace && replicated validos
+    // metricas do debounce (preenchidas por quem chama; 1 tentativa = censo unico)
+    int attempts;
+        unsigned long long validation_ms;
+        unsigned long long validation_us;                  // soma REAL (QPC): GetTickCount tem passo de 15,6 ms
+    int promoted;                                      // 1 = ALLOW_BY_VM_STATUS virou ALLOW_GO
+    unsigned long long debounce_ms;
     unsigned long long parent_off, user_off;          // offsets MEDIDOS nesta sessao (0 = nao medido)
         int parent_ok, parent_unique, user_ok;
         int parent_hits, user_hits;                        // quantas vezes o valor apareceu na janela
@@ -188,3 +198,8 @@ struct PoCensusGate { int allow; char status[32]; char why[192]; };
 // allow = GO do censo OU vm_status == "VM_COM_ANCORA" (contexto de jogo confirmado por outro caminho).
 // Em qualquer outro caso allow=0 com motivo nomeado — e' o gate que o --run consulta.
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out);
+
+// Contexto minimo sem LocalPlayer: DataModel + Workspace + ReplicatedStorage todos resolvidos na
+// caminhada. Serve para scripts que nao dependem do jogador (UI, ReplicatedStorage). NAO e' prova de
+// identidade: e' o degrau ABAIXO do GO e so' vale com a flag explicita --no-player-dep.
+int po_census_min_context(const PoCensusReport* rep);
