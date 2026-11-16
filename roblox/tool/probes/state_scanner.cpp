@@ -593,7 +593,7 @@ int main(int argc, char** argv) {
         printf("WAITDM verdict=\"%s\"\n", b.verdict);
         if (!ok) {
             SfReport sf; memset(&sf, 0, sizeof(sf));
-            sf_diagnose(pid, module, NULL, NULL, 0, 0, 0, &sf);
+            sf_diagnose(pid, module, NULL, NULL, NULL, 0, 0, 0, &sf);
             printf("FINGERPRINT diagnosis=%s note=\"%s\"\n", sf.diagnosis, sf.note);
         }
         return ok ? 0 : 1;

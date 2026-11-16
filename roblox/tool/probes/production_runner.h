@@ -33,6 +33,7 @@
 #define PROD_E_NO_VALID_RVA "ERROR_NO_VALID_RVA"
 #define PROD_E_NO_VALID_GT  "ERROR_NO_VALID_GT"
 #define PROD_E_NO_DM        "ERROR_NO_DM"
+#define PROD_E_NO_ANCORA    "ERROR_NO_ANCORA"
 #define PROD_E_GT_LAYOUT    "ERROR_GT_LAYOUT"
 #define PROD_E_BOOTSTRAP    "ERROR_BOOTSTRAP_TIMEOUT"
 #define PROD_E_RVA_CAL      "ERROR_RVA_CALIBRATION"
@@ -68,7 +69,8 @@ struct ProdOpts {
     int wait_dm;                     // 1 = espera o DataModel antes de tentar o gt (default quando state_va==0)
     unsigned long long dm_timeout_ms;// 0 -> 60000
     unsigned long long dm_poll_ms;   // 0 -> 2000
-    unsigned long long dm_scan_budget_ms;   // teto da varredura TObject por poll (0 -> 4000)          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
+    unsigned long long dm_scan_budget_ms;   // teto da varredura TObject por poll (0 -> 4000)
+    const char* fp_needle;           // âncora primária do fingerprint (0 -> "typeof")          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
     unsigned int poison_mask;        // bit n = pode sondar ci+8n (0 = default seguro: só o offset 0)
     unsigned long long window;       // bytes do Pfunc para atribuir falha in-window
     unsigned long long timeout_ms;   // teto da passada inteira (0 = sem teto)

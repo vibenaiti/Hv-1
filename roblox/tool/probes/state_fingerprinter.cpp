@@ -15,8 +15,8 @@ static void sf_fill(SfReport* out, const CaReport* ca) {
     out->valid_tstrings = ca->n_anchor;
 }
 
-int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* needle2,
-                int dm_present, int gt_ok, int state_valid, SfReport* out) {
+int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* needle1,
+                const char* needle2, int dm_present, int gt_ok, int state_valid, SfReport* out) {
     memset(out, 0, sizeof(*out));
     unsigned long long t0 = GetTickCount64();
     out->dm_present = dm_present;
@@ -26,7 +26,7 @@ int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* n
 
     CaReport local; memset(&local, 0, sizeof(local));
     if (!ca) {
-        ca_scan(pid, "typeof", &local);
+        ca_scan(pid, needle1 && needle1[0] ? needle1 : "typeof", &local);
         out->ca_ran = 1;
         ca = &local;
     }
@@ -42,20 +42,37 @@ int sf_diagnose(DWORD pid, const char* module, const CaReport* ca, const char* n
         out->needle2_valid_tstrings = c2.n_anchor;
     }
 
-    if (gt_ok) snprintf(out->diagnosis, sizeof(out->diagnosis), "OK");
-    else if (state_valid && out->valid_tstrings == 0)
+    // Regras na ordem dos casos MEDIDOS, cada uma com o que fazer:
+    if (gt_ok) {
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "OK");
+        out->abort = 0;
+    } else if (state_valid && out->valid_tstrings == 0) {
+        // VM viva, ambiente global ainda não registrado (medido: 0.747 em bootstrapping)
         snprintf(out->diagnosis, sizeof(out->diagnosis), "VM_SEM_ANCORA");
-    else if (!dm_present) snprintf(out->diagnosis, sizeof(out->diagnosis), "NO_VM");
-    else if (out->valid_tstrings == 0) snprintf(out->diagnosis, sizeof(out->diagnosis), "GT_LAYOUT");
-    else snprintf(out->diagnosis, sizeof(out->diagnosis), "RECONSTRUCTION_ERROR");
+        out->abort = 1;
+    } else if (state_valid && out->valid_tstrings > 0) {
+        // VM viva COM âncora; o gt não foi pedido/pedido por outro caminho -> segue
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "VM_COM_ANCORA");
+        out->abort = 0;
+    } else if (!dm_present) {
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "NO_VM");
+        out->abort = 1;
+    } else if (out->valid_tstrings == 0) {
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "GT_LAYOUT");
+        out->abort = 1;
+    } else {
+        snprintf(out->diagnosis, sizeof(out->diagnosis), "RECONSTRUCTION_ERROR");
+        out->abort = 1;
+    }
 
     snprintf(out->note, sizeof(out->note),
              "needle=\"%s\" hits=%llu valid_tstrings=%d layouts=%d matches=%d | \"%s\" hits=%llu valid=%d | "
-             "dm=%d gt_ok=%d state_valido=%d -> %s (varredura=%s)",
+             "dm=%d gt_ok=%d state_valido=%d -> %s abort=%d (varredura=%s)",
              ca->needle ? ca->needle : "?", out->needle_hits, out->valid_tstrings, out->n_layout,
              out->layout_matches_total, out->needle2, out->needle2_hits, out->needle2_valid_tstrings,
-             dm_present, gt_ok, state_valid, out->diagnosis, out->ca_ran ? "propria" : "reaproveitada");
+             dm_present, gt_ok, state_valid, out->diagnosis, out->abort,
+             out->ca_ran ? "propria" : "reaproveitada");
     out->ms = GetTickCount64() - t0;
     printf("MEASURE sf: %s\n", out->note);
-    return strcmp(out->diagnosis, "OK") == 0;
+    return out->abort ? 0 : 1;
 }

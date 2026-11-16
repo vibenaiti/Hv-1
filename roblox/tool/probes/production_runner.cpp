@@ -124,9 +124,21 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
     if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
         unsigned long long ts = GetTickCount64();
-        sf_diagnose(o->pid, o->module, NULL, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
+        sf_diagnose(o->pid, o->module, NULL, o->fp_needle, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
         snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
-        pr_stage(R, "state_fingerprint", 1, GetTickCount64() - ts, R->sf.note);
+        pr_stage(R, "state_fingerprint", !R->sf.abort, GetTickCount64() - ts, R->sf.note);
+        if (R->sf.abort) {
+            // VM viva sem âncora de conteúdo (ex.: bootstrapping): não há ambiente global para
+            // carregar chunk nenhum. Aborta aqui, antes de tocar em f_call.
+            snprintf(R->error, sizeof(R->error), "%s",
+                     !strcmp(R->sf.diagnosis, "VM_SEM_ANCORA") ? PROD_E_NO_ANCORA :
+                     !strcmp(R->sf.diagnosis, "NO_VM") ? PROD_E_NO_DM :
+                     !strcmp(R->sf.diagnosis, "GT_LAYOUT") ? PROD_E_GT_LAYOUT : PROD_E_NO_VALID_GT);
+            snprintf(R->status, sizeof(R->status), "FAILED");
+            CloseHandle(hp);
+            prod_write_json(o, R);
+            return 0;
+        }
     }
             snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
             snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->cal.verdict);
@@ -149,7 +161,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
             // timeout: o cliente segue sem DataModel. Roda o diagnóstico mesmo assim — as métricas
             // (ocorrências, contagens por layout) são o que separa "sem VM" de "cabeçalho mudou".
             st = GetTickCount64();
-            sf_diagnose(o->pid, o->module, NULL, NULL, 0, 0, 0, &R->sf);
+            sf_diagnose(o->pid, o->module, NULL, o->fp_needle, NULL, 0, 0, 0, &R->sf);
             snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
             pr_stage(R, "state_fingerprint", 1, R->sf.ms, R->sf.note);
             snprintf(R->error, sizeof(R->error), "%s", PROD_E_BOOTSTRAP);
@@ -189,11 +201,12 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // ---------- diagnóstico quando a reconstrução falha
     if (!state_eff) {
         st = GetTickCount64();
-        sf_diagnose(o->pid, o->module, R->gt_attempted ? &R->gtrep.ca : NULL, NULL,
+        sf_diagnose(o->pid, o->module, R->gt_attempted ? &R->gtrep.ca : NULL, o->fp_needle, NULL,
                     R->bootstrap_present, R->gt_ok, R->state_valid, &R->sf);
         snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
         pr_stage(R, "state_fingerprint", strcmp(R->sf.diagnosis, "OK") == 0, R->sf.ms, R->sf.note);
         if (!strcmp(R->sf.diagnosis, "NO_VM")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_DM);
+        else if (!strcmp(R->sf.diagnosis, "VM_SEM_ANCORA")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_ANCORA);
         else if (!strcmp(R->sf.diagnosis, "GT_LAYOUT")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_GT_LAYOUT);
         else snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_VALID_GT);
         snprintf(R->status, sizeof(R->status), "FAILED");
@@ -331,9 +344,21 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // bootstrapping — a VM existe, o ambiente global ainda nao registrou "typeof")
     if (R->state_valid && !R->gt_ok && !R->gt_attempted) {
         unsigned long long ts = GetTickCount64();
-        sf_diagnose(o->pid, o->module, NULL, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
+        sf_diagnose(o->pid, o->module, NULL, o->fp_needle, NULL, R->bootstrap_present, 0, R->state_valid, &R->sf);
         snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
-        pr_stage(R, "state_fingerprint", 1, GetTickCount64() - ts, R->sf.note);
+        pr_stage(R, "state_fingerprint", !R->sf.abort, GetTickCount64() - ts, R->sf.note);
+        if (R->sf.abort) {
+            // VM viva sem âncora de conteúdo (ex.: bootstrapping): não há ambiente global para
+            // carregar chunk nenhum. Aborta aqui, antes de tocar em f_call.
+            snprintf(R->error, sizeof(R->error), "%s",
+                     !strcmp(R->sf.diagnosis, "VM_SEM_ANCORA") ? PROD_E_NO_ANCORA :
+                     !strcmp(R->sf.diagnosis, "NO_VM") ? PROD_E_NO_DM :
+                     !strcmp(R->sf.diagnosis, "GT_LAYOUT") ? PROD_E_GT_LAYOUT : PROD_E_NO_VALID_GT);
+            snprintf(R->status, sizeof(R->status), "FAILED");
+            CloseHandle(hp);
+            prod_write_json(o, R);
+            return 0;
+        }
     }
 
     // ---------- estágio 4: motor de chamada

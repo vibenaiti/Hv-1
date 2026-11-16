@@ -31,6 +31,7 @@ start_victim() {
   L=$(grep -o 'L=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   GT=$(grep -o 'gt=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   FC=$(grep -o 'fcall=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
+  FLT=$(grep -o 'fault=0x[0-9A-F]*' "$LOG" | cut -d= -f2)   # candidato que sempre falha (RVA muda com a build)
   DIE=$(grep -o 'die=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   AFI=0x1380
 }
@@ -85,10 +86,19 @@ ck "$("$PY" -c "import json;d=json.load(open(r'$J'));b=d['bootstrap_wait'];print
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));s=d['state_scanner'];print(s['status'],s['source'])" 2>&1)" "VALID gt_reconstructor" "state_scanner: VALID e fonte gt_reconstructor"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['production_run']['status'],d['lua_exec_status'],d['test_output'])" 2>&1)" "SUCCESS SUCCESS chunk retornou numero 1" "execução do snippet após a reconstrução"
 
+echo "== 5c2. veredito do fingerprint decide o pipeline =="
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(d['state_fingerprint']['diagnosis'])" 2>&1)" "VM_COM_ANCORA" "state válido + âncora presente -> VM_COM_ANCORA (não aborta)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(d['production_run']['status'])" 2>&1)" "SUCCESS" "VM_COM_ANCORA segue para a execução"
+# âncora primária sem TString (com estado válido) = o caso medido do bootstrapping -> aborta
+OUT=$(HV_FP_NEEDLE=zzz_nao_existe_xyz "$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FC" C:/hv/prod_noanc.json 2>&1)
+ck "$(echo "$OUT" | grep -c 'VM_SEM_ANCORA abort=1')" 1 "VM viva sem âncora -> VM_SEM_ANCORA"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_noanc.json'));p=d['production_run'];print(p['error'],p['target_alive'],d['test_output']=='')" 2>&1)" "ERROR_NO_ANCORA True True" "ERROR_NO_ANCORA, alvo vivo, nenhuma saída de teste"
+ck "$(echo "$OUT" | grep -c 'MEASURE lx:')" 0 "nem chega a abrir o motor de chamada (nenhuma chamada feita)"
+
 echo "== 5d. aborto por segurança quando a CallS não valida =="
-# f_call apontando para o candidato que sempre falha (rva 0x35E0 no alvo de controle): a linha de
+# f_call apontando para o candidato que sempre falha ($FLT, lido do alvo): a linha de
 # base do isolamento falha e o runner NÃO pode chamar f_call com struct não validada.
-OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0x35E0 C:/hv/prod_abort.json 2>&1)
+OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FLT" C:/hv/prod_abort.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'ABORTA - isolamento nao validou a CallS')" 1 "isolamento que não valida a CallS aborta a chamada"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['exec_aborted'],d['lua_exec_status'].startswith('ERROR: execucao abortada'),d['test_output']=='')" 2>&1)" "True True True" "JSON: exec_aborted=true, sem saída de teste"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_abort.json'));print(d['production_run']['target_alive'])" 2>&1)" "True" "alvo sobrevive ao aborto"

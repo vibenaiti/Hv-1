@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
         o.poison_mask = 1u;               // só ci+0x00 (o ponteiro de função)
         o.window = 0x80;
         o.use_pfunc_resolver = (o.f_call_rva == 0) ? 1 : 0;   // sem RVA: exercita o caminho XREF/pfunc
+        o.fp_needle = getenv("HV_FP_NEEDLE");                // teste do classificador (default "typeof")
         ProdReport r; memset(&r, 0, sizeof(r));
         int ok = prod_run(&o, &r);
         printf("PROD cal=%s build=%s hash=%s f_call=0x%llX fonte=%s fallback=%d abi=%s\n",
