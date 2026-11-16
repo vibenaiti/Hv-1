@@ -73,4 +73,9 @@ Binários (`sha256` dos executáveis shipados desta rodada):
 - `rcm_selftest.exe`  7af3776b1de8cf1e6b1f1d492e0301068b1114611c7688fc67da4297623522a0
 - `state_scanner.exe` d2719e067b695a74298bff07566cb04646ed58861a63387d7e895b8fffd589a2
 
+Artefatos do produto (inalterados nesta rodada, exigidos pelo `verify-all.sh`):
+- `mo-rbx-host.exe`  6c1f33e849078adfe06a0f57778a0a2ede71829f012422c8d932bdfac443486f
+- `mo-rbx-ui.exe`    07295a7e39d32ba16d9c0c33f33cfb04aeb34caf9f1325dfa33851c660cf18af
+- `mo-client.dll`    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
 Mesmos valores em `release-notes-v3.5.43.sha256`.
