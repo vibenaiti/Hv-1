@@ -8,6 +8,7 @@
 #include <windows.h>
 #include "lua_candidate_validator.h"
 #include "abi_fault_isolator.h"
+#include "production_optimizer.h"
 
 struct LxReport {
     unsigned long long f_call_va;
@@ -45,3 +46,8 @@ int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsign
                    unsigned long long fcall_va, const char* source, const char* log_dir,
                    int isolate, unsigned int poison_mask, unsigned long long window,
                    AfiReport* abi_out, LxReport* out);
+// igual, com cache de layout da ABI: se o cache validar na struct viva, a sonda é dispensada.
+int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                          unsigned long long fcall_va, const char* source, const char* log_dir,
+                          int isolate, unsigned int poison_mask, unsigned long long window,
+                          PoAbiCache* abi_cache, AfiReport* abi_out, LxReport* out);

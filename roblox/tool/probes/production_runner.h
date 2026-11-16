@@ -79,6 +79,7 @@ struct ProdOpts {
     const char* rva_cache_path;      // 0 -> C:\hv\rva_cache.json
     const char* state_cache_path;    // 0 -> C:\hv\gt_cache.json
     const char* snippet_name;        // 0 -> "hv_snippet"
+    const char* abi_cache_path;      // 0 -> C:\hv\abi_cache.json
     unsigned long long net_wait_ms;  // teto da espera de rede no cenário UNSTABLE_NETWORK (0 -> 30000)          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
     unsigned int poison_mask;        // bit n = pode sondar ci+8n (0 = default seguro: só o offset 0)
     unsigned long long window;       // bytes do Pfunc para atribuir falha in-window
@@ -112,11 +113,13 @@ struct ProdReport {
     // ---- otimização, cenário e telemetria
     PoRvaCache rvaca;
     PoStateCache stca;
+    PoAbiCache abica;
     ShReport sh;
     Telemetry tele;
     PoSnippet snip;
     char rva_source[24];             // "explicit" | "cache" | "calibrator" | "table" | ""
     int cal_failures, gt_failures, net_waited;
+    char luau_why[256];              // por que o luau_load não (ou não pôde ser) resolvido
     unsigned long long chain_ms;     // do início ao fim do estágio de execução (cadeia quente)
     int gt_attempted, gt_ok;
     char gt_status[20];              // RECONSTRUCTED | FAILED | SKIPPED

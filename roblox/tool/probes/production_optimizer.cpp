@@ -59,6 +59,20 @@ int po_rva_cache_load(const char* path, PoRvaCache* out) {
     if ((v = strstr(buf, "\"throw_rva\""))) out->throw_rva = strtoull(strchr(v, ':') + 1, NULL, 0);
     if ((v = strstr(buf, "\"rawrun_rva\""))) out->rawrun_rva = strtoull(strchr(v, ':') + 1, NULL, 0);
     if ((v = strstr(buf, "\"f_call_rva\""))) out->f_call_rva = strtoull(strchr(v, ':') + 1, NULL, 0);
+    if ((v = strstr(buf, "\"luau_load_rva\""))) out->luau_load_rva = strtoull(strchr(v, ':') + 1, NULL, 0);
+    if ((v = strstr(buf, "\"base_address\""))) out->base_address = strtoull(strchr(v, ':') + 1, NULL, 0);
+    if ((v = strstr(buf, "\"version\""))) {          // build_version cai para "version" em cache antigo
+        char* q = strchr(v, ':'); q = strchr(q, '"');
+        char* e = q ? strchr(q + 1, '"') : NULL;
+        if (e) { size_t L = (size_t)(e - q - 1); if (L >= sizeof(out->build_version)) L = sizeof(out->build_version) - 1;
+                 memcpy(out->build_version, q + 1, L); out->build_version[L] = 0; }
+    }
+    if ((v = strstr(buf, "\"build_version\""))) {
+        char* q = strchr(v, ':'); q = strchr(q, '"');
+        char* e = q ? strchr(q + 1, '"') : NULL;
+        if (e) { size_t L = (size_t)(e - q - 1); if (L >= sizeof(out->build_version)) L = sizeof(out->build_version) - 1;
+                 memcpy(out->build_version, q + 1, L); out->build_version[L] = 0; }
+    }
     if ((v = strstr(buf, "\"hash\""))) {
         char* q = strchr(v, ':'); q = strchr(q, '"');
         char* e = q ? strchr(q + 1, '"') : NULL;
@@ -83,6 +97,15 @@ int po_rva_cache_validate(DWORD pid, const char* module, PoRvaCache* c) {
     unsigned char b16[16] = {0};
     c->anchor_ok = (c->throw_rva && po_rd(hp, base + c->throw_rva, b16, 16) &&
                     !memcmp(b16, PO_AOB_THROW, 16)) ? 1 : 0;
+    // 1b. prólogo: os 4 primeiros bytes da RVA de f_call têm de ser legíveis e não ser 0xCC/nops
+    {
+        unsigned char p4[4] = {0};
+        c->prologue_ok = 0;
+        if (c->f_call_rva && po_rd(hp, base + c->f_call_rva, p4, 4))
+            c->prologue_ok = (p4[0] != 0xCC && p4[0] != 0x00 && !(p4[0] == 0x90 && p4[1] == 0x90)) ? 1 : 0;
+    }
+    // 1c. base do módulo: se o cache guardou base e ela mudou, o ASLR mudou (sem PIE fixo)
+    c->base_ok = (c->base_address == 0 || c->base_address == base) ? 1 : 0;
     // 2. o perfil CallS tem de re-classificar em f_call
     unsigned char fb[32] = {0};
     if (c->f_call_rva && po_rd(hp, base + c->f_call_rva, fb, sizeof(fb))) {
@@ -93,26 +116,30 @@ int po_rva_cache_validate(DWORD pid, const char* module, PoRvaCache* c) {
     } else c->profile_ok = 0;
     CloseHandle(hp);
     c->ms_validate = GetTickCount64() - t0;
-    c->valid = (c->anchor_ok && c->profile_ok) ? 1 : 0;
+    c->valid = (c->anchor_ok && c->profile_ok && c->prologue_ok && c->base_ok) ? 1 : 0;
     if (!c->valid)
         snprintf(c->reason, sizeof(c->reason),
-                 "cache rejeitado: ancora AOB casa=%d, perfil CallS=%d (%llu ms)", c->anchor_ok,
-                 c->profile_ok, c->ms_validate);
+                 "cache rejeitado: ancora=%d perfil=%d prologo=%d base=%d (%llu ms)", c->anchor_ok,
+                 c->profile_ok, c->prologue_ok, c->base_ok, c->ms_validate);
     else
         snprintf(c->reason, sizeof(c->reason), "cache validado no processo vivo (%llu ms)", c->ms_validate);
-    printf("MEASURE po: rva_cache validado=%d anchor=%d perfil=%d (%s)\n", c->valid, c->anchor_ok,
-           c->profile_ok, c->reason);
+    printf("MEASURE po: rva_cache validado=%d anchor=%d perfil=%d prologo=%d base=%d (%s)\n", c->valid,
+           c->anchor_ok, c->profile_ok, c->prologue_ok, c->base_ok, c->reason);
     return c->valid;
 }
 
-int po_rva_cache_save(const char* path, const RvaCalReport* cal, const BdReport* bd, const char* module) {
+int po_rva_cache_save(const char* path, const RvaCalReport* cal, const BdReport* bd, const char* module,
+                      unsigned long long base, unsigned long long luau_load_rva) {
     FILE* f = fopen(path ? path : PO_PATH_RVA, "wb");
     if (!f) return 0;
     fprintf(f, "{\n  \"generated_by\": \"hv_dr v3.5.39\",\n  \"module\": \"%s\",\n", module ? module : "?");
-    fprintf(f, "  \"version\": \"%s\",\n  \"hash\": \"%s\",\n", bd->version, bd->hash);
+    fprintf(f, "  \"version\": \"%s\",\n  \"build_version\": \"%s\",\n  \"hash\": \"%s\",\n",
+            bd->version, bd->version, bd->hash);
     fprintf(f, "  \"text_size\": %llu,\n  \"throw_rva\": %llu,\n  \"rawrun_rva\": %llu,\n  \"f_call_rva\": %llu,\n",
             cal->text_size, cal->throw_rva, cal->rawrun_rva, cal->f_call_rva);
-    fprintf(f, "  \"cal_ms\": %llu,\n  \"note\": \"validado por AOB da ancora + perfil CallS antes de usar\"\n}\n", cal->ms);
+    fprintf(f, "  \"luau_load_rva\": %llu,\n", luau_load_rva);
+    fprintf(f, "  \"base_address\": %llu,\n", base);
+    fprintf(f, "  \"cal_ms\": %llu,\n  \"note\": \"validado por AOB da ancora + perfil CallS + prologo + base antes de usar\"\n}\n", cal->ms);
     fclose(f);
     printf("MEASURE po: rva_cache gravado em %s\n", path ? path : PO_PATH_RVA);
     return 1;
@@ -196,6 +223,163 @@ int po_state_cache_save(const char* path, DWORD pid, const char* module, const c
     fprintf(f, "  \"note\": \"chave = pid + create_time + base; validado por leitura antes de usar\"\n}\n");
     fclose(f);
     printf("MEASURE po: gt_cache gravado em %s\n", path ? path : PO_PATH_STATE);
+    return 1;
+}
+
+
+// Resolve a RVA do carregador de bytecode pela cadeia ESTRUTURAL:
+//   global "loadstring" (TValue tt=7/CClosure) -> campo de ponteiro para a função C do cliente
+//   -> varredura E8 dentro dessa função -> candidato a luau_load.
+// Devolve 0 se não fechar; cada passo é validado por leitura (ponteiro na imagem, bytes legíveis).
+unsigned long long po_resolve_luau_load(DWORD pid, const char* module, unsigned long long gt,
+                                        char* why, size_t cap) {
+    if (!gt) { snprintf(why, cap, "sem gt (DataModel ausente): a cadeia comeca no global loadstring"); return 0; }
+    unsigned long long tv = 0, val = 0; int tt = -1;
+    if (!tobject_find_global(pid, module, gt, "loadstring", &tv, &val, &tt)) {
+        snprintf(why, cap, "global loadstring ausente no gt (ambiente global incompleto)");
+        return 0;
+    }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    unsigned long long base = 0, bend = 0;
+    if (!hp || !po_modrange(pid, module, &base, &bend)) {
+        snprintf(why, cap, "sem acesso ao modulo"); if (hp) CloseHandle(hp); return 0;
+    }
+    // CClosure (Roblox/Luau): o campo de funcao C fica num qword da closure; procura em +0x00..+0x40
+    unsigned long long f = 0; unsigned int foff = 0;
+    for (unsigned int off = 0; off <= 0x40; off += 8) {
+        unsigned long long q = 0;
+        if (!po_rd(hp, val + off, &q, 8)) continue;
+        if (q >= base && q < bend) { f = q; foff = off; break; }
+    }
+    if (!f) { snprintf(why, cap, "nenhum ponteiro para a imagem em CClosure(0x%llX) tt=%d", val, tt); CloseHandle(hp); return 0; }
+    unsigned long long frva = f - base;
+    // XREF: dentro dos primeiros 0x600 bytes da funcao, os alvos de `call rel32` que caem na imagem
+    unsigned char buf[0x600];
+    if (!po_rd(hp, f, buf, sizeof(buf))) { snprintf(why, cap, "corpo do C function ilegivel"); CloseHandle(hp); return 0; }
+    int nc = 0; unsigned long long best = 0;
+    for (size_t i = 0; i + 5 <= sizeof(buf); i++) {
+        if (buf[i] != 0xE8) continue;
+        int d = 0; memcpy(&d, buf + i + 1, 4);
+        long long tgt = (long long)frva + (long long)i + 5 + d;
+        if (tgt < 0 || tgt >= (long long)(bend - base)) continue;
+        nc++;
+        if (!best) best = (unsigned long long)tgt;
+    }
+    CloseHandle(hp);
+    snprintf(why, cap,
+             "CClosure+f=0x%llX campo+0x%X -> %d call(s) na imagem; candidato luau_load=0x%llX "
+             "(validacao por execucao pendente: exige DM para ter loadstring vivo)", frva, foff, nc, best);
+    return best;
+}
+
+static unsigned long long g_luau_load_rva = 0;
+void po_set_luau_load(unsigned long long rva) { g_luau_load_rva = rva; }
+unsigned long long po_get_luau_load(void) { return g_luau_load_rva; }
+
+// ---------------- layout da ABI (CallInfo/CallS) ----------------
+int po_abi_cache_load(const char* path, PoAbiCache* out) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->path, sizeof(out->path), "%s", path ? path : PO_PATH_ABI);
+    unsigned long long t0 = GetTickCount64();
+    FILE* f = fopen(out->path, "rb");
+    if (!f) { snprintf(out->reason, sizeof(out->reason), "sem cache (%s ausente)", out->path); return 0; }
+    char buf[2048]; memset(buf, 0, sizeof(buf));
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    out->loaded = 1;
+    char* v;
+    if ((v = strstr(buf, "\"struct_size\""))) out->struct_size = strtoull(strchr(v, ':') + 1, NULL, 0);
+    if ((v = strstr(buf, "\"probes\""))) out->n_probe = (int)strtol(strchr(v, ':') + 1, NULL, 0);
+    // campos: procura pares {"offset": N, "expect": M}
+    char* q = buf;
+    while ((q = strstr(q, "\"offset\"")) != NULL && out->n_field < 8) {
+        unsigned long long off = strtoull(strchr(q, ':') + 1, NULL, 0);
+        char* kp = strstr(q, "\"kind\"");
+        int kind = kp ? (int)strtol(strchr(kp, ':') + 1, NULL, 0) : 3;
+        char* e = strstr(q, "\"expect\"");
+        if (!e) break;
+        unsigned long long ex = strtoull(strchr(e, ':') + 1, NULL, 0);
+        out->field[out->n_field].offset = (unsigned int)off;
+        out->field[out->n_field].kind = kind;
+        out->field[out->n_field].expect = ex;
+        out->n_field++;
+        q = e + 8;
+    }
+    out->ms_load = GetTickCount64() - t0;
+    printf("MEASURE po: abi_cache carregado (%s) campos=%d struct_size=0x%llX probes=%d %llu ms\n",
+           out->path, out->n_field, out->struct_size, out->n_probe, out->ms_load);
+    return 1;
+}
+
+int po_abi_cache_save(const char* path, const AfiReport* rep, unsigned long long ci_va,
+                      unsigned long long size, HANDLE hp) {
+    FILE* f = fopen(path ? path : PO_PATH_ABI, "wb");
+    if (!f) return 0;
+    fprintf(f, "{\n  \"generated_by\": \"hv_dr v3.5.40\",\n  \"struct_size\": %llu,\n  \"probes\": %d,\n  \"struct_va\": %llu,\n",
+            size, rep->n_probe, ci_va);
+    fprintf(f, "  \"fields\": [");
+    // as sondas que derivaram offset: o valor esperado do campo é o que a struct tem ao convergir
+    int n = 0;
+    for (int i = 0; i < rep->n_probe && n < 8; i++) {
+        if (rep->probe[i].status != 1) continue;
+        // classe do campo medida pela FORMA do valor na struct viva (não pelo endereço da falha,
+        // que em muitas sondas vem 0xFFFF... porque o sistema não preenche ExceptionInformation):
+        //   valor 0 ou < 0x10000 -> inteiro pequeno; valor legível -> ponteiro; senão igualdade.
+        unsigned long long v = 0;
+        int readable = (rep->probe[i].orig >= 0x10000ULL) && po_rd(hp, rep->probe[i].orig, &v, 8);
+        int kind = readable ? 1 : (rep->probe[i].orig < 0x10000ULL ? 2 : 3);
+        fprintf(f, "%s{\"offset\": %u, \"kind\": %d, \"expect\": %llu, \"attrib\": \"%s\"}",
+                n ? ", " : "", rep->probe[i].offset, kind, rep->probe[i].orig, rep->probe[i].attrib);
+        n++;
+    }
+    fprintf(f, "],\n  \"note\": \"validado relendo a struct semeada antes de usar\"\n}\n");
+    fclose(f);
+    printf("MEASURE po: abi_cache gravado em %s (%d campo(s))\n", path ? path : PO_PATH_ABI, n);
+    return n > 0;
+}
+
+int po_abi_cache_validate(const PoAbiCache* c, HANDLE hp, unsigned long long ci_va) {
+    PoAbiCache* m = (PoAbiCache*)c;                 // só para gravar o veredito
+    unsigned long long t0 = GetTickCount64();
+    if (!c->loaded) { snprintf(m->reason, sizeof(m->reason), "nada carregado"); return 0; }
+    if (c->n_field == 0) {
+        snprintf(m->reason, sizeof(m->reason), "cache sem campos derivados (nada a reaproveitar)");
+        m->ms_validate = GetTickCount64() - t0;
+        return 0;
+    }
+    // Re-leitura da struct semeada: cada campo do cache tem de casar com o valor esperado.
+    // É a única checagem honesta: offsets sozinhos não dizem nada, o CONTEÚDO diz.
+    for (int i = 0; i < c->n_field; i++) {
+        unsigned long long v = 0;
+        if (!po_rd(hp, ci_va + c->field[i].offset, &v, 8)) {
+            snprintf(m->reason, sizeof(m->reason), "campo +0x%X ilegivel", c->field[i].offset);
+            m->ms_validate = GetTickCount64() - t0;
+            return 0;
+        }
+        int ok = 0;
+        if (c->field[i].kind == 1) {                 // ponteiro: tem de estar mapeado
+            unsigned long long probe = 0;
+            ok = (v >= 0x10000ULL) && po_rd(hp, v, &probe, 8);
+        } else if (c->field[i].kind == 2) {          // inteiro pequeno
+            ok = (v < 0x10000ULL);
+        } else {                                     // igualdade exata
+            ok = (v == c->field[i].expect);
+        }
+        if (!ok) {
+            snprintf(m->reason, sizeof(m->reason),
+                     "campo +0x%X nao satisfaz a classe %d (valor lido 0x%llX)", c->field[i].offset,
+                     c->field[i].kind, v);
+            m->ms_validate = GetTickCount64() - t0;
+            return 0;
+        }
+    }
+    m->valid = 1;
+    m->ms_validate = GetTickCount64() - t0;
+    snprintf(m->reason, sizeof(m->reason),
+             "layout re-validado por classe: %d campo(s) na struct 0x%llX (%llu ms)",
+             c->n_field, ci_va, m->ms_validate);
+    printf("MEASURE po: abi_cache validado=%d (%s)\n", m->valid, m->reason);
     return 1;
 }
 

@@ -315,8 +315,15 @@ int main(int argc, char** argv) {
         o.window = 0x80;
         o.use_pfunc_resolver = (o.f_call_rva == 0) ? 1 : 0;   // sem RVA: exercita o caminho XREF/pfunc
         o.fp_needle = getenv("HV_FP_NEEDLE");                // teste do classificador (default "typeof")
-        o.rva_cache_path = getenv("HV_RVA_CACHE");           // caminho do cache de RVAs no teste
-        o.state_cache_path = getenv("HV_STATE_CACHE");       // caminho do cache de estado no teste
+        // caminhos de cache no teste: variável vazia vira NULL (o runner aplica o default)
+        {
+            const char* e1 = getenv("HV_RVA_CACHE");
+            const char* e2 = getenv("HV_STATE_CACHE");
+            const char* e3 = getenv("HV_ABI_CACHE");
+            o.rva_cache_path   = (e1 && e1[0]) ? e1 : NULL;
+            o.state_cache_path = (e2 && e2[0]) ? e2 : NULL;
+            o.abi_cache_path   = (e3 && e3[0]) ? e3 : NULL;
+        }
         ProdReport r; memset(&r, 0, sizeof(r));
         int ok = prod_run(&o, &r);
         printf("PROD cal=%s build=%s hash=%s f_call=0x%llX fonte=%s fallback=%d abi=%s\n",

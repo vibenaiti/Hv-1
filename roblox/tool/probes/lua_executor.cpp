@@ -97,6 +97,14 @@ int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsign
                    unsigned long long fcall_va, const char* source, const char* log_dir,
                    int isolate, unsigned int poison_mask, unsigned long long window,
                    AfiReport* abi_out, LxReport* out) {
+    return lx_execute_abi_cached(e, module, L, gt, fcall_va, source, log_dir, isolate, poison_mask,
+                                 window, NULL, abi_out, out);
+}
+
+int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L, unsigned long long gt,
+                          unsigned long long fcall_va, const char* source, const char* log_dir,
+                          int isolate, unsigned int poison_mask, unsigned long long window,
+                          PoAbiCache* abi_cache, AfiReport* abi_out, LxReport* out) {
     int derive = (abi_out == NULL && isolate == 0) ? 0 : 0;   // derive cego não é mais default
     (void)derive;
     if (!out) return 0;
@@ -164,7 +172,30 @@ int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsign
     // ---- 2b. ISOLAMENTO DA ABI (sonda) — mesma CallS da chamada real. Um qword por vez é
     // envenenado e restaurado; a atribuição é por janela de RIP (falhou dentro do Pfunc) ou por
     // proveniência (o endereço inacessível é o veneno). Nenhum valor é inventado no campo.
-    if (isolate) {
+    // cache de layout da ABI: validado contra a struct viva (CallS montada acima). Se valer, a
+    // sonda de falha é dispensada — o layout já foi derivado por falha real numa execução anterior.
+    int abi_cache_hit = 0;
+    if (isolate && abi_cache && abi_cache->loaded) {
+        if (po_abi_cache_validate(abi_cache, e->hp, cs_va)) {
+            abi_cache_hit = 1;
+            abi_cache->used = 1;
+            out->abi_attempted = 1;
+            out->abi_derived = 1;                 // layout reaproveitado (não sonda)
+            out->abi_iterations = 0;
+            out->abi_ms = abi_cache->ms_validate; // custo real: 0-1 ms de re-leitura
+            if (abi_out) { abi_out->stack_intact = -1; abi_out->derived = 1; abi_out->n_probe = 0;
+                          abi_out->n_fill = 0; snprintf(abi_out->status, sizeof(abi_out->status), "%s", abi_cache->reason); }
+            out->n_abi_offsets = 0;
+            for (int i = 0; i < abi_cache->n_field && out->n_abi_offsets < 8; i++)
+                out->abi_offsets[out->n_abi_offsets++] = abi_cache->field[i].offset;
+            snprintf(out->abi_status, sizeof(out->abi_status), "%s", abi_cache->reason);
+            printf("MEASURE lx: layout da ABI do cache (%s) -> sonda dispensada (%llu ms)\n",
+                   abi_cache->reason, abi_cache->ms_validate);
+        } else {
+            printf("MEASURE lx: cache de layout rejeitado (%s); rodando a sonda\n", abi_cache->reason);
+        }
+    }
+    if (isolate && !abi_cache_hit) {
         out->abi_attempted = 1;
         if (!abi_out) { AfiReport tmp; memset(&tmp, 0, sizeof(tmp)); abi_out = &tmp; }
         afi_isolate(e, fcall_va, L, cs_va, 0x10, window ? window : 0x80, poison_mask, abi_out);
@@ -201,6 +232,13 @@ int lx_execute_abi(RcEngine* e, const char* module, unsigned long long L, unsign
             out->abi_abort = 1;
             out->ms = GetTickCount64() - t0;
             return 0;
+        }
+        // derivação bem-sucedida: grava/atualiza o layout para as próximas execuções
+        if (abi_cache) {
+            unsigned long long csz = 0x10;
+            po_abi_cache_save(abi_cache->path, abi_out, cs_va, csz, e->hp);
+            abi_cache->loaded = 1; abi_cache->used = 0;
+            po_abi_cache_load(abi_cache->path, abi_cache);
         }
     }
 

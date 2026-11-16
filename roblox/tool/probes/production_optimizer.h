@@ -17,17 +17,20 @@
 #include <windows.h>
 #include "rva_calibrator.h"
 #include "build_detector.h"
+#include "abi_fault_isolator.h"
 
 #define PO_PATH_RVA   "C:\\hv\\rva_cache.json"
 #define PO_PATH_STATE "C:\\hv\\gt_cache.json"
+#define PO_PATH_ABI   "C:\\hv\\abi_cache.json"
 
 struct PoRvaCache {
     int loaded, valid, used;
     char path[512];
     char module[64], version[48], hash[64];
-    unsigned long long text_size, throw_rva, rawrun_rva, f_call_rva;
-    unsigned long long ms_load, ms_validate;
-    int anchor_ok, profile_ok;
+    unsigned long long text_size, throw_rva, rawrun_rva, f_call_rva, luau_load_rva;
+    unsigned long long base_address, ms_load, ms_validate;
+    char build_version[48];
+    int anchor_ok, profile_ok, prologue_ok, base_ok, version_ok;
     char reason[192];
 };
 
@@ -44,13 +47,40 @@ struct PoStateCache {
 // ---- RVAs
 int  po_rva_cache_load(const char* path, PoRvaCache* out);
 int  po_rva_cache_validate(DWORD pid, const char* module, PoRvaCache* c);
-int  po_rva_cache_save(const char* path, const RvaCalReport* cal, const BdReport* bd, const char* module);
+int  po_rva_cache_save(const char* path, const RvaCalReport* cal, const BdReport* bd, const char* module,
+                       unsigned long long base, unsigned long long luau_load_rva);
+// marca se a RVA do carregador de bytecode foi resolvida (o que libera o caminho de bytecode)
+void po_set_luau_load(unsigned long long rva);
+// resolve o carregador de bytecode pela cadeia global loadstring -> CClosure -> XREF (0 = não fechou)
+unsigned long long po_resolve_luau_load(DWORD pid, const char* module, unsigned long long gt,
+                                        char* why, size_t cap);
+unsigned long long po_get_luau_load(void);
 
 // ---- estado (gt + lua_State)
 int  po_state_cache_load(const char* path, PoStateCache* out);
 int  po_state_cache_validate(DWORD pid, const char* module, PoStateCache* c);
 int  po_state_cache_save(const char* path, DWORD pid, const char* module, const char* version,
                          unsigned long long base, unsigned long long state, unsigned long long gt);
+
+// ---- layout da ABI (CallInfo/CallS): cache do que a sonda de falha derivou
+struct PoAbiCache {
+    int loaded, valid, used;
+    char path[512];
+    unsigned long long struct_va, struct_size;
+    int n_field;
+    // kind: 1 = ponteiro mapeado (o valor TEM de ser legível), 2 = inteiro pequeno (<0x10000),
+    // 3 = igualdade exata. O valor em CallS.func muda a cada execução (endereço de pilha), então a
+    // validação só pode ser por CLASSE — medida no save e re-conferida no load.
+    struct { unsigned int offset; int kind; unsigned long long expect; } field[8];
+    int n_probe;                              // sondas que a derivação levou
+    unsigned long long ms_load, ms_validate;
+    char reason[192];
+};
+int  po_abi_cache_load(const char* path, PoAbiCache* out);
+int  po_abi_cache_save(const char* path, const AfiReport* rep, unsigned long long ci_va,
+                       unsigned long long size, HANDLE hp);
+// valida relendo a struct semeada: cada campo do cache tem de ter o valor esperado
+int  po_abi_cache_validate(const PoAbiCache* c, HANDLE hp, unsigned long long ci_va);
 
 // ---- snippet (fonte, digest): registro para telemetria; bytecode fica marcado como indisponivel
 struct PoSnippet {

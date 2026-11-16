@@ -105,7 +105,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // ---------- estágio 2b2: cache de RVAs (só vale depois de re-validado por leitura) ----------
     st = GetTickCount64();
     if (!o->f_call_rva && o->use_cache >= 0) {
-        po_rva_cache_load(o->rva_cache_path ? o->rva_cache_path : PO_PATH_RVA, &R->rvaca);
+        po_rva_cache_load((o->rva_cache_path && o->rva_cache_path[0]) ? o->rva_cache_path : PO_PATH_RVA, &R->rvaca);
         if (R->rvaca.loaded && po_rva_cache_validate(o->pid, o->module, &R->rvaca)) {
             R->rvaca.used = 1;
             snprintf(note, sizeof(note), "%s -> throw=0x%llX f_call=0x%llX", R->rvaca.reason,
@@ -148,7 +148,8 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         pr_stage(R, "rva_calibration", R->cal_ok, R->cal_ms, note);
         if (!R->cal_ok) R->cal_failures++;
         if (R->cal_ok && o->use_cache >= 0 && R->cal.f_call_rva && R->cal.rawrun_rva)
-            po_rva_cache_save(o->rva_cache_path ? o->rva_cache_path : PO_PATH_RVA, &R->cal, &R->bd, o->module);
+            po_rva_cache_save((o->rva_cache_path && o->rva_cache_path[0]) ? o->rva_cache_path : PO_PATH_RVA,
+                              &R->cal, &R->bd, o->module, R->base, po_get_luau_load());
         if (R->cal_ok && R->cal.f_call_rva) {   // publica já aqui: o JSON não depende do estágio seguinte
             R->f_call_rva = R->cal.f_call_rva;
             R->f_call_va = R->base + R->f_call_rva;
@@ -172,7 +173,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // cache de estado (gt + lua_State): só usa depois de re-validar por leitura no MESMO processo
     if (!state_eff && o->use_cache >= 0) {
         unsigned long long cs = GetTickCount64();
-        po_state_cache_load(o->state_cache_path ? o->state_cache_path : PO_PATH_STATE, &R->stca);
+        po_state_cache_load((o->state_cache_path && o->state_cache_path[0]) ? o->state_cache_path : PO_PATH_STATE, &R->stca);
         if (R->stca.loaded && po_state_cache_validate(o->pid, o->module, &R->stca)) {
             R->stca.used = 1;
             state_eff = R->stca.state;
@@ -408,7 +409,7 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         if (R->state_valid || state_eff) dm_present = dm_present || 1;
         sh_detect(build_known, dm_present, &R->sh.net, &R->sh);
         if (R->gtrep.gt && state_eff && o->use_cache >= 0 && !R->stca.used)
-            po_state_cache_save(o->state_cache_path ? o->state_cache_path : PO_PATH_STATE, o->pid,
+            po_state_cache_save((o->state_cache_path && o->state_cache_path[0]) ? o->state_cache_path : PO_PATH_STATE, o->pid,
                                 o->module, R->bd.version, R->base, state_eff, R->gtrep.gt);
     }
     // estado valido mas gt nao reconstruido: diagnostico informativo (caso medido no 0.747 em
@@ -459,10 +460,31 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     st = GetTickCount64();
     unsigned int mask = o->poison_mask ? o->poison_mask : 1u;       // default: só ci+0x00
     unsigned long long window = o->window ? o->window : 0x80;
+    // ---------- resolução do carregador de bytecode (luau_load) via cadeia do global loadstring
+    {
+        char why[256] = {0};
+        unsigned long long lr = 0;
+        if (R->gt) lr = po_resolve_luau_load(o->pid, o->module, R->gt, why, sizeof(why));
+        else snprintf(why, sizeof(why), "gt nao reconstruido: sem ambiente global para achar \"loadstring\"");
+        if (lr) { po_set_luau_load(lr); R->snip.bytecode_available = 0; }
+        snprintf(R->luau_why, sizeof(R->luau_why), "%s", why);
+        pr_stage(R, "luau_load", lr != 0, 0, why);
+    }
+
+    // cache do layout da ABI (abi_cache.json): validado na struct viva por lx
+    if (o->use_cache >= 0) {
+        unsigned long long cs2 = GetTickCount64();
+        po_abi_cache_load((o->abi_cache_path && o->abi_cache_path[0]) ? o->abi_cache_path : PO_PATH_ABI, &R->abica);
+        pr_stage(R, "abi_cache", R->abica.loaded, GetTickCount64() - cs2,
+                 R->abica.loaded ? "cache de layout carregado (validação na struct viva)" : "sem cache de layout");
+        printf("MEASURE prod: abi_cache path=%s loaded=%d fields=%d\n",
+               (o->abi_cache_path && o->abi_cache_path[0]) ? o->abi_cache_path : PO_PATH_ABI,
+               R->abica.loaded, R->abica.n_field);
+    }
     LxReport lx; memset(&lx, 0, sizeof(lx));
     AfiReport abi; memset(&abi, 0, sizeof(abi));
-    int exec_ret = lx_execute_abi(&eng, o->module, R->state_va, R->gt, R->f_call_va, o->snippet,
-                                 o->log_dir, o->derive_abi, mask, window, &abi, &lx);
+    int exec_ret = lx_execute_abi_cached(&eng, o->module, R->state_va, R->gt, R->f_call_va, o->snippet,
+                                        o->log_dir, o->derive_abi, mask, window, &R->abica, &abi, &lx);
     R->abi = abi;
     R->abi_attempted = lx.abi_attempted;
     R->abi_derived = abi.derived;
@@ -529,6 +551,8 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         snprintf(R->status, sizeof(R->status), "%s", R->lx_ok ? "SUCCESS" : "FAILED");
     }
     R->chain_ms = GetTickCount64() - t_chain0;
+    printf("MEASURE prod: abi_cache loaded=%d valid=%d used=%d fields=%d\n", R->abica.loaded,
+           R->abica.valid, R->abica.used, R->abica.n_field);
     rcm_close(&eng);
     CloseHandle(hp);
     R->total_ms = GetTickCount64() - t0;
@@ -714,6 +738,28 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 t->dm_polls, t->needle_hits, t->valid_tstrings, t->diagnosis,
                 t->rva_cache_used ? "true" : "false", t->gt_cache_used ? "true" : "false",
                 t->snippet_digest, e4);
+    }
+    {
+        PoRvaCache* rc = (PoRvaCache*)&r->rvaca;
+        PoAbiCache* ac = (PoAbiCache*)&r->abica;
+        char e5[260]; pr_esc(ac->reason, e5, sizeof(e5));
+        unsigned long long lr = po_get_luau_load();
+        char e6[300]; pr_esc(r->luau_why, e6, sizeof(e6));
+        fprintf(jf, "  \"luau_load_resolution\": {\"rva\": \"0x%llX\", \"cache_rva\": \"0x%llX\","
+                    " \"status\": \"%s\", \"bytecode_available\": %s, \"why\": \"%s\"},\n",
+                lr, rc->luau_load_rva, lr ? "CANDIDATE" : "FAILED",
+                lr ? "false" : "false",      // bytecode só com validação por execução (pendente)
+                lr ? e6 : (r->snip.bytecode_available ? e6 : "sem RVA de luau_load: caminho de bytecode desligado"));
+        fprintf(jf, "  \"rva_cache_validation\": {\"build_version\": \"%s\", \"cache_build_version\": \"%s\","
+                    " \"base_address\": \"0x%llX\", \"cache_base\": \"0x%llX\", \"version_ok\": %s,"
+                    " \"base_ok\": %s, \"cache_used\": %s, \"calibration_ms\": %llu},\n",
+                r->bd.version, rc->build_version, r->base, rc->base_address,
+                (rc->build_version[0] && !strcmp(rc->build_version, r->bd.version)) ? "true" : "false",
+                rc->base_ok ? "true" : "false", rc->used ? "true" : "false", r->cal_ms);
+        fprintf(jf, "  \"abi_cache_validation\": {\"loaded\": %s, \"valid\": %s, \"layout_used\": %s,"
+                    " \"fields\": %d, \"derivation_ms\": %llu, \"note\": \"%s\"},\n",
+                ac->loaded ? "true" : "false", ac->valid ? "true" : "false", ac->used ? "true" : "false",
+                ac->n_field, r->abi_ms, e5);
     }
     fprintf(jf, "  \"state_scanner\": {\"lua_state\": \"0x%llX\", \"status\": \"%s\", \"source\": \"%s\","
                 " \"gt\": \"0x%llX\"},\n",
