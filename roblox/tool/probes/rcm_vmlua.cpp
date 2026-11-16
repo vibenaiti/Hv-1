@@ -28,6 +28,19 @@ static unsigned long long g_result_ts = 0;   // TString do resultado (alocada po
 #define OFF_STACK   0x1000
 #define OFF_L       0x1800
 #define OFF_RESULT  0x0900                  // TString do resultado
+// ---- hierarquia falsa DataModel -> Players -> LocalPlayer (controle POSITIVO do CENSUS_VALIDATION)
+#define OFF_DM      0x2000
+#define OFF_PLAYERS 0x2200
+#define OFF_LP      0x2400
+#define OFF_VEC_DM  0x2600
+#define OFF_VEC_PL  0x2620
+#define OFF_ARR_DM  0x2680                  // array de ponteiros de filhos do DM
+#define OFF_ARR_PL  0x26A0
+#define OFF_CD_DM   0x2700
+#define OFF_CD_PL   0x2740
+#define OFF_STR_DM  0x2800
+#define OFF_STR_PL  0x2840
+#define OFF_STR_LP  0x2880
 
 static unsigned long long fake_ts(const char* s) {
     // TString sintetica: tt=5, len, data. Sem hash (nao entra na string table).
@@ -163,6 +176,44 @@ static unsigned long long fake_pcall_fault(unsigned long long L, int a, int b, i
     return 0;
 }
 
+// std::string sintetica da MSVC: len (<16) em +0x10, bytes inline em +0x00
+static void fake_msvc_str_at(unsigned long long off, const char* s) {
+    unsigned char* p = g_page + off;
+    size_t n = strlen(s);
+    if (n >= 16) n = 15;                       // a fixture so' exercita o caso INLINE de proposito
+    memset(p, 0, 0x40);
+    memcpy(p, s, n);
+    unsigned long long len = n;
+    memcpy(p + 0x10, &len, 8);
+}
+
+// Instancia sintetica: classe em +0x18 (ponteiro para ClassDescriptor), nome em +0x68
+// (ponteiro para std::string) e filhos em +0x70 (ponteiro para {start,end,cap}).
+static void fake_inst_at(unsigned long long off, unsigned long long cd_off, unsigned long long str_off,
+                         unsigned long long vec_off) {
+    unsigned char* p = g_page + off;
+    memset(p, 0, 0x100);
+    unsigned long long cd = g_base + cd_off, sp = g_base + str_off, vp = g_base + vec_off;
+    memcpy(p + 0x18, &cd, 8);
+    memcpy(p + 0x68, &sp, 8);
+    memcpy(p + 0x70, &vp, 8);
+}
+
+static void fake_vec_at(unsigned long long vec_off, unsigned long long arr_off, int n) {
+    unsigned char* p = g_page + vec_off;
+    memset(p, 0, 0x20);
+    unsigned long long start = g_base + arr_off, end = start + (unsigned long long)n * 8;
+    unsigned long long cap = end;
+    memcpy(p, &start, 8); memcpy(p + 8, &end, 8); memcpy(p + 0x10, &cap, 8);
+}
+
+static void fake_cd_at(unsigned long long cd_off, unsigned long long str_off) {
+    unsigned char* p = g_page + cd_off;
+    memset(p, 0, 0x40);
+    unsigned long long sp = g_base + str_off;
+    memcpy(p + 0x08, &sp, 8);
+}
+
 int vmlua_build(VmLuaInfo* info) {
     g_page = (unsigned char*)VirtualAlloc(NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!g_page) return 0;
@@ -172,6 +223,35 @@ int vmlua_build(VmLuaInfo* info) {
     unsigned long long ts_typeof = fake_ts("typeof");
     unsigned long long ts_game = fake_ts("game");
     unsigned long long ts_result = fake_ts("Instance");
+
+    // ---- hierarquia falsa: DataModel -> Players -> LocalPlayer (controle POSITIVO do censo).
+    // O LocalPlayer leva o pai em +0x40 (unico qword da janela igual a Players) e um userId em +0x48.
+    unsigned long long dm_va = g_base + OFF_DM, pl_va = g_base + OFF_PLAYERS, lp_va = g_base + OFF_LP;
+    {
+        fake_msvc_str_at(OFF_STR_DM, "DataModel");
+        fake_msvc_str_at(OFF_STR_PL, "Players");
+        fake_msvc_str_at(OFF_STR_LP, "JogadorTeste");
+        fake_cd_at(OFF_CD_DM, OFF_STR_DM);
+        fake_cd_at(OFF_CD_PL, OFF_STR_PL);
+        fake_inst_at(OFF_DM, OFF_CD_DM, OFF_STR_DM, OFF_VEC_DM);
+        fake_inst_at(OFF_PLAYERS, OFF_CD_PL, OFF_STR_PL, OFF_VEC_PL);
+        fake_inst_at(OFF_LP, OFF_CD_PL, OFF_STR_LP, OFF_VEC_PL);
+        // classe do LocalPlayer tem de ser "Player": usa um CD proprio com esse nome
+        fake_msvc_str_at(OFF_STR_LP + 0x20, "Player");
+        fake_cd_at(OFF_CD_PL + 0x20, OFF_STR_LP + 0x20);
+        unsigned long long cd_player = g_base + OFF_CD_PL + 0x20;
+        memcpy(g_page + OFF_LP + 0x18, &cd_player, 8);
+        // pai e userId
+        memcpy(g_page + OFF_LP + 0x40, &pl_va, 8);
+        unsigned long long uid = 4242424242ULL;
+        memcpy(g_page + OFF_LP + 0x48, &uid, 8);
+        // vetores de filhos
+        fake_vec_at(OFF_VEC_DM, OFF_ARR_DM, 1);
+        fake_vec_at(OFF_VEC_PL, OFF_ARR_PL, 1);
+        memcpy(g_page + OFF_ARR_DM, &pl_va, 8);      // DM -> Players
+        memcpy(g_page + OFF_ARR_PL, &lp_va, 8);      // Players -> LocalPlayer
+        (void)dm_va;
+    }
 
     // ---- LuaTable (2^2 = 4 nos)
     unsigned char* tbl = g_page + OFF_TABLE;
@@ -183,7 +263,7 @@ int vmlua_build(VmLuaInfo* info) {
     unsigned char* nodes = g_page + OFF_NODES;
     put_tv(nodes + 0 * 0x20, (unsigned long long)(ULONG_PTR)fake_typeof, 7);        // valor "typeof"
     put_tv(nodes + 0 * 0x20 + 0x10, ts_typeof, 5);
-    put_tv(nodes + 1 * 0x20, 0x1234, 8);                                            // valor "game"
+    put_tv(nodes + 1 * 0x20, g_base + OFF_DM, 8);                                   // valor "game" -> DataModel falso
     put_tv(nodes + 1 * 0x20 + 0x10, ts_game, 5);
     unsigned long long ts_load = fake_ts("loadstring");
     put_tv(nodes + 2 * 0x20, (unsigned long long)(ULONG_PTR)fake_loadstring, 7);      // valor "loadstring"

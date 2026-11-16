@@ -123,3 +123,68 @@ struct PoLocalBootstrap {
     char why[192];
 };
 int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out);
+
+// ---- censo de strings de SERVICO (READ-ONLY, diagnostico de contexto) ----
+// O que isto prova: onde no .text vivo existem os nomes de servico que um script de wave usa, e
+// quantas referencias de codigo apontam para cada um. O que NAO prova: que exista um DataModel, nem
+// que exista entrada chamavel para "criar servico" — nome de servico e' string de reflexao, e o
+// cliente carrega todos eles na tabela de classes mesmo na tela inicial (medido).
+#define PO_SVC_MAX 6
+struct PoSvcHit {
+    char name[24];
+    unsigned hits;                     // ocorrencias do texto (ASCII)
+    unsigned xref_lea, xref_qword;     // referencias de codigo ao texto
+    unsigned long long rva0, xref_rva0;
+    char ctx[33];                      // 32 B no primeiro hit
+};
+struct PoSvcCensus {
+    int n;
+    PoSvcHit h[PO_SVC_MAX];
+    unsigned long long bytes_scanned, ms;
+    char note[128];
+};
+int po_service_census(DWORD pid, const char* module, PoSvcCensus* out);
+
+// ---------------- CENSUS_VALIDATION: DataModel -> Players -> LocalPlayer (READ-ONLY) ----------------
+// Caminho: lua_State validado -> gt -> chave "game" (tt=8) -> TObject do DataModel -> filho "Players"
+// -> filho de classe "Player" -> LocalPlayer. Cada passo FALHA FECHADO com nome e numero; nada e'
+// assumido por offset de dumper. O veredito GO exige as duas provas de identidade pedidas:
+//   (a) o LocalPlayer tem um campo (dentro dos primeiros 0x400 B) igual ao endereco de Players, e o
+//       offset desse campo e' publicado como MEDIDO (nao herdado);
+//   (b) esse campo e' UNICO na janela (dois campos iguais = nao e' ponteiro de pai, e' outra coisa);
+//   (c) o UserId da sessao (vindo do log do cliente) aparece na mesma janela.
+// Sem userId conhecido o veredito NAO e' GO: fica LOCALPLAYER_UNVERIFIED.
+#define PO_CENSUS_NO_STATE    "NO_STATE"
+#define PO_CENSUS_NO_GT       "NO_GT"
+#define PO_CENSUS_NO_GAME     "NO_GAME_TVALUE"
+#define PO_CENSUS_NO_DM       "NO_DATAMODEL"
+#define PO_CENSUS_NO_PLAYERS  "NO_PLAYERS"
+#define PO_CENSUS_NO_LP       "NO_LOCALPLAYER"
+#define PO_CENSUS_LP_UNVERIF  "LOCALPLAYER_UNVERIFIED"
+#define PO_CENSUS_GO          "GO"
+
+struct PoCensusReport {
+    int attempted, go;
+    char status[28];
+    unsigned long long state, gt, dm, players, localplayer;
+    int game_tt;
+    int n_children_dm, n_children_players;
+    char dm_class[32], players_name[32], lp_name[32], lp_class[40];
+    unsigned long long parent_off, user_off;          // offsets MEDIDOS nesta sessao (0 = nao medido)
+        int parent_ok, parent_unique, user_ok;
+        int parent_hits, user_hits;                        // quantas vezes o valor apareceu na janela
+        int scan_window;                                   // bytes varridos no objeto (publicado)
+    unsigned long long expect_user_id;
+    unsigned char dump[64];                            // 64 B do LocalPlayer
+    char dump_hex[3 * 64 + 1];
+    unsigned long long place_id;                       // 0 = nao medido (offset nao e' assumido)
+    unsigned long long ms;
+    char why[192];
+};
+int po_census_validation(DWORD pid, const char* module, unsigned long long state_va,
+                         unsigned long long gt_in, unsigned long long expect_user_id, PoCensusReport* out);
+
+struct PoCensusGate { int allow; char status[32]; char why[192]; };
+// allow = GO do censo OU vm_status == "VM_COM_ANCORA" (contexto de jogo confirmado por outro caminho).
+// Em qualquer outro caso allow=0 com motivo nomeado — e' o gate que o --run consulta.
+int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out);

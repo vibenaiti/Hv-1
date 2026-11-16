@@ -446,6 +446,155 @@ static const char HV_SNIPPET[] =
 // ---- modo produção: uma passada (state -> f_call -> ABI por falha -> execução -> JSON).
 // Usa o mesmo motor validado (detour em PeekMessageW); não injeta DLL porque a chamada tem de
 // acontecer na thread de mensagem do cliente — LoadLibrary não dá isso.
+// ---------- --run: arquivo .luau -> hv_compile -> luau_load -> f_call ----------
+// FRONTEIRA: o modulo do alvo e' checado ANTES de qualquer OpenProcess. Executar script externo
+// dentro de RobloxPlayerBeta.exe / RobloxPlayer.exe e' o caminho de executor (anti-cheat/ToS); este
+// binario recusa e devolve exit 3. A recusa e' exercitada por verify-prod (5m) contra o cliente vivo.
+static const char* g_run_file = NULL;                        // --run <script.luau>
+static unsigned long long g_load_rva = 0, g_fcall_rva = 0;   // --load-rva / --f-call-rva
+static unsigned long long g_expect_user_id = 0;              // --user-id (prova de identidade do censo)
+static const char* g_vm_status = NULL;                       // --vm-status VM_COM_ANCORA|...
+static int is_protected_module(const char* m) {
+    return m && (!_stricmp(m, "RobloxPlayerBeta.exe") || !_stricmp(m, "RobloxPlayer.exe") ||
+                 !_stricmp(m, "Windows10Universal.exe") || !_stricmp(m, "RobloxStudioBeta.exe"));
+}
+
+// A isencao de CONTEXTO vale so' quando o PROCESSO alvo e' de fato o nosso alvo de controle — nao
+// quando o usuario digita esse nome em --module. Sem isto, "--module rcm_selftest.exe" num pid do
+// cliente contornaria o gate (buraco medido: exit 1 em vez de 4 no primeiro teste).
+static int target_is_fixture(DWORD pid) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return 0;
+    char path[MAX_PATH]; DWORD n = sizeof(path);
+    int ok = 0;
+    if (QueryFullProcessImageNameA(hp, 0, path, &n)) {
+        char* slash = strrchr(path, '\\');
+        ok = !_stricmp(slash ? slash + 1 : path, "rcm_selftest.exe");
+    }
+    CloseHandle(hp);
+    return ok;
+}
+
+// Roda hv_compile.exe (mesmo diretorio deste binario) e exige o blob resultante: primeiro byte 0x0D
+// (versao do cliente) e tamanho >= 8 B. Nao confia no exit code: confere o ARTEFATO.
+static int run_compile(const char* src, char* blob_out, size_t cap, char* why, size_t why_cap) {
+    char self[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, self, sizeof(self));
+    if (!n) { snprintf(why, why_cap, "GetModuleFileName err=%lu", GetLastError()); return 0; }
+    char* slash = strrchr(self, '\\');
+    if (slash) slash[1] = 0; else self[0] = 0;
+    snprintf(blob_out, cap, "%s.luac", src);
+    char cmd[MAX_PATH * 4];
+    snprintf(cmd, sizeof(cmd), "\"%shv_compile.exe\" \"%s\" \"%s\" client", self, src, blob_out);
+    STARTUPINFOA si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        snprintf(why, why_cap, "CreateProcess hv_compile err=%lu", GetLastError());
+        return 0;
+    }
+    DWORD w = WaitForSingleObject(pi.hProcess, 30000);
+    DWORD ec = 0xFFFFFFFF; GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (w != WAIT_OBJECT_0) { snprintf(why, why_cap, "hv_compile timeout (wait=%lu)", w); return 0; }
+    FILE* f = fopen(blob_out, "rb");
+    if (!f) { snprintf(why, why_cap, "blob %s ausente (hv_compile exit=%lu)", blob_out, ec); return 0; }
+    unsigned char h[8]; size_t g = fread(h, 1, sizeof(h), f); fseek(f, 0, SEEK_END);
+    long sz = ftell(f); fclose(f);
+    if (g < 8 || sz < 8) { snprintf(why, why_cap, "blob %s truncado (%ld B)", blob_out, sz); return 0; }
+    if (h[0] != 0x0D) { snprintf(why, why_cap, "blob %s nao e' bytecode do cliente (byte0=0x%02X)", blob_out, h[0]); return 0; }
+    snprintf(why, why_cap, "hv_compile exit=%lu blob=%ld B byte0=0x0D", ec, sz);
+    return 1;
+}
+
+static int run_wave(DWORD pid, const char* src, const char* modname, unsigned long long state_va,
+                    unsigned long long load_rva, unsigned long long fcall_rva, const char* out_json) {
+    printf("RUN src=%s modulo=%s pid=%lu\n", src, modname ? modname : "?", pid);
+    if (is_protected_module(modname)) {
+        printf("RUN=REFUSED ERROR_PROTECTED_TARGET modulo=%s\n", modname);
+        printf("RUN motivo=executar script externo dentro do cliente protegido e' caminho de executor "
+               "(anti-cheat/ToS); este binario nao faz isso\n");
+        if (out_json) {
+            FILE* jf = fopen(out_json, "wb");
+            if (jf) {
+                fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
+                            "  \"error\": \"ERROR_PROTECTED_TARGET\",\n  \"module\": \"%s\",\n"
+                            "  \"pid\": %lu,\n  \"opened_handle\": false,\n"
+                            "  \"note\": \"recusa antes de OpenProcess: nada foi lido nem escrito no alvo\"\n}\n",
+                        modname, pid);
+                fclose(jf);
+            }
+        }
+        return 3;
+    }
+    if (!src || !load_rva || !fcall_rva || !state_va) {
+        printf("RUN=FAIL faltam argumentos (--state L, --load-rva, --f-call-rva)\n");
+        return 1;
+    }
+    // ---- CENSUS_VALIDATION + GATE (antes de qualquer chamada): sem contexto provado, wave nao roda.
+    // Excecao UNICA e explicita: alvo de CONTROLE (rcm_selftest.exe), que e' nossa bancada.
+    PoCensusReport crep; memset(&crep, 0, sizeof(crep));
+    po_census_validation(pid, modname, state_va, 0, g_expect_user_id, &crep);
+    PoCensusGate gate; memset(&gate, 0, sizeof(gate));
+    po_census_gate(&crep, g_vm_status, &gate);
+    int fixture = target_is_fixture(pid);
+        printf("CENSUS status=%s gate=%s allow=%d fixture=%d (imagem real do pid)\n", crep.status, gate.status,
+               gate.allow, fixture);
+    printf("CENSUS why=\"%s\"\n", gate.why);
+    if (!gate.allow && !fixture) {
+        printf("RUN=REFUSED %s (gate do contexto fechado)\n", gate.status);
+        if (out_json) {
+            FILE* jf = fopen(out_json, "wb");
+            if (jf) {
+                fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
+                            "  \"error\": \"ERROR_CENSUS_GATE\",\n  \"census_status\": \"%s\",\n"
+                            "  \"gate_status\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
+                            "  \"note\": \"censo sem GO e vm_status != VM_COM_ANCORA: nenhuma chamada feita\"\n}\n",
+                        crep.status, gate.status, modname, pid);
+                fclose(jf);
+            }
+        }
+        return 4;
+    }
+    char blob[MAX_PATH + 8]; char why[256] = {0};
+    if (!run_compile(src, blob, sizeof(blob), why, sizeof(why))) {
+        printf("RUN=FAIL compilacao: %s\n", why);
+        return 1;
+    }
+    printf("RUN compilado: %s\n", why);
+    RcEngine eng; memset(&eng, 0, sizeof(eng));
+    if (!rcm_open(&eng, pid, modname)) { printf("RUN=FAIL motor (rcm_open)\n"); return 1; }
+    LvReport lv; memset(&lv, 0, sizeof(lv));
+    int ok = lx_run_blob_file(&eng, state_va, eng.base + load_rva, eng.base + fcall_rva, blob, -1.0, 4096, &lv);
+    int alive = eng.hp ? 1 : 0;
+    rcm_close(&eng);
+    printf("RUN status=%s load_rax=%llu tt_funcao=%d ret_tt=%d valor=%g topo=%d slots=%d janela=%dB gt=%d "
+           "alive=%d %llu ms erro=\"%s\"\n",
+           lv.ok ? "SUCCESS" : "FAILED", lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
+           lv.stack_restored, lv.slots_restored, lv.window_bytes, lv.gt_intact, alive, lv.ms, lv.err_msg);
+    if (out_json) {
+        FILE* jf = fopen(out_json, "wb");
+        if (jf) {
+            fprintf(jf, "{\n  \"mode\": \"run\",\n  \"status\": \"%s\",\n  \"src\": \"%s\",\n"
+                        "  \"blob\": \"%s\",\n  \"module\": \"%s\",\n  \"pid\": %lu,\n"
+                        "  \"load_va\": \"0x%llX\",\n  \"f_call_va\": \"0x%llX\",\n"
+                        "  \"load_rax\": %llu,\n  \"func_tt\": %d,\n  \"ret_tt\": %d,\n  \"ret_num\": %g,\n"
+                        "  \"top_before\": \"0x%llX\",\n  \"top_after\": \"0x%llX\",\n"
+                        "  \"stack_restored\": %s,\n  \"slots_restored\": %d,\n  \"window_bytes\": %d,\n"
+                        "  \"gt_intact\": %d,\n  \"target_alive\": %s,\n  \"ms\": %llu,\n"
+                        "  \"load_error\": \"%s\",\n"
+                        "  \"note\": \"expect<0: criterio = chunk produziu resultado; erro de RUNTIME nao "
+                        "tem pcall (o projeto nao tem luaD_pcall separado)\"\n}\n",
+                    lv.ok ? "SUCCESS" : "FAILED", src, blob, modname ? modname : "?", pid,
+                    eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
+                    lv.top_before, lv.top_after, lv.stack_restored ? "true" : "false", lv.slots_restored,
+                    lv.window_bytes, lv.gt_intact, alive ? "true" : "false", lv.ms, lv.err_msg);
+            fclose(jf);
+        }
+    }
+    (void)alive;
+    return (lv.ok && alive) ? 0 : 1;
+}
+
 static unsigned long long g_dm_timeout = 0, g_dm_poll = 0, g_dm_budget = 0;
 static const char* g_local_place = NULL;      // --local-place: fase LOCAL_BOOTSTRAP
 static int run_production(DWORD pid, const char* out_json, const char* modname,
@@ -876,6 +1025,11 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--dm-poll") && i + 1 < argc) g_dm_poll = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--dm-budget") && i + 1 < argc) g_dm_budget = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--local-place") && i + 1 < argc) g_local_place = argv[++i];
+        if (!strcmp(argv[i], "--run") && i + 1 < argc) g_run_file = argv[++i];
+        if (!strcmp(argv[i], "--load-rva") && i + 1 < argc) g_load_rva = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--f-call-rva") && i + 1 < argc) g_fcall_rva = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
@@ -898,6 +1052,9 @@ int main(int argc, char** argv) {
     }
 
     if (auto_state && !state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
+
+    // --run: recusa o cliente protegido ANTES de qualquer acesso (ver run_wave)
+    if (g_run_file) return run_wave(pid, g_run_file, modname, state_va, g_load_rva, g_fcall_rva, out_json);
 
     if (vt_va) {
         VwReport vw; memset(&vw, 0, sizeof(vw));

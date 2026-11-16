@@ -543,6 +543,46 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --census <pid> <module> [state_va] [user_id] : CENSUS_VALIDATION read-only (DataModel->Players->LP)
+    if (!strcmp(argv[1], "--census")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        const char* mod = argc > 3 ? argv[3] : "RobloxPlayerBeta.exe";
+        unsigned long long st = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        unsigned long long uid = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
+        PoCensusReport rep; memset(&rep, 0, sizeof(rep));
+        int go = po_census_validation(vpid, mod, st, 0, uid, &rep);
+        printf("CENSUS status=%s go=%d state=0x%llX gt=0x%llX dm=0x%llX players=0x%llX lp=0x%llX\n",
+               rep.status, go, rep.state, rep.gt, rep.dm, rep.players, rep.localplayer);
+        printf("CENSUS dm_class=\"%s\" players_name=\"%s\" lp_class=\"%s\" lp_name=\"%s\" kids=%d/%d\n",
+               rep.dm_class, rep.players_name, rep.lp_class, rep.lp_name, rep.n_children_dm,
+               rep.n_children_players);
+        printf("CENSUS parent_off=+0x%llX ok=%d unico=%d hits=%d user_off=+0x%llX ok=%d hits=%d esperado=0x%llX janela=0x%X\n",
+                       rep.parent_off, rep.parent_ok, rep.parent_unique, rep.parent_hits, rep.user_off,
+                       rep.user_ok, rep.user_hits, rep.expect_user_id, rep.scan_window);
+        printf("CENSUS dump64=%s\n", rep.dump_hex);
+        printf("CENSUS why=\"%s\" %llu ms\n", rep.why, rep.ms);
+        PoCensusGate g; memset(&g, 0, sizeof(g));
+        po_census_gate(&rep, NULL, &g);
+        printf("CENSUS gate_allow=%d gate_status=%s\n", g.allow, g.status);
+        printf("CENSUS=%s\n", go ? "GO" : "NOGO");
+        return go ? 0 : 2;                          // 2 = No-Go (ausencia de contexto), nao erro do tool
+    }
+
+    // --svc-scan <pid> <module> : READ-ONLY. Censo das strings de servico no .text vivo + refs de codigo
+    if (!strcmp(argv[1], "--svc-scan")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        const char* mod = argc > 3 ? argv[3] : "RobloxPlayerBeta.exe";
+        PoSvcCensus sc; memset(&sc, 0, sizeof(sc));
+        int ok = po_service_census(vpid, mod, &sc);
+        for (int i = 0; i < sc.n; i++)
+            printf("SVC %-18s hits=%u rva0=0x%llX xref_lea=%u xref_qword=%u xref_rva0=0x%llX ctx=\"%s\"\n",
+                   sc.h[i].name, sc.h[i].hits, sc.h[i].rva0, sc.h[i].xref_lea, sc.h[i].xref_qword,
+                   sc.h[i].xref_rva0, sc.h[i].ctx);
+        printf("SVC note=\"%s\" bytes~0x%llX %llu ms\n", sc.note, sc.bytes_scanned, sc.ms);
+        printf("SVC=%s\n", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
     // --bait-drive <pid> <L> <fcall_rva> [mode] [bait.lua] : aquecimento do VM + medida de páginas
     if (!strcmp(argv[1], "--bait-drive")) {
         DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;

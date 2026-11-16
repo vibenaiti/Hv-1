@@ -75,13 +75,23 @@ struct LvReport {
     int gt_intact;             // cabeçalho da tabela global (tt/lsizenode/node) idêntico
     unsigned long long gt;
     int window_bytes;          // quantos bytes da janela foram REALMENTE lidos/restaurados
-        int window_cap;            // teto pedido pelo chamador (0 -> 0x40)
-        unsigned long long ms;
-        char status[224];
-    };
+            int window_cap;            // teto pedido pelo chamador (0 -> 0x40)
+            char err_msg[192];         // mensagem de erro do luau_load (string empurrada), quando houver
+            unsigned long long ms;
+            char status[224];
+        };
     // win_cap: quantos bytes ABAIXO do topo o validador tenta cobrir (0 -> 0x40 = 4 TValues).
     // A janela termina no slot usado (top+0x10). Valores maiores medem mais pilha; o relatório publica
     // o MAIOR tamanho que foi realmente lido, porque "intacto" sem tamanho não diz nada.
     int lx_validate_luau_load_internal(RcEngine* e, unsigned long long L, unsigned long long load_va,
                                        unsigned long long fcall_va, const unsigned char* blob, int blob_len,
                                        double expect, int win_cap, LvReport* out);
+
+    // Pipeline de arquivo: le' o blob .luac do disco e roda a MESMA validacao (load -> f_call ->
+    // integridade de topo/slots/gt). `expect < 0` significa "nao exige valor especifico": o criterio
+    // passa a ser o chunk ter produzido algum resultado (tt >= 0). NAO existe pcall transparente aqui:
+    // erro de RUNTIME do chunk continua sem protecao (o projeto nao tem luaD_pcall separado) — o que
+    // esta' coberto e' erro de LOAD (mensagem capturada em err_msg) e a restauracao da pilha.
+    int lx_run_blob_file(RcEngine* e, unsigned long long L, unsigned long long load_va,
+                         unsigned long long fcall_va, const char* blob_path, double expect,
+                         int win_cap, LvReport* out);

@@ -231,6 +231,70 @@ else
   sk "cliente Roblox ausente: censo por pagina nao roda"
 fi
 
+echo "== 5m. pipeline --run (arquivo -> blob -> luau_load -> f_call) e a fronteira do cliente =="
+BAITDIR=C:/Users/Administrator/work/hv-1/roblox/tool/baits
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  "$SELFTEST" --svc-scan "$RPID" RobloxPlayerBeta.exe > C:/hv/svc_live.txt 2>&1
+  grep -E '^SVC ' C:/hv/svc_live.txt | sed 's/^/    /'
+  ck "$(grep -c '^SVC .*hits=' C:/hv/svc_live.txt)" 6 "svc-scan: 6 nomes de servico varridos no .text vivo"
+  ck "$(grep -c 'hits=0 ' C:/hv/svc_live.txt)" 0 "svc-scan: nenhum dos 6 nomes ausente do .text"
+  # fronteira: --run no cliente TEM de recusar antes de abrir handle
+  "$HVDR" "$RPID" --run "$BAITDIR/wave_test.luau" --module RobloxPlayerBeta.exe --out C:/hv/wave_refused.json >/dev/null 2>&1
+  ck "$?" 3 "--run contra o cliente protegido: exit 3 (ERROR_PROTECTED_TARGET)"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/wave_refused.json'));print(d['status'],d['error'],d['opened_handle'])" 2>&1)" "REFUSED ERROR_PROTECTED_TARGET False" "JSON da recusa: opened_handle=false (nao tocou o alvo)"
+  ck "$(tasklist | grep -c 'RobloxPlayerBeta')" 1 "cliente intacto depois da recusa"
+else
+  sk "sem cliente vivo: svc-scan e a recusa do --run nao rodam"
+fi
+OUT=$("$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+      --load-rva "$LD5" --f-call-rva "$FC" --out C:/hv/wave_control.json 2>&1)
+echo "$OUT" | grep -E '^RUN|MEASURE lv: (blob|OK)' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'hv_compile exit=0 blob=')" 1 "--run: compilou o .luau para blob do cliente (byte0=0x0D)"
+ck "$(echo "$OUT" | grep -c 'RUN status=SUCCESS')" 1 "--run no alvo de CONTROLE: SUCCESS"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/wave_control.json'));print(d['load_rax'],d['stack_restored'],d['slots_restored'],d['gt_intact'],d['target_alive'])" 2>&1)" "0 True 1 1 True" "--run: load rax=0, topo/slots/gt intactos, alvo vivo"
+# O valor 42 e' da FIXTURE (o stub do controle devolve 42 para qualquer blob): nao e' o retorno do
+# wave_test.luau (que sem API devolve 55). Esta checagem fixa essa verdade em vez de esconder.
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/wave_control.json'));print(d['ret_tt'],d['ret_num'])" 2>&1)" "3 42" "--run: valor=42 e' o da fixture (blob nao e' interpretado pelo stub)"
+
+echo "== 5n. CENSUS_VALIDATION: DataModel -> Players -> LocalPlayer (READ-ONLY) =="
+# No cliente: o censo comeca no lua_State. Sem state validado ele para em NO_STATE — e e' isso que o
+# JSON de producao publica (diagnosis NO_VM). A prova de que o state nao foi encontrado vem do
+# state_scanner (candidatos x strong) e do proprio log de sessao do cliente.
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  "$SELFTEST" --census "$RPID" RobloxPlayerBeta.exe > C:/hv/census_gate_live.txt 2>&1
+  CENSRC=$?
+  grep -E '^CENSUS' C:/hv/census_gate_live.txt | sed 's/^/    /'
+  ck "$CENSRC" 2 "censo no cliente: No-Go (exit 2), nao erro de ferramenta"
+  ck "$(grep -c 'status=NO_STATE' C:/hv/census_gate_live.txt)" 1 "censo parou em NO_STATE (sem lua_State validado)"
+  ck "$(grep -c 'gate_allow=0' C:/hv/census_gate_live.txt)" 1 "gate do censo FECHADO no cliente"
+  # --run consulta o gate: recusa por contexto, nao por modulo (exit 4), e nao chama nada
+  "$HVDR" "$RPID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state 0x10 \
+      --load-rva 0x10 --f-call-rva 0x10 --out C:/hv/wave_gate.json >/dev/null 2>&1
+  ck "$?" 4 "--run com contexto ausente: exit 4 (ERROR_CENSUS_GATE)"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/wave_gate.json'));print(d['error'],d['census_status'],d['gate_status'])" 2>&1)" \
+       "ERROR_CENSUS_GATE NO_GT DENY_NO_GT" "JSON do gate: estado invalido -> NO_GT -> DENY (nenhuma chamada)"
+else
+  sk "sem cliente vivo: CENSUS_VALIDATION no cliente nao roda"
+fi
+# Alvo de CONTROLE: a fixture agora tem hierarquia DataModel->Players->LocalPlayer (controle POSITIVO)
+"$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 > C:/hv/census_ctl.txt 2>&1
+grep -E '^CENSUS' C:/hv/census_ctl.txt | sed 's/^/    /'
+ck "$(grep -c 'status=GO' C:/hv/census_ctl.txt)" 1 "controle: caminhada completa DM->Players->LocalPlayer = GO"
+ck "$(grep -c 'dm_class="DataModel"' C:/hv/census_ctl.txt)" 1 "controle: classe do objeto game = DataModel"
+ck "$(grep -c 'parent_off=+0x40 ok=1 unico=1 hits=1' C:/hv/census_ctl.txt)" 1 "controle: ponteiro de pai UNICO medido em +0x40 (1 hit)"
+ck "$(grep -c 'user_off=+0x48 ok=1 hits=1' C:/hv/census_ctl.txt)" 1 "controle: userId da sessao medido em +0x48 (1 hit)"
+ck "$(grep -c 'gate_allow=1 gate_status=ALLOW_GO' C:/hv/census_ctl.txt)" 1 "controle: gate ABERTO com censo GO"
+ck "$(grep -oE 'CENSUS dump64=[0-9A-F ]{8}' C:/hv/census_ctl.txt | wc -l)" 1 "controle: dump de 64 B do LocalPlayer publicado"
+# identidade negativa: userId errado tem de FECHAR o gate (prova que a checagem nao e' decorativa)
+"$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 999 > C:/hv/census_ctl_bad.txt 2>&1
+ck "$(grep -c 'status=LOCALPLAYER_UNVERIFIED' C:/hv/census_ctl_bad.txt)" 1 "userId errado -> LOCALPLAYER_UNVERIFIED"
+ck "$(grep -c 'gate_allow=0' C:/hv/census_ctl_bad.txt)" 1 "userId errado -> gate FECHADO"
+# gt inexistente -> NO_GT (ramo distinto, com motivo proprio)
+"$SELFTEST" --census "$PID" rcm_selftest.exe 0x10 > C:/hv/census_gate_nogt.txt 2>&1
+ck "$(grep -c 'status=NO_GT' C:/hv/census_gate_nogt.txt)" 1 "gt ilegivel -> NO_GT"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

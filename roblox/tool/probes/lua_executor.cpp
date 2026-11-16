@@ -427,7 +427,27 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
         out->load_rax = r.rax;
         out->load_ex = r.ex_code;
         printf("MEASURE lv: luau_load chamado=%d fault=%d rax=%llu (0=LUA_OK) exc=0x%llX\n",
-               r.hits, r.faulted, r.rax, r.ex_code);
+                   r.hits, r.faulted, r.rax, r.ex_code);
+
+            // mensagem de erro do load: luau_load empurra a string de erro no topo quando falha. Sem isso o
+            // relatorio so' diz "rax=3" e o usuario nao sabe qual linha/token do script quebrou.
+            if (out->load_called && !r.faulted && r.rax != 0) {
+                unsigned long long t1 = lv_rq(e->hp, L + L_TOP);
+                unsigned long long eslot = t1 >= 16 ? t1 - 16 : 0;
+                unsigned char eb[16]; memset(eb, 0, sizeof(eb));
+                int ett = -1;
+                if (eslot && lv_rd(e->hp, eslot, eb, 16)) memcpy(&ett, eb + 0x0C, 4);
+                if (ett == TV_STRING) {
+                    unsigned long long ts = 0; memcpy(&ts, eb, 8);
+                    unsigned int ln = 0;
+                    if (ts && lv_rd(e->hp, ts + TS_OFF_LEN, &ln, 4) && ln > 0 && ln < sizeof(out->err_msg)) {
+                        if (lv_rd(e->hp, ts + TS_OFF_DATA, out->err_msg, ln)) out->err_msg[ln] = 0;
+                    }
+                } else {
+                    snprintf(out->err_msg, sizeof(out->err_msg), "<sem string de erro no topo: tt=%d>", ett);
+                }
+                printf("MEASURE lv: erro do load rax=%llu msg=\"%s\"\n", r.rax, out->err_msg);
+            }
 
         unsigned long long top1 = 0; int tt = -1;
         if (out->load_called && !r.faulted && r.rax == 0) {
@@ -454,11 +474,13 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
                    r2.hits, r2.faulted, r2.rax, r2.ex_code);
             unsigned char ret[16]; memset(ret, 0, sizeof(ret));
             if (lv_rd(e->hp, out->slot_va, ret, 16)) {
-                int rtt = 0; memcpy(&rtt, ret + 0x0C, 4);
-                out->ret_tt = rtt;
-                if (rtt == TV_NUMBER) memcpy(&out->ret_num, ret, 8);
-                out->value_ok = (rtt == TV_NUMBER && fabs(out->ret_num - expect) < 1e-9) ? 1 : 0;
-            }
+                            int rtt = 0; memcpy(&rtt, ret + 0x0C, 4);
+                            out->ret_tt = rtt;
+                            if (rtt == TV_NUMBER) memcpy(&out->ret_num, ret, 8);
+                            // expect < 0 = "nao exige valor": o criterio e' o chunk ter produzido resultado
+                            if (expect < 0) out->value_ok = (rtt >= 0) ? 1 : 0;
+                            else out->value_ok = (rtt == TV_NUMBER && fabs(out->ret_num - expect) < 1e-9) ? 1 : 0;
+                        }
         }
 
         // ---- estado DEPOIS: restaura a janela e o topo, depois CONFERE (nao assume)
@@ -495,4 +517,27 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
                          VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
                          free(win_before);
                          return out->ok;
+                     }
+
+                     // Pipeline de arquivo (.luau ja' compilado para .luac): le' o blob e roda a mesma validacao.
+                     int lx_run_blob_file(RcEngine* e, unsigned long long L, unsigned long long load_va,
+                                          unsigned long long fcall_va, const char* blob_path, double expect,
+                                          int win_cap, LvReport* out) {
+                         if (out) memset(out, 0, sizeof(*out));
+                         if (!blob_path || !blob_path[0]) {
+                             if (out) { out->attempted = 1; snprintf(out->status, sizeof(out->status), "FAIL sem caminho de blob"); }
+                             return 0;
+                         }
+                         FILE* f = fopen(blob_path, "rb");
+                         if (!f) {
+                             if (out) { out->attempted = 1;
+                                 snprintf(out->status, sizeof(out->status), "FAIL blob %s ilegivel", blob_path); }
+                             printf("MEASURE lv: FAIL blob %s ilegivel\n", blob_path);
+                             return 0;
+                         }
+                         static unsigned char blob[0x10000];
+                         size_t n = fread(blob, 1, sizeof(blob), f);
+                         fclose(f);
+                         printf("MEASURE lv: blob %s %zu B\n", blob_path, n);
+                         return lx_validate_luau_load_internal(e, L, load_va, fcall_va, blob, (int)n, expect, win_cap, out);
                      }

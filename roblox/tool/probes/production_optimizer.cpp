@@ -611,4 +611,306 @@ int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_pa
                        out->place_file_ok ? "ok" : (place_path && place_path[0] ? "ilegivel" : "-"),
                        out->ms, out->why);
         return 0;   // nunca "sucesso": nao existe caminho de bootstrap provado
-    }
+        }
+
+        // ---------------- censo de strings de servico (READ-ONLY) ----------------
+        // Needles decodificados em runtime (XOR 0x5A) pelo mesmo motivo do LOCAL_BOOTSTRAP: um literal do
+        // nome dentro do NOSSO .text casaria com a varredura e apareceria como "string do alvo" (medido).
+        static const unsigned char PO_SVC_XOR[] = {
+            0x0A, 0x36, 0x3B, 0x23, 0x3F, 0x28, 0x29, 0x5A, 0x0D, 0x35, 0x28, 0x31,
+            0x29, 0x2A, 0x3B, 0x39, 0x3F, 0x5A, 0x08, 0x3F, 0x2A, 0x36, 0x33, 0x39,
+            0x3B, 0x2E, 0x3F, 0x3E, 0x09, 0x2E, 0x35, 0x28, 0x3B, 0x3D, 0x3F, 0x5A,
+            0x08, 0x2F, 0x34, 0x09, 0x3F, 0x28, 0x2C, 0x33, 0x39, 0x3F, 0x5A, 0x16,
+            0x35, 0x39, 0x3B, 0x36, 0x0A, 0x36, 0x3B, 0x23, 0x3F, 0x28, 0x5A, 0x13,
+            0x34, 0x29, 0x2E, 0x3B, 0x34, 0x39, 0x3F, 0x5A
+        };
+
+        int po_service_census(DWORD pid, const char* module, PoSvcCensus* out) {
+            memset(out, 0, sizeof(*out));
+            unsigned long long t0 = GetTickCount64();
+            char plain[sizeof(PO_SVC_XOR)];
+            for (size_t i = 0; i < sizeof(PO_SVC_XOR); i++) plain[i] = (char)(PO_SVC_XOR[i] ^ 0x5A);
+            char* names[PO_SVC_MAX] = {0};
+                int nn = 0;
+                // o blob comeca com o PRIMEIRO nome (sem separador antes): names[0] = plain. Errar isso pulava
+                // "Players" em silencio (medido: 5 nomes em vez de 6).
+                if (sizeof(PO_SVC_XOR) > 0) names[nn++] = plain;
+                for (size_t i = 0; i < sizeof(PO_SVC_XOR) && nn < PO_SVC_MAX; i++)
+                    if (plain[i] == 0 && i + 1 < sizeof(PO_SVC_XOR) && plain[i + 1] != 0)
+                        names[nn++] = &plain[i + 1];
+
+            unsigned long long base = 0, bend = 0;
+            if (!po_modrange(pid, module, &base, &bend)) {
+                snprintf(out->note, sizeof(out->note), "modulo %s ausente", module);
+                out->ms = GetTickCount64() - t0; return 0;
+            }
+            HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+            if (!hp) {
+                snprintf(out->note, sizeof(out->note), "OpenProcess err=%lu", GetLastError());
+                out->ms = GetTickCount64() - t0; return 0;
+            }
+            out->n = nn;
+            unsigned long long bytes_total = 0;
+            for (int k = 0; k < nn; k++) {
+                PoSvcHit* h = &out->h[k];
+                size_t l = strlen(names[k]);
+                if (l >= sizeof(h->name)) l = sizeof(h->name) - 1;
+                memcpy(h->name, names[k], l); h->name[l] = 0;
+                unsigned long long rva_first[4] = {0, 0, 0, 0};
+                int nfirst = 0; unsigned long long bytes = 0;
+                h->hits = (unsigned)po_scan_pattern(hp, base, bend, base, (const unsigned char*)names[k], l,
+                                                    1, rva_first, &nfirst, &bytes);
+                h->rva0 = nfirst ? rva_first[0] : 0;
+                bytes_total += bytes;
+                if (nfirst) {
+                    unsigned char d[32];
+                    if (po_rd(hp, base + h->rva0, d, sizeof(d))) {
+                        for (int i = 0; i < 32; i++) h->ctx[i] = (d[i] >= 0x20 && d[i] < 0x7F) ? (char)d[i] : '.';
+                        h->ctx[32] = 0;
+                    }
+                    unsigned long long xr[4] = {0, 0, 0, 0};
+                    po_scan_refs(hp, base, bend, base, base + h->rva0, xr, 1, &h->xref_lea, &h->xref_qword, &bytes);
+                    for (int i = 0; i < 4; i++) if (xr[i]) { h->xref_rva0 = xr[i]; break; }
+                }
+            }
+            CloseHandle(hp);
+            out->bytes_scanned = bytes_total / (nn ? (unsigned long long)nn : 1);
+            out->ms = GetTickCount64() - t0;
+            snprintf(out->note, sizeof(out->note),
+                         "%d nomes; bytes por nome ~0x%llX; texto presente NAO implica servico instanciado",
+                         nn, out->bytes_scanned);
+                return 1;
+            }
+
+            // ================= CENSUS_VALIDATION (READ-ONLY) =================
+            // Leitura de std::string da MSVC: tamanho (nao capacidade) em +0x10; se len < 16 os bytes estao
+            // inline em +0x00, senao os primeiros 8 bytes sao PONTEIRO para o heap. Ler inline sempre "funciona"
+            // para nomes curtos e devolve bytes de ponteiro em nomes longos — os dois casos sao tratados.
+            static int po_msvc_str(HANDLE hp, unsigned long long va, char* out, size_t cap) {
+                unsigned long long sz = 0;
+                if (!po_rd(hp, va + 0x10, &sz, 8)) return 0;
+                unsigned int len = (unsigned int)(sz & 0xFFFFFFFFu);
+                if (len == 0 || (size_t)len + 1 > cap) return 0;
+                if (len < 16) { if (!po_rd(hp, va, out, len)) return 0; }
+                else {
+                    unsigned long long p = 0;
+                    if (!po_rd(hp, va, &p, 8) || p < 0x10000) return 0;
+                    if (!po_rd(hp, p, out, len)) return 0;
+                }
+                out[len] = 0;
+                for (unsigned int i = 0; i < len; i++) if ((unsigned char)out[i] < 0x20) return 0;
+                return 1;
+            }
+
+            // filhos = *(inst+0x70) -> {start,end} (ponteiros de vetor)
+            static int po_children_of(HANDLE hp, unsigned long long inst, unsigned long long* s, unsigned long long* e) {
+                unsigned long long v = 0;
+                if (!po_rd(hp, inst + 0x70, &v, 8) || v < 0x10000) return 0;
+                if (!po_rd(hp, v, s, 8) || !po_rd(hp, v + 8, e, 8)) return 0;
+                if (*e <= *s) return 0;
+                unsigned long long n = *e - *s;
+                if (n % 8 || n > 8ULL * 200000) return 0;      // lista corrompida: aborta (teto medido)
+                return 1;
+            }
+
+            // classe = *(inst+0x18) -> ClassDescriptor; nome da classe = *(cd+0x8) -> std::string
+            static int po_class_of(HANDLE hp, unsigned long long inst, char* out, size_t cap) {
+                unsigned long long cd = 0, sp = 0;
+                if (!po_rd(hp, inst + 0x18, &cd, 8) || cd < 0x10000) return 0;
+                if (!po_rd(hp, cd + 0x8, &sp, 8) || sp < 0x10000) return 0;
+                return po_msvc_str(hp, sp, out, cap);
+            }
+            static int po_name_of(HANDLE hp, unsigned long long inst, char* out, size_t cap) {
+                unsigned long long sp = 0;
+                if (!po_rd(hp, inst + 0x68, &sp, 8) || sp < 0x10000) return 0;
+                return po_msvc_str(hp, sp, out, cap);
+            }
+
+            int po_census_validation(DWORD pid, const char* module, unsigned long long state_va,
+                                     unsigned long long gt_in, unsigned long long expect_user_id, PoCensusReport* out) {
+                memset(out, 0, sizeof(*out));
+                out->attempted = 1;
+                out->state = state_va;
+                out->gt = gt_in;
+                out->expect_user_id = expect_user_id;
+                unsigned long long t0 = GetTickCount64();
+                if (!state_va) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_STATE);
+                    snprintf(out->why, sizeof(out->why),
+                             "sem lua_State validado nesta sessao: o censo comeca no state (nao ha de onde ler o gt)");
+                    out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+                if (!hp) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_STATE);
+                    snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError());
+                    out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                if (!out->gt) po_rd(hp, state_va + 0x78, &out->gt, 8);
+                if (!out->gt) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_GT);
+                    snprintf(out->why, sizeof(out->why), "state 0x%llX sem gt legivel em +0x78", state_va);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                unsigned long long tv = 0, val = 0; int tt = -1;
+                if (!tobject_find_global(pid, module, out->gt, "game", &tv, &val, &tt)) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_GAME);
+                    snprintf(out->why, sizeof(out->why),
+                             "gt 0x%llX nao resolve a chave \"game\": sem TValue do DataModel nao ha raiz para a caminhada",
+                             out->gt);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                out->game_tt = tt;
+                if (tt != 8 || val < 0x10000) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_DM);
+                    snprintf(out->why, sizeof(out->why),
+                             "game tt=%d valor=0x%llX: nao e' um TObject (tt=8) com ponteiro valido", tt, val);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                out->dm = val;
+                if (!po_class_of(hp, out->dm, out->dm_class, sizeof(out->dm_class)))
+                    snprintf(out->dm_class, sizeof(out->dm_class), "?");
+                unsigned long long s = 0, e = 0;
+                if (!po_children_of(hp, out->dm, &s, &e)) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_DM);
+                    snprintf(out->why, sizeof(out->why),
+                             "objeto game 0x%llX (classe=%s) sem vetor de filhos legivel em +0x70", out->dm, out->dm_class);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                out->n_children_dm = (int)((e - s) / 8);
+                for (int i = 0; i < out->n_children_dm; i++) {
+                    unsigned long long kid = 0;
+                    if (!po_rd(hp, s + (unsigned long long)i * 8, &kid, 8) || kid < 0x10000) continue;
+                    char nm[32] = {0};
+                    if (!po_name_of(hp, kid, nm, sizeof(nm))) continue;
+                    if (!strcmp(nm, "Players")) {
+                        out->players = kid;
+                        snprintf(out->players_name, sizeof(out->players_name), "%s", nm);
+                        break;
+                    }
+                }
+                if (!out->players) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_PLAYERS);
+                    snprintf(out->why, sizeof(out->why),
+                             "DataModel 0x%llX (classe=%s) tem %d filho(s) e nenhum com nome Players",
+                             out->dm, out->dm_class, out->n_children_dm);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                unsigned long long s2 = 0, e2 = 0;
+                if (!po_children_of(hp, out->players, &s2, &e2)) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_LP);
+                    snprintf(out->why, sizeof(out->why), "Players 0x%llX sem vetor de filhos legivel", out->players);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                out->n_children_players = (int)((e2 - s2) / 8);
+                for (int i = 0; i < out->n_children_players; i++) {
+                    unsigned long long kid = 0;
+                    if (!po_rd(hp, s2 + (unsigned long long)i * 8, &kid, 8) || kid < 0x10000) continue;
+                    char cl[40] = {0};
+                    if (!po_class_of(hp, kid, cl, sizeof(cl))) continue;
+                    if (!strcmp(cl, "Player")) {
+                        out->localplayer = kid;
+                        snprintf(out->lp_class, sizeof(out->lp_class), "%s", cl);
+                        po_name_of(hp, kid, out->lp_name, sizeof(out->lp_name));
+                        break;
+                    }
+                }
+                if (!out->localplayer) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_NO_LP);
+                    snprintf(out->why, sizeof(out->why),
+                             "Players 0x%llX tem %d filho(s) e nenhum de classe Player", out->players,
+                             out->n_children_players);
+                    CloseHandle(hp); out->ms = GetTickCount64() - t0;
+                    printf("MEASURE census: %s %s\n", out->status, out->why);
+                    return 0;
+                }
+                // ---- 64 B do LocalPlayer (prova material) + prova de identidade na janela de 0x400
+                memset(out->dump, 0, sizeof(out->dump));
+                po_rd(hp, out->localplayer, out->dump, sizeof(out->dump));
+                for (int i = 0; i < 64; i++) sprintf(out->dump_hex + i * 3, "%02X ", out->dump[i]);
+                // A janela de busca do pai/userId e' o CABECALHO do objeto (0x100 B), nao 0x400: os primeiros
+                    // 0x400 B de heap frequentemente invadem o objeto vizinho, e um ponteiro igual achado la' nao e'
+                    // prova de paternidade (medido na fixture: com 0x400 apareciam 3 ocorrencias do endereco de
+                    // Players — o campo do LP e os dois arrays de filhos que vivem logo depois dele).
+                    const int CENSUS_WIN = 0x100;
+                    out->scan_window = CENSUS_WIN;
+                    unsigned char win[0x100]; int wr = po_rd(hp, out->localplayer, win, sizeof(win));
+                    if (wr) {
+                        int np = 0, nu = 0;
+                        for (int off = 0; off + 8 <= CENSUS_WIN; off += 8) {
+                            unsigned long long q = 0; memcpy(&q, win + off, 8);
+                            if (q == out->players) { np++; if (!out->parent_off) out->parent_off = (unsigned)off; }
+                            if (expect_user_id && q == expect_user_id) { nu++; if (!out->user_off) out->user_off = (unsigned)off; }
+                        }
+                        out->parent_hits = np;
+                        out->user_hits = nu;
+                        out->parent_ok = (np >= 1);
+                        out->parent_unique = (np == 1);
+                        out->user_ok = expect_user_id ? (nu >= 1) : 0;
+                    }
+                if (out->parent_ok && out->parent_unique && out->user_ok) {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_GO);
+                    out->go = 1;
+                    snprintf(out->why, sizeof(out->why),
+                             "DataModel 0x%llX -> Players 0x%llX -> LocalPlayer 0x%llX (classe=%s nome=%s); "
+                             "parent em +0x%llX (unico) e userId em +0x%llX", out->dm, out->players,
+                             out->localplayer, out->lp_class, out->lp_name, out->parent_off, out->user_off);
+                } else {
+                    snprintf(out->status, sizeof(out->status), "%s", PO_CENSUS_LP_UNVERIF);
+                    snprintf(out->why, sizeof(out->why),
+                                     "LocalPlayer 0x%llX (classe=%s) achado, mas identidade incompleta: parent_off=+0x%llX "
+                                     "hits=%d unico=%d user_off=+0x%llX hits=%d userId=0x%llX (janela 0x%X)",
+                                     out->localplayer, out->lp_class, out->parent_off, out->parent_hits, out->parent_unique,
+                                     out->user_off, out->user_hits, expect_user_id, out->scan_window);
+                }
+                CloseHandle(hp);
+                out->ms = GetTickCount64() - t0;
+                printf("MEASURE census: %s dm=0x%llX players=0x%llX lp=0x%llX kids=%d/%d parent=+0x%llX(hits=%d unico=%d) "
+                           "user=+0x%llX(hits=%d) janela=0x%X %llu ms\n",
+                           out->status, out->dm, out->players, out->localplayer, out->n_children_dm,
+                           out->n_children_players, out->parent_off, out->parent_hits, out->parent_unique,
+                           out->user_off, out->user_hits, out->scan_window, out->ms);
+                printf("MEASURE census: dump64=%s\n", out->dump_hex);
+                return out->go;
+            }
+
+            int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
+                memset(out, 0, sizeof(*out));
+                if (rep && rep->go) {
+                    out->allow = 1;
+                    snprintf(out->status, sizeof(out->status), "ALLOW_GO");
+                    snprintf(out->why, sizeof(out->why),
+                             "censo GO: DataModel=0x%llX Players=0x%llX LocalPlayer=0x%llX", rep->dm, rep->players,
+                             rep->localplayer);
+                    return 1;
+                }
+                if (vm_status && !strcmp(vm_status, "VM_COM_ANCORA")) {
+                    out->allow = 1;
+                    snprintf(out->status, sizeof(out->status), "ALLOW_BY_VM_STATUS");
+                    snprintf(out->why, sizeof(out->why),
+                             "vm_status=VM_COM_ANCORA (contexto confirmado por outro caminho); censo=%s",
+                             rep ? rep->status : "?");
+                    return 1;
+                }
+                out->allow = 0;
+                snprintf(out->status, sizeof(out->status), "DENY_%s", rep ? rep->status : "NO_CENSUS");
+                snprintf(out->why, sizeof(out->why), "censo=%s (%s); vm_status=%s -> wave NAO executa",
+                         rep ? rep->status : "?", rep ? rep->why : "-", vm_status ? vm_status : "(nao informado)");
+                return 0;
+            }
