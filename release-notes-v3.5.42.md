@@ -85,10 +85,10 @@ LB   NO_SYMBOL hits=0/0 em 0x59450 B do .text (needle montado em runtime)   (0 m
 
 11 arquivos alterados (+929/−29) + `roblox/tool/baits/vm_pin.lua` (novo, 77 linhas).
 
-Binários (`sha256`):
-- `hv_dr.exe`        65eaa4b4d8ef6bda8e0340c5784b1bb961ad53ccd0a74b42df9a023b556d2e07
-- `rcm_selftest.exe` d716632fe787259c7d7055c8870c9bb663384efab2767f8c34e790514fb0a2b4
-- `state_scanner.exe` e33d84165d2edfdb0e3175de85d2439c8473296316d86e669f4a1fd66a8e4d14
+Binários (`sha256`, dos executáveis SHIPADOS nesta rodada — rebuild muda o timestamp do PE):
+- `hv_dr.exe`        740272d9adfbd939894e06f76e56611fee1b480cfbb239d74f58f18e829dc7cb
+- `rcm_selftest.exe` 7c27b1614dbfb538213923c68c13c8a4ca0ab4946c369d7b3c9f77fe04d3212e
+- `state_scanner.exe` 5da773610fa30b6c9c48ff3fc4168346bf33d2c13baa933eb47138a3fbbf3e2f
 - `mo-rbx-host.exe`  6c1f33e849078adfe06a0f57778a0a2ede71829f012422c8d932bdfac443486f
 - `mo-rbx-ui.exe`    07295a7e39d32ba16d9c0c33f33cfb04aeb34caf9f1325dfa33851c660cf18af
 - `mo-client.dll`    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
