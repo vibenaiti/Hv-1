@@ -59,3 +59,14 @@ diferentes (o cliente vivo ainda não tem `lua_State` localizável).
 `roblox/tool/probes/rva_calibrator.{h,cpp}`, `build_detector.{h,cpp}`, `production_runner.{h,cpp}`,
 `state_scanner.cpp`, `roblox/tool/verify-prod.sh`,
 `roblox/docs/P1.10-rva-calibrator-2026-11-15.md`. Hashes em `release-notes-v3.5.34.sha256`.
+
+## Hashes dos binários (mesmo formato exigido por `roblox/tool/verify-all.sh`)
+
+| binário | sha256 |
+|---|---|
+| `C:/hv/mo-rbx-host.exe` | `6c1f33e849078adfe06a0f57778a0a2ede71829f012422c8d932bdfac443486f` |
+| `C:/hv/mo-rbx-ui.exe` | `07295a7e39d32ba16d9c0c33f33cfb04aeb34caf9f1325dfa33851c660cf18af` |
+| `C:/hv/mo-client.dll` | `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3` |
+| `C:/hv/hv_dr.exe` | `1216a5c6878f0e6703dcd029e7f8859732eeef36f893c03e9c187239cfd5ea53` |
+| `C:/hv/rcm_selftest.exe` | `7798505369b483d2358f4c7242c6308a0033ba3e57bdd6bdf69e9da8f43d9938` |
+| `C:/hv/state_scanner.exe` | `53678aaa1d8803a8c10af064b51db76de672c47bbd87bfb95203ea8fe9716406` |
