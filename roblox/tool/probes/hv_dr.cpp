@@ -447,11 +447,13 @@ static const char HV_SNIPPET[] =
 // Usa o mesmo motor validado (detour em PeekMessageW); não injeta DLL porque a chamada tem de
 // acontecer na thread de mensagem do cliente — LoadLibrary não dá isso.
 static unsigned long long g_dm_timeout = 0, g_dm_poll = 0, g_dm_budget = 0;
+static const char* g_local_place = NULL;      // --local-place: fase LOCAL_BOOTSTRAP
 static int run_production(DWORD pid, const char* out_json, const char* modname,
                           unsigned long long state_va, const char* log_dir,
                           unsigned long long dm_timeout, unsigned long long dm_poll,
                           unsigned long long dm_budget) {
     ProdOpts o; memset(&o, 0, sizeof(o));
+    o.local_place = g_local_place;     // --local-place: fase LOCAL_BOOTSTRAP (probe read-only)
     o.pid = pid;
     o.module = modname;
     o.state_va = state_va;
@@ -873,6 +875,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--dm-timeout") && i + 1 < argc) g_dm_timeout = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--dm-poll") && i + 1 < argc) g_dm_poll = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--dm-budget") && i + 1 < argc) g_dm_budget = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--local-place") && i + 1 < argc) g_local_place = argv[++i];
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }

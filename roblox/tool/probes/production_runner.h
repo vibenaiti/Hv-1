@@ -42,6 +42,7 @@
 #define PROD_E_RVA_CAL      "ERROR_RVA_CALIBRATION"
 #define PROD_E_TARGET_DIED  "ERROR_TARGET_DIED"
 #define PROD_E_STACK_DIRTY  "ERROR_STACK_NOT_RESTORED"
+#define PROD_E_LB_UNAVAIL   "ERROR_LOCAL_BOOTSTRAP_UNAVAILABLE"
 
 struct ProdStage {
     const char* name;
@@ -84,7 +85,8 @@ struct ProdOpts {
     unsigned int poison_mask;        // bit n = pode sondar ci+8n (0 = default seguro: só o offset 0)
     unsigned long long window;       // bytes do Pfunc para atribuir falha in-window
     unsigned long long timeout_ms;   // teto da passada inteira (0 = sem teto)
-};
+        const char* local_place;         // !=0 -> roda a fase LOCAL_BOOTSTRAP (probe read-only do loader)
+    };
 
 struct ProdReport {
     DWORD pid;
@@ -117,6 +119,7 @@ struct ProdReport {
     ShReport sh;
     Telemetry tele;
     PoSnippet snip;
+    PoLocalBootstrap lb;             // fase LOCAL_BOOTSTRAP (probe read-only; ready nunca e' 1 aqui)
     char rva_source[24];             // "explicit" | "cache" | "calibrator" | "table" | ""
     int cal_failures, gt_failures, net_waited;
     char luau_why[256];              // por que o luau_load não (ou não pôde ser) resolvido

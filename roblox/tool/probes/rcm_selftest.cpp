@@ -318,6 +318,7 @@ int main(int argc, char** argv) {
         o.window = 0x80;
         o.use_pfunc_resolver = (o.f_call_rva == 0) ? 1 : 0;   // sem RVA: exercita o caminho XREF/pfunc
         o.fp_needle = getenv("HV_FP_NEEDLE");                // teste do classificador (default "typeof")
+        o.local_place = argc > 7 ? argv[7] : NULL;           // fase LOCAL_BOOTSTRAP (probe read-only)
         // caminhos de cache no teste: variável vazia vira NULL (o runner aplica o default)
         {
             const char* e1 = getenv("HV_RVA_CACHE");
@@ -333,10 +334,14 @@ int main(int argc, char** argv) {
                r.cal_status, r.bd.version, r.bd.hash, r.f_call_rva, r.fcall_source, r.fallback_used,
                r.abi_derived ? "DERIVED" : "FAILED");
         printf("PROD status=%s error=%s abi=%s offsets=%d probes=%d exec=\"%s\" out=\"%s\" "
-               "alive=%d stack_intact=%d total=%llu ms\n",
-               r.status, r.error, r.abi_derived ? "DERIVED" : "FAILED", r.abi.n_derived_offsets,
-               r.abi.n_probe, r.lua_exec_status, r.test_output, r.target_alive,
-               r.abi.stack_intact, r.total_ms);
+                       "alive=%d stack_intact=%d total=%llu ms\n",
+                       r.status, r.error, r.abi_derived ? "DERIVED" : "FAILED", r.abi.n_derived_offsets,
+                       r.abi.n_probe, r.lua_exec_status, r.test_output, r.target_alive,
+                       r.abi.stack_intact, r.total_ms);
+                if (o.local_place)
+                    printf("PROD local_bootstrap attempted=%d status=%s ready=%d hits=%u/%u place_ok=%d why=\"%s\"\n",
+                           r.lb.attempted, r.lb.status, r.lb.ready, r.lb.hits_ascii, r.lb.hits_utf16,
+                           r.lb.place_file_ok, r.lb.why);
         printf("PROD=%s\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
@@ -374,6 +379,165 @@ int main(int argc, char** argv) {
         printf("LB=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
         (void)ok;
         return fails ? 1 : 0;
+    }
+
+    // --pin-unit : classificação/agregação do modo PIN e o diff por página, com padrões conhecidos
+    // (sem processo). Sem isto, um "0 páginas mudaram" seria indistinguível de um comparador quebrado.
+    if (!strcmp(argv[1], "--pin-unit")) {
+        int fails = 0;
+        struct C { const char* name; int rb, ra, same; int want; } cases[] = {
+            { "legivel/legivel/mesmos bytes",   1, 1, 1,  1 },
+            { "legivel/legivel/conteudo mudou", 1, 1, 0,  0 },
+            { "ficou legivel depois do bait",   0, 1, 0,  0 },
+            { "perdeu legibilidade",            1, 0, 0,  0 },
+            { "nunca legivel",                  0, 0, 0, -1 },
+        };
+        for (auto& c : cases) {
+            int got = lbait_pin_classify(c.rb, c.ra, c.same);
+            printf("PIN-UNIT[%s] cls=%d (esperado %d)\n", c.name, got, c.want);
+            if (got != c.want) fails++;
+        }
+        struct A { const char* name; int cls0, cls1, cls2; unsigned changed; int want; } aggs[] = {
+            { "3 alvos pinned, 0 pagina mudou",  1, 1, 1, 0,  1 },
+            { "1 alvo nao provado",              1, 1, 0, 0,  0 },
+            { "pagina mudou invalida o pin",     1, 1, 1, 2,  0 },
+            { "nenhum legivel",                 -1,-1,-1, 0, -1 },
+        };
+        for (auto& a : aggs) {
+            int cl[3] = { a.cls0, a.cls1, a.cls2 };
+            int got = lbait_pin_aggregate(3, cl, a.changed);
+            printf("PIN-UNIT[%s] veredito=%d (esperado %d)\n", a.name, got, a.want);
+            if (got != a.want) fails++;
+        }
+        {   // diff: a=legivel(bom), b=idem; depois b com hash trocado, pagina 2 perdida, pagina 3 nova
+            unsigned char pa[4] = {1,1,0,0}, pb[4] = {1,1,1,0}, pc[4] = {1,0,1,0};
+            unsigned long long ha[4] = {0xA,0xB,0,0}, hb[4] = {0xA,0xB,0xC,0}, hc[4] = {0xA,0xB,0xC,0};
+            LbaitPages A, B; memset(&A,0,sizeof(A)); memset(&B,0,sizeof(B));
+            A.pages=4; A.present=pa; A.hash=ha;
+            B.pages=4; B.present=pb; B.hash=hb;
+            LbaitPinDelta d; lbait_pages_diff(&A,&B,&d);
+            printf("PIN-UNIT[diff] estaveis=%u mudaram=%u novas=%u perdidas=%u (esperado 2/0/1/0)\n",
+                   d.stable, d.changed, d.newly_readable, d.lost);
+            if (!(d.stable==2 && d.changed==0 && d.newly_readable==1 && d.lost==0)) fails++;
+            B.present=pc; B.hash=hc;
+            lbait_pages_diff(&A,&B,&d);
+            printf("PIN-UNIT[diff2] estaveis=%u mudaram=%u novas=%u perdidas=%u (esperado 1/0/1/1)\n",
+                   d.stable, d.changed, d.newly_readable, d.lost);
+            if (!(d.stable==1 && d.changed==0 && d.newly_readable==1 && d.lost==1)) fails++;
+        }
+        printf("PIN-UNIT=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
+    }
+
+    // --pin-drive <pid> <L> <fcall_rva> [rvas_csv] [bait.lua] : modo --pin no alvo de CONTROLE.
+    // Prova a fiacao (censo -> bait -> censo -> veredito por alvo) com um .text legivel e estavel:
+    // o esperado é PINNED, e um class=cru só aparece se a página do alvo não for legivel.
+    if (!strcmp(argv[1], "--pin-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long fc = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        unsigned long long tg[4] = {0, 0, 0, 0}; int nt = 0;
+        if (argc > 5) {
+            char* t = argv[5];
+            while (*t && nt < 4) { tg[nt++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
+        }
+        char src[4096] = "return 1\n";
+        if (argc > 6) {
+            FILE* f = fopen(argv[6], "rb");
+            if (f) { size_t n = fread(src, 1, sizeof(src) - 1, f); src[n] = 0; fclose(f); }
+        }
+        RcEngine e;
+                if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("PIN=FAIL motor\n"); return 1; }
+                LbaitReport rep; memset(&rep, 0, sizeof(rep));
+        LbaitPinReport pin; memset(&pin, 0, sizeof(pin));
+        lbait_pin_run(&e, "rcm_selftest.exe", L, e.base + fc, src, tg, nt, &rep, &pin);
+        rcm_close(&e);
+        printf("PIN bait=%d ret=%g tt=%d paginas=%u/%u bytes=%llu/%llu estaveis=%u mudaram=%u novas=%u perdidas=%u veredito=%d %llu ms\n",
+               rep.bait_called, rep.bait_return, rep.ret_tt, pin.pages_before, pin.pages_after,
+               pin.bytes_before, pin.bytes_after, pin.delta.stable, pin.delta.changed,
+               pin.delta.newly_readable, pin.delta.lost, pin.verdict, pin.ms);
+        printf("PIN status=\"%s\"\n", pin.status);
+        int fails = 0;
+        if (!rep.bait_called) { printf("PIN=FAIL chunk nao executou\n"); fails++; }
+        if (pin.pages_before == 0 || pin.bytes_before == 0) { printf("PIN=FAIL censo vazio antes\n"); fails++; }
+        if (pin.verdict < 0) { printf("PIN=FAIL nenhum alvo legivel\n"); fails++; }
+        for (int i = 0; i < pin.n_targets; i++)
+            if (pin.t[i].rva && pin.t[i].cls == -1) { printf("PIN=FAIL alvo[%d] nunca legivel\n", i); fails++; }
+        printf("PIN=%s (%d falhas)\n", fails ? "FAIL" : "PASS", fails);
+        return fails ? 1 : 0;
+    }
+
+    // --sem-drive <pid> <L> <fcall_rva> <load5_rva> [blob] [expect] : validação semântica offline
+    // pelo caminho NOVO (lx_validate_luau_load_internal): exige o valor esperado + integridade de
+    // topo/slots/gt. `expect` diferente do valor que o blob devolve tem de REPROVAR (controle).
+    if (!strcmp(argv[1], "--sem-drive")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        unsigned long long L = argc > 3 ? strtoull(argv[3], NULL, 0) : 0;
+        unsigned long long fc = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        unsigned long long ld = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
+        const char* blobpath = argc > 6 ? argv[6] : "C:/hv/s42.luac";
+        double expect = argc > 7 ? atof(argv[7]) : 42.0;
+        RcEngine e;
+        if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("SEM=FAIL motor\n"); return 1; }
+        unsigned char blob[4096]; int blen = 0;
+        if (!lb_load_blob_file(blobpath, blob, sizeof(blob), &blen, NULL, NULL, 0)) {
+            printf("SEM=FAIL blob %s ilegivel\n", blobpath); rcm_close(&e); return 1;
+        }
+        LvReport lv; memset(&lv, 0, sizeof(lv));
+        int ok = lx_validate_luau_load_internal(&e, L, e.base + ld, e.base + fc, blob, blen, expect, &lv);
+        rcm_close(&e);
+        printf("SEM ok=%d load_rax=%llu tt_funcao=%d ret_tt=%d valor=%g esperado=%g top=0x%llX/0x%llX slots=%d gt=%d %llu ms\n",
+               lv.ok, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num, lv.expect, lv.top_before,
+               lv.top_after, lv.slots_restored, lv.gt_intact, lv.ms);
+        printf("SEM status=\"%s\"\n", lv.status);
+        if (ok) printf("SEM=PASS valor=%g topo=restaurado slots=1 gt=1\n", lv.ret_num);
+        else printf("SEM=FAIL valor=%g esperado=%g topo=%d slots=%d gt=%d\n",
+                    lv.ret_num, lv.expect, lv.stack_restored, lv.slots_restored, lv.gt_intact);
+        return ok ? 0 : 1;
+    }
+
+    // --mem-census <pid> <module> [rvas_csv] : READ-ONLY. Censo por página duas vezes (800 ms de
+    // intervalo) + varredura da string "LoadPlace" no .text vivo. Não escreve, não chama nada —
+    // é o instrumento para medir o estado do cliente antes/depois de qualquer evento.
+    if (!strcmp(argv[1], "--mem-census")) {
+        DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;
+        const char* mod = argc > 3 ? argv[3] : "RobloxPlayerBeta.exe";
+        unsigned long long tg[4] = {0, 0, 0, 0}; int nt = 0;
+        if (argc > 4) {
+            char* t = argv[4];
+            while (*t && nt < 4) { tg[nt++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }
+        }
+        LbaitPages pa, pb; memset(&pa, 0, sizeof(pa)); memset(&pb, 0, sizeof(pb));
+        if (!lbait_pages_measure(vpid, mod, &pa)) { printf("CENSUS=FAIL antes: %s\n", pa.err); return 1; }
+        LbaitPinDelta d;
+        printf("CENSUS antes: paginas=%u legiveis_bytes=%u texto=0x%llX (%llu ms)\n",
+               pa.pages, pa.bytes_read, pa.text_size, pa.ms);
+        for (int i = 0; i < nt; i++) {
+            if (!tg[i]) continue;
+            int ok = 0;
+            unsigned long long pg = tg[i] & ~0xFFFULL;
+            unsigned long long h = lbait_range_hash(vpid, mod, pg, 0x1000, &ok);
+            printf("CENSUS alvo[%d] rva=0x%llX pagina=0x%llX legivel=%d hash=0x%llX\n", i, tg[i], pg, ok, h);
+        }
+        Sleep(800);
+        if (!lbait_pages_measure(vpid, mod, &pb)) { printf("CENSUS=FAIL depois: %s\n", pb.err); lbait_pages_free(&pa); return 1; }
+        lbait_pages_diff(&pa, &pb, &d);
+        printf("CENSUS depois: paginas=%u legiveis_bytes=%u estaveis=%u mudaram=%u novas=%u perdidas=%u\n",
+               pb.pages, pb.bytes_read, d.stable, d.changed, d.newly_readable, d.lost);
+        for (int i = 0; i < nt; i++) {
+            if (!tg[i]) continue;
+            int ok = 0;
+            unsigned long long pg = tg[i] & ~0xFFFULL;
+            unsigned long long h = lbait_range_hash(vpid, mod, pg, 0x1000, &ok);
+            printf("CENSUS alvo[%d] depois legivel=%d hash=0x%llX\n", i, ok, h);
+        }
+        PoLocalBootstrap lb; memset(&lb, 0, sizeof(lb));
+        po_local_bootstrap_probe(vpid, mod, NULL, &lb);
+        printf("CENSUS loadplace status=%s hits=%u/%u dump=\"%s\" bytes=0x%llX (%llu ms)\n",
+                       lb.status, lb.hits_ascii, lb.hits_utf16, lb.needle_dump, lb.bytes_scanned, lb.ms);
+        lbait_pages_free(&pa); lbait_pages_free(&pb);
+        printf("CENSUS=PASS\n");
+        return 0;
     }
 
     // --bait-drive <pid> <L> <fcall_rva> [mode] [bait.lua] : aquecimento do VM + medida de páginas

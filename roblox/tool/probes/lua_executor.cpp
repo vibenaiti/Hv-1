@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 #define L_TOP       0x68
 #define TS_OFF_TT   0x00
@@ -295,7 +296,186 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
         printf("MEASURE lx: log do cliente -> \"%s\"\n", logline);
     }
     out->ms = GetTickCount64() - t0;
-    printf("MEASURE lx: exec_ms=%llu loaded=%d ran=%d ret_tt=%d output=\"%s\"\n",
-           out->ms, out->loaded, out->ran, out->ret_tt, out->test_output);
-    return out->loaded && out->ran;
-}
+        printf("MEASURE lx: exec_ms=%llu loaded=%d ran=%d ret_tt=%d output=\"%s\"\n",
+               out->ms, out->loaded, out->ran, out->ret_tt, out->test_output);
+        return out->loaded && out->ran;
+    }
+
+    // ===================== validacao semantica OFFLINE do luau_load =====================
+    //
+    // Regra que este codigo implementa, e que o "rax==0" sozinho NAO implementa: luau_load nao valida
+    // container nem AUX (medido: blob com AUX corrompido carrega com rc=0 e executa valor errado).
+    // Logo o veredito tem de ser o VALOR devolvido pelo chunk + o estado do host, nunca o codigo de
+    // retorno. E o shim de 5 argumentos e' obrigatorio: chamar o candidato com 4 argumentos deixa o 5o
+    // (env) com lixo da pilha e a assinatura vira loteria.
+
+    static int lv_wr(HANDLE hp, unsigned long long va, const void* b, size_t n) {
+        SIZE_T g = 0;
+        return WriteProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
+    }
+    static int lv_rd(HANDLE hp, unsigned long long va, void* b, size_t n) {
+        SIZE_T g = 0;
+        return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
+    }
+    static unsigned long long lv_rq(HANDLE hp, unsigned long long va) {
+        unsigned long long v = 0; lv_rd(hp, va, &v, 8); return v;
+    }
+
+    // luau_load(L, chunkname, data, size, env=0) por um shim de 5 argumentos:
+    //   sub rsp,0x28 ; mov qword [rsp+0x20],0 ; mov rax,imm64 ; call rax ; add rsp,0x28 ; ret
+    static int lv_emit_shim5(HANDLE hp, unsigned long long code_va, unsigned long long load_va) {
+        unsigned char b[64]; int n = 0;
+        b[n++] = 0x48; b[n++] = 0x83; b[n++] = 0xEC; b[n++] = 0x28;
+        b[n++] = 0x48; b[n++] = 0xC7; b[n++] = 0x44; b[n++] = 0x24; b[n++] = 0x20;
+        b[n++] = 0x00; b[n++] = 0x00; b[n++] = 0x00; b[n++] = 0x00;
+        b[n++] = 0x48; b[n++] = 0xB8;
+        memcpy(b + n, &load_va, 8); n += 8;
+        b[n++] = 0xFF; b[n++] = 0xD0;
+        b[n++] = 0x48; b[n++] = 0x83; b[n++] = 0xC4; b[n++] = 0x28;
+        b[n++] = 0xC3;
+        return lv_wr(hp, code_va, b, (size_t)n);
+    }
+
+    int lx_validate_luau_load_internal(RcEngine* e, unsigned long long L, unsigned long long load_va,
+                                       unsigned long long fcall_va, const unsigned char* blob, int blob_len,
+                                       double expect, LvReport* out) {
+        memset(out, 0, sizeof(*out));
+        out->attempted = 1;
+        out->load_va = load_va;
+        out->blob_len = (unsigned long long)(blob_len > 0 ? blob_len : 0);
+        out->expect = expect;
+        out->gt = L ? lv_rq(e->hp, L + 0x78) : 0;
+        unsigned long long t0 = GetTickCount64();
+
+        if (!L || !load_va || !fcall_va || !blob || blob_len <= 0) {
+            snprintf(out->status, sizeof(out->status),
+                     "FAIL parametro invalido (L=0x%llX load=0x%llX fcall=0x%llX blob=%d)",
+                     L, load_va, fcall_va, blob_len);
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+        // guarda de sanidade ANTES de entrar: tamanho minimo + primeiro byte de versao do cliente
+        // (0x0D medido nesta build). Blob truncado aborta com rc=3 ou estoura; nao vale gastar o alvo.
+        if (blob_len < 8 || blob[0] != 0x0D) {
+            snprintf(out->status, sizeof(out->status),
+                     "FAIL blob nao parece bytecode do cliente (%d B, byte0=0x%02X)",
+                     blob_len, blob_len > 0 ? blob[0] : 0);
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+        if (!out->gt) {
+            snprintf(out->status, sizeof(out->status),
+                     "FAIL sem gt (L+0x78 = 0): sem tabela global nao ha integridade de host a checar");
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+
+        // ---- estado ANTES: top, janela de 0x40 B terminando no slot usado, cabecalho da gt
+        out->top_before = lv_rq(e->hp, L + L_TOP);
+        if (!out->top_before) {
+            snprintf(out->status, sizeof(out->status), "FAIL L->top ilegivel/zero");
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+        unsigned char win_before[0x40];
+        unsigned long long win_va = 0; int wb = 0;
+        if (out->top_before > 0x30 && lv_rd(e->hp, out->top_before - 0x30, win_before, 0x40)) {
+            win_va = out->top_before - 0x30; wb = 0x40;      // cobre [top-0x30, top+0x10): inclui o slot
+        } else if (lv_rd(e->hp, out->top_before, win_before, 0x10)) {
+            win_va = out->top_before; wb = 0x10;             // fallback: so o slot que vamos usar
+        }
+        out->window_bytes = wb;
+        unsigned char gt_before[0x20]; int gt_read = lv_rd(e->hp, out->gt, gt_before, 0x20);
+
+        // ---- pagina de scratch do PROPRIO alvo: chunkname TString, blob, CallS, shim
+        unsigned char* page = (unsigned char*)VirtualAllocEx(e->hp, NULL, 0x1000,
+                                                            MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!page) {
+            snprintf(out->status, sizeof(out->status), "FAIL VirtualAllocEx err=%lu", GetLastError());
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+        unsigned long long pva = (unsigned long long)(ULONG_PTR)page;
+        out->scratch_va = pva;
+        const unsigned long long OFF_NAME = 0x000, OFF_BLOB = 0x200, OFF_CALLS = 0xC00, OFF_SHIM = 0xE00;
+        {
+            const char* nm = "=sintetico.luac";
+            unsigned char hdr[0x40]; memset(hdr, 0, sizeof(hdr));
+            unsigned int nl = (unsigned int)strlen(nm);
+            hdr[0] = TV_STRING; memcpy(hdr + TS_OFF_LEN, &nl, 4); memcpy(hdr + TS_OFF_DATA, nm, nl);
+            lv_wr(e->hp, pva + OFF_NAME, hdr, 0x18 + nl);
+        }
+        lv_wr(e->hp, pva + OFF_BLOB, blob, (size_t)blob_len);
+        out->shim_va = pva + OFF_SHIM;
+        if (!lv_emit_shim5(e->hp, pva + OFF_SHIM, load_va)) {
+            snprintf(out->status, sizeof(out->status), "FAIL emissao do shim5 (WPM err=%lu)", GetLastError());
+            VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
+            out->ms = GetTickCount64() - t0; return 0;
+        }
+
+        RcResult r; memset(&r, 0, sizeof(r));
+        out->load_called = rcm_call(e, pva + OFF_SHIM, L, pva + OFF_NAME, pva + OFF_BLOB,
+                                    (unsigned long long)blob_len, &r, 1200);
+        out->load_rax = r.rax;
+        out->load_ex = r.ex_code;
+        printf("MEASURE lv: luau_load chamado=%d fault=%d rax=%llu (0=LUA_OK) exc=0x%llX\n",
+               r.hits, r.faulted, r.rax, r.ex_code);
+
+        unsigned long long top1 = 0; int tt = -1;
+        if (out->load_called && !r.faulted && r.rax == 0) {
+            top1 = lv_rq(e->hp, L + L_TOP);
+            out->slot_va = (top1 >= 16) ? top1 - 16 : 0;
+            if (out->slot_va) {
+                unsigned char b16[16];
+                if (lv_rd(e->hp, out->slot_va, b16, 16)) memcpy(&tt, b16 + 0x0C, 4);
+            }
+            out->func_tt = tt;
+            out->func_found = (tt == TV_FUNCTION) ? 1 : 0;
+        }
+
+        if (out->func_found) {
+            unsigned char cs[16]; memset(cs, 0, sizeof(cs));
+            memcpy(cs, &out->slot_va, 8);
+            int nres = 1; memcpy(cs + 8, &nres, 4);
+            lv_wr(e->hp, pva + OFF_CALLS, cs, 16);
+            RcResult r2; memset(&r2, 0, sizeof(r2));
+            out->call_called = rcm_call(e, fcall_va, L, pva + OFF_CALLS, 0, 0, &r2, 1500);
+            out->call_rax = r2.rax;
+            out->call_ex = r2.ex_code;
+            printf("MEASURE lv: f_call(chunk) chamado=%d fault=%d rax=%llu exc=0x%llX\n",
+                   r2.hits, r2.faulted, r2.rax, r2.ex_code);
+            unsigned char ret[16]; memset(ret, 0, sizeof(ret));
+            if (lv_rd(e->hp, out->slot_va, ret, 16)) {
+                int rtt = 0; memcpy(&rtt, ret + 0x0C, 4);
+                out->ret_tt = rtt;
+                if (rtt == TV_NUMBER) memcpy(&out->ret_num, ret, 8);
+                out->value_ok = (rtt == TV_NUMBER && fabs(out->ret_num - expect) < 1e-9) ? 1 : 0;
+            }
+        }
+
+        // ---- estado DEPOIS: restaura a janela e o topo, depois CONFERE (nao assume)
+        if (wb) lv_wr(e->hp, win_va, win_before, (size_t)wb);
+        lv_wr(e->hp, L + L_TOP, &out->top_before, 8);
+        out->top_after = lv_rq(e->hp, L + L_TOP);
+        out->stack_restored = (out->top_after == out->top_before) ? 1 : 0;
+        out->slots_restored = -1;
+        if (wb) {
+            unsigned char win_after[0x40];
+            if (lv_rd(e->hp, win_va, win_after, (size_t)wb))
+                out->slots_restored = (memcmp(win_before, win_after, (size_t)wb) == 0) ? 1 : 0;
+        }
+        out->gt_intact = -1;
+        if (gt_read) {
+            unsigned char gt_after[0x20];
+            if (lv_rd(e->hp, out->gt, gt_after, 0x20))
+                out->gt_intact = (memcmp(gt_before, gt_after, 0x20) == 0) ? 1 : 0;
+        }
+        out->ok = (out->load_rax == 0 && out->func_found == 1 && out->value_ok == 1 &&
+                   out->stack_restored == 1 && out->slots_restored == 1 && out->gt_intact == 1) ? 1 : 0;
+
+        snprintf(out->status, sizeof(out->status),
+                 "%s | luau_load rax=%llu tt_funcao=%d | retorno tt=%d valor=%g esperado=%g | top 0x%llX->0x%llX %s | slots %d B %s | gt %s",
+                 out->ok ? "OK" : "FAIL", out->load_rax, out->func_tt, out->ret_tt, out->ret_num, expect,
+                 out->top_before, out->top_after, out->stack_restored ? "restaurado" : "ALTERADO",
+                 out->window_bytes, out->slots_restored == 1 ? "intactos" : (out->slots_restored == 0 ? "ALTERADOS" : "nao lidos"),
+                 out->gt_intact == 1 ? "intacta" : (out->gt_intact == 0 ? "ALTERADA" : "nao lida"));
+                     out->ms = GetTickCount64() - t0;
+                     printf("MEASURE lv: %s (%llu ms)\n", out->status, out->ms);
+                     VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
+                     return out->ok;
+                 }

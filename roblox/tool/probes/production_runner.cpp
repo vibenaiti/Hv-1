@@ -91,7 +91,20 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         return 0;
     }
     snprintf(note, sizeof(note), "base=0x%llX", R->base);
-    pr_stage(R, "open_process", 1, GetTickCount64() - st, note);
+        pr_stage(R, "open_process", 1, GetTickCount64() - st, note);
+
+        // ---------- estágio 1b: LOCAL_BOOTSTRAP (só quando --local-place é passado) ----------
+        // A fase é READ-ONLY por construção: procura o loader interno de place no .text vivo e publica
+        // o que achou. Sem assinatura validada (READY) ela não chama nada e nomeia o motivo — em vez de
+        // "tentar e ver", que num cliente protegido custa a sessão.
+        if (o->local_place && o->local_place[0]) {
+            st = GetTickCount64();
+            po_local_bootstrap_probe(o->pid, o->module, o->local_place, &R->lb);
+            snprintf(note, sizeof(note), "%s hits=%u/%u place=%s", R->lb.status, R->lb.hits_ascii,
+                     R->lb.hits_utf16, R->lb.place_file_ok ? "ok" : "ilegivel");
+            pr_stage(R, "local_bootstrap", R->lb.ready, R->lb.ms, note);
+            if (!R->lb.ready && !R->error[0]) snprintf(R->error, sizeof(R->error), "%s", PROD_E_LB_UNAVAIL);
+        }
 
     // ---------- estágio 2b: detecção de build (informativa) ----------
     st = GetTickCount64();
@@ -597,6 +610,20 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 i ? ",\n" : "", r->st[i].name, r->st[i].ok ? "true" : "false", r->st[i].ms, ev);
     }
     fprintf(jf, "\n    ]\n  },\n");
+
+    {
+        char esc_why[512], esc_place[600];
+        pr_esc(r->lb.why, esc_why, sizeof(esc_why));
+        pr_esc(r->lb.place_path, esc_place, sizeof(esc_place));
+        fprintf(jf, "  \"local_bootstrap\": {\"attempted\": %s, \"status\": \"%s\", \"ready\": %s,"
+                    " \"hits_ascii\": %u, \"hits_utf16\": %u, \"bytes_scanned\": \"0x%llX\","
+                    " \"string_rva0\": \"0x%llX\", \"place_file_ok\": %s, \"place_path\": \"%s\","
+                    " \"ms\": %llu, \"why\": \"%s\"},\n",
+                r->lb.attempted ? "true" : "false", r->lb.status, r->lb.ready ? "true" : "false",
+                r->lb.hits_ascii, r->lb.hits_utf16, r->lb.bytes_scanned,
+                r->lb.n_string_hits ? r->lb.string_rva[0] : 0ULL,
+                r->lb.place_file_ok ? "true" : "false", esc_place, r->lb.ms, esc_why);
+    }
 
     fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"version_source\": \"%s\","
                 " \"version_trusted\": %s, \"hash\": \"%s\", \"rva_table_loaded\": %s,"

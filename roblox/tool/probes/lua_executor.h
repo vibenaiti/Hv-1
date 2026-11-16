@@ -51,3 +51,33 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
                           unsigned long long fcall_va, const char* source, const char* log_dir,
                           int isolate, unsigned int poison_mask, unsigned long long window,
                           PoAbiCache* abi_cache, AfiReport* abi_out, LxReport* out);
+
+// ---------------- validação semântica OFFLINE do luau_load ----------------
+// Prova que a RVA de luau_load está CERTA sem depender de DataModel/place/rede:
+//   1. emite um shim de 5 argumentos (env=0) numa página RWX do PRÓPRIO alvo e chama luau_load(L,
+//      chunkname, blob, size, 0) por esse shim — o 5o argumento é o que distingue a ABI do Luau da
+//      ABI de container do engine (a confusão que matou o candidato 0x2691BD0);
+//   2. exige rax==0 e a função empurrada na pilha (tt=7 no slot que o topo aponta);
+//   3. executa o chunk pelo dispatcher (f_call) e exige o VALOR esperado (42), não só "não falhou";
+//   4. exige que o host volte ao estado anterior: top igual, janela de slots abaixo do topo
+//      byte-idêntica, e o cabeçalho da tabela global (tt/lsizenode/node) intacto.
+// O valor esperado é comparado com tolerância 1e-9 e o relatório publica o número lido — um
+// "PASS" sem número seria indistinguível de um stub que devolve qualquer coisa.
+struct LvReport {
+    int attempted, ok;
+    unsigned long long load_va, shim_va, scratch_va;
+    unsigned long long blob_len, load_rax, load_ex, call_rax, call_ex;
+    int load_called, func_tt, func_found, call_called, ret_tt, value_ok;
+    double expect, ret_num;
+    unsigned long long top_before, top_after, slot_va;
+    int stack_restored;        // L->top voltou ao valor anterior
+    int slots_restored;        // janela de slots abaixo do topo byte-idêntica ao snapshot
+    int gt_intact;             // cabeçalho da tabela global (tt/lsizenode/node) idêntico
+    unsigned long long gt;
+    int window_bytes;          // quantos bytes foram realmente lidos/restaurados
+    unsigned long long ms;
+    char status[224];
+};
+int lx_validate_luau_load_internal(RcEngine* e, unsigned long long L, unsigned long long load_va,
+                                   unsigned long long fcall_va, const unsigned char* blob, int blob_len,
+                                   double expect, LvReport* out);

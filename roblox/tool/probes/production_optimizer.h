@@ -91,3 +91,28 @@ struct PoSnippet {
     char why[160];
 };
 int  po_snippet_register(const char* name, const char* source, PoSnippet* out);
+
+// ---- LOCAL_BOOTSTRAP: sondagem do carregador interno de place, sem rede e sem sessao ----
+// O que da' para medir sem inventar: procurar no .text VIVO as strings que um loader de place usa
+// ("LoadPlace", "JoinPlace", "RequestGameJob") e publicar os RVAs dos hits. Um hit de STRING nao e'
+// um endereco chamavel — sem assinatura provada a fase NAO chama nada (fail-closed) e o status diz
+// por que. READY so' existe quando alguem fornecer uma RVA validada por prologo/ABI; este build
+// nunca a fornece, e o JSON publica isso em vez de fingir um bootstrap.
+#define PO_LB_NO_SYMBOL      "NO_SYMBOL"
+#define PO_LB_STRINGS_ONLY   "STRINGS_ONLY"
+#define PO_LB_SYMBOL_UNVALID "SYMBOL_UNVALIDATED"
+#define PO_LB_READY          "READY"
+
+struct PoLocalBootstrap {
+    int attempted, ready;
+    char status[24];
+    char place_path[260];
+    unsigned hits_ascii, hits_utf16, regions_scanned;
+    unsigned long long bytes_scanned, ms;
+    unsigned long long string_rva[4];
+        int n_string_hits;
+        int place_file_ok;
+        char needle_dump[48];        // 24 B no primeiro hit (prova de que aquilo E' o texto procurado)
+        char why[192];
+};
+int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out);

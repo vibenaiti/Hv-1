@@ -406,6 +406,136 @@ int po_snippet_register(const char* name, const char* source, PoSnippet* out) {
              "no bootstrapping nao existe loadstring; fonte vai em texto (%llu B)",
              out->src_len);
     printf("MEASURE po: snippet \"%s\" %llu B digest=%s bytecode=%d\n", out->name, out->src_len,
-           out->digest, out->bytecode_available);
-    return 1;
-}
+               out->digest, out->bytecode_available);
+        return 1;
+    }
+
+    // ---------------- LOCAL_BOOTSTRAP: sondagem do loader de place ----------------
+    // Duas regras que valem mais que a varredura:
+    //   (a) ler SEMPRE em blocos que nao cruzem pagina NOACCESS (RPM e' tudo-ou-nada entre paginas e
+    //       devolve 0 bytes SEM erro: uma varredura assim volta vazia e o "nao existe" e' falso);
+    //   (b) hit de string NAO e' endereco chamavel. A fase publica STRINGS_ONLY e NAO chama nada.
+    static unsigned long long po_scan_pattern(HANDLE hp, unsigned long long lo, unsigned long long hi,
+                                              unsigned long long base, const unsigned char* pat, size_t plen,
+                                              unsigned hits_cap, unsigned long long* first, int* n_first,
+                                              unsigned long long* bytes_out) {
+        unsigned long long hits = 0, bytes = 0;
+        unsigned char buf[0x1000];
+        int nf = 0;
+        for (unsigned long long va = lo; va + plen <= hi; ) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)va, &mbi, sizeof(mbi))) break;
+            unsigned long long rstart = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
+            unsigned long long rend = rstart + mbi.RegionSize;
+            if (rend <= va) break;
+            int readable = (mbi.State == MEM_COMMIT) &&
+                           !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                           (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                           PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+            if (!readable) { va = rend; continue; }
+            // bloco de 0x1000 com passo 0xFF0 (sobreposicao de 16 B cobre padrao na fronteira);
+            // nunca pedimos mais do que a regiao tem.
+            unsigned long long step = 0xFF0;
+            unsigned long long blockend = va + 0x1000;
+            if (blockend > rend) blockend = rend;
+            size_t want = (size_t)(blockend - va);
+            if (want > sizeof(buf)) want = sizeof(buf);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(hp, (void*)(ULONG_PTR)va, buf, want, &got) && got == want) {
+                bytes += got;
+                for (size_t i = 0; i + plen <= got; i++) {
+                    if (buf[i] != pat[0]) continue;
+                    if (memcmp(buf + i, pat, plen)) continue;
+                                    hits++;
+                                    if (first && nf < 4 && (unsigned)nf < hits_cap) first[nf++] = (va + i) - base;
+                }
+            }
+            unsigned long long next = va + step;
+            if (next <= va) break;
+            va = next;
+        }
+        *n_first = nf;
+        *bytes_out = bytes;
+        return hits;
+    }
+
+    int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out) {
+        memset(out, 0, sizeof(*out));
+        out->attempted = 1;
+        unsigned long long t0 = GetTickCount64();
+        if (place_path && place_path[0]) {
+            snprintf(out->place_path, sizeof(out->place_path), "%s", place_path);
+            FILE* f = fopen(place_path, "rb");
+            if (f) {
+                unsigned char m[4] = {0};
+                size_t n = fread(m, 1, sizeof(m), f);
+                fclose(f);
+                // assinatura de .rbxl/.rbxlx: "<roblox" (7 B) — aqui so' o prefixo
+                out->place_file_ok = (n >= 4 && m[0] == '<' && (m[1] == 'r' || m[2] == 'r')) ? 1 : 0;
+            }
+        }
+        unsigned long long base = 0, bend = 0;
+        if (!po_modrange(pid, module, &base, &bend)) {
+            snprintf(out->status, sizeof(out->status), "%s", PO_LB_NO_SYMBOL);
+            snprintf(out->why, sizeof(out->why), "modulo %s ausente", module);
+            out->ms = GetTickCount64() - t0;
+            printf("MEASURE po: local_bootstrap %s (%s)\n", out->status, out->why);
+            return 0;
+        }
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (!hp) {
+            snprintf(out->status, sizeof(out->status), "%s", PO_LB_NO_SYMBOL);
+            snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError());
+            out->ms = GetTickCount64() - t0;
+            printf("MEASURE po: local_bootstrap %s (%s)\n", out->status, out->why);
+            return 0;
+        }
+        // needle montado em RUNTIME (byte a byte, XOR): um literal do texto procurado dentro do nosso
+            // proprio .text casaria com a varredura e apareceria como "simbolo do alvo". Medido antes desta
+            // correcao: 3 hits ascii + 1 utf16 no alvo de CONTROLE (que nao e' o cliente) — eram os nossos.
+            unsigned char pat_a[9], pat_w[18];
+            for (int i = 0; i < 9; i++) {
+                static const char enc[10] = { 'L'^0x5A,'o'^0x5A,'a'^0x5A,'d'^0x5A,'P'^0x5A,'l'^0x5A,'a'^0x5A,'c'^0x5A,'e'^0x5A, 0 };
+                pat_a[i] = (unsigned char)(enc[i] ^ 0x5A);
+                pat_w[i * 2] = pat_a[i]; pat_w[i * 2 + 1] = 0;
+            }
+            unsigned long long bytes_a = 0, bytes_w = 0;
+            int nf = 0;
+            out->hits_ascii = (unsigned)po_scan_pattern(hp, base, bend, base, pat_a, sizeof(pat_a), 4,
+                                                       out->string_rva, &nf, &bytes_a);
+            out->n_string_hits = nf;
+            int nf2 = 0;
+            out->hits_utf16 = (unsigned)po_scan_pattern(hp, base, bend, base, pat_w, sizeof(pat_w), 0,
+                                                                    NULL, &nf2, &bytes_w);
+            out->bytes_scanned = bytes_a;
+            // prova de que o hit E' o texto: 24 bytes no primeiro endereco (nao imprimiveis viram '.')
+            if (nf > 0) {
+                unsigned char d[24];
+                if (po_rd(hp, base + out->string_rva[0], d, sizeof(d))) {
+                    for (int i = 0; i < 24; i++) out->needle_dump[i] = (d[i] >= 0x20 && d[i] < 0x7F) ? (char)d[i] : '.';
+                    out->needle_dump[24] = 0;
+                }
+            }
+            CloseHandle(hp);
+        if (out->hits_ascii == 0 && out->hits_utf16 == 0) {
+                snprintf(out->status, sizeof(out->status), "%s", PO_LB_NO_SYMBOL);
+                snprintf(out->why, sizeof(out->why),
+                         "0 hit do needle do loader de place (ascii+utf16) em 0x%llX B varridos do .text vivo: "
+                         "nao ha simbolo nem string para chamar; LOCAL_BOOTSTRAP nao executa nada", out->bytes_scanned);
+            } else {
+                // string presente NAO e' endereco chamavel: sem prologo/ABI validados, fail-closed.
+                snprintf(out->status, sizeof(out->status), "%s", PO_LB_STRINGS_ONLY);
+                snprintf(out->why, sizeof(out->why),
+                         "%u hit(s) ascii + %u utf16 do needle do loader de place; nenhum com assinatura "
+                         "validada -> nao chamo (o loader interno exige sessao/ticket assinado: string nao e' simbolo)",
+                         out->hits_ascii, out->hits_utf16);
+            }
+        out->ready = 0;
+        out->ms = GetTickCount64() - t0;
+        printf("MEASURE po: local_bootstrap %s hits=%u/%u rva0=0x%llX dump=\"%s\" bytes=0x%llX place=%s (%llu ms) %s\n",
+                       out->status, out->hits_ascii, out->hits_utf16, out->n_string_hits ? out->string_rva[0] : 0ULL,
+                       out->needle_dump, out->bytes_scanned,
+                       out->place_file_ok ? "ok" : (place_path && place_path[0] ? "ilegivel" : "-"),
+                       out->ms, out->why);
+        return 0;   // nunca "sucesso": nao existe caminho de bootstrap provado
+    }

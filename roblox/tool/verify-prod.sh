@@ -12,8 +12,9 @@ PY=${PY:-/c/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.e
 SELFTEST=$HV/rcm_selftest.exe
 HVDR=$HV/hv_dr.exe
 LOG=${LOG:-C:/hv/victim_verify.log}
-PASS=0; FAIL=0
+PASS=0; FAIL=0; SKIP=0
 ck() { if [ "$1" = "$2" ]; then echo "PASS  $3"; PASS=$((PASS+1)); else echo "FAIL  $3 (veio [$1], esperado [$2])"; FAIL=$((FAIL+1)); fi; }
+sk() { echo "SKIP  $1"; SKIP=$((SKIP+1)); }
 json_check() { "$PY" -c "
 import json,sys
 d=json.load(open(r'$1'))
@@ -66,6 +67,10 @@ echo "== 4. regressão: execução via f_call =="
 ck "$("$SELFTEST" --lx-drive "$PID" "$L" "$GT" "$FC" 2>&1 | grep -c 'LX=PASS')" 1 "lx-drive executa o chunk"
 
 echo "== 5. fluxo de produção (caminho feliz) =="
+# idempotência: o caminho feliz tem de rodar com cache de ABI FRIO. A 5d grava neste mesmo arquivo
+# (a derivação salva o layout), então sem este rm a segunda execução da suíte mede o caminho quente
+# e duas asserções de "cold" reprovam — defeito de ordem da suíte, não do produto (medido: 2 FAILs).
+rm -f C:/hv/none_abi.json
 OUT=$(HV_ABI_CACHE=C:/hv/none_abi.json "$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FC" C:/hv/prod_control.json 2>&1)
 echo "$OUT" | grep -E 'MEASURE (afi|prod)' | sed 's/^/    /'
 ck "$(echo "$OUT" | grep -c 'PROD=PASS')" 1 "prod-drive termina em PASS"
@@ -164,6 +169,61 @@ OUT=$("$SELFTEST" --bait-drive "$PID" "$L" "$FC" 1 "C:/Users/Administrator/work/
 echo "$OUT" | grep -E 'MEASURE bait|BAIT status' | sed 's/^/    /'
 ck "$(echo "$OUT" | grep -c 'BAIT=PASS')" 1 "bait executa e mede .text antes/depois"
 
+echo "== 5i2. modo --pin: censo por pagina com hash antes/depois =="
+ck "$("$SELFTEST" --pin-unit 2>&1 | grep -c 'PIN-UNIT=PASS')" 1 "pin-unit: classificacao (5 casos) + agregacao (4) + diff (2)"
+OUT=$("$SELFTEST" --pin-drive "$PID" "$L" "$FC" "$FC,$LD5" "C:/Users/Administrator/work/hv-1/roblox/tool/baits/vm_pin.lua" 2>&1)
+echo "$OUT" | grep -E 'MEASURE pin|^PIN status' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'PIN=PASS')" 1 "pin-drive: bait executa, censo antes/depois e alvos classificados"
+ck "$(echo "$OUT" | grep -m1 '^PIN bait=' | grep -c 'mudaram=0')" 1 ".text do alvo de controle: 0 pagina mudou de conteudo"
+PINLINE=$(echo "$OUT" | grep -m1 '^PIN bait=')
+PAGES=$(echo "$PINLINE" | grep -oE 'paginas=[0-9]+' | cut -d= -f2)
+BYTES=$(echo "$PINLINE" | grep -oE 'bytes=[0-9]+' | head -1 | cut -d= -f2)
+ck "$([ "${PAGES:-0}" -gt 0 ] && [ "${BYTES:-0}" -gt 100000 ] && echo 1 || echo 0)" 1 "censo leu paginas de verdade (paginas=$PAGES bytes=$BYTES)"
+
+echo "== 5j. validacao semantica offline do luau_load (blob real, sem DataModel) =="
+OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 42 2>&1)
+echo "$OUT" | grep -E 'MEASURE lv|^SEM status' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'SEM=PASS')" 1 "sem-drive: luau_load rax=0 e chunk devolve 42"
+ck "$(echo "$OUT" | grep -m1 '^SEM=PASS' | grep -c 'valor=42')" 1 "sem-drive: valor medido=42 (nao e' so' rax==0)"
+ck "$(echo "$OUT" | grep -m1 '^SEM ok=' | grep -c 'slots=1 gt=1')" 1 "sem-drive: janela de slots e cabecalho da gt intactos"
+# controle negativo 1: esperado errado (41) tem de REPROVAR
+OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 41 2>&1)
+ck "$(echo "$OUT" | grep -c 'SEM=FAIL')" 1 "controle negativo: esperado 41 reprova (valor medido 42)"
+# controle negativo 2: blob curto demais -> a guarda recusa ANTES de chamar (0 chamadas ao alvo)
+head -c 4 C:/hv/s42.luac > C:/hv/s42_short.luac
+OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42_short.luac 42 2>&1)
+ck "$(echo "$OUT" | grep -c 'SEM=FAIL')" 1 "controle negativo: blob de 4 B reprova"
+ck "$(echo "$OUT" | grep -c 'luau_load chamado')" 0 "blob curto nem chega a chamar luau_load (guarda antes da chamada)"
+ck "$(tasklist | grep -c 'rcm_selftest')" 1 "alvo de controle sobrevive aos tres cenarios"
+
+echo "== 5k. LOCAL_BOOTSTRAP: probe read-only do loader de place (fail-closed) =="
+printf '<roblox!\211\255\r\n\032\n\000\000' > C:/hv/synthetic.rbxl
+OUT=$(HV_ABI_CACHE=C:/hv/none_abi.json "$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FC" C:/hv/prod_lb.json C:/hv/synthetic.rbxl 2>&1)
+echo "$OUT" | grep -E 'MEASURE po: local_bootstrap|PROD local_bootstrap' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'PROD local_bootstrap attempted=1')" 1 "fase local_bootstrap rodou"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_lb.json'));b=d['local_bootstrap'];print(b['ready'],b['status'] in ('NO_SYMBOL','STRINGS_ONLY','SYMBOL_UNVALIDATED'),b['place_file_ok'])" 2>&1)" "False True True" "local_bootstrap: ready=false, status nomeado, .rbxl sintetico reconhecido"
+ck "$(echo "$OUT" | grep -m1 'PROD local_bootstrap' | grep -c 'ready=0')" 1 "fail-closed: ready=0 (nenhuma chamada ao loader)"
+ck "$(echo "$OUT" | grep -c 'PROD=PASS')" 1 "a fase nao quebra o resto do pipeline (execucao segue)"
+
+echo "== 5l. cliente vivo: censo por pagina READ-ONLY (sem escrita, sem chamada) =="
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  "$SELFTEST" --mem-census "$RPID" RobloxPlayerBeta.exe > C:/hv/census_live.txt 2>&1
+  grep -E 'CENSUS' C:/hv/census_live.txt | sed 's/^/    /'
+  ck "$(grep -c 'CENSUS=PASS' C:/hv/census_live.txt)" 1 "censo no cliente vivo terminou"
+  ck "$("$PY" -c "
+import re
+t=open(r'C:/hv/census_live.txt').read()
+m=re.search(r'CENSUS antes: paginas=(\d+) legiveis_bytes=(\d+)',t)
+p,b=int(m.group(1)),int(m.group(2))
+n=re.search(r'estaveis=(\d+) mudaram=(\d+) novas=(\d+) perdidas=(\d+)',t)
+print(p>20000, b>10000000, int(n.group(1))>1000, n.group(2)=='0')
+" 2>&1)" "True True True True" "cliente: paginas>20k, >10 MB legiveis, >1000 estaveis, 0 paginas mudaram"
+  ck "$(grep -c 'loadplace status=' C:/hv/census_live.txt)" 1 "varredura de LoadPlace publicou status (ascii+utf16)"
+else
+  sk "cliente Roblox ausente: censo por pagina nao roda"
+fi
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"
@@ -192,7 +252,7 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live_bw.json'));f=d['state_fingerprint'];print(f['needle_hits']>0,f['valid_tstrings'],f['needle2_hits']>0)" 2>&1)" "True 0 True" "métricas do fingerprint presentes (duas âncoras, 0 válidos)"; cd /c/Users/Administrator/work/hv-1/roblox/tool
   echo "    $("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));c=d['rva_calibration'];print('build=%s f_call=%s rawrun=%s throw=%s delta=%s ms=%s'%(d['build_detection']['version'],c['f_call_rva'],c['rawrun_rva'],c['throw_rva'],c['delta_rawrun_throw'],c['ms']))")"
 else
-  echo "SKIP  cliente Roblox ausente: checagem de build viva não roda"
+  sk "cliente Roblox ausente: checagem de build viva não roda"
 fi
 start_victim
 OUT=$(cd "$HV" && MSYS2_ARG_CONV_EXCL='*' ./hv_dr.exe "$PID" --production --module rcm_selftest.exe --state "$L" --out C:/hv/hvdr_prod.json 2>&1)
@@ -203,5 +263,5 @@ ck "$(echo "$OUT" | grep -c 'modo=producao')" 1 "hv_dr --lua-exec --exec-armed -
 MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
 
 echo
-echo "TOTAL: $PASS pass, $FAIL fail"
+echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ] || exit 1
