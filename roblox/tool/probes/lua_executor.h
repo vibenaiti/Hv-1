@@ -95,3 +95,22 @@ struct LvReport {
     int lx_run_blob_file(RcEngine* e, unsigned long long L, unsigned long long load_va,
                          unsigned long long fcall_va, const char* blob_path, double expect,
                          int win_cap, LvReport* out);
+
+    // ---------------- oraculo de dependencia de jogador (tabela de CONSTANTES, nao texto) ----------------
+    // Le' o blob como o BytecodeBuilder do Luau o escreve (fonte pinada em C:\hv\luau):
+    //   version(1) typesversion(1) stringTable(varint n + [varint len + bytes]*) map de userdata
+    //   (byte idx + varint ref)* byte 0 -> nfunc(varint) -> [varint size + corpo]* -> main(varint)
+    //   corpo  = maxstack/numparams/nups/isvararg/flags (5 bytes) + varint typeinfo + bytes
+    //            + varint ninsn + 4*ninsn + varint nk + k*const + varint nprotos + 4*nprotos + debug
+    // Constante STRING carrega o INDICE na string table; e' o unico lugar em que "LocalPlayer" pode
+    // existir sem ser comentario. Retorno: 1 = dependencia, 0 = sem dependencia, -1 = PARSE_ERROR
+    // (o chamador trata -1 como dependencia: blob que nao se deixa ler nao prova ausencia).
+    struct LdScanReport {
+        int dep;                      // 1 achou, 0 nao achou, -1 nao conseguiu ler
+        int parse_error;
+        char keys[96];                // chaves encontradas, separadas por ','
+        int n_keys;
+        unsigned strings, consts;      // tamanho do que foi varrido (prova de que houve varredura)
+        unsigned long long us;
+    };
+    int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport* out);

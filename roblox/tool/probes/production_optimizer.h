@@ -203,3 +203,14 @@ int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGat
 // caminhada. Serve para scripts que nao dependem do jogador (UI, ReplicatedStorage). NAO e' prova de
 // identidade: e' o degrau ABAIXO do GO e so' vale com a flag explicita --no-player-dep.
 int po_census_min_context(const PoCensusReport* rep);
+
+// ---- place_id da sessao viva + politica de timeout do debounce ----
+// O place_id vem do LOG do cliente (ultima ocorrencia de "game_join_loadtime: placeid:"), porque o
+// censo pode nao ter lua_State e o log e' o unico observavel valido nos DOIS estados (lobby e join).
+// `found`=1 quando uma linha foi lida; lobby/teardown devolve 0 com motivo.
+unsigned long long po_place_id_from_log(const char* log_dir, int* found, char* why, size_t cap);
+
+// Timeout do debounce em funcao do estado: 0 (lobby/boot) = 5000 ms; >0 (join iniciado) = 2000 ms;
+// desconhecido = 5000 ms (conservador). A regra existe porque no lobby o LocalPlayer pode demorar
+// mais que num join ja iniciado, onde o servidor ja mandou o Player.
+unsigned long long po_debounce_timeout_for(unsigned long long place_id, int place_known);

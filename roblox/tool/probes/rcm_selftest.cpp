@@ -543,6 +543,32 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --dep-scan <blob> : oraculo de dependencia no blob (tabela de constantes) + tempo em us
+    if (!strcmp(argv[1], "--dep-scan")) {
+        const char* path = argc > 2 ? argv[2] : "C:/hv/dep_no.luac";
+        FILE* f = fopen(path, "rb");
+        if (!f) { printf("DEP=FAIL blob ilegivel %s\n", path); return 1; }
+        static unsigned char buf[0x100000];
+        int n = (int)fread(buf, 1, sizeof(buf), f); fclose(f);
+        LdScanReport d; memset(&d, 0, sizeof(d));
+        int rc = lx_check_player_dependency(buf, n, &d);
+        printf("DEP blob=%d B dep=%d parse_error=%d keys=\"%s\" strings=%u consts=%u us=%llu\n",
+               n, d.dep, d.parse_error, d.keys, d.strings, d.consts, d.us);
+        printf("DEP=%s\n", rc == 1 ? "YES" : (rc == 0 ? "NO" : "PARSE_ERROR"));
+        return rc;
+    }
+
+    // --place-id [logdir] : place_id da sessao viva pelo log + timeout que a politica aplicaria
+    if (!strcmp(argv[1], "--place-id")) {
+        const char* dir = argc > 2 ? argv[2] : NULL;
+        int found = 0; char why[220] = {0};
+        unsigned long long pid_place = po_place_id_from_log(dir, &found, why, sizeof(why));
+        unsigned long long t = po_debounce_timeout_for(pid_place, found);
+        printf("PLACE place_id=%llu known=%d timeout_ms=%llu why=\"%s\"\n", pid_place, found, t, why);
+        printf("PLACE=%s\n", found ? "OK" : "UNKNOWN");
+        return found ? 0 : 2;
+    }
+
     // --census <pid> <module> [state_va] [user_id] : CENSUS_VALIDATION read-only (DataModel->Players->LP)
     if (!strcmp(argv[1], "--census")) {
         DWORD vpid = argc > 2 ? (DWORD)strtoul(argv[2], NULL, 10) : 0;

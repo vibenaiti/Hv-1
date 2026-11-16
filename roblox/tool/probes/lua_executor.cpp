@@ -519,7 +519,140 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
                          return out->ok;
                      }
 
-                     // Pipeline de arquivo (.luau ja' compilado para .luac): le' o blob e roda a mesma validacao.
+                     // ================= oraculo de dependencia de jogador =================
+// Por que a tabela de CONSTANTES e nao o texto: "LocalPlayer" pode estar num comentario, num nome de
+// variavel local ou numa string que nunca vira chave de servico. O compilador so' materializa o
+// identificador na string table quando ele e' usado como constante (chave/valor), e o corpo de cada
+// proto referencia essa string por INDICE. Ler o blob cru e' a unica forma de ver a mesma coisa que
+// a VM veria, sem executar nada.
+#define LD_MAX_STR 4096
+static const char* LD_KEYS[] = { "Players", "LocalPlayer", "Character", "PlayerGui" };
+#define LD_NKEYS (int)(sizeof(LD_KEYS) / sizeof(LD_KEYS[0]))
+
+struct LdReader { const unsigned char* b; int len; int i; int err; };
+static int ld_byte(LdReader* r) {
+    if (r->i >= r->len) { r->err = 1; return 0; }
+    return r->b[r->i++];
+}
+static unsigned long long ld_varint(LdReader* r) {
+    unsigned long long v = 0; int sh = 0;
+    for (;;) {
+        if (r->i >= r->len || sh > 63) { r->err = 1; return 0; }
+        unsigned char c = r->b[r->i++];
+        v |= (unsigned long long)(c & 0x7F) << sh;
+        if (!(c & 0x80)) return v;
+        sh += 7;
+    }
+}
+static unsigned int ld_u32(LdReader* r) {
+    if (r->i + 4 > r->len) { r->err = 1; return 0; }
+    unsigned int v = (unsigned)r->b[r->i] | ((unsigned)r->b[r->i + 1] << 8) |
+                     ((unsigned)r->b[r->i + 2] << 16) | ((unsigned)r->b[r->i + 3] << 24);
+    r->i += 4; return v;
+}
+
+int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport* out) {
+    memset(out, 0, sizeof(*out));
+    unsigned long long t0 = GetTickCount64();
+    LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c0);
+    if (!blob || len < 3) { out->dep = -1; out->parse_error = 1; out->us = 0; return -1; }
+    LdReader r; r.b = blob; r.len = len; r.i = 0; r.err = 0;
+    (void)ld_byte(&r);                       // version
+    (void)ld_byte(&r);                       // typesversion
+    unsigned long long nstr = ld_varint(&r);
+    if (r.err || nstr > 1000000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+    // (1) string table: os bytes crus, para comparar com as chaves
+    struct { const unsigned char* p; unsigned long long n; } str[LD_MAX_STR];
+    unsigned long long nstr_keep = nstr < LD_MAX_STR ? nstr : LD_MAX_STR;
+    for (unsigned long long k = 0; k < nstr; k++) {
+        unsigned long long ln = ld_varint(&r);
+        if (r.err || ln > (unsigned long long)(r.len - r.i)) { out->dep = -1; out->parse_error = 1; return -1; }
+        if (k < nstr_keep) { str[k].p = r.b + r.i; str[k].n = ln; }
+        r.i += (int)ln;
+    }
+    out->strings = (unsigned)nstr;
+    for (unsigned long long k = 0; k < nstr_keep; k++) {
+        for (int j = 0; j < LD_NKEYS; j++) {
+            if (str[k].n == strlen(LD_KEYS[j]) && !memcmp(str[k].p, LD_KEYS[j], str[k].n)) {
+                if (out->n_keys < 8) {
+                    size_t used = strlen(out->keys);
+                    snprintf(out->keys + used, sizeof(out->keys) - used, "%s%s",
+                             used ? "," : "", LD_KEYS[j]);
+                    out->n_keys++;
+                }
+                out->dep = 1;
+            }
+        }
+    }
+    // (2) mesmo sem casar na string table, o censo das CONSTANTES e' o que da' o "varri N" honesto:
+    // percorre o mapa de userdata, os protos e as constantes de cada proto.
+    while (!r.err) {                          // userdata type map
+        int idx = ld_byte(&r);
+        if (r.err || idx == 0) break;
+        (void)ld_varint(&r);
+    }
+    unsigned long long nfunc = ld_varint(&r);
+    if (r.err || nfunc > 100000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+    for (unsigned long long fi = 0; fi < nfunc && !r.err; fi++) {
+        unsigned long long sz = ld_varint(&r);
+        if (r.err || sz > (unsigned long long)(r.len - r.i)) { out->dep = -1; out->parse_error = 1; return -1; }
+        int end = r.i + (int)sz;
+        (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r); (void)ld_byte(&r);
+        unsigned long long tin = ld_varint(&r);
+        if (!r.err) r.i += (int)tin;
+        unsigned long long ninsn = ld_varint(&r);
+        if (!r.err) r.i += (int)(ninsn * 4);
+        unsigned long long nk = ld_varint(&r);
+        if (r.err || nk > 1000000ULL) { out->dep = -1; out->parse_error = 1; return -1; }
+        for (unsigned long long ci = 0; ci < nk && !r.err; ci++) {
+            int t = ld_byte(&r);
+            out->consts++;
+            switch (t) {
+            case 0: break;                                   // NIL
+            case 1: (void)ld_byte(&r); break;                // BOOLEAN
+            case 2: r.i += 8; break;                         // NUMBER
+            case 3: {                                        // STRING (indice) -- ja' casado acima
+                unsigned long long si = ld_varint(&r);
+                if (!r.err && si >= 1 && si <= nstr_keep) {
+                    for (int j = 0; j < LD_NKEYS; j++) {
+                        if (str[si - 1].n == strlen(LD_KEYS[j]) && !memcmp(str[si - 1].p, LD_KEYS[j], str[si - 1].n)) {
+                            out->dep = 1;                        // confirma pela constante, nao so' pela tabela
+                        }
+                    }
+                }
+                break;
+            }
+            case 4: (void)ld_u32(&r); break;                 // IMPORT
+            case 5: case 8: {                                // TABLE / TABLE_WITH_CONSTANTS
+                unsigned long long n = ld_varint(&r);
+                if (n > 1000000ULL) { r.err = 1; break; }
+                for (unsigned long long e = 0; e < n && !r.err; e++) {
+                    (void)ld_varint(&r);
+                    if (t == 8) (void)ld_u32(&r);
+                }
+                break;
+            }
+            case 6: (void)ld_varint(&r); break;               // CLOSURE (proto id)
+            case 7: r.i += 16; break;                         // VECTOR (4 floats)
+            case 9: (void)ld_byte(&r); (void)ld_varint(&r); break;   // INTEGER
+            case 10: (void)ld_varint(&r); break;              // CLASS_SHAPE
+            default: r.err = 1; break;
+            }
+        }
+        unsigned long long np = ld_varint(&r);
+        if (!r.err) r.i += (int)(np * 4);
+        r.i = end;                                        // debug (nome/linhas/upvals): fora do alvo
+    }
+    QueryPerformanceCounter(&c1);
+    out->us = (unsigned long long)(((c1.QuadPart - c0.QuadPart) * 1000000ULL) /
+                                   (f.QuadPart ? f.QuadPart : 1));
+    if (r.err) { out->dep = -1; out->parse_error = 1; }
+    if (out->keys[0] == 0) snprintf(out->keys, sizeof(out->keys), "%s", out->dep == 1 ? "?" : "-");
+    printf("MEASURE dep: dep=%d parse_error=%d keys=\"%s\" strings=%u consts=%u %llu us (blob %d B)\n",
+           out->dep, out->parse_error, out->keys, out->strings, out->consts, out->us, len);
+    (void)t0;
+    return out->dep;
+}
                      int lx_run_blob_file(RcEngine* e, unsigned long long L, unsigned long long load_va,
                                           unsigned long long fcall_va, const char* blob_path, double expect,
                                           int win_cap, LvReport* out) {

@@ -340,6 +340,81 @@ start_victim 60000
     --out C:/hv/db_nofallback.json >/dev/null 2>&1
 ck "$?" 4 "sem --no-player-dep o mesmo cenario e' recusado"
 
+echo "== 5p. CI dinamico (version.json), place_id e oraculo de dependencia =="
+# (a) version.json -> nome da nota montado por template (nada de versao fixa no script)
+VJ=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /c/Users/Administrator/work/hv-1/version.json | head -1)
+ck "$([ -n "$VJ" ] && echo 1 || echo 0)" 1 "version.json legivel (version=$VJ)"
+ck "$(ls /c/Users/Administrator/work/hv-1/release-notes-v$VJ.md 2>/dev/null | wc -l)" 1 "nota da versao corrente existe (v$VJ)"
+ck "$(grep -c 'notes_template' /c/Users/Administrator/work/hv-1/version.json)" 1 "version.json traz o template do nome da nota"
+ck "$(grep -c 'NOTES=release-notes-v' /c/Users/Administrator/work/hv-1/scripts/run_tests.sh)" 0 "run_tests.sh sem versao fixa de nota"
+
+# (b) place_id: leitura pelo log do cliente + politica (0 -> 5000, >0 -> 2000, desconhecido -> 5000)
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  "$SELFTEST" --place-id > C:/hv/place_live.txt 2>&1
+  grep -E '^PLACE' C:/hv/place_live.txt | sed 's/^/    /'
+  ck "$(grep -c 'known=1' C:/hv/place_live.txt)" 1 "place_id lido do log da sessao viva (known=1)"
+  ck "$("$PY" -c "
+import re;t=open(r'C:/hv/place_live.txt').read()
+p=int(re.search(r'place_id=(\d+)',t).group(1)); to=int(re.search(r'timeout_ms=(\d+)',t).group(1))
+print((p>0 and to==2000) or (p==0 and to==5000))" 2>&1)" "True" "politica: place_id>0 -> timeout 2000 ms"
+else
+  sk "sem cliente vivo: leitura de place_id pelo log nao roda"
+fi
+ck "$("$SELFTEST" --place-id C:/hv/dir_que_nao_existe 2>&1 | grep -c 'known=0 timeout_ms=5000')" 1 "log ausente -> desconhecido -> 5000 ms (conservador)"
+
+# (c) oraculo de dependencia: tabela de CONSTANTES, nao texto (blobs gerados aqui, suite auto-contida)
+printf 'return 42\n' > C:/hv/s_dep_no.lua
+printf 'local lp = game:GetService("Players").LocalPlayer\nreturn lp and 1 or 0\n' > C:/hv/s_dep_yes.lua
+"$HV/hv_compile.exe" C:/hv/s_dep_no.lua C:/hv/s_dep_no.luac client >/dev/null 2>&1
+"$HV/hv_compile.exe" C:/hv/s_dep_yes.lua C:/hv/s_dep_yes.luac client >/dev/null 2>&1
+"$SELFTEST" --dep-scan C:/hv/s_dep_no.luac > C:/hv/dep_no.txt 2>&1
+"$SELFTEST" --dep-scan C:/hv/s_dep_yes.luac > C:/hv/dep_yes.txt 2>&1
+grep -E '^DEP ' C:/hv/dep_no.txt C:/hv/dep_yes.txt | sed 's/^/    /'
+ck "$(grep -c 'DEP=NO' C:/hv/dep_no.txt)" 1 "blob 'return 42': sem dependencia (0 constantes)"
+ck "$(grep -c 'DEP=YES' C:/hv/dep_yes.txt)" 1 "blob com LocalPlayer: dependencia detectada"
+ck "$(grep -m1 '^DEP ' C:/hv/dep_yes.txt | grep -c 'keys="Players,LocalPlayer"')" 1 "chaves identificadas na tabela de constantes"
+# a mesma varredura tem de valer para o blob CRU (constantes identicas) e nao pode casar texto solto
+"$HV/hv_compile.exe" C:/hv/s_dep_yes.lua C:/hv/s_dep_yes_raw.luac raw >/dev/null 2>&1
+ck "$("$SELFTEST" --dep-scan C:/hv/s_dep_yes_raw.luac 2>&1 | grep -c 'DEP=YES')" 1 "blob RAW: mesma dependencia (constantes, nao bytes de opcode)"
+printf 'local s = "isto nao e Players nem LocalPlayer"\nreturn #s\n' > C:/hv/s_dep_txt.lua
+"$HV/hv_compile.exe" C:/hv/s_dep_txt.lua C:/hv/s_dep_txt.luac client >/dev/null 2>&1
+ck "$("$SELFTEST" --dep-scan C:/hv/s_dep_txt.luac 2>&1 | grep -c 'DEP=NO')" 1 "string que so' PARECE chave nao dispara dependencia"
+
+# (d) override: --no-player-dep + bytecode dependente -> WARNING e modo estrito
+#     (victim novo: a identidade tem de estar pronta, senao o regime estrito nem chega a GO)
+start_victim
+OUT=$("$HVDR" "$PID" --run "$BAITDIR/wave_player.luau" --module rcm_selftest.exe --state "$L" \
+      --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
+      --no-player-dep --out C:/hv/dep_override.json 2>&1)
+echo "$OUT" | grep -E 'WARNING|RUN dep|CENSUS (status|debounce)' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'WARNING: Player dependency detected in bytecode; overriding --no-player-dep')" 1 "override avisado no stdout"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/dep_override.json'));print(d['dependency_override'],d['dependency_keys'],d['gate_status'])" 2>&1)" \
+   "True Players,LocalPlayer,Character,PlayerGui ALLOW_GO" "JSON: override=true, chaves e regime estrito (ALLOW_GO)"
+# ... e com o script sem dependencia o fallback continua valendo (flag preservada)
+start_victim 60000
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --vm-status VM_COM_ANCORA --no-player-dep \
+    --debounce-ms 1500 --out C:/hv/dep_nodep.json >/dev/null 2>&1
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/dep_nodep.json'));print(d['dependency_override'],d['gate_status'],d['dependency_keys'])" 2>&1)" \
+   "False ALLOW_MIN_CONTEXT -" "script sem dependencia: --no-player-dep preservado (ALLOW_MIN_CONTEXT)"
+
+# (e) overhead medido do scanner (blobs de ~10 KB e ~100 KB gerados agora)
+for pair in "10:300" "100:2700"; do
+  KB=${pair%%:*}; N=${pair##*:}
+  "$PY" -c "
+n=$N
+open(r'C:/hv/b_scan.lua','w').write('local t = {}\n' + ''.join('t[%d] = \"hv_pad_%05d\"\n' % (i,i) for i in range(n)) + 'return #t\n')"
+  "$HV/hv_compile.exe" C:/hv/b_scan.lua C:/hv/b_scan.luac client >/dev/null 2>&1
+  "$SELFTEST" --dep-scan C:/hv/b_scan.luac > C:/hv/b_scan_$KB.txt 2>&1
+  echo "    $(grep -E '^DEP ' C:/hv/b_scan_$KB.txt)"
+done
+ck "$("$PY" -c "
+import re
+a=open(r'C:/hv/b_scan_10.txt').read(); b=open(r'C:/hv/b_scan_100.txt').read()
+ua=int(re.search(r'us=(\d+)',a).group(1)); ub=int(re.search(r'us=(\d+)',b).group(1))
+sa=int(re.search(r'blob=(\d+)',a).group(1)); sb=int(re.search(r'blob=(\d+)',b).group(1))
+print(ua>=1, ub>=ua, ub<5000, sb>5*sa)" 2>&1)" "True True True True" "scanner: us>0, cresce com o blob e fica abaixo de 5 ms"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

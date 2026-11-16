@@ -6,13 +6,30 @@ cd "$(dirname "$0")/.." || exit 1
 PROD_OUT=${PROD_OUT:-C:/hv/run_tests_prod.txt}
 ALL_OUT=${ALL_OUT:-C:/hv/run_tests_all.txt}
 
-echo "== verify-prod (build + 113 checagens) =="
+VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)
+NOTES_TPL=$(sed -n 's/.*"notes_template"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)
+if [ -z "${VERSION:-}" ] || [ -z "${NOTES_TPL:-}" ]; then
+  echo "run_tests: FAIL version.json sem \"version\" ou \"notes_template\""
+  exit 1
+fi
+NOTES_FILE=$(printf "$NOTES_TPL" "$VERSION")
+case "$NOTES_FILE" in
+  /*|?:*) ;;
+  *) NOTES_FILE="$PWD/$NOTES_FILE" ;;
+esac
+echo "run_tests: version.json = $VERSION -> NOTAS=$NOTES_FILE"
+if [ ! -f "$NOTES_FILE" ]; then
+  echo "run_tests: FAIL nota da versao $VERSION ausente ($NOTES_FILE)"
+  exit 1
+fi
+
+echo "== verify-prod (build + checagens) =="
 bash roblox/tool/verify-prod.sh > "$PROD_OUT" 2>&1; PROD=$?
 grep -E '^TOTAL' "$PROD_OUT" || tail -3 "$PROD_OUT"
 
 echo "== verify-all (canonica: build, notas, canario, repo) =="
-NOTES=release-notes-v3.5.45.md bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
+NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: verify-prod=$PROD verify-all=$ALL"
+echo "run_tests: version=$VERSION verify-prod=$PROD verify-all=$ALL notas=$NOTES_FILE"
 [ "$PROD" -eq 0 ] && [ "$ALL" -eq 0 ]

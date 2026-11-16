@@ -901,9 +901,74 @@ int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_pa
             }
 
             int po_census_min_context(const PoCensusReport* rep) {
-    if (!rep) return 0;
-    return (rep->dm && rep->workspace && rep->replicated) ? 1 : 0;
-}
+                if (!rep) return 0;
+                return (rep->dm && rep->workspace && rep->replicated) ? 1 : 0;
+            }
+
+            // ---------------- place_id pelo log + politica de timeout ----------------
+            unsigned long long po_place_id_from_log(const char* log_dir, int* found, char* why, size_t cap) {
+                if (found) *found = 0;
+                if (why && cap) why[0] = 0;
+                char dir[MAX_PATH];
+                if (log_dir && log_dir[0]) snprintf(dir, sizeof(dir), "%s", log_dir);
+                else {
+                    const char* la = getenv("LOCALAPPDATA");
+                    if (!la) { if (why) snprintf(why, cap, "sem LOCALAPPDATA"); return 0; }
+                    snprintf(dir, sizeof(dir), "%s\\Roblox\\logs", la);
+                }
+                char pat[MAX_PATH + 8];
+                snprintf(pat, sizeof(pat), "%s\\*.log", dir);
+                WIN32_FIND_DATAA fd; memset(&fd, 0, sizeof(fd));
+                HANDLE hf = FindFirstFileA(pat, &fd);
+                if (hf == INVALID_HANDLE_VALUE) { if (why) snprintf(why, cap, "sem log em %s", dir); return 0; }
+                char newest[MAX_PATH + 300] = {0}; FILETIME best = {0, 0};
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    if (CompareFileTime(&fd.ftLastWriteTime, &best) > 0) {
+                        best = fd.ftLastWriteTime;
+                        snprintf(newest, sizeof(newest), "%s\\%s", dir, fd.cFileName);
+                    }
+                } while (FindNextFileA(hf, &fd));
+                FindClose(hf);
+                FILE* f = fopen(newest, "rb");
+                if (!f) { if (why) snprintf(why, cap, "log ilegivel %s", newest); return 0; }
+                fseek(f, 0, SEEK_END); long sz = ftell(f);
+                long from = sz > 262144 ? sz - 262144 : 0;
+                fseek(f, from, SEEK_SET);
+                char* buf = (char*)malloc((size_t)(sz - from) + 1);
+                if (!buf) { fclose(f); if (why) snprintf(why, cap, "sem memoria"); return 0; }
+                size_t got = fread(buf, 1, (size_t)(sz - from), f);
+                buf[got] = 0; fclose(f);
+                const char* mark = "placeid:";
+                char* hit = NULL, *q = buf;
+                while ((q = strstr(q, mark)) != NULL) { hit = q; q++; }
+                unsigned long long pid = 0;
+                if (hit) {
+                    const char* d = hit + strlen(mark);
+                    while (*d == ' ') d++;
+                    pid = strtoull(d, NULL, 10);
+                    // teardown DEPOIS da ultima linha de join = sessao encerrada -> lobby
+                    const char* tail = hit;
+                    if (strstr(tail, "Tearing down")) {
+                        if (why) snprintf(why, cap, "log %s: teardown apos o join -> lobby (place_id=0)",
+                                          strrchr(newest, '\\') ? strrchr(newest, '\\') + 1 : newest);
+                        free(buf);
+                        if (found) *found = 1;
+                        return 0;
+                    }
+                    if (why) snprintf(why, cap, "log %s: ultima linha game_join_loadtime placeid=%llu",
+                                      strrchr(newest, '\\') ? strrchr(newest, '\\') + 1 : newest, pid);
+                } else if (why) snprintf(why, cap, "log %s sem linha game_join_loadtime nos ultimos %ld B",
+                                         strrchr(newest, '\\') ? strrchr(newest, '\\') + 1 : newest, (long)(sz - from));
+                free(buf);
+                if (found) *found = (hit != NULL);
+                return pid;
+            }
+
+            unsigned long long po_debounce_timeout_for(unsigned long long place_id, int place_known) {
+                if (!place_known) return 5000;        // desconhecido: conservador
+                return place_id ? 2000 : 5000;        // join iniciado x lobby/boot
+            }
 
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));

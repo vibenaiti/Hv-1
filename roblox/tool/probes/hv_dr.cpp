@@ -454,9 +454,11 @@ static const char* g_run_file = NULL;                        // --run <script.lu
 static unsigned long long g_load_rva = 0, g_fcall_rva = 0;   // --load-rva / --f-call-rva
 static unsigned long long g_expect_user_id = 0;              // --user-id (prova de identidade do censo)
 static const char* g_vm_status = NULL;                       // --vm-status VM_COM_ANCORA|...
-static unsigned long long g_debounce_ms = 3000;              // --debounce-ms (budget total)
+static unsigned long long g_debounce_ms = 0;                 // 0 = adaptativo pelo place_id
 static unsigned long long g_debounce_interval = 100;         // --debounce-interval
 static int g_no_player_dep = 0;                              // --no-player-dep (fallback de contexto minimo)
+static unsigned long long g_place_id = 0;                    // --place-id (explicito)
+static int g_place_id_set = 0;
 // relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
 // censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
 static unsigned long long qpc_us(void) {
@@ -540,9 +542,48 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         return 3;
     }
     if (!src || !load_rva || !fcall_rva || !state_va) {
-        printf("RUN=FAIL faltam argumentos (--state L, --load-rva, --f-call-rva)\n");
-        return 1;
-    }
+            printf("RUN=FAIL faltam argumentos (--state L, --load-rva, --f-call-rva)\n");
+            return 1;
+        }
+        // ---- compilacao + ORACULO DE DEPENDENCIA, ANTES do gate -------------------------------
+        // O scanner tem de rodar antes de decidir o regime de contexto: se o bytecode usa LocalPlayer,
+        // --no-player-dep e' invalido e o regime volta a estrito (ALLOW_GO obrigatorio).
+        char blob[MAX_PATH + 8]; char why[256] = {0};
+        if (!run_compile(src, blob, sizeof(blob), why, sizeof(why))) {
+            printf("RUN=FAIL compilacao: %s\n", why);
+            return 1;
+        }
+        printf("RUN compilado: %s\n", why);
+        LdScanReport dep; memset(&dep, 0, sizeof(dep));
+        {
+            FILE* bf = fopen(blob, "rb");
+            static unsigned char scanbuf[0x40000];
+            int slen = 0;
+            if (bf) { slen = (int)fread(scanbuf, 1, sizeof(scanbuf), bf); fclose(bf); }
+            lx_check_player_dependency(scanbuf, slen, &dep);
+        }
+        int dep_override = 0;
+        if (g_no_player_dep && dep.dep != 0) {
+            // dep=-1 (blob ilegivel) tambem conta: nao se prova ausencia com blob que nao se le.
+            dep_override = 1;
+            g_no_player_dep = 0;
+            printf("WARNING: Player dependency detected in bytecode; overriding --no-player-dep\n");
+            printf("RUN dep keys=\"%s\" (parse_error=%d) -> modo estrito (ALLOW_GO obrigatorio)\n",
+                   dep.keys, dep.parse_error);
+        } else {
+            printf("RUN dep dep=%d keys=\"%s\" strings=%u consts=%u %llu us (override=%d)\n",
+                   dep.dep, dep.keys, dep.strings, dep.consts, dep.us, dep_override);
+        }
+
+        // ---- place_id (do log do cliente) + timeout adaptativo do debounce ----
+        unsigned long long place_id = 0; int place_known = 0; char pwhy[200] = {0};
+        if (g_place_id_set) { place_id = g_place_id; place_known = 1; snprintf(pwhy, sizeof(pwhy), "explicito (--place-id)"); }
+        else place_id = po_place_id_from_log(NULL, &place_known, pwhy, sizeof(pwhy));
+        unsigned long long applied_timeout = g_debounce_ms ? g_debounce_ms
+                                            : po_debounce_timeout_for(place_id, place_known);
+        printf("RUN place_id=%llu (%s: %s) -> timeout do debounce=%llu ms%s\n", place_id,
+               place_known ? "conhecido" : "desconhecido", pwhy, applied_timeout,
+               g_debounce_ms ? " (--debounce-ms explicito)" : "");
     // ---- CENSUS_VALIDATION + GATE (antes de qualquer chamada): sem contexto provado, wave nao roda.
     // Excecao UNICA e explicita: alvo de CONTROLE (rcm_selftest.exe), que e' nossa bancada.
     PoCensusReport crep; memset(&crep, 0, sizeof(crep));
@@ -567,7 +608,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
             int debounced = 0;
             if (gate.allow && !crep.go) {
                 debounced = 1;
-            unsigned long long budget = g_debounce_ms ? g_debounce_ms : 3000;
+            unsigned long long budget = applied_timeout ? applied_timeout : 5000;
             unsigned long long interval = g_debounce_interval ? g_debounce_interval : 100;
             printf("CENSUS gate=%s -> DEBOUNCING (budget=%llu ms, intervalo=%llu ms, no_player_dep=%d)\n",
                    gate.status, budget, interval, g_no_player_dep);
@@ -659,24 +700,22 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                                 "  \"error\": \"%s\",\n  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
                                 "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
                                                                 "  \"census_promoted\": false,\n  \"min_context\": %d,\n"
-                                "  \"module\": \"%s\",\n  \"pid\": %lu,\n"
+                                                                                                "  \"place_id\": %llu,\n  \"applied_timeout_ms\": %llu,\n"
+                                                                                                "  \"dependency_override\": %s,\n  \"dependency_keys\": \"%s\",\n"
+                                                                                                "  \"dep_scan_us\": %llu,\n"
+                                                                                                "  \"module\": \"%s\",\n  \"pid\": %lu,\n"
                                 "  \"note\": \"nenhuma chamada feita ao alvo (debounce sem prova de identidade)\"\n}\n",
                             err, crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us,
-                                                        crep.debounce_ms, po_census_min_context(&crep), modname, pid);
+                                                        crep.debounce_ms, po_census_min_context(&crep), place_id, applied_timeout,
+                                                        dep_override ? "true" : "false", dep.keys, dep.us, modname, pid);
                     fclose(jf);
                 }
             }
             return 4;
         }
-    char blob[MAX_PATH + 8]; char why[256] = {0};
-    if (!run_compile(src, blob, sizeof(blob), why, sizeof(why))) {
-        printf("RUN=FAIL compilacao: %s\n", why);
-        return 1;
-    }
-    printf("RUN compilado: %s\n", why);
     RcEngine eng; memset(&eng, 0, sizeof(eng));
-    if (!rcm_open(&eng, pid, modname)) { printf("RUN=FAIL motor (rcm_open)\n"); return 1; }
-    LvReport lv; memset(&lv, 0, sizeof(lv));
+        if (!rcm_open(&eng, pid, modname)) { printf("RUN=FAIL motor (rcm_open)\n"); return 1; }
+        LvReport lv; memset(&lv, 0, sizeof(lv));
     int ok = lx_run_blob_file(&eng, state_va, eng.base + load_rva, eng.base + fcall_rva, blob, -1.0, 4096, &lv);
     int alive = eng.hp ? 1 : 0;
     rcm_close(&eng);
@@ -692,6 +731,10 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                                     "  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
                                     "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
                                                                         "  \"census_promoted\": %s,\n  \"min_context\": %d,\n"
+                                                                        "  \"place_id\": %llu,\n  \"place_id_known\": %s,\n"
+                                                                        "  \"applied_timeout_ms\": %llu,\n"
+                                                                        "  \"dependency_override\": %s,\n  \"dependency_keys\": \"%s\",\n"
+                                                                        "  \"dep_scan_us\": %llu,\n"
                                     "  \"workspace\": \"0x%llX\",\n  \"replicated_storage\": \"0x%llX\",\n"
                                     "  \"localplayer\": \"0x%llX\",\n  \"parent_off\": \"0x%llX\",\n  \"user_off\": \"0x%llX\",\n"
                                     "  \"load_va\": \"0x%llX\",\n  \"f_call_va\": \"0x%llX\",\n"
@@ -704,8 +747,10 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                         "tem pcall (o projeto nao tem luaD_pcall separado)\"\n}\n",
                     lv.ok ? "SUCCESS" : "FAILED", src, blob, modname ? modname : "?", pid,
                                         crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us, crep.debounce_ms,
-                                                            crep.promoted ? "true" : "false", po_census_min_context(&crep), crep.workspace,
-                                        crep.replicated, crep.localplayer, crep.parent_off, crep.user_off,
+                                        crep.promoted ? "true" : "false", po_census_min_context(&crep),
+                                        place_id, place_known ? "true" : "false", applied_timeout,
+                                        dep_override ? "true" : "false", dep.keys, dep.us,
+                                        crep.workspace, crep.replicated, crep.localplayer, crep.parent_off, crep.user_off,
                                         eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
                     lv.top_before, lv.top_after, lv.stack_restored ? "true" : "false", lv.slots_restored,
                     lv.window_bytes, lv.gt_intact, alive ? "true" : "false", lv.ms, lv.err_msg);
@@ -1152,6 +1197,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
                 if (!strcmp(argv[i], "--debounce-ms") && i + 1 < argc) g_debounce_ms = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--place-id") && i + 1 < argc) { g_place_id = strtoull(argv[++i], NULL, 0); g_place_id_set = 1; }
                 if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
