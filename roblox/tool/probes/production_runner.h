@@ -22,7 +22,7 @@
 #include "telemetry_collector.h"
 #include "build_detector.h"
 
-#define PROD_MAX_STAGE 8
+#define PROD_MAX_STAGE 24   // o pipeline tem ~14 estagios; 8 truncava a lista no JSON (medido)
 #define PROD_MAX_LAYOUT 16
 
 // códigos de erro (string no JSON, nunca silêncio)
