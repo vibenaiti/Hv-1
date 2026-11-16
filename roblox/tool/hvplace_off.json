@@ -1,5 +1,0 @@
-{
-  "module": "rcm_selftest.exe",
-  "place_off": 416,
-  "note": "offset MEDIDO por igualdade com referencia; valor do placeId NAO e' cacheado"
-}

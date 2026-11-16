@@ -57,3 +57,6 @@
 
 # Blobs gerados pelo --run (artefato de build, nao fonte).
 /roblox/tool/baits/*.luac
+
+# cache de offset do placeId medido em runtime (artefato do loader, nao fonte).
+/roblox/tool/hvplace_off.json
