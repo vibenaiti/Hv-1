@@ -114,8 +114,6 @@ static unsigned long long fake_chunk(unsigned long long L, int nargs, int nresul
 
 // Fixture para a validação sintética: "luau_load" de 5 argumentos. Se o shim de 5 args estiver
 // certo, env chega 0 e os bytes do blob chegam intactos; a função empurrada devolve 42.
-static volatile unsigned long long g_load5_calls = 0, g_load5_env = ~0ULL, g_load5_len = 0;
-static volatile int g_load5_first = -1;
 static unsigned long long fake_chunk42(unsigned long long L, int nargs, int nresults, int errfunc) {
     (void)nresults; (void)errfunc;
     unsigned long long* top = (unsigned long long*)(ULONG_PTR)(L + 0x68);
@@ -130,11 +128,7 @@ static unsigned long long fake_chunk42(unsigned long long L, int nargs, int nres
 static unsigned long long fake_luau_load5(unsigned long long L, const char* name, const char* data,
                                           unsigned long long size, unsigned long long env) {
     (void)name;
-    g_load5_calls++;
-    g_load5_env = env;
-    g_load5_len = size;
-    g_load5_first = (size && data) ? (unsigned char)data[0] : -1;
-    if (env != 0) return 7;                                  // env != 0 => o shim esta' errado
+    if (env != 0) return 7;                                  // env != 0 => o shim esta' errado                                  // env != 0 => o shim esta' errado
     if (!size || !data || (unsigned char)data[0] != 0x0D) return 8;   // nao parece bytecode do cliente
     unsigned long long* top = (unsigned long long*)(ULONG_PTR)(L + 0x68);
     unsigned long long t = *top;

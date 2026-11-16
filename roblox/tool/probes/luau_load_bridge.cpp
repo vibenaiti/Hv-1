@@ -142,14 +142,10 @@ int lb_run_blob(RcEngine* e, unsigned long long L, unsigned long long load_va,
         }
     }
     // --- 4. disciplina de pilha: restaurar o topo e o slot que usamos
-    {
-        unsigned long long probe = 0;
-        lb_wr(e->hp, out->top_before, saved, 16);
-        lb_wr(e->hp, L + 0x68, &out->top_before, 8);
-        out->top_after = lb_rq(e->hp, L + 0x68);
-        out->stack_restored = (out->top_after == out->top_before) ? 1 : 0;
-        (void)probe;
-    }
+    lb_wr(e->hp, out->top_before, saved, 16);
+    lb_wr(e->hp, L + 0x68, &out->top_before, 8);
+    out->top_after = lb_rq(e->hp, L + 0x68);
+    out->stack_restored = (out->top_after == out->top_before) ? 1 : 0;
     snprintf(out->status, sizeof(out->status),
              "%s blob=%d B luau_load_rax=%llu tt_funcao=%d retorno tt=%d valor=%g esperado=%g pilha=%s",
              out->value_ok ? "OK" : "FAIL", blob_len, out->load_rax, out->func_tt, out->ret_tt,
