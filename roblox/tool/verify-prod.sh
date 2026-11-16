@@ -69,6 +69,11 @@ J=C:/hv/prod_control.json
 ck "$(json_check "$J" "[(\"d['production_run']['status']\",'SUCCESS'),(\"d['abi_derivation']['status']\",'DERIVED'),(\"d['abi_derivation']['offsets_derived']>=1\",True),(\"d['lua_exec_status']\",'SUCCESS'),(\"len(d['test_output'])>0\",True),(\"d['production_run']['target_alive']\",True),(\"d['abi_derivation']['stack_intact']\",True)]")" "" "prod_control.json: schema e valores"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['callinfo_layout'][0]['offset'])")" "0x00" "layout: offset derivado por falha = 0x00"
 
+echo "== 5b. calibração de RVA: alvo de controle não tem âncoras Luau =="
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(d['rva_calibration']['status'])")" "SKIPPED" "com RVA explícita a calibração é dispensada (SKIPPED)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));bd=d['build_detection'];print(bool(bd['version']), bd['rva_table_loaded'])" 2>&1)" "True False" "build_detection preenchido e sem entrada de tabela"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['rva_calibration']['status'],d['rva_calibration']['error'])")" "FAILED ERROR_RVA_CALIBRATION" "sem âncoras: calibração falha com ERROR_RVA_CALIBRATION"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"
@@ -85,10 +90,18 @@ ck "$(echo "$OUT" | grep -c 'error=ERROR_TARGET_DIED')" 1 "prod com alvo que mor
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_death.json'));print(d['abi_derivation']['target_dead'],d['partial_state']['inflight'],d['production_run']['target_alive'])")" "True True False" "JSON parcial: target_dead/inflight/alive"
 
 echo "== 8. integração no hv_dr =="
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  cd "$HV" && timeout 300 ./hv_dr.exe "$RPID" --production --module RobloxPlayerBeta.exe --state auto --out C:/hv/prod_live.json >/dev/null 2>&1
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));print(d['rva_calibration']['status'],bool(d['rva_calibration']['f_call_rva']!='0x0'),d['rva_calibration']['ms']<1000)")" "CALIBRATED True True" "cliente vivo: calibração CALIBRATED em < 1 s"
+  echo "    $("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));c=d['rva_calibration'];print('build=%s f_call=%s rawrun=%s throw=%s delta=%s ms=%s'%(d['build_detection']['version'],c['f_call_rva'],c['rawrun_rva'],c['throw_rva'],c['delta_rawrun_throw'],c['ms']))")"
+else
+  echo "SKIP  cliente Roblox ausente: checagem de build viva não roda"
+fi
 start_victim
 OUT=$(cd "$HV" && MSYS2_ARG_CONV_EXCL='*' ./hv_dr.exe "$PID" --production --module rcm_selftest.exe --state "$L" --out C:/hv/hvdr_prod.json 2>&1)
-ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "hv_dr --production roteia para o runner"
-ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/hvdr_prod.json'));print(d['magic'],d['production_run']['armed'])")" "hv1-production True" "hv_dr escreve JSON de produção"
+ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_VALID_RVA')" 1 "hv_dr --production: sem RVA válida -> ERROR_NO_VALID_RVA"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/hvdr_prod.json'));print(d['magic'],d['production_run']['armed'],d['rva_calibration']['status'])")" "hv1-production True FAILED" "hv_dr escreve JSON de produção com o laudo da calibração"
 OUT=$(cd "$HV" && MSYS2_ARG_CONV_EXCL='*' ./hv_dr.exe "$PID" --lua-exec --exec-armed --derive-abi --module rcm_selftest.exe --state "$L" --out C:/hv/hvdr_prod2.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'modo=producao')" 1 "hv_dr --lua-exec --exec-armed --derive-abi usa o runner"
 MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1

@@ -22,6 +22,8 @@
 #include "hde64.h"
 #include "pfunc_resolver.h"
 #include "tobject_mapper.h"
+#include "build_detector.h"
+#include "rva_calibrator.h"
 
 typedef unsigned long long u64;
 
@@ -67,6 +69,99 @@ static int validate_state(HANDLE hp, u64 L, char* why, size_t cap) {
     u64 top = rq(hp, L + 0x68);
     if (top && rb(hp, top) >= 0) score++; else snprintf(why, cap, "F4 fail top=0x%llX", top);
     return score;
+}
+
+
+// procura a chave string na parte hash de uma LuaTable: node = {TValue key; TValue val} de 0x20
+static int tbl_has_key(HANDLE hp, u64 gt, const char* want) {
+    int lsz = rb(hp, gt + 0x05);
+    if (lsz < 1 || lsz > 20) return 0;
+    u64 node = rq(hp, gt + 0x28);
+    if (!node) return 0;
+    size_t n = (size_t)1 << lsz;
+    if (n > 65536) return 0;
+    size_t wl = strlen(want);
+    unsigned char buf[0x20 * 64];
+    for (size_t base = 0; base < n; base += 64) {
+        size_t cnt = (n - base) < 64 ? (n - base) : 64;
+        if (!rd(hp, node + base * 0x20, buf, cnt * 0x20)) return 0;
+        for (size_t i = 0; i < cnt; i++) {
+            unsigned char* nd = buf + i * 0x20;
+            int ktt = 0; memcpy(&ktt, nd + 0x10 + 0x0C, 4);
+            if (ktt != 5) continue;
+            u64 ts = 0; memcpy(&ts, nd + 0x10, 8);
+            if (!ts) continue;
+            unsigned int len = 0;
+            if (!rd(hp, ts + 0x14, &len, 4)) continue;
+            if (len != wl) continue;
+            char data[32];
+            if (!rd(hp, ts + 0x18, data, len)) continue;
+            if (!memcmp(data, want, len)) return 1;
+        }
+    }
+    return 0;
+}
+
+// varredura tolerante a offset: para cada byte 9 alinhado, testa 8 deslocamentos de `gt` possiveis
+// e confirma pela chave "typeof". Serve para build sem calibracao de estado (0.746 medido).
+static int scan_states_offsets(DWORD pid, const char* module) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("SCAN2=FAIL OpenProcess\n"); return 1; }
+    const size_t CH = 4u << 20;
+    unsigned char* buf = (unsigned char*)malloc(CH);
+    if (!buf) { CloseHandle(hp); return 1; }
+    u64 addr = 0x10000, scanned = 0;
+    int f1 = 0, strong = 0;
+    u64 sL = 0, sGt = 0; int sGtOff = 0, sTt = 0;
+    long long tt_hist[16]; memset(tt_hist, 0, sizeof(tt_hist));
+    static const int GTOFF[] = {0x58, 0x60, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90};
+    while (addr < 0x7FFFFFFE0000ULL) {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+        if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+        u64 rlo = (u64)(ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+        DWORD pr = mbi.Protect & 0xFF;
+        int ok = mbi.State == MEM_COMMIT && mbi.Type != MEM_IMAGE && !(mbi.Protect & PAGE_GUARD) &&
+                 (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || pr == PAGE_READONLY ||
+                  pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_READ);
+        if (ok && mbi.RegionSize >= 0x1000) {
+            for (u64 off = 0; off < mbi.RegionSize; ) {
+                size_t want = (size_t)((mbi.RegionSize - off) < CH ? (mbi.RegionSize - off) : CH);
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(rlo + off), buf, want, &got) || !got) break;
+                scanned += got;
+                for (size_t i = 0; i + 0x100 <= got; i += 8) {
+                    int tt = buf[i];
+                    if (tt < 9 || tt > 12) continue;    // o enum de tipos da build pode ter entradas a mais
+                    f1++;
+                    tt_hist[tt]++;
+                    u64 L = rlo + off + i;
+                    for (int g = 0; g < 8; g++) {
+                        u64 gt = 0; memcpy(&gt, buf + i + GTOFF[g], 8);
+                        if (gt < 0x10000 || gt > 0x7FFFFFFFFFFFULL) continue;
+                        if (rb(hp, gt) != 6) continue;
+                        int lsz = rb(hp, gt + 0x05);
+                        if (lsz < 1 || lsz > 20) continue;
+                        if (!tbl_has_key(hp, gt, "typeof") && !tbl_has_key(hp, gt, "game")) continue;
+                        printf("SCAN2 STRONG L=0x%llX tt=%d gt=0x%llX gt_off=0x%X\n", L, tt, gt, GTOFF[g]);
+                        strong++;
+                        if (!sL) { sL = L; sGt = gt; sGtOff = GTOFF[g]; sTt = tt; }
+                    }
+                }
+                off += got;
+                if (got < want) break;
+            }
+        }
+        addr = rhi;
+        if (rhi <= 0x10000) break;
+    }
+    free(buf);
+    printf("SCAN2 bytes=%llu f1=%d strong=%d melhor=0x%llX gt=0x%llX gt_off=0x%X\n",
+           scanned, f1, strong, sL, sGt, sGtOff);
+    printf("SCAN2 hist_tt: 9=%lld 10=%lld 11=%lld 12=%lld\n", tt_hist[9], tt_hist[10], tt_hist[11], tt_hist[12]);
+    if (strong) printf("STATE=0x%llX tt=%d gt=0x%llX gt_off=0x%X\n", sL, sTt, sGt, sGtOff);
+    else printf("STATE=0\n");
+    CloseHandle(hp);
+    return strong ? 0 : 1;
 }
 
 static int scan_states(DWORD pid, const char* module) {
@@ -229,7 +324,21 @@ int main(int argc, char** argv) {
     DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
     const char* module = "RobloxPlayerBeta.exe";
     for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--module") && i + 1 < argc) module = argv[++i];
+    if (!strcmp(argv[2], "--calibrate")) {
+        BdReport bd; memset(&bd, 0, sizeof(bd));
+        bd_detect(pid, module, &bd);
+        RvaCalReport rc; memset(&rc, 0, sizeof(rc));
+        int ok = rva_calibrate(pid, module, &rc);
+        printf("CALIBRATE ok=%d build=%s hash=%s tabela=%d rawrun=0x%llX throw=0x%llX f_call=0x%llX "
+               "delta=%lld match_ref=%d pfuncs=%d cand=%d amb=%d ms=%llu\n",
+               ok, bd.version[0] ? bd.version : "?", bd.hash[0] ? bd.hash : "?", bd.table_entry,
+               rc.rawrun_rva, rc.throw_rva, rc.f_call_rva, rc.delta_rawrun_throw,
+               rc.delta_matches_reference, rc.n_pfunc, rc.f_call_candidates, rc.ambiguous, rc.ms);
+        if (!ok) printf("CALIBRATE error=%s verdict=\"%s\"\n", rc.error, rc.verdict);
+        return ok ? 0 : 1;
+    }
     if (!strcmp(argv[2], "--scan")) return scan_states(pid, module);
+    if (!strcmp(argv[2], "--scan-offsets")) return scan_states_offsets(pid, module);
     if (!strcmp(argv[2], "--aob-fcall")) return aob_fcall(pid, module);
     if (!strcmp(argv[2], "--probe-rva") && argc > 3) return probe_rva(pid, module, strtoull(argv[3], NULL, 0));
     printf("modo desconhecido\n");

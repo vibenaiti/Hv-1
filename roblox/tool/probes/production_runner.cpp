@@ -37,6 +37,16 @@ static int pr_rpm(HANDLE hp, unsigned long long va, void* b, size_t n) {
     return ReadProcessMemory(hp, (void*)(ULONG_PTR)va, b, n, &g) && g == n;
 }
 
+// JSON: escapa \\ e aspas (medido: module_path com "C:\Users\..." gerava JSON inválido)
+static void pr_esc(const char* in, char* out, size_t cap) {
+    size_t o = 0;
+    for (const char* p = in; p && *p && o + 2 < cap; p++) {
+        if (*p == '\\' || *p == '"') out[o++] = '\\';
+        out[o++] = *p;
+    }
+    out[o] = 0;
+}
+
 static void pr_add_layout(ProdReport* r, unsigned int off, unsigned long long val,
                           const char* field, const char* src, const char* ev) {
     if (r->n_layout >= PROD_MAX_LAYOUT) return;
@@ -82,6 +92,39 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     snprintf(note, sizeof(note), "base=0x%llX", R->base);
     pr_stage(R, "open_process", 1, GetTickCount64() - st, note);
 
+    // ---------- estágio 2b: detecção de build (informativa) ----------
+    st = GetTickCount64();
+    bd_detect(o->pid, o->module, &R->bd);
+    R->table_loaded = R->bd.table_entry >= 0;
+    R->table_entry = R->bd.table_entry;
+    snprintf(note, sizeof(note), "versao=%s hash=%s tabela=%d",
+             R->bd.version[0] ? R->bd.version : "?", R->bd.hash[0] ? R->bd.hash : "?", R->bd.table_entry);
+    pr_stage(R, "build_detect", 1, GetTickCount64() - st, note);
+
+    // ---------- estágio 2c: calibração estrutural das RVAs ----------
+    st = GetTickCount64();
+    if (o->f_call_rva) {
+        snprintf(R->cal_status, sizeof(R->cal_status), "SKIPPED");
+        pr_stage(R, "rva_calibration", 1, GetTickCount64() - st, "RVA explícita fornecida: calibração dispensada");
+    } else {
+        R->cal_attempted = 1;
+        R->cal_ok = rva_calibrate(o->pid, o->module, &R->cal);
+        R->cal_ms = R->cal.ms;
+        R->cal_anchors_found = R->cal.n_anchor;
+        for (int i = 0; i < R->cal.n_anchor; i++) if (R->cal.anchor[i].validated) R->cal_anchors_validated++;
+        snprintf(R->cal_status, sizeof(R->cal_status), "%s", R->cal_ok ? "CALIBRATED" : "FAILED");
+        snprintf(note, sizeof(note), "ancoras=%d validadas=%d f_call=0x%llX delta=%lld (%s) %.0f ms",
+                 R->cal_anchors_found, R->cal_anchors_validated, R->cal.f_call_rva,
+                 R->cal.delta_rawrun_throw, R->cal.error[0] ? R->cal.error : "ok", (double)R->cal_ms);
+        pr_stage(R, "rva_calibration", R->cal_ok, R->cal_ms, note);
+        if (R->cal_ok && R->cal.f_call_rva) {   // publica já aqui: o JSON não depende do estágio seguinte
+            R->f_call_rva = R->cal.f_call_rva;
+            R->f_call_va = R->base + R->f_call_rva;
+            snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
+            snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->cal.verdict);
+        }
+    }
+
     // ---------- estágio 2: lua_State
     st = GetTickCount64();
     if (!o->state_va) {
@@ -115,7 +158,43 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
         snprintf(R->fcall_source, sizeof(R->fcall_source), "explicit");
         snprintf(R->fcall_why, sizeof(R->fcall_why), "RVA fornecido pelo chamador (alvo de controle)");
         pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, R->fcall_why);
-    } else {
+    } else if (R->cal_ok && R->cal.f_call_rva) {
+        R->f_call_rva = R->cal.f_call_rva;
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "rva_calibrator");
+        snprintf(R->fcall_why, sizeof(R->fcall_why), "%s", R->cal.verdict);
+        R->static_qword_0 = 1;
+        R->static_dword_8 = 1;                       // perfil CallS exigido na calibração
+        pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, "calibrado por estrutura (CallS único)");
+    } else if (R->table_entry >= 0) {
+        // FALLBACK declarado: RVA da tabela, mas SÓ se o perfil batêr de novo agora
+        const BdEntry* ent = bd_table_get(R->table_entry);
+        R->f_call_rva = ent->f_call_rva;
+        R->fallback_used = 1;
+        unsigned char b[32] = {0};
+        {
+            HANDLE h2 = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, o->pid);
+            SIZE_T g = 0;
+            if (h2 && ReadProcessMemory(h2, (void*)(ULONG_PTR)(R->base + ent->f_call_rva), b, 32, &g) && g == 32) {
+                PrEntry e; memset(&e, 0, sizeof(e));
+                pr_classify_bytes(b, 32, &e);
+                R->fallback_profile_ok = (e.reads_qword_at_0 && !e.reads_dword_at_0 &&
+                                          (e.reads_dword_at_8 || e.reads_qword_at_8)) ? 1 : 0;
+            }
+            if (h2) CloseHandle(h2);
+        }
+        snprintf(R->fcall_source, sizeof(R->fcall_source), "table_fallback");
+        snprintf(R->fcall_why, sizeof(R->fcall_why), "build %s na tabela (%s); perfil re-conferido=%d",
+                 ent->version, ent->source, R->fallback_profile_ok);
+        if (!R->fallback_profile_ok) {
+            snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_VALID_RVA);
+            pr_stage(R, "resolve_f_call", 0, GetTickCount64() - st, "fallback nao re-classificou como CallS");
+            snprintf(R->status, sizeof(R->status), "FAILED");
+            CloseHandle(hp);
+            prod_write_json(o, R);
+            return 0;
+        }
+        pr_stage(R, "resolve_f_call", 1, GetTickCount64() - st, "RVA da tabela por build (fallback validado)");
+    } else if (o->use_pfunc_resolver) {
         XsReport xs; memset(&xs, 0, sizeof(xs));
         int ok_xs = luau_xref_scan(o->pid, o->module, &xs);
         PrReport prn; memset(&prn, 0, sizeof(prn));
@@ -138,6 +217,16 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
             prod_write_json(o, R);
             return 0;
         }
+    } else {
+        // calibração falhou, sem entrada na tabela para a build: NÃO existe RVA válida
+        snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_VALID_RVA);
+        snprintf(note, sizeof(note), "calibracao=%s (ancoras=%d) e sem entrada de tabela para a build %s",
+                 R->cal_status, R->cal_anchors_validated, R->bd.version[0] ? R->bd.version : "?");
+        pr_stage(R, "resolve_f_call", 0, GetTickCount64() - st, note);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
     }
     R->f_call_va = R->base + R->f_call_rva;
 
@@ -268,6 +357,30 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
         fprintf(jf, "%s      {\"name\": \"%s\", \"ok\": %s, \"ms\": %llu, \"note\": \"%s\"}",
                 i ? ",\n" : "", r->st[i].name, r->st[i].ok ? "true" : "false", r->st[i].ms, r->st[i].note);
     fprintf(jf, "\n    ]\n  },\n");
+
+    char esc_path[1100];
+    pr_esc(r->bd.module_path, esc_path, sizeof(esc_path));
+    fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"hash\": \"%s\", \"rva_table_loaded\": %s,"
+                " \"rva_table_entry\": %d, \"from_version_resource\": %s, \"from_path\": %s, \"from_log\": %s,"
+                " \"ms\": %llu, \"module_path\": \"%s\"},\n",
+            r->bd.version, r->bd.hash, r->table_loaded ? "true" : "false", r->bd.table_entry,
+            r->bd.from_version_resource ? "true" : "false", r->bd.from_path ? "true" : "false",
+            r->bd.from_log ? "true" : "false", r->bd.ms, esc_path);
+
+    fprintf(jf, "  \"rva_calibration\": {\"attempted\": %s, \"build\": \"%s\", \"anchors_found\": %d,"
+                " \"anchors_validated\": %d, \"status\": \"%s\", \"f_call_rva\": \"0x%llX\","
+                " \"rawrun_rva\": \"0x%llX\", \"throw_rva\": \"0x%llX\", \"delta_rawrun_throw\": %lld,"
+                " \"delta_matches_reference\": %s, \"pfuncs\": %d, \"f_call_candidates\": %d,"
+                " \"ambiguous\": %s, \"rawrun_callsites\": %d, \"rawrun_alvo_lea_sites\": %d,"
+                " \"e8_sites\": %d, \"call_targets\": %d, \"text_rva\": \"0x%llX\", \"text_size\": \"0x%llX\","
+                " \"text_readable\": \"0x%llX\", \"ms\": %llu, \"error\": \"%s\", \"note\": \"%s\"},\n",
+            r->cal_attempted ? "true" : "false", r->bd.version, r->cal_anchors_found,
+            r->cal_anchors_validated, r->cal_status, r->cal.f_call_rva, r->cal.rawrun_rva,
+            r->cal.throw_rva, r->cal.delta_rawrun_throw,
+            r->cal.delta_matches_reference ? "true" : "false", r->cal.n_pfunc,
+            r->cal.f_call_candidates, r->cal.ambiguous ? "true" : "false", r->cal.rawrun_callsites,
+            r->cal.rawrun_lea_sites, r->cal.e8_sites, r->cal.call_targets, r->cal.text_rva,
+            r->cal.text_size, r->cal.scanned, r->cal_ms, r->cal.error, r->cal.verdict);
 
     fprintf(jf, "  \"abi_derivation\": {\"attempted\": %s, \"iterations\": %d, \"fills\": %d,"
                 " \"probes\": %d, \"offsets_derived\": %d, \"status\": \"%s\", \"ms\": %llu,"

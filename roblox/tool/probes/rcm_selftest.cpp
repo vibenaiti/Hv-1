@@ -291,8 +291,12 @@ int main(int argc, char** argv) {
         o.derive_abi = 1;
         o.poison_mask = 1u;               // só ci+0x00 (o ponteiro de função)
         o.window = 0x80;
+        o.use_pfunc_resolver = (o.f_call_rva == 0) ? 1 : 0;   // sem RVA: exercita o caminho XREF/pfunc
         ProdReport r; memset(&r, 0, sizeof(r));
         int ok = prod_run(&o, &r);
+        printf("PROD cal=%s build=%s hash=%s f_call=0x%llX fonte=%s fallback=%d abi=%s\n",
+               r.cal_status, r.bd.version, r.bd.hash, r.f_call_rva, r.fcall_source, r.fallback_used,
+               r.abi_derived ? "DERIVED" : "FAILED");
         printf("PROD status=%s error=%s abi=%s offsets=%d probes=%d exec=\"%s\" out=\"%s\" "
                "alive=%d stack_intact=%d total=%llu ms\n",
                r.status, r.error, r.abi_derived ? "DERIVED" : "FAILED", r.abi.n_derived_offsets,

@@ -13,6 +13,8 @@
 #include "lua_candidate_validator.h"
 #include "abi_fault_isolator.h"
 #include "lua_executor.h"
+#include "rva_calibrator.h"
+#include "build_detector.h"
 
 #define PROD_MAX_STAGE 8
 #define PROD_MAX_LAYOUT 16
@@ -25,6 +27,8 @@
 #define PROD_E_NO_STATE     "ERROR_NO_STATE"
 #define PROD_E_INVALID_VM   "ERROR_INVALID_VM"
 #define PROD_E_NO_PFUNC     "ERROR_NO_PFUNC"
+#define PROD_E_NO_VALID_RVA "ERROR_NO_VALID_RVA"
+#define PROD_E_RVA_CAL      "ERROR_RVA_CALIBRATION"
 #define PROD_E_TARGET_DIED  "ERROR_TARGET_DIED"
 #define PROD_E_STACK_DIRTY  "ERROR_STACK_NOT_RESTORED"
 
@@ -53,6 +57,7 @@ struct ProdOpts {
     unsigned long long f_call_rva;   // 0 -> resolver por pfunc_resolver; !=0 -> explícito (teste)
     int armed;                       // 1 = autoriza a chamada real
     int derive_abi;                  // 1 = isolar a ABI por sonda de envenenamento
+    int use_pfunc_resolver;          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
     unsigned int poison_mask;        // bit n = pode sondar ci+8n (0 = default seguro: só o offset 0)
     unsigned long long window;       // bytes do Pfunc para atribuir falha in-window
     unsigned long long timeout_ms;   // teto da passada inteira (0 = sem teto)
@@ -63,8 +68,18 @@ struct ProdReport {
     unsigned long long base, state_va, gt;
     int state_valid;
     unsigned long long f_call_rva, f_call_va;
-    char fcall_source[32];           // "pfunc_resolver" | "explicit"
+    char fcall_source[32];           // "pfunc_resolver" | "rva_calibrator" | "table_fallback" | "explicit"
     char fcall_why[96];
+    // ---- detecção de build e calibração de RVA (novos)
+    BdReport bd;
+    RvaCalReport cal;
+    int cal_attempted, cal_ok, cal_anchors_found, cal_anchors_validated;
+    unsigned long long cal_ms;
+    char cal_status[24];             // CALIBRATED | FAILED | SKIPPED
+    int table_loaded;                // 1 = entrou a tabela por build (fallback)
+    int table_entry;                 // índice usado (-1 = nenhum)
+    int fallback_used;               // 1 = usou RVA da tabela
+    int fallback_profile_ok;         // 1 = a RVA da tabela re-classificou como CallS
     int static_qword_0, static_dword_8;   // classificação estática do Pfunc (CallS?)
     int abi_attempted, abi_derived, abi_iterations, abi_probes;
     unsigned long long abi_ms;
