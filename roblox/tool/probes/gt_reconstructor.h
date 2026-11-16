@@ -48,6 +48,12 @@ struct GtReport {
     // escopo e custo
     int scope_region;                   // 1 = buscas 3/4 restritas à região da âncora
     unsigned long long scope_lo, scope_hi;
+    // método e custo (medidos separadamente: a varredura da âncora domina)
+    int method;                          // 1 = RESTRICTED (janela de ±4 MB da âncora), 2 = GLOBAL
+    char method_name[12];
+    int window_used;                     // 1 = a navegação coube na janela
+    unsigned long long window_lo, window_hi;
+    unsigned long long ms_anchor, ms_nav;
     unsigned long long scanned, ms;
     char maps_path[64];
     char error[32];                     // "ERROR_NO_VALID_GT" ou ""

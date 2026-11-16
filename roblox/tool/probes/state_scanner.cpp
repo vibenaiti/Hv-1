@@ -25,6 +25,8 @@
 #include "build_detector.h"
 #include "rva_calibrator.h"
 #include "gt_reconstructor.h"
+#include "bootstrap_waiter.h"
+#include "state_fingerprinter.h"
 #include "content_anchor_scanner.h"
 
 typedef unsigned long long u64;
@@ -446,6 +448,22 @@ int main(int argc, char** argv) {
         free(buf); CloseHandle(hp);
         printf("DUMP ocorrencias_mostradas=%d\n", shown);
         return 0;
+    }
+    if (!strcmp(argv[2], "--wait-dm")) {
+        unsigned long long to = argc > 3 ? strtoull(argv[3], NULL, 0) : 60000;
+        unsigned long long poll = argc > 4 ? strtoull(argv[4], NULL, 0) : 2000;
+        BwReport b; memset(&b, 0, sizeof(b));
+        unsigned long long gt = 0, st = 0;
+        int ok = bw_wait_dm(pid, module, to, poll, &gt, &st, &b);
+        printf("WAITDM ok=%d dm=%d polls=%d wait=%llu ms how=%s gt=0x%llX state=0x%llX error=%s\n",
+               ok, b.dm_present, b.polls, b.wait_ms, b.how, b.gt, b.state, b.error);
+        printf("WAITDM verdict=\"%s\"\n", b.verdict);
+        if (!ok) {
+            SfReport sf; memset(&sf, 0, sizeof(sf));
+            sf_diagnose(pid, module, NULL, NULL, 0, 0, &sf);
+            printf("FINGERPRINT diagnosis=%s note=\"%s\"\n", sf.diagnosis, sf.note);
+        }
+        return ok ? 0 : 1;
     }
     if (!strcmp(argv[2], "--resolve-state")) {
         // Ordem invertida em relacao a diretiva, com motivo MEDIDO: a ancora de conteudo custa

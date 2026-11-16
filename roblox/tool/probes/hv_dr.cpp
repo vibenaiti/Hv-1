@@ -446,8 +446,11 @@ static const char HV_SNIPPET[] =
 // ---- modo produção: uma passada (state -> f_call -> ABI por falha -> execução -> JSON).
 // Usa o mesmo motor validado (detour em PeekMessageW); não injeta DLL porque a chamada tem de
 // acontecer na thread de mensagem do cliente — LoadLibrary não dá isso.
+static unsigned long long g_dm_timeout = 0, g_dm_poll = 0, g_dm_budget = 0;
 static int run_production(DWORD pid, const char* out_json, const char* modname,
-                          unsigned long long state_va, const char* log_dir) {
+                          unsigned long long state_va, const char* log_dir,
+                          unsigned long long dm_timeout, unsigned long long dm_poll,
+                          unsigned long long dm_budget) {
     ProdOpts o; memset(&o, 0, sizeof(o));
     o.pid = pid;
     o.module = modname;
@@ -461,6 +464,10 @@ static int run_production(DWORD pid, const char* out_json, const char* modname,
     o.poison_mask = 1u;               // só o ponteiro de função (CallS+0x00) — nresults não se envenena
     o.window = 0x60;
     o.timeout_ms = 0;
+    o.wait_dm = 1;
+    o.dm_timeout_ms = dm_timeout;      // 0 -> 60 s (default do waiter)
+    o.dm_poll_ms = dm_poll;
+    o.dm_scan_budget_ms = dm_budget;
     ProdReport r; memset(&r, 0, sizeof(r));
     int ok = prod_run(&o, &r);
     printf("PRODUCTION status=%s error=%s f_call=0x%llX(%s) abi=%s offsets=%d exec=%s out=\"%s\" "
@@ -564,7 +571,8 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
         if (la) snprintf(logdir, sizeof(logdir), "%s\\Roblox\\logs", la);
         if (!state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
         printf("MEASURE modo=producao (state -> f_call -> ABI por falha -> execucao)\n");
-        return run_production(pid, out_json, modname, state_va, logdir);
+        return run_production(pid, out_json, modname, state_va, logdir,
+                              g_dm_timeout, g_dm_poll, g_dm_budget);
     }
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp) { printf("LUA-EXEC=FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
@@ -862,6 +870,9 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--stub-check")) stub_check = 1;
         if (!strcmp(argv[i], "--derive-abi")) derive_abi = 1;   // deriva ABI por fault isolation   // valida o transporte de 4 args sem tocar na VM
         if (!strcmp(argv[i], "--production")) { lua_exec = 1; exec_armed = 1; derive_abi = 1; }   // fluxo de produção numa passada
+        if (!strcmp(argv[i], "--dm-timeout") && i + 1 < argc) g_dm_timeout = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--dm-poll") && i + 1 < argc) g_dm_poll = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--dm-budget") && i + 1 < argc) g_dm_budget = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {
             char* t = argv[++i];
             while (*t && n_only < 8) { only_list[n_only++] = strtoull(t, &t, 0); if (*t == ',') t++; else break; }

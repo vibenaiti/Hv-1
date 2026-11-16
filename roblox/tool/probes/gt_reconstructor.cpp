@@ -116,6 +116,7 @@ int gt_reconstruct(DWORD pid, const char* module, GtReport* out) {
     }
 
     // ---- 1. âncora de conteúdo: TString "typeof"
+    unsigned long long t_anchor = GetTickCount64();
     if (!ca_scan(pid, "typeof", &out->ca)) {
         snprintf(out->error, sizeof(out->error), "ERROR_NO_VALID_GT");
         snprintf(out->verdict, sizeof(out->verdict), "ancora de conteudo \"typeof\" nao encontrada (%s)",
@@ -142,23 +143,40 @@ int gt_reconstruct(DWORD pid, const char* module, GtReport* out) {
         out->ms = GetTickCount64() - t0; CloseHandle(hp); return 0;
     }
     out->anchor_ts = ts; out->anchor_data = tdata;
+    out->ms_anchor = GetTickCount64() - t_anchor;
+    unsigned long long t_nav = GetTickCount64();
 
-    // região da âncora: as buscas seguintes começam aí (custo) e só caem para o escopo global se
-    // não acharem nada — medido, não presumido
+    // ESCOPO RESTRITO: janela de ±4 MB em volta da âncora, recortada pela região dela. A tabela
+    // global, o vetor de nós e o estado ficam ao lado dos TStrings no mesmo heap (medido no alvo de
+    // controle: tudo dentro de 0x4000). Se algum elo não aparecer aqui, cai para a varredura
+    // global e o método passa a GLOBAL — registrado no laudo.
     MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+    unsigned long long rlo = 0x10000, rhi = 0x7FFFFFFE0000ULL;
     if (VirtualQueryEx(hp, (void*)(ULONG_PTR)ts, &mbi, sizeof(mbi))) {
-        out->scope_lo = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
-        out->scope_hi = out->scope_lo + mbi.RegionSize;
-        out->scope_region = 1;
+        rlo = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
+        rhi = rlo + mbi.RegionSize;
         snprintf(out->maps_path, sizeof(out->maps_path), "regiao 0x%llX+0x%llX",
-                 out->scope_lo, (unsigned long long)mbi.RegionSize);
+                 rlo, (unsigned long long)mbi.RegionSize);
     } else snprintf(out->maps_path, sizeof(out->maps_path), "regiao desconhecida");
+    const unsigned long long WIN = 4ULL << 20;
+    out->window_lo = (ts > WIN && ts - WIN > rlo) ? ts - WIN : rlo;
+    out->window_hi = (ts + WIN < rhi) ? ts + WIN : rhi;
+    out->scope_lo = out->window_lo; out->scope_hi = out->window_hi; out->scope_region = 1;
+    out->method = 1; snprintf(out->method_name, sizeof(out->method_name), "RESTRICTED");
+    printf("MEASURE gt: janela restrita 0x%llX..0x%llX (%.1f MB) na regiao %s\n",
+           out->window_lo, out->window_hi, (double)(out->window_hi - out->window_lo) / 1048576.0,
+           out->maps_path);
 
     // ---- 2. quem referencia o TString: TValue de chave (tt==5 em +0x0C) -> nó
     static unsigned long long refs[GT_MAX_REF];
     unsigned long long dummy = 0;
-    int nref = gt_find_ptrs(pid, ts, out->scope_lo, out->scope_hi, refs, GT_MAX_REF, &dummy);
-    if (nref == 0) nref = gt_find_ptrs(pid, ts, 0, 0, refs, GT_MAX_REF, &out->scanned);
+    int nref = gt_find_ptrs(pid, ts, out->window_lo, out->window_hi, refs, GT_MAX_REF, &dummy);
+    if (nref == 0) {
+        out->window_used = 0;
+        snprintf(out->method_name, sizeof(out->method_name), "GLOBAL");
+        out->method = 2;
+        nref = gt_find_ptrs(pid, ts, 0, 0, refs, GT_MAX_REF, &out->scanned);
+    }
     out->key_refs = nref;
     printf("MEASURE gt: referencias ao TString=\"typeof\" -> %d (escopo=%s)\n", nref,
            out->scope_region ? out->maps_path : "global");
@@ -201,8 +219,14 @@ int gt_reconstruct(DWORD pid, const char* module, GtReport* out) {
     // ---- 4. tabela: campo `node` aponta para o vetor; o objeto cujo byte é 6 (tt=table) é o gt
     static unsigned long long tref[GT_MAX_REF];
     unsigned long long sc2 = 0;
-    int ntref = gt_find_ptrs(pid, out->node_start, out->scope_lo, out->scope_hi, tref, GT_MAX_REF, &sc2);
-    if (ntref == 0) { sc2 = 0; ntref = gt_find_ptrs(pid, out->node_start, 0, 0, tref, GT_MAX_REF, &sc2); }
+    int ntref = gt_find_ptrs(pid, out->node_start, out->window_lo, out->window_hi, tref, GT_MAX_REF, &sc2);
+    if (ntref == 0) {
+        out->window_used = 0;
+        snprintf(out->method_name, sizeof(out->method_name), "GLOBAL");
+        out->method = 2;
+        sc2 = 0;
+        ntref = gt_find_ptrs(pid, out->node_start, 0, 0, tref, GT_MAX_REF, &sc2);
+    }
     out->scanned += sc2;
     printf("MEASURE gt: referencias ao vetor de nos 0x%llX -> %d\n", out->node_start, ntref);
     int gt_ok = 0;
@@ -242,7 +266,15 @@ int gt_reconstruct(DWORD pid, const char* module, GtReport* out) {
     // ---- 5. lua_State: campo que aponta para o gt, validado por impressão digital da pilha
     static unsigned long long gref[GT_MAX_REF];
     unsigned long long sc3 = 0;
-    int ngref = gt_find_ptrs(pid, out->gt, out->scope_lo, out->scope_hi, gref, GT_MAX_REF, &sc3);
+    int ngref = gt_find_ptrs(pid, out->gt, out->window_lo, out->window_hi, gref, GT_MAX_REF, &sc3);
+    if (ngref == 0) {
+        out->window_used = 0;
+        snprintf(out->method_name, sizeof(out->method_name), "GLOBAL");
+        out->method = 2;
+        sc3 = 0;
+        ngref = gt_find_ptrs(pid, out->gt, 0, 0, gref, GT_MAX_REF, &sc3);
+    }
+    if (out->method == 1) out->window_used = 1;
     out->scanned += sc3;
     printf("MEASURE gt: referencias ao gt 0x%llX -> %d (escopo=%s)\n", out->gt, ngref, out->maps_path);
     int cands = 0;
@@ -298,7 +330,10 @@ int gt_reconstruct(DWORD pid, const char* module, GtReport* out) {
              ts, out->ca.lay[best].data_off, out->ca.lay[best].len_off, nref, out->node_start,
              out->node_slots, out->gt, out->gt_node_off, out->gt_lsizenode, out->keys_found,
              out->has_typeof, out->has_game, out->state, out->state_gt_off, cands, out->state_stack_ok);
+    out->ms_nav = GetTickCount64() - t_nav;
     out->ms = GetTickCount64() - t0;
+    printf("MEASURE gt: metodo=%s ancoragem=%llu ms navegacao=%llu ms (janela %s)\n",
+           out->method_name, out->ms_anchor, out->ms_nav, out->window_used ? "usada" : "insuficiente");
     printf("MEASURE gt: REconstructed gt=0x%llX state=0x%llX %llu ms varridos=%llu B\n",
            out->gt, out->state, out->ms, out->scanned);
     printf("MEASURE gt: veredito \"%s\"\n", out->verdict);

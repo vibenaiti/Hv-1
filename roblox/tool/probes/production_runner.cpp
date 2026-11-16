@@ -128,21 +128,70 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
     // ---------- estágio 2: lua_State
     st = GetTickCount64();
     unsigned long long state_eff = o->state_va;
-    if (!state_eff) {
-        // sem lua_State fornecido: reconstrói o gt pela âncora de conteúdo ("typeof") e navega até
-        // o estado. É o caminho que não depende de RVA nem de offset fixo de tabela.
+    int state_from_caller = (o->state_va != 0);
+    int gt_done = 0;
+    if (!state_eff && o->wait_dm != -1) {
+        // espera o DataModel: num cliente em bootstrapping não existe ambiente global, logo não há
+        // âncora de conteúdo. O waiter consulta o estado e só desiste no teto, com erro nomeado.
+        unsigned long long gtw = 0, stw = 0;
+        int okw = bw_wait_dm(o->pid, o->module, o->dm_timeout_ms, o->dm_poll_ms, &gtw, &stw, &R->bw);
+        R->bootstrap_present = okw;
+        pr_stage(R, "bootstrap_wait", okw, R->bw.wait_ms, R->bw.verdict);
+        if (!okw) {
+            // timeout: o cliente segue sem DataModel. Roda o diagnóstico mesmo assim — as métricas
+            // (ocorrências, contagens por layout) são o que separa "sem VM" de "cabeçalho mudou".
+            st = GetTickCount64();
+            sf_diagnose(o->pid, o->module, NULL, NULL, 0, 0, &R->sf);
+            snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
+            pr_stage(R, "state_fingerprint", 1, R->sf.ms, R->sf.note);
+            snprintf(R->error, sizeof(R->error), "%s", PROD_E_BOOTSTRAP);
+            snprintf(R->status, sizeof(R->status), "FAILED");
+            CloseHandle(hp);
+            prod_write_json(o, R);
+            return 0;
+        }
+        if (R->bw.gt_ok && R->bw.gt) {
+            R->gtrep = R->bw.gtrep;                 // a checagem já reconstruiu: reaproveita
+            R->gt_ok = 1; gt_done = 1;
+            snprintf(R->gt_status, sizeof(R->gt_status), "RECONSTRUCTED");
+            if (stw) { state_eff = stw; R->state_va = stw;
+                       snprintf(R->state_source, sizeof(R->state_source), "gt_reconstructor"); }
+        }
+    }
+    if (!state_eff && !gt_done) {
+        // reconstrói o gt pela âncora de conteúdo ("typeof") e navega até o estado
         R->gt_attempted = 1;
         R->gt_ok = gt_reconstruct(o->pid, o->module, &R->gtrep);
         snprintf(R->gt_status, sizeof(R->gt_status), "%s", R->gt_ok ? "RECONSTRUCTED" : "FAILED");
         pr_stage(R, "gt_reconstruction", R->gt_ok, R->gtrep.ms, R->gtrep.verdict);
         if (R->gt_ok && R->gtrep.state) {
-            state_eff = R->gtrep.state;          // ProdOpts é const: o valor efetivo é local
+            state_eff = R->gtrep.state;
             R->state_va = R->gtrep.state;
             snprintf(R->state_source, sizeof(R->state_source), "gt_reconstructor");
         }
-    } else {
-        snprintf(R->gt_status, sizeof(R->gt_status), "SKIPPED");
-        snprintf(R->state_source, sizeof(R->state_source), "caller");
+    } else if (state_from_caller) {
+        snprintf(R->gt_status, sizeof(R->gt_status), "%s", R->gt_ok ? "RECONSTRUCTED" : "SKIPPED");
+        if (!R->state_source[0]) snprintf(R->state_source, sizeof(R->state_source), "caller");
+        snprintf(R->bw.verdict, sizeof(R->bw.verdict),
+                 "state fornecido pelo chamador: espera do DM dispensada");
+        R->bw.dm_present = -1;                        // -1 = nao verificado (nao confundir com ausente)
+        pr_stage(R, "bootstrap_wait", 1, 0, R->bw.verdict);
+    }
+
+    // ---------- diagnóstico quando a reconstrução falha
+    if (!state_eff) {
+        st = GetTickCount64();
+        sf_diagnose(o->pid, o->module, R->gt_attempted ? &R->gtrep.ca : NULL, NULL,
+                    R->bootstrap_present, R->gt_ok, &R->sf);
+        snprintf(R->sf_status, sizeof(R->sf_status), "%s", R->sf.diagnosis);
+        pr_stage(R, "state_fingerprint", strcmp(R->sf.diagnosis, "OK") == 0, R->sf.ms, R->sf.note);
+        if (!strcmp(R->sf.diagnosis, "NO_VM")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_DM);
+        else if (!strcmp(R->sf.diagnosis, "GT_LAYOUT")) snprintf(R->error, sizeof(R->error), "%s", PROD_E_GT_LAYOUT);
+        else snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_VALID_GT);
+        snprintf(R->status, sizeof(R->status), "FAILED");
+        CloseHandle(hp);
+        prod_write_json(o, R);
+        return 0;
     }
     st = GetTickCount64();
     if (!state_eff) {
@@ -411,16 +460,30 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
             r->cal.text_size, r->cal.scanned, r->cal_ms, r->cal.error, esc_verdict0);
 
     {
+        BwReport* b = (BwReport*)&r->bw;
+        char ev[400]; pr_esc(b->verdict, ev, sizeof(ev));
+        fprintf(jf, "  \"bootstrap_wait\": {\"dm_present\": %s, \"wait_ms\": %llu, \"timeout_ms\": %llu,"
+                    " \"polls\": %d, \"first_hit_ms\": %llu, \"how\": \"%s\", \"gt\": \"0x%llX\","
+                    " \"error\": \"%s\", \"note\": \"%s\"},\n",
+                b->dm_present == 1 ? "true" : (b->dm_present == -1 ? "null" : "false"),
+                b->wait_ms, b->timeout_ms, b->polls, b->first_hit_ms, b->how, b->gt, b->error, ev);
+    }
+    {
         GtReport* g = (GtReport*)&r->gtrep;
         char esc_verdict[512]; pr_esc(g->verdict, esc_verdict, sizeof(esc_verdict));
-        fprintf(jf, "  \"gt_reconstruction\": {\"attempted\": %s, \"status\": \"%s\", \"anchor_found\": %s,"
+        fprintf(jf, "  \"gt_reconstruction\": {\"attempted\": %s, \"status\": \"%s\","
+                    " \"method\": \"%s\", \"window_used\": %s, \"window\": \"0x%llX..0x%llX\","
+                    " \"ms_anchor\": %llu, \"ms_nav\": %llu, \"anchor_found\": %s,"
                     " \"anchor_ts\": \"0x%llX\", \"anchor_data\": \"0x%llX\", \"anchor_layout\": \"data+0x%X len+0x%X\","
                     " \"needle_hits\": %llu, \"key_refs\": %d, \"node_array\": \"0x%llX\", \"node_slots\": %d,"
                     " \"gt_addr\": \"0x%llX\", \"gt_node_off\": \"0x%X\", \"gt_lsizenode\": %d,"
                     " \"keys_found\": %d, \"has_typeof\": %s, \"has_game\": %s, \"state\": \"0x%llX\","
                     " \"state_gt_off\": \"0x%X\", \"state_tt\": %d, \"state_stack_ok\": %s,"
                     " \"scanned\": \"0x%llX\", \"ms\": %llu, \"error\": \"%s\", \"note\": \"%s\"},\n",
-                r->gt_attempted ? "true" : "false", r->gt_status, g->anchor_ts ? "true" : "false",
+                r->gt_attempted ? "true" : "false", r->gt_status,
+                g->method_name[0] ? g->method_name : "-", g->window_used ? "true" : "false",
+                g->window_lo, g->window_hi, g->ms_anchor, g->ms_nav,
+                g->anchor_ts ? "true" : "false",
                 g->anchor_ts, g->anchor_data,
                 g->ca.n_anchor ? g->ca.lay[g->anchor_layout].data_off : 0,
                 g->ca.n_anchor ? g->ca.lay[g->anchor_layout].len_off : 0,
@@ -428,6 +491,20 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
                 g->gt_lsizenode, g->keys_found, g->has_typeof ? "true" : "false",
                 g->has_game ? "true" : "false", g->state, g->state_gt_off, g->state_tt_value,
                 g->state_stack_ok ? "true" : "false", g->scanned, g->ms, g->error, esc_verdict);
+    }
+    {
+        SfReport* f = (SfReport*)&r->sf;
+        char ev[600]; pr_esc(f->note, ev, sizeof(ev));
+        fprintf(jf, "  \"state_fingerprint\": {\"needle\": \"%s\", \"needle_hits\": %llu, \"layout_counts\": [",
+                f->needle ? f->needle : "typeof", f->needle_hits);
+        for (int i = 0; i < f->n_layout && i < SF_MAX_LAYOUT; i++)
+            fprintf(jf, "%s%d", i ? "," : "", f->layout_counts[i]);
+        fprintf(jf, "], \"layout_matches_total\": %d, \"valid_tstrings\": %d, \"needle2\": \"%s\","
+                    " \"needle2_hits\": %llu, \"needle2_valid_tstrings\": %d, \"dm_present\": %s,"
+                    " \"gt_ok\": %s, \"diagnosis\": \"%s\", \"ms\": %llu, \"note\": \"%s\"},\n",
+                f->layout_matches_total, f->valid_tstrings, f->needle2 ? f->needle2 : "print",
+                f->needle2_hits, f->needle2_valid_tstrings, f->dm_present ? "true" : "false",
+                f->gt_ok ? "true" : "false", f->diagnosis[0] ? f->diagnosis : "SKIPPED", f->ms, ev);
     }
     fprintf(jf, "  \"state_scanner\": {\"lua_state\": \"0x%llX\", \"status\": \"%s\", \"source\": \"%s\","
                 " \"gt\": \"0x%llX\"},\n",

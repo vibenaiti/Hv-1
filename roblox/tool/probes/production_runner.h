@@ -15,6 +15,8 @@
 #include "lua_executor.h"
 #include "rva_calibrator.h"
 #include "gt_reconstructor.h"
+#include "bootstrap_waiter.h"
+#include "state_fingerprinter.h"
 #include "build_detector.h"
 
 #define PROD_MAX_STAGE 8
@@ -30,6 +32,9 @@
 #define PROD_E_NO_PFUNC     "ERROR_NO_PFUNC"
 #define PROD_E_NO_VALID_RVA "ERROR_NO_VALID_RVA"
 #define PROD_E_NO_VALID_GT  "ERROR_NO_VALID_GT"
+#define PROD_E_NO_DM        "ERROR_NO_DM"
+#define PROD_E_GT_LAYOUT    "ERROR_GT_LAYOUT"
+#define PROD_E_BOOTSTRAP    "ERROR_BOOTSTRAP_TIMEOUT"
 #define PROD_E_RVA_CAL      "ERROR_RVA_CALIBRATION"
 #define PROD_E_TARGET_DIED  "ERROR_TARGET_DIED"
 #define PROD_E_STACK_DIRTY  "ERROR_STACK_NOT_RESTORED"
@@ -60,6 +65,10 @@ struct ProdOpts {
     int armed;                       // 1 = autoriza a chamada real
     int derive_abi;                  // 1 = isolar a ABI por sonda de envenenamento
     int use_pfunc_resolver;          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
+    int wait_dm;                     // 1 = espera o DataModel antes de tentar o gt (default quando state_va==0)
+    unsigned long long dm_timeout_ms;// 0 -> 60000
+    unsigned long long dm_poll_ms;   // 0 -> 2000
+    unsigned long long dm_scan_budget_ms;   // teto da varredura TObject por poll (0 -> 4000)          // 1 = se a calibração/tabela falharem, tenta o XREF/pfunc (diagnóstico)
     unsigned int poison_mask;        // bit n = pode sondar ci+8n (0 = default seguro: só o offset 0)
     unsigned long long window;       // bytes do Pfunc para atribuir falha in-window
     unsigned long long timeout_ms;   // teto da passada inteira (0 = sem teto)
@@ -84,6 +93,10 @@ struct ProdReport {
     int fallback_profile_ok;         // 1 = a RVA da tabela re-classificou como CallS
     // ---- reconstrução do gt por âncora de conteúdo (quando o lua_State não veio resolvido)
     GtReport gtrep;                 // laudo completo da reconstrução do gt
+    BwReport bw;                    // espera do DataModel
+    SfReport sf;                    // diagnóstico quando a reconstrução falha
+    char sf_status[24];             // OK | NO_VM | GT_LAYOUT | RECONSTRUCTION_ERROR
+    int bootstrap_present;
     int gt_attempted, gt_ok;
     char gt_status[20];              // RECONSTRUCTED | FAILED | SKIPPED
     char state_source[24];           // "caller" | "gt_reconstructor"

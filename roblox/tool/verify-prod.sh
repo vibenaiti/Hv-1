@@ -80,6 +80,8 @@ echo "$OUT" | grep -E 'MEASURE gt: (referencias|TABELA|lua_State|REconstructed)'
 ck "$(echo "$OUT" | grep -c 'PROD=PASS')" 1 "prod com state=0: gt reconstruído e chunk executado"
 J=C:/hv/prod_gt.json
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));g=d['gt_reconstruction'];print(g['status'],g['anchor_found'],g['keys_found']>=3,g['state_gt_off'])" 2>&1)" "RECONSTRUCTED True True 0x78" "gt_reconstruction: RECONSTRUCTED, 3+ chaves, gt em +0x78"
+ck "$("$PY" -c "import json;d=json.load(open(r'$J'));g=d['gt_reconstruction'];print(g['method'],g['window_used'],g['ms_nav']<=g['ms'])" 2>&1)" "RESTRICTED True True" "gt com escopo RESTRITO (janela da âncora) e navegação mais barata que o total"
+ck "$("$PY" -c "import json;d=json.load(open(r'$J'));b=d['bootstrap_wait'];print(b['dm_present'],b['polls']>=1,b['how'])" 2>&1)" "True True gt_chain_game_tt8" "bootstrap_wait: DM detectado pela cadeia do gt (game tt=8)"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));s=d['state_scanner'];print(s['status'],s['source'])" 2>&1)" "VALID gt_reconstructor" "state_scanner: VALID e fonte gt_reconstructor"
 ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['production_run']['status'],d['lua_exec_status'],d['test_output'])" 2>&1)" "SUCCESS SUCCESS chunk retornou numero 1" "execução do snippet após a reconstrução"
 
@@ -101,9 +103,14 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_death.json'));print(d[
 echo "== 8. integração no hv_dr =="
 if tasklist | grep -qi 'RobloxPlayerBeta'; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
-  cd "$HV" && timeout 300 ./hv_dr.exe "$RPID" --production --module RobloxPlayerBeta.exe --state auto --out C:/hv/prod_live.json >/dev/null 2>&1
+  cd "$HV" && timeout 300 ./hv_dr.exe "$RPID" --production --module RobloxPlayerBeta.exe --state auto --dm-timeout 10000 --dm-poll 5000 --out C:/hv/prod_live.json >/dev/null 2>&1
   ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));print(d['rva_calibration']['status'],bool(d['rva_calibration']['f_call_rva']!='0x0'),d['rva_calibration']['ms']<1000)")" "CALIBRATED True True" "cliente vivo: calibração CALIBRATED em < 1 s"
-  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));g=d['gt_reconstruction'];print(g['status'],g['error'],g['anchor_found'],g['needle_hits']>0)" 2>&1)" "FAILED ERROR_NO_VALID_GT False True" "cliente vivo sem DataModel: gt falha fechado com ERROR_NO_VALID_GT"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));p=d['production_run'];g=d['gt_reconstruction'];print(p['error'],p['target_alive'],g['attempted'])" 2>&1)" "ERROR_BOOTSTRAP_TIMEOUT True False" "cliente vivo em bootstrapping: espera do DM antes de tocar no gt, alvo vivo"
+  # espera do DM com teto curto (o default de 60 s já foi medido: 60.234 ms, 6 polls)
+  cd "$HV" && timeout 300 ./hv_dr.exe "$RPID" --production --module RobloxPlayerBeta.exe --state auto --dm-timeout 15000 --dm-poll 6000 --out C:/hv/prod_live_bw.json >/dev/null 2>&1
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live_bw.json'));b=d['bootstrap_wait'];print(b['dm_present'],b['error'],b['polls']>=1)" 2>&1)" "False ERROR_BOOTSTRAP_TIMEOUT True" "cliente em bootstrapping: espera termina em ERROR_BOOTSTRAP_TIMEOUT"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live_bw.json'));f=d['state_fingerprint'];print(f['diagnosis'])" 2>&1)" "NO_VM" "fingerprint separa NO_VM de layout (965 hits e 0 TStrings válidos)"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live_bw.json'));f=d['state_fingerprint'];print(f['needle_hits']>0,f['valid_tstrings'],f['needle2_hits']>0)" 2>&1)" "True 0 True" "métricas do fingerprint presentes (duas âncoras, 0 válidos)"; cd /c/Users/Administrator/work/hv-1/roblox/tool
   echo "    $("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));c=d['rva_calibration'];print('build=%s f_call=%s rawrun=%s throw=%s delta=%s ms=%s'%(d['build_detection']['version'],c['f_call_rva'],c['rawrun_rva'],c['throw_rva'],c['delta_rawrun_throw'],c['ms']))")"
 else
   echo "SKIP  cliente Roblox ausente: checagem de build viva não roda"
