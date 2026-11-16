@@ -459,7 +459,54 @@ int po_snippet_register(const char* name, const char* source, PoSnippet* out) {
         return hits;
     }
 
-    int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out) {
+    // Referencias a um VA dentro da imagem: (a) qword absoluto igual ao VA (tabela de ponteiros) e
+// (b) `lea/mov reg,[rip+disp32]` — REX.W (48/4C) + opcode + modrm com mod=00 rm=101. Uma passada so',
+// porque duas passadas sobre 84 MB custam ~1,4 s cada e a varredura ja' e' o gargalo.
+static void po_scan_refs(HANDLE hp, unsigned long long lo, unsigned long long hi, unsigned long long base,
+                         unsigned long long target, unsigned long long* rva_out, int cap,
+                         unsigned* n_lea, unsigned* n_qword, unsigned long long* bytes_out) {
+    unsigned char buf[0x1000];
+    unsigned long long bytes = 0;
+    int nf = 0; unsigned lea = 0, qw = 0;
+    for (unsigned long long va = lo; va + 8 <= hi; ) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)va, &mbi, sizeof(mbi))) break;
+        unsigned long long rend = (unsigned long long)(ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+        if (rend <= va) break;
+        int readable = (mbi.State == MEM_COMMIT) && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                       (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                       PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+        if (!readable) { va = rend; continue; }
+        unsigned long long blockend = va + 0x1000;
+        if (blockend > rend) blockend = rend;
+        size_t want = (size_t)(blockend - va);
+        if (want > sizeof(buf)) want = sizeof(buf);
+        SIZE_T got = 0;
+        if (ReadProcessMemory(hp, (void*)(ULONG_PTR)va, buf, want, &got) && got == want) {
+            bytes += got;
+            for (size_t i = 0; i + 8 <= got; i++) {
+                unsigned long long q = 0; memcpy(&q, buf + i, 8);
+                if (q == target) { qw++; if (nf < cap) rva_out[nf++] = va + i - base; }
+                if (i + 7 <= got) {
+                    unsigned char b0 = buf[i], b1 = buf[i + 1], b2 = buf[i + 2];
+                    int rex_w = (b0 == 0x48 || b0 == 0x4C);
+                    int op_ok = (b1 == 0x8D || b1 == 0x8B || b1 == 0x89 || b1 == 0x3B);
+                    if (rex_w && op_ok && (b2 & 0xC7) == 0x05) {
+                        int d = 0; memcpy(&d, buf + i + 3, 4);
+                        unsigned long long tgt = (unsigned long long)(va + i + 7) + (long long)d;
+                        if (tgt == target) { lea++; if (nf < cap) rva_out[nf++] = va + i - base; }
+                    }
+                }
+            }
+        }
+        unsigned long long next = va + 0xFF0;
+        if (next <= va) break;
+        va = next;
+    }
+    *n_lea = lea; *n_qword = qw; *bytes_out = bytes;
+}
+
+int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out) {
         memset(out, 0, sizeof(*out));
         out->attempted = 1;
         unsigned long long t0 = GetTickCount64();
@@ -516,25 +563,51 @@ int po_snippet_register(const char* name, const char* source, PoSnippet* out) {
                     out->needle_dump[24] = 0;
                 }
             }
-            CloseHandle(hp);
-        if (out->hits_ascii == 0 && out->hits_utf16 == 0) {
-                snprintf(out->status, sizeof(out->status), "%s", PO_LB_NO_SYMBOL);
-                snprintf(out->why, sizeof(out->why),
-                         "0 hit do needle do loader de place (ascii+utf16) em 0x%llX B varridos do .text vivo: "
-                         "nao ha simbolo nem string para chamar; LOCAL_BOOTSTRAP nao executa nada", out->bytes_scanned);
-            } else {
-                // string presente NAO e' endereco chamavel: sem prologo/ABI validados, fail-closed.
-                snprintf(out->status, sizeof(out->status), "%s", PO_LB_STRINGS_ONLY);
-                snprintf(out->why, sizeof(out->why),
-                         "%u hit(s) ascii + %u utf16 do needle do loader de place; nenhum com assinatura "
-                         "validada -> nao chamo (o loader interno exige sessao/ticket assinado: string nao e' simbolo)",
-                         out->hits_ascii, out->hits_utf16);
-            }
+            // alvo especifico nomeado pelo PROPRIO dump (ex.: "LoadPlaceStreamSize") e o censo de
+                        // referencias a esse texto. Sem referencia em memoria legivel, tratar o texto como funcao
+                        // seria inventar simbolo; com referencia, ainda falta ABI/prologo -> nao chama igual.
+                        if (nf > 0) {
+                            unsigned long long tva = base + out->string_rva[0];
+                            unsigned long long refbytes = 0;
+                            po_scan_refs(hp, base, bend, base, tva, out->xref_rva, 4,
+                                         &out->xref_lea, &out->xref_qword, &refbytes);
+                            for (int i = 0; i < 4; i++) if (out->xref_rva[i]) out->n_xref = i + 1;
+                            snprintf(out->target, sizeof(out->target), "%s", out->needle_dump);
+                            for (char* p = out->target; *p; p++) if (*p == '.') { *p = 0; break; }
+                            snprintf(out->role, sizeof(out->role), "%s",
+                                     (out->xref_lea + out->xref_qword) ? "TEM_REF" : "DATA_FIELD_SEM_REF");
+                        } else {
+                            snprintf(out->role, sizeof(out->role), "SEM_TEXTO");
+                        }
+                        CloseHandle(hp);
+                    if (out->hits_ascii == 0 && out->hits_utf16 == 0) {
+                        snprintf(out->status, sizeof(out->status), "%s", PO_LB_NO_SYMBOL);
+                        snprintf(out->why, sizeof(out->why),
+                                 "0 hit do needle do loader de place (ascii+utf16) em 0x%llX B varridos do .text vivo: "
+                                 "nao ha simbolo nem string para chamar; LOCAL_BOOTSTRAP nao executa nada", out->bytes_scanned);
+                    } else if (out->xref_lea + out->xref_qword == 0) {
+                        // texto presente e NENHUMA referencia legivel -> dado de serializacao, nao entrypoint.
+                        snprintf(out->status, sizeof(out->status), "%s", PO_LB_REF_ORPHAN);
+                        snprintf(out->why, sizeof(out->why),
+                                 "\"%s\" (rva 0x%llX) sem nenhuma referencia (lea rip-rel=0, qword=0) em 0x%llX B de "
+                                 "memoria legivel: e' campo de dado, nao funcao; chamar seria inventar simbolo",
+                                 out->target, out->string_rva[0], out->bytes_scanned);
+                    } else {
+                        // ha referencia: ainda assim falta prologo/ABI provados -> fail-closed com o numero.
+                        snprintf(out->status, sizeof(out->status), "%s", PO_LB_REF_UNVALID);
+                        snprintf(out->why, sizeof(out->why),
+                                 "\"%s\" tem %u ref(s) rip-rel + %u qword (primeira rva 0x%llX); referencia nao e' "
+                                 "assinatura -> nao chamo sem ABI/prologo validados",
+                                 out->target, out->xref_lea, out->xref_qword, out->n_xref ? out->xref_rva[0] : 0ULL);
+                    }
         out->ready = 0;
         out->ms = GetTickCount64() - t0;
-        printf("MEASURE po: local_bootstrap %s hits=%u/%u rva0=0x%llX dump=\"%s\" bytes=0x%llX place=%s (%llu ms) %s\n",
-                       out->status, out->hits_ascii, out->hits_utf16, out->n_string_hits ? out->string_rva[0] : 0ULL,
-                       out->needle_dump, out->bytes_scanned,
+        printf("MEASURE po: local_bootstrap %s target=\"%s\" role=%s hits=%u/%u rva0=0x%llX dump=\"%s\" "
+                       "xref_lea=%u xref_qword=%u xref_rva0=0x%llX bytes=0x%llX place=%s (%llu ms) %s\n",
+                       out->status, out->target, out->role, out->hits_ascii, out->hits_utf16,
+                       out->n_string_hits ? out->string_rva[0] : 0ULL, out->needle_dump,
+                       out->xref_lea, out->xref_qword, out->n_xref ? out->xref_rva[0] : 0ULL,
+                       out->bytes_scanned,
                        out->place_file_ok ? "ok" : (place_path && place_path[0] ? "ilegivel" : "-"),
                        out->ms, out->why);
         return 0;   // nunca "sucesso": nao existe caminho de bootstrap provado

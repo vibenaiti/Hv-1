@@ -476,7 +476,8 @@ int main(int argc, char** argv) {
         unsigned long long fc = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
         unsigned long long ld = argc > 5 ? strtoull(argv[5], NULL, 0) : 0;
         const char* blobpath = argc > 6 ? argv[6] : "C:/hv/s42.luac";
-        double expect = argc > 7 ? atof(argv[7]) : 42.0;
+                double expect = argc > 7 ? atof(argv[7]) : 42.0;
+                int win_cap = argc > 8 ? atoi(argv[8]) : 0;          // 0 -> 0x40 (4 TValues)
         RcEngine e;
         if (!rcm_open(&e, vpid, "rcm_selftest.exe")) { printf("SEM=FAIL motor\n"); return 1; }
         unsigned char blob[4096]; int blen = 0;
@@ -484,11 +485,12 @@ int main(int argc, char** argv) {
             printf("SEM=FAIL blob %s ilegivel\n", blobpath); rcm_close(&e); return 1;
         }
         LvReport lv; memset(&lv, 0, sizeof(lv));
-        int ok = lx_validate_luau_load_internal(&e, L, e.base + ld, e.base + fc, blob, blen, expect, &lv);
-        rcm_close(&e);
-        printf("SEM ok=%d load_rax=%llu tt_funcao=%d ret_tt=%d valor=%g esperado=%g top=0x%llX/0x%llX slots=%d gt=%d %llu ms\n",
-               lv.ok, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num, lv.expect, lv.top_before,
-               lv.top_after, lv.slots_restored, lv.gt_intact, lv.ms);
+        int ok = lx_validate_luau_load_internal(&e, L, e.base + ld, e.base + fc, blob, blen, expect, win_cap, &lv);
+                rcm_close(&e);
+                printf("SEM ok=%d load_rax=%llu tt_funcao=%d ret_tt=%d valor=%g esperado=%g top=0x%llX/0x%llX "
+                       "slots=%d janela=%dB(cap=%d) gt=%d %llu ms\n",
+                       lv.ok, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num, lv.expect, lv.top_before,
+                       lv.top_after, lv.slots_restored, lv.window_bytes, lv.window_cap, lv.gt_intact, lv.ms);
         printf("SEM status=\"%s\"\n", lv.status);
         if (ok) printf("SEM=PASS valor=%g topo=restaurado slots=1 gt=1\n", lv.ret_num);
         else printf("SEM=FAIL valor=%g esperado=%g topo=%d slots=%d gt=%d\n",
@@ -533,8 +535,9 @@ int main(int argc, char** argv) {
         }
         PoLocalBootstrap lb; memset(&lb, 0, sizeof(lb));
         po_local_bootstrap_probe(vpid, mod, NULL, &lb);
-        printf("CENSUS loadplace status=%s hits=%u/%u dump=\"%s\" bytes=0x%llX (%llu ms)\n",
-                       lb.status, lb.hits_ascii, lb.hits_utf16, lb.needle_dump, lb.bytes_scanned, lb.ms);
+        printf("CENSUS loadplace status=%s target=\"%s\" role=%s hits=%u/%u dump=\"%s\" xref=%u/%u bytes=0x%llX (%llu ms)\n",
+                               lb.status, lb.target, lb.role, lb.hits_ascii, lb.hits_utf16, lb.needle_dump,
+                               lb.xref_lea, lb.xref_qword, lb.bytes_scanned, lb.ms);
         lbait_pages_free(&pa); lbait_pages_free(&pb);
         printf("CENSUS=PASS\n");
         return 0;

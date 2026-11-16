@@ -338,12 +338,14 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
 
     int lx_validate_luau_load_internal(RcEngine* e, unsigned long long L, unsigned long long load_va,
                                        unsigned long long fcall_va, const unsigned char* blob, int blob_len,
-                                       double expect, LvReport* out) {
+                                       double expect, int win_cap, LvReport* out) {
         memset(out, 0, sizeof(*out));
         out->attempted = 1;
         out->load_va = load_va;
         out->blob_len = (unsigned long long)(blob_len > 0 ? blob_len : 0);
         out->expect = expect;
+        out->window_cap = win_cap > 0 ? win_cap : 0x40;
+        if (out->window_cap > 0x4000) out->window_cap = 0x4000;   // teto do buffer de snapshot
         out->gt = L ? lv_rq(e->hp, L + 0x78) : 0;
         unsigned long long t0 = GetTickCount64();
 
@@ -373,23 +375,33 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
             snprintf(out->status, sizeof(out->status), "FAIL L->top ilegivel/zero");
             out->ms = GetTickCount64() - t0; return 0;
         }
-        unsigned char win_before[0x40];
-        unsigned long long win_va = 0; int wb = 0;
-        if (out->top_before > 0x30 && lv_rd(e->hp, out->top_before - 0x30, win_before, 0x40)) {
-            win_va = out->top_before - 0x30; wb = 0x40;      // cobre [top-0x30, top+0x10): inclui o slot
-        } else if (lv_rd(e->hp, out->top_before, win_before, 0x10)) {
-            win_va = out->top_before; wb = 0x10;             // fallback: so o slot que vamos usar
-        }
-        out->window_bytes = wb;
+        // janela de pilha: termina no slot usado (top+0x10) e comeca em top+0x10-cap. Tentamos do MAIOR cap
+            // para o menor, porque a pilha do alvo pode ter pagina ilegivel no meio (RPM e' tudo-ou-nada):
+            // o numero publicado e' o maior tamanho REALMENTE lido, nunca o pedido.
+            unsigned char* win_before = (unsigned char*)malloc((size_t)out->window_cap);
+            unsigned long long win_va = 0; int wb = 0;
+            if (win_before) {
+                int caps[5] = { out->window_cap, 0x400, 0x100, 0x40, 0x10 };
+                for (int ci = 0; ci < 5 && !wb; ci++) {
+                    int cap = caps[ci];
+                    if (cap <= 0 || cap > out->window_cap) continue;
+                    if (out->top_before + 0x10 < (unsigned long long)cap) continue;
+                    unsigned long long va0 = out->top_before + 0x10 - (unsigned long long)cap;
+                    if (lv_rd(e->hp, va0, win_before, (size_t)cap)) { win_va = va0; wb = cap; }
+                }
+                if (!wb && lv_rd(e->hp, out->top_before, win_before, 0x10)) { win_va = out->top_before; wb = 0x10; }
+            }
+            out->window_bytes = wb;
         unsigned char gt_before[0x20]; int gt_read = lv_rd(e->hp, out->gt, gt_before, 0x20);
 
         // ---- pagina de scratch do PROPRIO alvo: chunkname TString, blob, CallS, shim
         unsigned char* page = (unsigned char*)VirtualAllocEx(e->hp, NULL, 0x1000,
                                                             MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         if (!page) {
-            snprintf(out->status, sizeof(out->status), "FAIL VirtualAllocEx err=%lu", GetLastError());
-            out->ms = GetTickCount64() - t0; return 0;
-        }
+                snprintf(out->status, sizeof(out->status), "FAIL VirtualAllocEx err=%lu", GetLastError());
+                free(win_before);
+                out->ms = GetTickCount64() - t0; return 0;
+            }
         unsigned long long pva = (unsigned long long)(ULONG_PTR)page;
         out->scratch_va = pva;
         const unsigned long long OFF_NAME = 0x000, OFF_BLOB = 0x200, OFF_CALLS = 0xC00, OFF_SHIM = 0xE00;
@@ -403,10 +415,11 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
         lv_wr(e->hp, pva + OFF_BLOB, blob, (size_t)blob_len);
         out->shim_va = pva + OFF_SHIM;
         if (!lv_emit_shim5(e->hp, pva + OFF_SHIM, load_va)) {
-            snprintf(out->status, sizeof(out->status), "FAIL emissao do shim5 (WPM err=%lu)", GetLastError());
-            VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
-            out->ms = GetTickCount64() - t0; return 0;
-        }
+                snprintf(out->status, sizeof(out->status), "FAIL emissao do shim5 (WPM err=%lu)", GetLastError());
+                VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
+                free(win_before);
+                out->ms = GetTickCount64() - t0; return 0;
+            }
 
         RcResult r; memset(&r, 0, sizeof(r));
         out->load_called = rcm_call(e, pva + OFF_SHIM, L, pva + OFF_NAME, pva + OFF_BLOB,
@@ -450,15 +463,18 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
 
         // ---- estado DEPOIS: restaura a janela e o topo, depois CONFERE (nao assume)
         if (wb) lv_wr(e->hp, win_va, win_before, (size_t)wb);
-        lv_wr(e->hp, L + L_TOP, &out->top_before, 8);
-        out->top_after = lv_rq(e->hp, L + L_TOP);
-        out->stack_restored = (out->top_after == out->top_before) ? 1 : 0;
-        out->slots_restored = -1;
-        if (wb) {
-            unsigned char win_after[0x40];
-            if (lv_rd(e->hp, win_va, win_after, (size_t)wb))
-                out->slots_restored = (memcmp(win_before, win_after, (size_t)wb) == 0) ? 1 : 0;
-        }
+            lv_wr(e->hp, L + L_TOP, &out->top_before, 8);
+            out->top_after = lv_rq(e->hp, L + L_TOP);
+            out->stack_restored = (out->top_after == out->top_before) ? 1 : 0;
+            out->slots_restored = -1;
+            if (wb) {
+                unsigned char* win_after = (unsigned char*)malloc((size_t)wb);
+                if (win_after) {
+                    if (lv_rd(e->hp, win_va, win_after, (size_t)wb))
+                        out->slots_restored = (memcmp(win_before, win_after, (size_t)wb) == 0) ? 1 : 0;
+                    free(win_after);
+                }
+            }
         out->gt_intact = -1;
         if (gt_read) {
             unsigned char gt_after[0x20];
@@ -475,7 +491,8 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
                  out->window_bytes, out->slots_restored == 1 ? "intactos" : (out->slots_restored == 0 ? "ALTERADOS" : "nao lidos"),
                  out->gt_intact == 1 ? "intacta" : (out->gt_intact == 0 ? "ALTERADA" : "nao lida"));
                      out->ms = GetTickCount64() - t0;
-                     printf("MEASURE lv: %s (%llu ms)\n", out->status, out->ms);
-                     VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
-                     return out->ok;
-                 }
+                         printf("MEASURE lv: %s (%llu ms)\n", out->status, out->ms);
+                         VirtualFreeEx(e->hp, page, 0, MEM_RELEASE);
+                         free(win_before);
+                         return out->ok;
+                     }

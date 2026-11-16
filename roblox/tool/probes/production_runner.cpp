@@ -616,13 +616,17 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
         pr_esc(r->lb.why, esc_why, sizeof(esc_why));
         pr_esc(r->lb.place_path, esc_place, sizeof(esc_place));
         fprintf(jf, "  \"local_bootstrap\": {\"attempted\": %s, \"status\": \"%s\", \"ready\": %s,"
-                    " \"hits_ascii\": %u, \"hits_utf16\": %u, \"bytes_scanned\": \"0x%llX\","
-                    " \"string_rva0\": \"0x%llX\", \"place_file_ok\": %s, \"place_path\": \"%s\","
-                    " \"ms\": %llu, \"why\": \"%s\"},\n",
-                r->lb.attempted ? "true" : "false", r->lb.status, r->lb.ready ? "true" : "false",
-                r->lb.hits_ascii, r->lb.hits_utf16, r->lb.bytes_scanned,
-                r->lb.n_string_hits ? r->lb.string_rva[0] : 0ULL,
-                r->lb.place_file_ok ? "true" : "false", esc_place, r->lb.ms, esc_why);
+                            " \"target\": \"%s\", \"role\": \"%s\", \"xref_lea\": %u, \"xref_qword\": %u,"
+                            " \"xref_rva0\": \"0x%llX\","
+                            " \"hits_ascii\": %u, \"hits_utf16\": %u, \"bytes_scanned\": \"0x%llX\","
+                            " \"string_rva0\": \"0x%llX\", \"place_file_ok\": %s, \"place_path\": \"%s\","
+                            " \"ms\": %llu, \"why\": \"%s\"},\n",
+                        r->lb.attempted ? "true" : "false", r->lb.status, r->lb.ready ? "true" : "false",
+                        r->lb.target, r->lb.role, r->lb.xref_lea, r->lb.xref_qword,
+                        r->lb.n_xref ? r->lb.xref_rva[0] : 0ULL,
+                        r->lb.hits_ascii, r->lb.hits_utf16, r->lb.bytes_scanned,
+                        r->lb.n_string_hits ? r->lb.string_rva[0] : 0ULL,
+                        r->lb.place_file_ok ? "true" : "false", esc_place, r->lb.ms, esc_why);
     }
 
     fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"version_source\": \"%s\","

@@ -185,7 +185,11 @@ OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 42 2>&1)
 echo "$OUT" | grep -E 'MEASURE lv|^SEM status' | sed 's/^/    /'
 ck "$(echo "$OUT" | grep -c 'SEM=PASS')" 1 "sem-drive: luau_load rax=0 e chunk devolve 42"
 ck "$(echo "$OUT" | grep -m1 '^SEM=PASS' | grep -c 'valor=42')" 1 "sem-drive: valor medido=42 (nao e' so' rax==0)"
-ck "$(echo "$OUT" | grep -m1 '^SEM ok=' | grep -c 'slots=1 gt=1')" 1 "sem-drive: janela de slots e cabecalho da gt intactos"
+ck "$(echo "$OUT" | grep -m1 '^SEM ok=' | grep -E 'slots=1 .*gt=1' | wc -l)" 1 "sem-drive: janela de slots e cabecalho da gt intactos"
+ck "$(echo "$OUT" | grep -m1 '^SEM ok=' | grep -c 'janela=64B')" 1 "sem-drive: janela padrao de 64 B REALMENTE lida (nao so' pedida)"
+# janela grande: 4 KB abaixo do topo (256 TValues) — mede se "intacto" vale alem dos 4 slots do CallS
+OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 42 4096 2>&1)
+ck "$(echo "$OUT" | grep -m1 '^SEM ok=' | grep -c 'janela=4096B(cap=4096)')" 1 "sem-drive: janela de 4096 B intacta em torno da chamada"
 # controle negativo 1: esperado errado (41) tem de REPROVAR
 OUT=$("$SELFTEST" --sem-drive "$PID" "$L" "$FC" "$LD5" C:/hv/s42.luac 41 2>&1)
 ck "$(echo "$OUT" | grep -c 'SEM=FAIL')" 1 "controle negativo: esperado 41 reprova (valor medido 42)"
@@ -201,7 +205,7 @@ printf '<roblox!\211\255\r\n\032\n\000\000' > C:/hv/synthetic.rbxl
 OUT=$(HV_ABI_CACHE=C:/hv/none_abi.json "$SELFTEST" --prod-drive "$PID" "$L" "$GT" "$FC" C:/hv/prod_lb.json C:/hv/synthetic.rbxl 2>&1)
 echo "$OUT" | grep -E 'MEASURE po: local_bootstrap|PROD local_bootstrap' | sed 's/^/    /'
 ck "$(echo "$OUT" | grep -c 'PROD local_bootstrap attempted=1')" 1 "fase local_bootstrap rodou"
-ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_lb.json'));b=d['local_bootstrap'];print(b['ready'],b['status'] in ('NO_SYMBOL','STRINGS_ONLY','SYMBOL_UNVALIDATED'),b['place_file_ok'])" 2>&1)" "False True True" "local_bootstrap: ready=false, status nomeado, .rbxl sintetico reconhecido"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_lb.json'));b=d['local_bootstrap'];print(b['ready'],b['status'] in ('NO_SYMBOL','STRINGS_ONLY','SYMBOL_UNVALIDATED','REF_ORPHAN','REF_UNVALIDATED'),b['place_file_ok'],'role' in b,'target' in b)" 2>&1)" "False True True True True" "local_bootstrap: ready=false, status nomeado, .rbxl reconhecido, role/target no JSON"
 ck "$(echo "$OUT" | grep -m1 'PROD local_bootstrap' | grep -c 'ready=0')" 1 "fail-closed: ready=0 (nenhuma chamada ao loader)"
 ck "$(echo "$OUT" | grep -c 'PROD=PASS')" 1 "a fase nao quebra o resto do pipeline (execucao segue)"
 
@@ -220,6 +224,9 @@ n=re.search(r'estaveis=(\d+) mudaram=(\d+) novas=(\d+) perdidas=(\d+)',t)
 print(p>20000, b>10000000, int(n.group(1))>1000, n.group(2)=='0')
 " 2>&1)" "True True True True" "cliente: paginas>20k, >10 MB legiveis, >1000 estaveis, 0 paginas mudaram"
   ck "$(grep -c 'loadplace status=' C:/hv/census_live.txt)" 1 "varredura de LoadPlace publicou status (ascii+utf16)"
+  ck "$(grep -m1 'loadplace status=' C:/hv/census_live.txt | grep -c 'role=')" 1 "censo de referencias: papel do texto publicado (role)"
+  ck "$(grep -m1 'loadplace status=' C:/hv/census_live.txt | grep -cE 'status=(REF_ORPHAN|REF_UNVALIDATED|STRINGS_ONLY|NO_SYMBOL)')" 1 "censo: veredito nomeado do texto encontrado"
+  ck "$(grep -m1 'loadplace status=' C:/hv/census_live.txt | grep -c 'xref=')" 1 "censo: contagem de referencias (xref lea/qword) publicada"
 else
   sk "cliente Roblox ausente: censo por pagina nao roda"
 fi

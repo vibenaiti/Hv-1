@@ -100,6 +100,8 @@ int  po_snippet_register(const char* name, const char* source, PoSnippet* out);
 // nunca a fornece, e o JSON publica isso em vez de fingir um bootstrap.
 #define PO_LB_NO_SYMBOL      "NO_SYMBOL"
 #define PO_LB_STRINGS_ONLY   "STRINGS_ONLY"
+#define PO_LB_REF_ORPHAN     "REF_ORPHAN"        // string existe e NENHUMA referencia em memoria legivel
+#define PO_LB_REF_UNVALID    "REF_UNVALIDATED"   // ha referencia, mas sem ABI/prologo provados
 #define PO_LB_SYMBOL_UNVALID "SYMBOL_UNVALIDATED"
 #define PO_LB_READY          "READY"
 
@@ -110,9 +112,14 @@ struct PoLocalBootstrap {
     unsigned hits_ascii, hits_utf16, regions_scanned;
     unsigned long long bytes_scanned, ms;
     unsigned long long string_rva[4];
-        int n_string_hits;
-        int place_file_ok;
-        char needle_dump[48];        // 24 B no primeiro hit (prova de que aquilo E' o texto procurado)
-        char why[192];
+    int n_string_hits;
+    int place_file_ok;
+    char needle_dump[48];        // 24 B no primeiro hit (prova de que aquilo E' o texto procurado)
+    char target[40];             // alvo especifico reconhecido (ex.: o campo LoadPlaceStreamSize)
+    unsigned xref_lea, xref_qword;          // referencias ao texto: RIP-rel em .text e qword absoluto
+    unsigned long long xref_rva[4];         // RVAs das referencias (0 = nenhuma)
+    int n_xref;
+    char role[28];               // "DATA_FIELD_SEM_REF" | "TEM_REF" | "INDETERMINADO"
+    char why[192];
 };
 int po_local_bootstrap_probe(DWORD pid, const char* module, const char* place_path, PoLocalBootstrap* out);
