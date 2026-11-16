@@ -7,7 +7,9 @@
 // candidatos de layout: (offset dos dados, offset do len, len é dword?, offset da tag, tag esperada)
 // 8 layouts testados: u32 ou u64 para o comprimento, dados em 4 posicoes (o layout da 0.747 e' o
 // primeiro; os outros existem para MEDIR em vez de assumir numa build diferente)
-static const CaLayout LAYOUTS[8] = {
+#define CA_NLAYOUT ((int)(sizeof(LAYOUTS) / sizeof(LAYOUTS[0])))
+
+static const CaLayout LAYOUTS[] = {
     { 0x18, 0x14, 1, 0x00, 5, 0 },
     { 0x18, 0x10, 0, 0x00, 5, 0 },   // len u64 em +0x10
     { 0x20, 0x18, 0, 0x00, 5, 0 },
@@ -43,9 +45,8 @@ int ca_scan(DWORD pid, const char* needle, CaReport* out) {
     if (nl == 0 || nl > 32) { snprintf(out->verdict, sizeof(out->verdict), "needle invalida"); return 0; }
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!hp) { snprintf(out->verdict, sizeof(out->verdict), "OpenProcess err=%lu", GetLastError()); return 0; }
-    // copia so' os 4 primeiros por padrao; o resto e' testado no bloco abaixo (mantido simples)
-    for (int i = 0; i < 8; i++) out->lay[i] = LAYOUTS[i];
-    out->n_layout = 4;
+    for (int i = 0; i < CA_NLAYOUT && i < CA_MAX_LAYOUT; i++) out->lay[i] = LAYOUTS[i];
+    out->n_layout = CA_NLAYOUT < CA_MAX_LAYOUT ? CA_NLAYOUT : CA_MAX_LAYOUT;
 
     const size_t CH = 4u << 20;
     unsigned char* buf = (unsigned char*)malloc(CH + 64);
@@ -72,9 +73,9 @@ int ca_scan(DWORD pid, const char* needle, CaReport* out) {
                     if (memcmp(buf + i, needle, nl)) continue;
                     out->raw_hits++;
                     unsigned long long D = rlo + off + i;
-                    // testa cada layout de cabeçalho em volta da ocorrência (limitado: 4096 checagens)
+                    // testa cada layout de cabeçalho em volta da ocorrência (teto de checagens)
                     if (checks < 8192) {
-                        for (int L = 0; L < 8; L++) {
+                        for (int L = 0; L < out->n_layout; L++) {
                             checks++;
                             const CaLayout* lay = &out->lay[L];
                             if (D < lay->data_off) continue;
@@ -99,14 +100,14 @@ int ca_scan(DWORD pid, const char* needle, CaReport* out) {
     CloseHandle(hp);
     // escolhe o layout com mais casamentos válidos
     int best = -1;
-    for (int L = 0; L < 4; L++) if (out->lay[L].matches > 0 && (best < 0 || out->lay[L].matches > out->lay[best].matches)) best = L;
+    for (int L = 0; L < out->n_layout; L++) if (out->lay[L].matches > 0 && (best < 0 || out->lay[L].matches > out->lay[best].matches)) best = L;
     snprintf(out->verdict, sizeof(out->verdict),
              "needle=\"%s\" bytes_ocorrencias=%llu checagens=%lld TStrings_validos=%d layout_vencedor=%d(data+0x%X len+0x%X)",
              needle, out->raw_hits, checks, out->n_anchor, best,
              best >= 0 ? out->lay[best].data_off : 0, best >= 0 ? out->lay[best].len_off : 0);
     out->ms = GetTickCount64() - t0;
     printf("MEASURE ca: %s %llu ms varridos=%llu B\n", out->verdict, out->ms, out->scanned);
-    for (int L = 0; L < 8; L++)
+    for (int L = 0; L < out->n_layout; L++)
         printf("MEASURE ca: layout[%d] data+0x%X len+0x%X tt+0x%X=%d matches=%d\n", L,
                out->lay[L].data_off, out->lay[L].len_off, out->lay[L].tt_off, out->lay[L].tt_value,
                out->lay[L].matches);
