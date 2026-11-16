@@ -51,3 +51,6 @@
 /roblox/tool/probes/*.json
 # Blobs e manifestos do canario (regeneraveis por roblox/tool/gen_canary.py).
 /roblox/tool/canary/out/
+
+# Blobs gerados pelo --run (artefato de build, nao fonte).
+/roblox/tool/baits/*.luac
