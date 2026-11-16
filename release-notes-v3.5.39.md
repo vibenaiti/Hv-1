@@ -23,10 +23,14 @@ Data: 2026-11-15. Verificação: `roblox/tool/verify-prod.sh` → **45 pass, 0 f
 |---|---|---|
 | `gt_reconstruction_ms` | 16 | **0** |
 | `dm_polls` | 1 | 0 |
-| `chain_ms` / `total_ms` | 172 / 188 | **157 / 157** |
+| `chain_ms` | 172 | 157 |
+| `total_ms` | 188 | 157 (par A) / 219 (par B) — **não usar como medida de ganho** |
 | saída | `chunk retornou numero 1` | idem |
 
-Rejeição de cache de outro processo medida: `cache de outro processo (pid 25184 vs 18048)`.
+O ganho reproduzível é no estágio eliminado: `gt_reconstruction_ms` 16 → 0 e `dm_polls` 1 → 0. O
+`total_ms` variou para mais e para menos em pares diferentes (188→157 e 188→219), porque ABI (78–109 ms)
+e execução (156–203 ms) oscilam com o bombeamento de mensagem do alvo. Rejeição de cache de outro
+processo medida: `cache de outro processo (pid 25184 vs 18048)`.
 
 ## Medido — cache de RVAs (fixtures do alvo)
 
