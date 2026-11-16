@@ -24,6 +24,8 @@
 #include "tobject_mapper.h"
 #include "build_detector.h"
 #include "rva_calibrator.h"
+#include "gt_reconstructor.h"
+#include "content_anchor_scanner.h"
 
 typedef unsigned long long u64;
 
@@ -324,6 +326,156 @@ int main(int argc, char** argv) {
     DWORD pid = (DWORD)strtoul(argv[1], NULL, 10);
     const char* module = "RobloxPlayerBeta.exe";
     for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--module") && i + 1 < argc) module = argv[++i];
+    if (!strcmp(argv[2], "--count-str") && argc > 3) {
+        // conta ocorrencias de VARIAS strings numa passada: mede se o heap Lua tem as chaves do
+        // ambiente global (e quantas), em vez de assumir que a VM esta' viva
+        static char needles[12][40];
+        int nn = 0;
+        {
+            char* t = argv[3];
+            while (*t && nn < 12) {
+                char* c = strchr(t, ',');
+                size_t n = c ? (size_t)(c - t) : strlen(t);
+                if (n >= sizeof(needles[0])) n = sizeof(needles[0]) - 1;
+                memcpy(needles[nn], t, n); needles[nn][n] = 0;
+                nn++;
+                if (!c) break;
+                t = c + 1;
+            }
+        }
+        long long cnt[12]; memset(cnt, 0, sizeof(cnt));
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (!hp) { printf("COUNT=FAIL OpenProcess\n"); return 1; }
+        const size_t CH = 4u << 20;
+        unsigned char* buf = (unsigned char*)malloc(CH + 64);
+        u64 addr = 0x10000, total = 0;
+        while (addr < 0x7FFFFFFE0000ULL) {
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+            u64 rlo = (u64)(ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+            DWORD pr = mbi.Protect & 0xFF;
+            int ok = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                     (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || pr == PAGE_READONLY ||
+                      pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_READ);
+            if (ok && mbi.RegionSize >= 0x1000) {
+                for (u64 off = 0; off < mbi.RegionSize; ) {
+                    size_t want = (size_t)((mbi.RegionSize - off) < CH ? (mbi.RegionSize - off) : CH);
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(rlo + off), buf, want, &got) || !got) break;
+                    total += got;
+                    for (int k = 0; k < nn; k++) {
+                        size_t nl = strlen(needles[k]);
+                        for (size_t i = 0; i + nl <= got; i++) {
+                            if (buf[i] != (unsigned char)needles[k][0]) continue;
+                            if (!memcmp(buf + i, needles[k], nl)) cnt[k]++;
+                        }
+                    }
+                    off += got;
+                    if (got < want) break;
+                }
+            }
+            addr = rhi;
+        }
+        free(buf); CloseHandle(hp);
+        for (int k = 0; k < nn; k++) printf("COUNT \"%s\" = %lld\n", needles[k], cnt[k]);
+        printf("COUNT varridos=%llu B\n", total);
+        return 0;
+    }
+    if (!strcmp(argv[2], "--dump-str") && argc > 3) {
+        // despeja o entorno de cada ocorrencia da string: é assim que o layout REAL do TString
+        // desta build aparece (a heurística da 0.747 mediu 0 casamentos aqui)
+        const char* needle = argv[3];
+        int cap1 = argc > 4 ? atoi(argv[4]) : 8;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+        if (!hp) { printf("DUMP=FAIL OpenProcess\n"); return 1; }
+        size_t nl = strlen(needle);
+        const size_t CH = 4u << 20;
+        unsigned char* buf = (unsigned char*)malloc(CH + 64);
+        u64 addr = 0x10000; int shown = 0;
+        static const char* TAGN[13] = {"none","nil","bool","number","string","table","function","thread",
+                                       "userdata","vector","buffer","?10","?11"};
+        while (addr < 0x7FFFFFFE0000ULL && shown < cap1) {
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) break;
+            u64 rlo = (u64)(ULONG_PTR)mbi.BaseAddress, rhi = rlo + mbi.RegionSize;
+            DWORD pr = mbi.Protect & 0xFF;
+            int ok = mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) &&
+                     (pr == PAGE_READWRITE || pr == PAGE_EXECUTE_READWRITE || pr == PAGE_READONLY ||
+                      pr == PAGE_WRITECOPY || pr == PAGE_EXECUTE_READ);
+            if (ok && mbi.RegionSize >= 0x1000) {
+                for (u64 off = 0; off < mbi.RegionSize && shown < cap1; ) {
+                    size_t want = (size_t)((mbi.RegionSize - off) < CH ? (mbi.RegionSize - off) : CH);
+                    SIZE_T got = 0;
+                    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(rlo + off), buf, want, &got) || !got) break;
+                    for (size_t i = 0; i + nl <= got && shown < cap1; i++) {
+                        if (buf[i] != (unsigned char)needle[0]) continue;
+                        if (memcmp(buf + i, needle, nl)) continue;
+                        u64 D = rlo + off + i;
+                        unsigned char w[0x60];
+                        u64 base = D - 0x20;
+                        if (!rd(hp, base, w, sizeof(w))) continue;
+                        printf("DUMP data=0x%llX (regiao 0x%llX+0x%llX)\n", D, rlo, (u64)mbi.RegionSize);
+                        for (int r = 0; r < 0x60; r += 16) {
+                            printf("   %+03X: ", r - 0x20);
+                            for (int c = 0; c < 16; c++) printf("%02X ", w[r + c]);
+                            printf(" |");
+                            for (int c = 0; c < 16; c++) {
+                                unsigned char ch = w[r + c];
+                                printf("%c", (ch >= 0x20 && ch < 0x7F) ? ch : '.');
+                            }
+                            printf("|\n");
+                        }
+                        for (int r = -0x20; r < 0x40; r++) {
+                            unsigned char v = 0;
+                            if (!rd(hp, D + r, &v, 1)) continue;
+                            if (v <= 12 && v != 0) {
+                                int l4 = 0; u64 dd = D + r;
+                                if (rd(hp, dd + 4, &l4, 4) && l4 == (int)nl)
+                                    printf("   PISTA: byte %d (tt=%s?) em D%+d=0x%llX e dword %d em +4 == len\n",
+                                           v, TAGN[v], r, dd, l4);
+                            }
+                        }
+                        shown++;
+                    }
+                    off += got;
+                    if (got < want) break;
+                }
+            }
+            addr = rhi;
+        }
+        free(buf); CloseHandle(hp);
+        printf("DUMP ocorrencias_mostradas=%d\n", shown);
+        return 0;
+    }
+    if (!strcmp(argv[2], "--resolve-state")) {
+        // Ordem invertida em relacao a diretiva, com motivo MEDIDO: a ancora de conteudo custa
+        // 16 ms (regiao da ancora) contra ~30 s da varredura estrutural de tags/ponteiros. Entao:
+        // 1) gt_reconstruct; 2) se falhar, varredura estrutural; 3) senao ERROR_NO_VALID_GT.
+        GtReport g; memset(&g, 0, sizeof(g));
+        if (gt_reconstruct(pid, module, &g) && g.state) {
+            printf("STATE=0x%llX gt=0x%llX fonte=gt_reconstructor ms=%llu\n", g.state, g.gt, g.ms);
+            printf("RESOLVE ok=1 source=gt_reconstructor\n");
+            return 0;
+        }
+        printf("RESOLVE gt_falhou=%s (%s)\n", g.error, g.verdict);
+        int st = scan_states_offsets(pid, module);
+        if (st == 0) { printf("RESOLVE ok=1 source=varredura_estrutural\n"); return 0; }
+        printf("RESOLVE ok=0 error=ERROR_NO_VALID_GT fonte=gt+varredura\n");
+        return 1;
+    }
+    if (!strcmp(argv[2], "--gt")) {
+        GtReport g; memset(&g, 0, sizeof(g));
+        int ok = gt_reconstruct(pid, module, &g);
+        printf("GT ok=%d anchor=0x%llX refs=%d node=0x%llX slots=%d gt=0x%llX node_off=0x%X lsize=%d "
+               "chaves=%d typeof=%d game=%d state=0x%llX state_gt_off=0x%X pilha=%d cands=%d ms=%llu varridos=%llu\n",
+               ok, g.anchor_ts, g.key_refs, g.node_start, g.node_slots, g.gt, g.gt_node_off,
+               g.gt_lsizenode, g.keys_found, g.has_typeof, g.has_game, g.state, g.state_gt_off,
+               g.state_stack_ok, g.state_candidates, g.ms, g.scanned);
+        for (int i = 0; i < g.keys_found; i++)
+            printf("GT key[%d] name=\"%s\" tt=%d value=0x%llX\n", i, g.key[i].name, g.key[i].tt, g.key[i].value);
+        if (!ok) printf("GT error=%s verdict=\"%s\"\n", g.error, g.verdict);
+        return ok ? 0 : 1;
+    }
     if (!strcmp(argv[2], "--calibrate")) {
         BdReport bd; memset(&bd, 0, sizeof(bd));
         bd_detect(pid, module, &bd);

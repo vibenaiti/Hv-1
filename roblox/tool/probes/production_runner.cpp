@@ -127,21 +127,43 @@ int prod_run(const ProdOpts* o, ProdReport* R) {
 
     // ---------- estágio 2: lua_State
     st = GetTickCount64();
-    if (!o->state_va) {
-        snprintf(R->error, sizeof(R->error), "%s", PROD_E_NO_STATE);
-        pr_stage(R, "lua_state", 0, GetTickCount64() - st, "state_va=0 (nao resolvido pelo chamador)");
+    unsigned long long state_eff = o->state_va;
+    if (!state_eff) {
+        // sem lua_State fornecido: reconstrói o gt pela âncora de conteúdo ("typeof") e navega até
+        // o estado. É o caminho que não depende de RVA nem de offset fixo de tabela.
+        R->gt_attempted = 1;
+        R->gt_ok = gt_reconstruct(o->pid, o->module, &R->gtrep);
+        snprintf(R->gt_status, sizeof(R->gt_status), "%s", R->gt_ok ? "RECONSTRUCTED" : "FAILED");
+        pr_stage(R, "gt_reconstruction", R->gt_ok, R->gtrep.ms, R->gtrep.verdict);
+        if (R->gt_ok && R->gtrep.state) {
+            state_eff = R->gtrep.state;          // ProdOpts é const: o valor efetivo é local
+            R->state_va = R->gtrep.state;
+            snprintf(R->state_source, sizeof(R->state_source), "gt_reconstructor");
+        }
+    } else {
+        snprintf(R->gt_status, sizeof(R->gt_status), "SKIPPED");
+        snprintf(R->state_source, sizeof(R->state_source), "caller");
+    }
+    st = GetTickCount64();
+    if (!state_eff) {
+        snprintf(R->error, sizeof(R->error), "%s",
+                 (R->gt_attempted && !R->gt_ok) ? PROD_E_NO_VALID_GT : PROD_E_NO_STATE);
+        pr_stage(R, "lua_state", 0, GetTickCount64() - st,
+                 R->gt_attempted ? "gt nao reconstruido (sem ancora de conteudo valida)"
+                                 : "state_va=0 (nao resolvido pelo chamador)");
         snprintf(R->status, sizeof(R->status), "FAILED");
         CloseHandle(hp);
         prod_write_json(o, R);
         return 0;
     }
-    R->state_va = o->state_va;
+    R->state_va = state_eff;
     ScReport sc; memset(&sc, 0, sizeof(sc));
     R->state_valid = sc_validate(hp, R->state_va, &sc);
     unsigned long long gtv = 0;
     if (pr_rpm(hp, R->state_va + 0x78, &gtv, 8)) R->gt = gtv;
-    snprintf(note, sizeof(note), "lua_state=%d gt=%d tstring=%d (%s) top=0x%llX",
-             sc.lua_state_ok, sc.gt_ok, sc.tstring_ok, sc.reason[0] ? sc.reason : "ok", sc.top);
+    snprintf(note, sizeof(note), "lua_state=%d gt=%d tstring=%d (%s) top=0x%llX fonte=%s",
+             sc.lua_state_ok, sc.gt_ok, sc.tstring_ok, sc.reason[0] ? sc.reason : "ok", sc.top,
+             R->state_source[0] ? R->state_source : "?");
     pr_stage(R, "lua_state", R->state_valid, GetTickCount64() - st, note);
     if (!R->state_valid) {
         snprintf(R->error, sizeof(R->error), "%s", PROD_E_INVALID_VM);
@@ -340,6 +362,12 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
     if (!o->out_json) return 0;
     FILE* jf = fopen(o->out_json, "wb");
     if (!jf) return 0;
+    char esc_path[1100], esc_note[512], esc_verdict0[512], esc_status[640], esc_out[1100];
+    pr_esc(r->bd.module_path, esc_path, sizeof(esc_path));
+    pr_esc(r->fcall_why, esc_note, sizeof(esc_note));
+    pr_esc(r->cal.verdict, esc_verdict0, sizeof(esc_verdict0));
+    pr_esc(r->lua_exec_status, esc_status, sizeof(esc_status));
+    pr_esc(r->test_output, esc_out, sizeof(esc_out));
     fprintf(jf, "{\n");
     fprintf(jf, "  \"production_run\": {\n");
     fprintf(jf, "    \"pid\": %lu,\n    \"module\": \"%s\",\n", r->pid, o->module);
@@ -348,18 +376,18 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
     fprintf(jf, "    \"f_call_rva\": \"0x%llX\",\n    \"f_call_va\": \"0x%llX\",\n",
             r->f_call_rva, r->f_call_va);
     fprintf(jf, "    \"f_call_source\": \"%s\",\n    \"f_call_verdict\": \"%s\",\n",
-            r->fcall_source, r->fcall_why);
+            r->fcall_source, esc_note);
     fprintf(jf, "    \"state_calibration\": \"%s\",\n", r->state_valid ? "VALID" : "INVALID");
     fprintf(jf, "    \"armed\": %s,\n    \"status\": \"%s\",\n    \"error\": \"%s\",\n",
             o->armed ? "true" : "false", r->status, r->error);
     fprintf(jf, "    \"target_alive\": %s,\n    \"stages\": [\n", r->target_alive ? "true" : "false");
-    for (int i = 0; i < r->n_st; i++)
+    for (int i = 0; i < r->n_st; i++) {
+        char ev[400]; pr_esc(r->st[i].note, ev, sizeof(ev));
         fprintf(jf, "%s      {\"name\": \"%s\", \"ok\": %s, \"ms\": %llu, \"note\": \"%s\"}",
-                i ? ",\n" : "", r->st[i].name, r->st[i].ok ? "true" : "false", r->st[i].ms, r->st[i].note);
+                i ? ",\n" : "", r->st[i].name, r->st[i].ok ? "true" : "false", r->st[i].ms, ev);
+    }
     fprintf(jf, "\n    ]\n  },\n");
 
-    char esc_path[1100];
-    pr_esc(r->bd.module_path, esc_path, sizeof(esc_path));
     fprintf(jf, "  \"build_detection\": {\"version\": \"%s\", \"hash\": \"%s\", \"rva_table_loaded\": %s,"
                 " \"rva_table_entry\": %d, \"from_version_resource\": %s, \"from_path\": %s, \"from_log\": %s,"
                 " \"ms\": %llu, \"module_path\": \"%s\"},\n",
@@ -380,7 +408,31 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
             r->cal.delta_matches_reference ? "true" : "false", r->cal.n_pfunc,
             r->cal.f_call_candidates, r->cal.ambiguous ? "true" : "false", r->cal.rawrun_callsites,
             r->cal.rawrun_lea_sites, r->cal.e8_sites, r->cal.call_targets, r->cal.text_rva,
-            r->cal.text_size, r->cal.scanned, r->cal_ms, r->cal.error, r->cal.verdict);
+            r->cal.text_size, r->cal.scanned, r->cal_ms, r->cal.error, esc_verdict0);
+
+    {
+        GtReport* g = (GtReport*)&r->gtrep;
+        char esc_verdict[512]; pr_esc(g->verdict, esc_verdict, sizeof(esc_verdict));
+        fprintf(jf, "  \"gt_reconstruction\": {\"attempted\": %s, \"status\": \"%s\", \"anchor_found\": %s,"
+                    " \"anchor_ts\": \"0x%llX\", \"anchor_data\": \"0x%llX\", \"anchor_layout\": \"data+0x%X len+0x%X\","
+                    " \"needle_hits\": %llu, \"key_refs\": %d, \"node_array\": \"0x%llX\", \"node_slots\": %d,"
+                    " \"gt_addr\": \"0x%llX\", \"gt_node_off\": \"0x%X\", \"gt_lsizenode\": %d,"
+                    " \"keys_found\": %d, \"has_typeof\": %s, \"has_game\": %s, \"state\": \"0x%llX\","
+                    " \"state_gt_off\": \"0x%X\", \"state_tt\": %d, \"state_stack_ok\": %s,"
+                    " \"scanned\": \"0x%llX\", \"ms\": %llu, \"error\": \"%s\", \"note\": \"%s\"},\n",
+                r->gt_attempted ? "true" : "false", r->gt_status, g->anchor_ts ? "true" : "false",
+                g->anchor_ts, g->anchor_data,
+                g->ca.n_anchor ? g->ca.lay[g->anchor_layout].data_off : 0,
+                g->ca.n_anchor ? g->ca.lay[g->anchor_layout].len_off : 0,
+                g->ca.raw_hits, g->key_refs, g->node_start, g->node_slots, g->gt, g->gt_node_off,
+                g->gt_lsizenode, g->keys_found, g->has_typeof ? "true" : "false",
+                g->has_game ? "true" : "false", g->state, g->state_gt_off, g->state_tt_value,
+                g->state_stack_ok ? "true" : "false", g->scanned, g->ms, g->error, esc_verdict);
+    }
+    fprintf(jf, "  \"state_scanner\": {\"lua_state\": \"0x%llX\", \"status\": \"%s\", \"source\": \"%s\","
+                " \"gt\": \"0x%llX\"},\n",
+            r->state_va, r->state_valid ? "VALID" : "INVALID",
+            r->state_source[0] ? r->state_source : "-", r->gt);
 
     fprintf(jf, "  \"abi_derivation\": {\"attempted\": %s, \"iterations\": %d, \"fills\": %d,"
                 " \"probes\": %d, \"offsets_derived\": %d, \"status\": \"%s\", \"ms\": %llu,"
@@ -400,7 +452,7 @@ int prod_write_json(const ProdOpts* o, const ProdReport* r) {
     fprintf(jf, "%s],\n", r->n_layout ? "\n  " : "");
 
     fprintf(jf, "  \"lua_exec_status\": \"%s\",\n  \"test_output\": \"%s\",\n",
-            r->lua_exec_status, r->test_output);
+            esc_status, esc_out);
     fprintf(jf, "  \"execution_ms\": %llu,\n  \"total_ms\": %llu,\n", r->exec_ms, r->total_ms);
     // estado parcial explícito: o que foi medido até a falha
     fprintf(jf, "  \"partial_state\": {\"inflight\": %s, \"probes\": [",

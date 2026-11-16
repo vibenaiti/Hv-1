@@ -14,6 +14,7 @@
 #include "abi_fault_isolator.h"
 #include "lua_executor.h"
 #include "rva_calibrator.h"
+#include "gt_reconstructor.h"
 #include "build_detector.h"
 
 #define PROD_MAX_STAGE 8
@@ -28,6 +29,7 @@
 #define PROD_E_INVALID_VM   "ERROR_INVALID_VM"
 #define PROD_E_NO_PFUNC     "ERROR_NO_PFUNC"
 #define PROD_E_NO_VALID_RVA "ERROR_NO_VALID_RVA"
+#define PROD_E_NO_VALID_GT  "ERROR_NO_VALID_GT"
 #define PROD_E_RVA_CAL      "ERROR_RVA_CALIBRATION"
 #define PROD_E_TARGET_DIED  "ERROR_TARGET_DIED"
 #define PROD_E_STACK_DIRTY  "ERROR_STACK_NOT_RESTORED"
@@ -80,6 +82,11 @@ struct ProdReport {
     int table_entry;                 // índice usado (-1 = nenhum)
     int fallback_used;               // 1 = usou RVA da tabela
     int fallback_profile_ok;         // 1 = a RVA da tabela re-classificou como CallS
+    // ---- reconstrução do gt por âncora de conteúdo (quando o lua_State não veio resolvido)
+    GtReport gtrep;                 // laudo completo da reconstrução do gt
+    int gt_attempted, gt_ok;
+    char gt_status[20];              // RECONSTRUCTED | FAILED | SKIPPED
+    char state_source[24];           // "caller" | "gt_reconstructor"
     int static_qword_0, static_dword_8;   // classificação estática do Pfunc (CallS?)
     int abi_attempted, abi_derived, abi_iterations, abi_probes;
     unsigned long long abi_ms;

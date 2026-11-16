@@ -74,6 +74,15 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));bd=d['build_detection'];print(bool(bd['version']), bd['rva_table_loaded'])" 2>&1)" "True False" "build_detection preenchido e sem entrada de tabela"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['rva_calibration']['status'],d['rva_calibration']['error'])")" "FAILED ERROR_RVA_CALIBRATION" "sem âncoras: calibração falha com ERROR_RVA_CALIBRATION"
 
+echo "== 5c. reconstrução do gt decide o lua_State (state=0 na entrada) =="
+OUT=$("$SELFTEST" --prod-drive "$PID" 0 "$GT" "$FC" C:/hv/prod_gt.json 2>&1)
+echo "$OUT" | grep -E 'MEASURE gt: (referencias|TABELA|lua_State|REconstructed)' | sed 's/^/    /'
+ck "$(echo "$OUT" | grep -c 'PROD=PASS')" 1 "prod com state=0: gt reconstruído e chunk executado"
+J=C:/hv/prod_gt.json
+ck "$("$PY" -c "import json;d=json.load(open(r'$J'));g=d['gt_reconstruction'];print(g['status'],g['anchor_found'],g['keys_found']>=3,g['state_gt_off'])" 2>&1)" "RECONSTRUCTED True True 0x78" "gt_reconstruction: RECONSTRUCTED, 3+ chaves, gt em +0x78"
+ck "$("$PY" -c "import json;d=json.load(open(r'$J'));s=d['state_scanner'];print(s['status'],s['source'])" 2>&1)" "VALID gt_reconstructor" "state_scanner: VALID e fonte gt_reconstructor"
+ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['production_run']['status'],d['lua_exec_status'],d['test_output'])" 2>&1)" "SUCCESS SUCCESS chunk retornou numero 1" "execução do snippet após a reconstrução"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"
@@ -94,6 +103,7 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
   cd "$HV" && timeout 300 ./hv_dr.exe "$RPID" --production --module RobloxPlayerBeta.exe --state auto --out C:/hv/prod_live.json >/dev/null 2>&1
   ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));print(d['rva_calibration']['status'],bool(d['rva_calibration']['f_call_rva']!='0x0'),d['rva_calibration']['ms']<1000)")" "CALIBRATED True True" "cliente vivo: calibração CALIBRATED em < 1 s"
+  ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));g=d['gt_reconstruction'];print(g['status'],g['error'],g['anchor_found'],g['needle_hits']>0)" 2>&1)" "FAILED ERROR_NO_VALID_GT False True" "cliente vivo sem DataModel: gt falha fechado com ERROR_NO_VALID_GT"
   echo "    $("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_live.json'));c=d['rva_calibration'];print('build=%s f_call=%s rawrun=%s throw=%s delta=%s ms=%s'%(d['build_detection']['version'],c['f_call_rva'],c['rawrun_rva'],c['throw_rva'],c['delta_rawrun_throw'],c['ms']))")"
 else
   echo "SKIP  cliente Roblox ausente: checagem de build viva não roda"
