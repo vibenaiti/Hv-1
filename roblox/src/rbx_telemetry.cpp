@@ -32,6 +32,8 @@ struct TelCounter {
 };
 
 static TelCounter g_tel[TEL_MAX_KINDS];
+static char  g_waves[8][64];      // waves executadas (nome do CORE), na ordem em que apareceram
+static int   g_wave_n = 0;
 static int g_tel_n = 0;
 static unsigned long long g_tel_seq = 0;
 
@@ -63,7 +65,29 @@ unsigned long long telemetry_record(const char* kind) {
     return 1;
 }
 
-void telemetry_reset() { g_tel_n = 0; g_tel_seq = 0; memset(g_tel, 0, sizeof(g_tel)); }
+void telemetry_reset() { g_tel_n = 0; g_tel_seq = 0; g_wave_n = 0; memset(g_tel, 0, sizeof(g_tel)); memset(g_waves, 0, sizeof(g_waves)); }
+
+// wave executada: e' o que o analytics agrega como "wave popular"
+void telemetry_wave(const char* name) {
+    if (!name || !name[0]) return;
+    for (int i = 0; i < g_wave_n; i++) if (!strcmp(g_waves[i], name)) return;
+    if (g_wave_n >= 8) return;
+    strncpy_s(g_waves[g_wave_n], sizeof(g_waves[g_wave_n]), name, _TRUNCATE);
+    g_wave_n++;
+}
+
+// publica o evento desta instancia (um arquivo = um usuario). E' o insumo do analytics.
+int telemetry_publish(const char* path, const char* user) {
+    FILE* f = NULL;
+    if (fopen_s(&f, path, "wb") != 0 || !f) return -1;
+    fprintf(f, "{\n  \"user\": \"%s\",\n  \"waves\": [", user && user[0] ? user : "local");
+    for (int i = 0; i < g_wave_n; i++) fprintf(f, "%s\"%s\"", i ? ", " : "", g_waves[i]);
+    fprintf(f, "],\n  \"primitives\": {");
+    for (int i = 0; i < g_tel_n; i++) fprintf(f, "%s\"%s\": %llu", i ? ", " : "", g_tel[i].name, g_tel[i].count);
+    fprintf(f, "},\n  \"cpu_ms\": [%.4f]\n}\n", prof_last_cpu_ms());
+    fclose(f);
+    return 0;
+}
 
 unsigned long long telemetry_total() {
     unsigned long long t = 0;
@@ -156,6 +180,22 @@ static int l_tel_hud(lua_State* L) {
 
 static int l_tel_reset(lua_State* L) { telemetry_reset(); lua_pushboolean(L, 1); return 1; }
 
+static int l_tel_wave(lua_State* L) {
+    const char* n = luaL_checkstring(L, 1);
+    telemetry_wave(n);
+    lua_pushinteger(L, g_wave_n);
+    return 1;
+}
+
+static int l_tel_publish(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    const char* user = luaL_optstring(L, 2, "local");
+    int rc = telemetry_publish(path, user);
+    lua_pushboolean(L, rc == 0);
+    if (rc != 0) lua_pushstring(L, "TELEMETRY_PUBLISH_FAIL");
+    return rc == 0 ? 1 : 2;
+}
+
 // push_telemetry_api: empilha UMA tabela com a API. Usada pelo host e pelo sandbox (que so' expoe
 // este subconjunto de hv1).
 void push_telemetry_api(lua_State* L) {
@@ -165,6 +205,8 @@ void push_telemetry_api(lua_State* L) {
     RBX_REG(L, "top",    l_tel_top);
     RBX_REG(L, "hud",    l_tel_hud);
     RBX_REG(L, "reset",  l_tel_reset);
+    RBX_REG(L, "wave",   l_tel_wave);
+    RBX_REG(L, "publish", l_tel_publish);
 }
 
 void register_telemetry(lua_State* L) {

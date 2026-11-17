@@ -124,6 +124,9 @@ void  telemetry_reset();
 unsigned long long telemetry_total();
 const char* telemetry_hud(char* out, size_t cap);
 void  push_telemetry_api(lua_State* L);
+void  telemetry_wave(const char* name);
+int   telemetry_publish(const char* path, const char* user);
+double prof_last_cpu_ms();
 
 // ---- sandbox (v1.3) ----
 int   sandbox_child_main(const char* srcfile, const char* outfile, int budget_ms);

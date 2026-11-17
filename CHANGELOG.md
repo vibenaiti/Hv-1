@@ -48,6 +48,22 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.4 - 2026-11-17 - Wave Editor (nodes), Wave Cloud (delta sync) e Wave Analytics (dashboard)
+- Novo src/rbx_editor.cpp + hv1.editor.*: grafo de nodes com validacao nomeada (E_CYCLE/E_UNKNOWN_KIND/
+  E_NO_PARAM/E_DUP_ID/E_DANGLING_EDGE) e DUAS exportacoes (documento do editor e JSON do composer).
+  Medido: 3 nodes -> 378 B JSON; wave do editor executa (4 nodes no Ace).
+- Novo src/rbx_cloud.cpp: delta sync por manifesto sha256 contra origin HTTP (GET/PUT). Medido: 2 up ->
+  0 up (unchanged) -> 2 down na 2a maquina -> 1 up ao alterar uma wave. Download verifica sha antes
+  de gravar.
+- Novo src/rbx_analytics.cpp + hv1.telemetry.publish: agregacao de 1 evento por instancia e dashboard
+  HTTP proprio. Medido: 3 users, 3 waves, avg_cpu=0.01ms/frame, dashboard 200 em /
+- Bug proprio corrigido: memset sobre AnAgg (std::map) -> exit 139; parser de primitivas cortava na
+  primeira virgula; os.getenv inexistente no Luau -> hv1.env(name).
+- verify-dist.sh (novo, 29 checks) ; run_tests.sh roda as 6 suites ; 228/39/30/35 sem regressao.
+- Hash: 57f92a03a811e7a28b0ad906f0af3ac1747e224952b215dcd24f9dfa82cef95f /
+        c137f865f7ba5670ccf8ace22b98a2bfda9b78456070eddf4595b5cd5608c548 /
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
 ## v1.3 - 2026-11-17 - Integrity Verifier, Wave Sandbox e Wave Telemetry
 
 - Novo src/rbx_integrity.cpp: SHA256 do proprio binario x baseline da build (JSON-lines, uma entrada

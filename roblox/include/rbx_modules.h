@@ -22,4 +22,6 @@ void register_profiler(lua_State* L);
 void register_integrity(lua_State* L);
 void register_sandbox(lua_State* L);
 void register_telemetry(lua_State* L);
+void register_editor(lua_State* L);
+void register_platform(lua_State* L);
 }

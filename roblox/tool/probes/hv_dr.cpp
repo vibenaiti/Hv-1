@@ -22,6 +22,9 @@
 #include <string.h>
 #include "hde64.h"
 #include "rbx_composer.h"
+#include "rbx_editor.h"
+#include "rbx_cloud.h"
+#include "rbx_analytics.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
 #include "luau_xref_scanner.h"
@@ -452,7 +455,11 @@ static const char HV_SNIPPET[] =
 // dentro de RobloxPlayerBeta.exe / RobloxPlayer.exe e' o caminho de executor (anti-cheat/ToS); este
 // binario recusa e devolve exit 3. A recusa e' exercitada por verify-prod (5m) contra o cliente vivo.
 static const char* g_run_file = NULL;
-static const char* g_compose_file = NULL;   // v1.2: --compose <json>                        // --run <script.luau>
+static const char* g_compose_file = NULL;   // v1.2: --compose <json>
+static int         g_editor = 0, g_cloud = 0, g_analytics = 0, g_serve = 0;
+static const char* g_waves_dir = NULL;
+static const char* g_events_dir = NULL;
+static const char* g_origin = NULL;                        // --run <script.luau>
 static unsigned long long g_load_rva = 0, g_fcall_rva = 0;   // --load-rva / --f-call-rva
 static unsigned long long g_expect_user_id = 0;              // --user-id (prova de identidade do censo)
 static const char* g_vm_status = NULL;                       // --vm-status VM_COM_ANCORA|...
@@ -1506,15 +1513,115 @@ static int run_compose(const char* json_path, const char* out_path) {
     return 0;
 }
 
+// ---------------- v1.4: Wave Editor (CLI) ----------------
+// Monta o grafo padrao, valida, renderiza a topologia e exporta DOIS JSONs: o do editor (com posicoes
+// para o painel reabrir) e o do composer (o que vira wave executavel).
+static int run_editor(const char* out_path) {
+    rbx::EdGraph g;
+    rbx::editor_default(&g);
+
+    char err[256] = {0};
+    int v = rbx::editor_validate(&g, err, sizeof(err));
+    char render[2048];
+    printf("%s", rbx::editor_render(&g, render, sizeof(render)));
+    if (v != 0) { printf("EDITOR_FAIL: %s\n", err[0] ? err : "validacao"); return 1; }
+
+    char* gjs = NULL;   size_t glen = 0;
+    char* cjs = NULL;   size_t clen = 0;
+    if (rbx::editor_to_json(&g, &gjs, &glen) != 0) { printf("EDITOR_FAIL: serialize\n"); return 1; }
+    if (rbx::editor_to_composer_json(&g, &cjs, &clen, err, sizeof(err)) != 0) {
+        free(gjs);
+        printf("EDITOR_FAIL: composer json (%s)\n", err);
+        return 1;
+    }
+
+    char gpath[600], cpath[600];
+    if (out_path) {
+        _snprintf_s(gpath, sizeof(gpath), _TRUNCATE, "%s", out_path);
+        _snprintf_s(cpath, sizeof(cpath), _TRUNCATE, "%s.composer.json", out_path);
+    } else {
+        _snprintf_s(gpath, sizeof(gpath), _TRUNCATE, "C:\\hv\\editor_wave.json");
+        _snprintf_s(cpath, sizeof(cpath), _TRUNCATE, "C:\\hv\\editor_wave.composer.json");
+    }
+    FILE* f = NULL;
+    if (fopen_s(&f, gpath, "wb") == 0 && f) { fwrite(gjs, 1, glen, f); fclose(f); }
+    if (fopen_s(&f, cpath, "wb") == 0 && f) { fwrite(cjs, 1, clen, f); fclose(f); }
+    free(gjs);
+    free(cjs);
+
+    printf("EDITOR_OK: %d nodes loaded -> %zuB JSON\n", rbx::editor_node_count(&g), glen);
+    printf("EDITOR_GRAPH: %s\n", gpath);
+    printf("EDITOR_COMPOSER: %s (%zuB)\n", cpath, clen);
+    return 0;
+}
+
+// ---------------- v1.4: Wave Cloud (delta sync) ----------------
+static int run_cloud_sync(const char* root, const char* origin) {
+    rbx::CloudResult res;
+    char line[512];
+    rbx::cloud_sync(root ? root : "C:\\hv\\waves", origin ? origin : "http://127.0.0.1:8796/", &res, line, sizeof(line));
+    printf("%s\n", line);
+    if (res.err[0]) printf("CLOUD_ERR: %s\n", res.err);
+    return res.failed == 0 ? 0 : 1;
+}
+
+// ---------------- v1.4: Wave Analytics (agregacao + dashboard) ----------------
+static int run_analytics(const char* events, int serve_port) {
+    rbx::AnAgg agg;
+    char err[256] = {0};
+    int rc = rbx::analytics_aggregate(events ? events : "C:\\hv\\analytics\\events", &agg, err, sizeof(err));
+    if (rc != 0) {
+        printf("ANALYTICS_FAIL: %s\n", err[0] ? err : "sem eventos");
+        return 1;
+    }
+    std::string js = rbx::analytics_json(&agg);
+    std::string html = rbx::analytics_html(&agg, serve_port > 0 ? serve_port : 0);
+
+    CreateDirectoryA("C:\\hv\\analytics", NULL);
+    FILE* f = NULL;
+    if (fopen_s(&f, "C:\\hv\\analytics\\analytics.json", "wb") == 0 && f) { fwrite(js.data(), 1, js.size(), f); fclose(f); }
+    if (fopen_s(&f, "C:\\hv\\analytics\\dashboard.html", "wb") == 0 && f) { fwrite(html.data(), 1, html.size(), f); fclose(f); }
+
+    double avg = agg.cpu_samples ? (agg.cpu_sum / agg.cpu_samples) : 0.0;
+    printf("ANALYTICS_OK: %d users, %d waves, avg_cpu=%.2fms/frame\n", agg.users, agg.waves, avg);
+    printf("ANALYTICS_JSON: C:\\hv\\analytics\\analytics.json\n");
+    printf("ANALYTICS_HTML: C:\\hv\\analytics\\dashboard.html\n");
+
+    if (serve_port > 0) {
+        rbx::AnServer* srv = NULL;
+        if (!rbx::analytics_serve(&srv, serve_port, html, js)) { printf("ANALYTICS_SERVE_FAIL\n"); return 1; }
+        printf("ANALYTICS_URL: http://127.0.0.1:%d/\n", rbx::analytics_port(srv));
+        fflush(stdout);
+        for (;;) Sleep(200);          // serve ate' o processo ser encerrado
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     // v1.2: --compose e' resolvido ANTES do pid — compor um wave nao toca no alvo, e exigir um pid
     // vivo so' para gerar texto seria acoplar duas coisas independentes (medido: `hv_dr 0 --compose`
     // morria em "alvo nao encontrado" antes de chegar no compose).
-    for (int i = 1; i + 1 < argc; i++) {
-        if (!strcmp(argv[i], "--compose")) {
-            const char* out = NULL;
-            for (int k = 1; k + 1 < argc; k++) if (!strcmp(argv[k], "--out")) out = argv[k + 1];
-            return run_compose(argv[i + 1], out);
+    // modos que NAO tocam no alvo: resolvidos aqui, antes de qualquer resolucao de PID
+    {
+        const char* out = NULL;
+        const char* root = NULL;
+        const char* origin = NULL;
+        const char* events = NULL;
+        int serve = 0;
+        const char* compose = NULL;
+        for (int k = 1; k < argc; k++) {
+            if (!strcmp(argv[k], "--out") && k + 1 < argc) out = argv[k + 1];
+            else if (!strcmp(argv[k], "--waves") && k + 1 < argc) root = argv[k + 1];
+            else if (!strcmp(argv[k], "--origin") && k + 1 < argc) origin = argv[k + 1];
+            else if (!strcmp(argv[k], "--events") && k + 1 < argc) events = argv[k + 1];
+            else if (!strcmp(argv[k], "--serve") && k + 1 < argc) serve = atoi(argv[k + 1]);
+            else if (!strcmp(argv[k], "--compose") && k + 1 < argc) compose = argv[k + 1];
+        }
+        for (int k = 1; k < argc; k++) {
+            if (!strcmp(argv[k], "--compose") && compose) return run_compose(compose, out);
+            if (!strcmp(argv[k], "--editor"))    return run_editor(out);
+            if (!strcmp(argv[k], "--cloud-sync")) return run_cloud_sync(root, origin);
+            if (!strcmp(argv[k], "--analytics")) return run_analytics(events, serve);
         }
     }
     if (argc < 3) {
@@ -1559,6 +1666,13 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--local-place") && i + 1 < argc) g_local_place = argv[++i];
         if (!strcmp(argv[i], "--run") && i + 1 < argc) g_run_file = argv[++i];
         if (!strcmp(argv[i], "--compose") && i + 1 < argc) g_compose_file = argv[++i];
+        if (!strcmp(argv[i], "--editor")) g_editor = 1;
+        if (!strcmp(argv[i], "--cloud-sync")) g_cloud = 1;
+        if (!strcmp(argv[i], "--analytics")) g_analytics = 1;
+        if (!strcmp(argv[i], "--waves") && i + 1 < argc) g_waves_dir = argv[++i];
+        if (!strcmp(argv[i], "--events") && i + 1 < argc) g_events_dir = argv[++i];
+        if (!strcmp(argv[i], "--origin") && i + 1 < argc) g_origin = argv[++i];
+        if (!strcmp(argv[i], "--serve") && i + 1 < argc) g_serve = atoi(argv[++i]);
         if (!strcmp(argv[i], "--load-rva") && i + 1 < argc) g_load_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--f-call-rva") && i + 1 < argc) g_fcall_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
@@ -1605,6 +1719,9 @@ int main(int argc, char** argv) {
 
     // v1.2: --compose escreve o wave e volta. Nao toca no alvo (id e' opcional neste modo).
     if (g_compose_file) return run_compose(g_compose_file, out_json);
+    if (g_editor)    return run_editor(out_json);
+    if (g_cloud)     return run_cloud_sync(g_waves_dir, g_origin);
+    if (g_analytics) return run_analytics(g_events_dir, g_serve);
 
     // --run: recusa o cliente protegido ANTES de qualquer acesso (ver run_wave)
     if (g_run_file) return run_wave(pid, g_run_file, modname, state_va, g_load_rva, g_fcall_rva, out_json);

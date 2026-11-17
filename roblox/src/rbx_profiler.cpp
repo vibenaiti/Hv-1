@@ -131,6 +131,9 @@ double prof_frame_mark() {
     return fms;
 }
 
+// ultima amostra de cpu por frame (usada pela telemetria ao publicar o evento)
+double prof_last_cpu_ms() { return g_cpu_ms_frame; }
+
 // ---------------- API Luau ----------------
 static void push_slot(lua_State* L, const Slot* s) {
     lua_newtable(L);

@@ -226,7 +226,13 @@ function RT.mirror(p)
     if p.hud then print(string.format("COMPOSE_MIRROR players=%d with_pos=%d", out.count, out.with_pos)) end
     return out
 end
+local _wave_registered = false
 function CORE.tick(dt)
+    if not _wave_registered then
+        _wave_registered = true
+        local h = hv1
+        if h and h.telemetry and h.telemetry.wave then pcall(h.telemetry.wave, CORE.name) end
+    end
     for i = 1, #CORE.primitives do
         local p = CORE.primitives[i]
         local f = RT[p.kind]

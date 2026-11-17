@@ -45,9 +45,15 @@ echo "== verify-secure (v1.3: integrity, sandbox, telemetry) =="
 bash roblox/tool/verify-secure.sh > "$SEC_OUT" 2>&1; SEC=$?
 grep -E '^TOTAL' "$SEC_OUT" || tail -3 "$SEC_OUT"
 
+# v1.4: editor / cloud / analytics
+DIST_OUT=${DIST_OUT:-C:/hv/run_tests_dist.txt}
+echo "== verify-dist (v1.4: editor, cloud, analytics) =="
+bash roblox/tool/verify-dist.sh > "$DIST_OUT" 2>&1; DIST=$?
+grep -E '^TOTAL' "$DIST_OUT" || tail -3 "$DIST_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION verify-prod=$PROD verify-wave=$WAVE verify-composer=$COMP verify-secure=$SEC verify-all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$ALL" -eq 0 ]

@@ -96,6 +96,12 @@ static const char* F_TELEMETRY[] = {
     "hv1.telemetry.record", "hv1.telemetry.report", "hv1.telemetry.top",
     "hv1.telemetry.hud", "hv1.telemetry.reset", NULL
 };
+static const char* F_EDITOR[] = {
+    "hv1.editor.default", "hv1.editor.add_node", "hv1.editor.connect", "hv1.editor.validate",
+    "hv1.editor.render", "hv1.editor.to_composer_json", "hv1.editor.nodes", NULL
+};
+static const char* F_CLOUD[] = { "hv1.cloud.sync", NULL };
+static const char* F_ANALYTICS[] = { "hv1.analytics.aggregate", "hv1.analytics.hud", NULL };
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -154,6 +160,12 @@ static RbxModule g_modules[] = {
       "wave do usuario em lua_State separado, ambiente por lista de permissao; os/io/debug = SANDBOX_VIOLATION nomeada" },
     { "telemetry",  "insight",        F_TELEMETRY, register_telemetry, RBX_MOD_FULL,
       "uso por primitiva contado no ponto de execucao; HUD 'TELEMETRY: teleport=N, afk=N, mirror=N'" },
+    { "editor",     "wave-ide",       F_EDITOR, register_editor, RBX_MOD_FULL,
+      "grafo de nodes (teleport/afk/mirror) com validacao E_CYCLE/E_DANGLING_EDGE e export para o composer" },
+    { "cloud",      "sync",           F_CLOUD,  register_platform, RBX_MOD_PARTIAL,
+      "sync por DELTA com origin HTTP (manifesto + sha); sem auth/conta — o origin e' definido por quem opera" },
+    { "analytics",  "insight",        F_ANALYTICS, register_platform, RBX_MOD_PARTIAL,
+      "agrega 1 JSON por usuario/maquina; dashboard HTTP local em /analytics.json e /" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

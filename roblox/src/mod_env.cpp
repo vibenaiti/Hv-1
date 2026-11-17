@@ -7,6 +7,8 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include <windows.h>
+
 #include "lua.h"
 #include "lualib.h"
 
@@ -122,7 +124,25 @@ static int l_executescript(lua_State* L) {
     return 2;
 }
 
+
+// v1.4: o Luau NAO tem os.getenv (a lib os do Luau nao expoe ambiente). Config de bancada/producao
+// (origem do cloud, dir de eventos) precisa de uma porta explicita — e' esta.
+static int l_getenv(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    char buf[1024] = {0};
+    DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) { lua_pushnil(L); return 1; }
+    lua_pushstring(L, buf);
+    return 1;
+}
+
 void register_env(lua_State* L) {
+    // hv1.env(name) -> string | nil
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_pushcclosurek(L, l_getenv, "getenv", 0, NULL);
+    lua_setfield(L, -2, "env");
+    lua_pop(L, 1);
     lua_pushglobaltable(L);
     RBX_REG(L, "getgenv",          l_getgenv);
     RBX_REG(L, "getrenv",          l_getrenv);
