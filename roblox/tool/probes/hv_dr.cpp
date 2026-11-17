@@ -460,10 +460,17 @@ static int g_no_player_dep = 0;                              // --no-player-dep 
 static unsigned long long g_place_id = 0;                    // --place-id (explicito)
 static int g_place_id_set = 0;
 static unsigned long long g_dm_va = 0;                       // --dm-va: DM_FUNCIONAL medido (memoria)
+static int g_dm_place_off_set = 0, g_dm_children_off_set = 0;
 static unsigned int g_dm_place_off = 0x368;                  // offset medido no cliente 0.746
 static unsigned int g_dm_children_off = 0x280;               // idem (vetor de filhos)
 static unsigned long long g_uid = 0;                         // --uid: selo da identidade local
-static unsigned long long g_players_va = 0;                  // --players-va (opcional: se --dm-va veio, usa o servico medido)
+static unsigned long long g_players_va = 0;
+static const char* g_sig_path = NULL;                        // --signatures <path> (default: build_signatures.json do repo)
+static PoBuildSig g_sig[16]; static int g_sig_n = 0;         // mapa carregado (dirigido por dados)
+static int g_upd_sig = 0;                                    // --update-signatures (escreve a derivacao no mapa)
+static int g_uid_strict = 0;                                 // --uid-strict: proibe a memoria de corrigir o hint
+static int g_sig_strict_build = 0;                          // --sig-strict-build (teste: usa a versao mesmo nao confiavel)
+static const PoBuildSig* g_sig_hit = NULL;                    // entrada do mapa que casou (NULL = bancada)                  // --players-va (opcional: se --dm-va veio, usa o servico medido)
 // relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
 // censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
 static unsigned long long qpc_us(void) {
@@ -699,6 +706,47 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         // ---- place_id da MEMORIA do DataModel (fonte de verdade) + timeout adaptativo ----
         // A memoria vence o log: o log so' entra como hint para MEDIR o offset uma vez. Divergencia entre
         // os dois e' publicada em vez de escondida.
+        // ---- MAPA DE ASSINATURAS (dirigido por dados) ----
+        // Se a build do cliente NAO estiver no mapa -> fail-closed ERROR_UNKNOWN_BUILD (exit 5, nada e'
+        // chamado no alvo). Build nao identificada (bancada: alvo sem recurso de versao) mantem o
+        // caminho de flags — e' o unico caso em que o mapa nao manda.
+        {
+            const char* sp = g_sig_path ? g_sig_path : "C:/Users/Administrator/work/hv-1/build_signatures.json";
+            g_sig_n = po_load_build_signatures(sp, g_sig, 16);
+            if (g_sig_n < 0) { printf("RUN sig: mapa ilegivel/ausente (%s)\n", sp); g_sig_n = 0; }
+            BdReport bd; memset(&bd, 0, sizeof(bd)); bd_detect(pid, modname, &bd);
+            // A versao so' vale como CHAVE quando veio do RECURSO do proprio modulo (bd.version_trusted):
+            // medido, o bd_detect devolve a versao do LOG mais recente para um alvo que nao e' o cliente
+            // (a bancada casava "0.747.0.7471481" e era recusada com ERROR_UNKNOWN_BUILD).
+            int build_known = (bd.version_trusted || g_sig_strict_build) && bd.version[0] &&
+                              strcmp(bd.version, "none") && strcmp(bd.version, "?");
+            const PoBuildSig* sig = build_known ? po_build_sig_find(g_sig, g_sig_n, bd.version) : NULL;
+            g_sig_hit = sig;
+            printf("RUN sig: build=%s hash=%s mapa=%s (%d entradas em %s)\n",
+                   build_known ? bd.version : "-", bd.hash, sig ? "HIT" : (build_known ? "MISS" : "N/A"),
+                   g_sig_n, sp);
+            if (build_known && !sig) {
+                printf("RUN=REFUSED ERROR_UNKNOWN_BUILD (build %s nao esta no mapa %s)\n", bd.version, sp);
+                write_refused_json(out_json, "", "ERROR_UNKNOWN_BUILD", "N/A", "DENY_UNKNOWN_BUILD", 0, 0, 0, 0,
+                                   0, place_known ? hint_pid : 0, applied_timeout, "false", "-", 0, modname, pid, "");
+                return 5;
+            }
+            if (sig) {
+                if (!g_dm_place_off_set && sig->has_place_id) g_dm_place_off = (unsigned)sig->off_place_id;
+                if (!g_dm_children_off_set && sig->has_children) g_dm_children_off = (unsigned)sig->off_children;
+                printf("RUN sig: off_place=0x%X off_children=0x%X throw=0x%llX rawrun=0x%llX f_call=0x%llX\n",
+                       g_dm_place_off, g_dm_children_off,
+                       sig->has_throw ? sig->throw_rva : 0, sig->has_rawrun ? sig->rawrun_rva : 0,
+                       sig->has_f_call ? sig->f_call_rva : 0);
+                if (g_upd_sig) {
+                    PoDeriveReport dv; memset(&dv, 0, sizeof(dv));
+                    int ok = po_derive_vm_functions(pid, modname, sig, &dv);
+                    char why[200] = {0};
+                    po_update_signatures(sp, g_sig, g_sig_n, bd.version, &dv, why, sizeof(why));
+                    printf("RUN sig: derivacao=%s %s erro=%s | %s\n", ok ? "OK" : "FAIL", dv.verdict, dv.error, why);
+                }
+            }
+        }
         // ---- DM_FUNCIONAL (memoria vence o log): se --dm-va foi dado, o place_id SAI DA MEMORIA ----
                 // Criterios de conteudo: selo placeId em dm+off, vetor de filhos em dm+off_children e um filho
                 // com o nome do servico. Sem teste de classe (medido: o class id 0xCBE nao aparece no objeto).
@@ -838,10 +886,26 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         // Sem isso nenhuma chamada e' feita ao alvo: DENY_NO_PLAYER, exit 4, mesmo com o gate aberto.
         PoPlayerReport pr; memset(&pr, 0, sizeof(pr));
         int player_req = (dep_eff != 0) ? 1 : 0;
-        char pextra[384]; pextra[0] = 0;
+        char pextra[768]; pextra[0] = 0;   // 768: precisa caber pextra+tail (medido: 384 truncava e deixava virgula solta)
         if (player_req) {
             unsigned long long pv = g_players_va ? g_players_va : (dm_func ? dmrep.service : 0);
-            dm_find_local_player(pid, pv, g_uid, 0x4000, &pr);
+            // ---- UID DA MEMORIA: o selo de identidade sai do LocalPlayer, nao do log ----
+            PoSessionUid su; memset(&su, 0, sizeof(su));
+            unsigned long long uid_seal = g_uid;
+            if (g_sig_hit && g_sig_hit->has_uid && g_sig_hit->has_parent && !g_uid_strict) {
+                po_extract_session_uid(pid, pv, uid_seal, (unsigned int)g_sig_hit->off_uid,
+                                       (unsigned int)g_sig_hit->off_parent, &su);
+                if (su.ok) {
+                    if (g_uid && g_uid != su.uid_memory)
+                        printf("WARNING_UID_MISMATCH: --uid=%llu mas a memoria do LocalPlayer diz %llu; "
+                               "usando o da MEMORIA\n", g_uid, su.uid_memory);
+                    uid_seal = su.uid_memory;
+                    g_uid = uid_seal;
+                } else {
+                    printf("RUN uid memoria: NAO certificado (%s); usando o hint %llu\n", su.why, uid_seal);
+                }
+            }
+            dm_find_local_player(pid, pv, uid_seal, 0x4000, &pr);
             printf("RUN player_req=1 players=0x%llX uid=%llu certified=%d lista[+0x%X]=%d off_uid=0x%X "
                    "off_parent=0x%X tentativas=%d vetores=%d nome=\"%s\"\n",
                    pv, g_uid, pr.certified, pr.off_playerlist, pr.playerlist_size, pr.off_uid,
@@ -855,6 +919,19 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                  player_req ? "true" : "false", pr.certified ? "true" : "false", pr.off_playerlist,
                  pr.playerlist_size, pr.off_uid, pr.off_parent, pr.attempts, pr.vectors_seen, pr.player_va,
                  pr.name, pr.uid);
+            {   // uid da memoria + origem das assinaturas (montado com %c=10 para nao depender de escape)
+                char nl = (char)10;
+                char tail[400];
+                snprintf(tail, sizeof(tail),
+                         ",%c  \"player_uid_memory\": %llu,%c  \"player_uid_hint\": %llu,%c"
+                         "  \"uid_mismatch\": %s,%c  \"signature_build\": \"%s\",%c"
+                         "  \"signature_source\": \"%s\"%c",
+                         nl, su.uid_memory, nl, g_uid_strict ? g_uid : (su.uid_hint ? su.uid_hint : g_uid), nl,
+                         su.mismatch ? "true" : "false", nl,
+                         g_sig_hit ? g_sig_hit->build_id : "-", nl,
+                         g_sig_hit ? "map" : "flags", nl);
+                strncat(pextra, tail, sizeof(pextra) - strlen(pextra) - 1);
+            }
             if (!pr.certified) {
                 snprintf(gate.status, sizeof(gate.status), "DENY_NO_PLAYER");
                 gate.allow = 0;
@@ -927,7 +1004,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                                         eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
                     lv.top_before, lv.top_after, lv.stack_restored ? "true" : "false", lv.slots_restored,
                     lv.window_bytes, lv.gt_intact, alive ? "true" : "false", lv.ms, lv.err_msg);
-            if (pextra[0]) { fputs(",\n", jf); fputs(pextra, jf); }
+            if (pextra[0]) { fputs(",", jf); fputs(pextra, jf); }
             fputs("\n}\n", jf);
             fclose(jf);
         }
@@ -1376,9 +1453,13 @@ int main(int argc, char** argv) {
                 if (!strcmp(argv[i], "--debounce-ms") && i + 1 < argc) g_debounce_ms = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--place-id") && i + 1 < argc) { g_place_id = strtoull(argv[++i], NULL, 0); g_place_id_set = 1; }
         if (!strcmp(argv[i], "--dm-va") && i + 1 < argc) g_dm_va = strtoull(argv[++i], NULL, 0);
-        if (!strcmp(argv[i], "--dm-place-off") && i + 1 < argc) g_dm_place_off = (unsigned)strtoul(argv[++i], NULL, 0);
-        if (!strcmp(argv[i], "--dm-children-off") && i + 1 < argc) g_dm_children_off = (unsigned)strtoul(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--dm-place-off") && i + 1 < argc) { g_dm_place_off = (unsigned)strtoul(argv[++i], NULL, 0); g_dm_place_off_set = 1; }
+        if (!strcmp(argv[i], "--dm-children-off") && i + 1 < argc) { g_dm_children_off = (unsigned)strtoul(argv[++i], NULL, 0); g_dm_children_off_set = 1; }
         if (!strcmp(argv[i], "--uid") && i + 1 < argc) g_uid = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--signatures") && i + 1 < argc) g_sig_path = argv[++i];
+        if (!strcmp(argv[i], "--update-signatures")) g_upd_sig = 1;
+        if (!strcmp(argv[i], "--uid-strict")) g_uid_strict = 1;
+        if (!strcmp(argv[i], "--sig-strict-build")) g_sig_strict_build = 1;
         if (!strcmp(argv[i], "--players-va") && i + 1 < argc) g_players_va = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;

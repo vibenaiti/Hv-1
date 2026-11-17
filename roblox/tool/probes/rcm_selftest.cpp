@@ -543,6 +543,61 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --builds <path> : lista o mapa de assinaturas
+    if (!strcmp(argv[1], "--builds")) {
+        const char* path = argc > 2 ? argv[2] : "C:/Users/Administrator/work/hv-1/build_signatures.json";
+        PoBuildSig list[16]; int n = po_load_build_signatures(path, list, 16);
+        printf("BUILDS path=%s n=%d\n", path, n);
+        for (int i = 0; i < n; i++) {
+            const PoBuildSig* s = &list[i];
+            printf("BUILD id=%s hash=%s off_place=%s0x%llX off_children=%s0x%llX off_uid=%s0x%llX "
+                   "off_parent=%s0x%llX throw=%s0x%llX rawrun=%s0x%llX f_call=%s0x%llX aob_th=%dB aob_rr=%dB aob_fc=%dB\n",
+                   s->build_id, s->has_hash ? s->hash : "-",
+                   s->has_place_id ? "" : "?", s->off_place_id, s->has_children ? "" : "?", s->off_children,
+                   s->has_uid ? "" : "?", s->off_uid, s->has_parent ? "" : "?", s->off_parent,
+                   s->has_throw ? "" : "?", s->throw_rva, s->has_rawrun ? "" : "?", s->rawrun_rva,
+                   s->has_f_call ? "" : "?", s->f_call_rva, s->aob_throw_len, s->aob_rawrun_len, s->aob_f_call_len);
+        }
+        return n > 0 ? 0 : 2;
+    }
+
+    // --derive-vm <pid> <module> <path> : deriva throw/rawrun/f_call pela ancora e diz se bate com o mapa
+    if (!strcmp(argv[1], "--derive-vm")) {
+        if (argc < 5) { printf("uso: --derive-vm <pid> <module> <build_signatures.json>\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        const char* mod = argv[3], *path = argv[4];
+        PoBuildSig list[16]; int n = po_load_build_signatures(path, list, 16);
+        BdReport bd; memset(&bd, 0, sizeof(bd)); bd_detect(vpid, mod, &bd);
+        const PoBuildSig* ref = po_build_sig_find(list, n, bd.version);
+        printf("DERIVE build=%s hash=%s no_mapa=%s\n", bd.version, bd.hash, ref ? "SIM" : "NAO");
+        if (!ref) { printf("DERIVE=FAIL ERROR_UNKNOWN_BUILD\n"); return 3; }
+        PoDeriveReport d; memset(&d, 0, sizeof(d));
+        int ok = po_derive_vm_functions(vpid, mod, ref, &d);
+        printf("DERIVE %s erro=%s\n", d.verdict, d.error);
+        printf("DERIVE=%s\n", ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
+    }
+
+    // --session-uid <pid> <players_va> <hint> <path> : uid da MEMORIA (o hint e' so' conferencia)
+    if (!strcmp(argv[1], "--session-uid")) {
+        if (argc < 4) { printf("uso: --session-uid <pid> <players_va> [hint] [path]\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        unsigned long long pv = strtoull(argv[3], NULL, 0);
+        unsigned long long hint = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        const char* path = argc > 5 ? argv[5] : "C:/Users/Administrator/work/hv-1/build_signatures.json";
+        PoBuildSig list[16]; int n = po_load_build_signatures(path, list, 16);
+        BdReport bd; memset(&bd, 0, sizeof(bd)); bd_detect(vpid, "RobloxPlayerBeta.exe", &bd);
+        const PoBuildSig* ref = po_build_sig_find(list, n, bd.version);
+        unsigned int ou = argc > 6 ? (unsigned int)strtoul(argv[6], NULL, 0) : (ref && ref->has_uid ? (unsigned int)ref->off_uid : 0xB8);
+        unsigned int op = argc > 7 ? (unsigned int)strtoul(argv[7], NULL, 0) : (ref && ref->has_parent ? (unsigned int)ref->off_parent : 0x60);
+        PoSessionUid u; memset(&u, 0, sizeof(u));
+        int ok = po_extract_session_uid(vpid, pv, hint, ou, op, &u);
+        printf("UID ok=%d memoria=%llu hint=%llu mismatch=%d player=0x%llX off_uid=0x%X off_parent=0x%X why=\"%s\"\n",
+               ok, u.uid_memory, u.uid_hint, u.mismatch, u.player_va, ou, op, u.why);
+        printf("UID=%s\n", ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
+    }
+
     // --find-player <pid> <players_va> <uid> [window] : LocalPlayer pelo registro de instancias
     if (!strcmp(argv[1], "--find-player")) {
         if (argc < 5) { printf("uso: --find-player <pid> <players_va> <uid> [window]\n"); return 1; }

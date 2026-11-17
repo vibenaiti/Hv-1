@@ -553,6 +553,57 @@ else
   sk "sem cliente em jogo: certificacao do LocalPlayer no cliente nao rodou"
 fi
 
+echo "== 5t. Sistema de Gestao de Assinaturas (mapa por build, derivacao por throw, uid da memoria) =="
+SIGREAL=/c/Users/Administrator/work/hv-1/build_signatures.json
+"$SELFTEST" --builds C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/sigs.txt 2>&1
+grep -E '^BUILD id=' C:/hv/sigs.txt | sed 's/^/    /'
+ck "$(grep -m1 '^BUILDS ' C:/hv/sigs.txt | grep -oE 'n=[0-9]+')" "n=3" "mapa carrega 3 entradas (0.747.0.377 + alias do log + 0.746)"
+ck "$(grep -m1 '^BUILD id=0.747.0.377' C:/hv/sigs.txt | grep -c 'throw=0x266A470 rawrun=0x266A440 f_call=0x268D6F0')" 1 "entrada 0.747 traz os RVAs medidos no mapa"
+ck "$(grep -m1 '^BUILD id=0.746.0.55699' C:/hv/sigs.txt | grep -c 'off_uid=?0x0 off_parent=?0x0')" 1 "0.746 publica null no que NAO foi medido (nao inventa offset)"
+# mapa de teste sem a build do cliente + mapa de bancada com os offsets da fixture
+"$PY" -c "
+import json,io
+d=json.load(open(r'C:/Users/Administrator/work/hv-1/build_signatures.json'))
+d['builds']=[b for b in d['builds'] if b['build_id']=='0.746.0.55699']
+io.open(r'C:/hv/sig_sem_747.json','w',encoding='utf-8').write(json.dumps(d,indent=2))
+fix={'builds':[{'build_id':'0.747.0.7471481','hash':'fixture','off_place_id':416,'off_children':112,'off_uid':72,'off_parent':64,'throw_rva':None,'rawrun_rva':None,'f_call_rva':None,'measured':'entrada de BANCADA (offsets da fixture)'}]}
+io.open(r'C:/hv/sig_fix.json','w',encoding='utf-8').write(json.dumps(fix,indent=2))
+print('mapas de teste criados')" 2>&1 | sed 's/^/    /'
+start_victim
+DMFS=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+# (a) build fora do mapa -> fail-closed nomeado, nada chamado no alvo
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_sem_747.json --sig-strict-build \
+    --out C:/hv/unk.json > C:/hv/unk.log 2>&1
+RC=$?
+ck "$RC" 5 "build desconhecida -> exit 5 (fail-closed)"
+grep -E 'RUN=REFUSED ERROR_UNKNOWN_BUILD' C:/hv/unk.log | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/unk.json'));print(d['error'],d['gate_status'])" 2>&1)" \
+   "ERROR_UNKNOWN_BUILD DENY_UNKNOWN_BUILD" "JSON nomeia ERROR_UNKNOWN_BUILD"
+# (b) mapa manda nos offsets + uid da MEMORIA vence o --uid errado
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_fix.json --sig-strict-build \
+    --dm-va "$DMFS" --uid 999 --out C:/hv/vmw.json > C:/hv/vmw.log 2>&1
+grep -E 'RUN sig: off_place|MEASURE uid|WARNING_UID_MISMATCH|RUN status' C:/hv/vmw.log | sed 's/^/    /'
+ck "$(grep -c 'RUN sig: off_place=0x1A0 off_children=0x70' C:/hv/vmw.log)" 1 "offsets aplicados PELO MAPA (0x1A0/0x70)"
+ck "$(grep -c 'WARNING_UID_MISMATCH' C:/hv/vmw.log)" 1 "--uid errado -> WARNING_UID_MISMATCH"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/vmw.json'));print(d['player_uid_memory'],d['player_uid_hint'],d['uid_mismatch'])" 2>&1)" \
+   "4242424242 999 True" "uid da MEMORIA (4242424242) venceu o hint (999) e ficou no JSON"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/vmw.json'));print(d['status'],d['player_certified'],d['signature_source'],d['ret_num'])" 2>&1)" \
+   "SUCCESS True map 42" "com o uid da memoria o chunk roda (mapa como fonte das assinaturas)"
+# (c) cliente vivo: derivacao pela ancora do throw (proximidade + xref), comparada com o mapa
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  timeout 600 "$SELFTEST" --derive-vm "$RPID" RobloxPlayerBeta.exe C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/derivevm.txt 2>&1
+  grep -E '^DERIVE' C:/hv/derivevm.txt | sed 's/^/    /'
+  ck "$(grep -c '^DERIVE=OK' C:/hv/derivevm.txt)" 1 "throw/rawrun/f_call derivados no cliente vivo"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'hits=1) rawrun=0x266A440(hits=1')" 1 "AOB do throw e do rawrun com 1 hit cada (unicidade)"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'f_call=0x268D6F0(aob_hits=3 xref=1)')" 1 "f_call desambiguado por xref (AOB tinha 3 hits)"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'mapa=IGUAL')" 1 "derivacao == mapa (fail-closed se divergir)"
+else
+  sk "sem cliente vivo: derivacao por ancora nao rodou"
+fi
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

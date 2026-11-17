@@ -261,6 +261,46 @@ struct PoPlayerReport {
 };
 int dm_find_local_player(DWORD pid, unsigned long long players_va, unsigned long long uid,
                          unsigned long long window, PoPlayerReport* out);
+
+// ================== Sistema de Gestao de Assinaturas (dirigido por dados) ==================
+// O mapa (build_signatures.json) e' a fonte dos offsets e das AOBs por build. Nada de offset fixo no
+// codigo: build ausente -> ERROR_UNKNOWN_BUILD; campo necessario ausente -> ERROR_INCOMPLETE_SIGNATURE.
+struct PoBuildSig {
+    char build_id[40], hash[40], measured[256];
+    int has_hash, has_place_id, has_children, has_uid, has_parent, has_throw, has_rawrun, has_f_call, has_delta;
+    unsigned long long off_place_id, off_children, off_uid, off_parent;
+    unsigned long long throw_rva, rawrun_rva, f_call_rva;
+    long long delta_rawrun_throw;
+    unsigned char aob_throw[32], aob_rawrun[32], aob_f_call[32];
+    int aob_throw_len, aob_rawrun_len, aob_f_call_len;
+};
+int po_load_build_signatures(const char* path, PoBuildSig* out, int max);
+const PoBuildSig* po_build_sig_find(const PoBuildSig* list, int n, const char* build_id);
+
+// Derivacao por ancora: throw (AOB unica) -> rawrun (AOB unica + delta do mapa) -> f_call (AOB pode
+// repetir: desambigua por XREF ao luaD_rawrunprotected, exigindo UM unico site).
+struct PoDeriveReport {
+    int ok;
+    unsigned long long base, scanned, throw_rva, rawrun_rva, f_call_rva;
+    int throw_hits, rawrun_hits, fcall_aob_hits, fcall_xref_sites;
+    long long delta_rawrun_throw;
+    char error[48], verdict[360];
+};
+int po_derive_vm_functions(DWORD pid, const char* module, const PoBuildSig* ref, PoDeriveReport* out);
+int po_update_signatures(const char* path, const PoBuildSig* list, int n, const char* build_id,
+                         const PoDeriveReport* d, char* why, size_t cap);
+
+// UID da sessao: o LocalPlayer e' certificado pelo Parent e o UserId vem DA MEMORIA (o --uid e' hint).
+struct PoSessionUid {
+    int ok, mismatch;
+    unsigned long long uid_memory, uid_hint, player_va, players_va;
+    unsigned int off_uid, off_parent;
+    int candidates;
+    char why[200];
+};
+int po_extract_session_uid(DWORD pid, unsigned long long players_va, unsigned long long uid_hint,
+                           unsigned int off_uid, unsigned int off_parent, PoSessionUid* out);
+
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).

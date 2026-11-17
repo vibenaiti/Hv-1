@@ -1240,6 +1240,324 @@ int dm_find_local_player(DWORD pid, unsigned long long players_va, unsigned long
     return out->certified;
 }
 
+// ================== Sistema de Gestao de Assinaturas (dirigido por dados) ==================
+// O mapa build_signatures.json e' a FONTE: nada aqui carrega offset fixo de codigo. Se a build do
+// cliente nao estiver no mapa -> fail-closed ERROR_UNKNOWN_BUILD; se estiver mas faltar o campo
+// necessario -> ERROR_INCOMPLETE_SIGNATURE. A derivacao (po_derive_vm_functions) usa o throw como
+// ancora e desambigua o f_call por XREF — AOB sozinha NAO certifica (medido: a AOB de 11 B de f_call
+// tem 3 ocorrencias na .text de 0.747.0.377).
+
+static const char* po_json_str(const char* blk, const char* key, char* out, size_t cap) {
+    char pat[64]; snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* v = strstr(blk, pat);
+    if (!v) { if (cap) out[0] = 0; return NULL; }
+    v = strchr(v + strlen(pat), ':');
+    if (!v) { if (cap) out[0] = 0; return NULL; }
+    v++;
+    while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') v++;
+    if (*v == 'n') { if (cap) out[0] = 0; return NULL; }          // null
+    if (*v == '"') {
+        v++;
+        size_t i = 0;
+        while (*v && *v != '"' && i + 1 < cap) out[i++] = *v++;
+        out[i] = 0;
+        return out;
+    }
+    size_t i = 0;
+    while ((*v >= '0' && *v <= '9') || *v == '-') { if (i + 1 < cap) out[i++] = *v; v++; }
+    out[i] = 0;
+    return out;
+}
+static int po_json_ull(const char* blk, const char* key, unsigned long long* out) {
+    char b[48]; if (!po_json_str(blk, key, b, sizeof(b)) || !b[0]) return 0;
+    *out = strtoull(b, NULL, 10); return 1;
+}
+static int po_json_hex_aob(const char* blk, const char* key, unsigned char* out, int* outlen) {
+    char b[80]; if (!po_json_str(blk, key, b, sizeof(b)) || !b[0]) return 0;
+    int n = 0, hi = -1;
+    for (const char* p = b; *p; p++) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'F') d = *p - 'A' + 10;
+        else continue;
+        if (hi < 0) hi = d; else { if (n < 32) out[n++] = (unsigned char)((hi << 4) | d); hi = -1; }
+    }
+    *outlen = n; return n > 0;
+}
+
+int po_load_build_signatures(const char* path, PoBuildSig* out, int max) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 4 * 1024 * 1024) { fclose(f); return -1; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return -1; }
+    size_t got = fread(buf, 1, (size_t)sz, f); buf[got] = 0; fclose(f);
+    int n = 0;
+    const char* p = buf;
+    while (n < max && (p = strstr(p, "\"build_id\"")) != NULL) {
+        PoBuildSig* s = &out[n];
+        memset(s, 0, sizeof(*s));
+        po_json_str(p, "build_id", s->build_id, sizeof(s->build_id));
+        s->has_hash = po_json_str(p, "hash", s->hash, sizeof(s->hash)) && s->hash[0];
+        s->has_place_id = po_json_ull(p, "off_place_id", &s->off_place_id);
+        s->has_children = po_json_ull(p, "off_children", &s->off_children);
+        s->has_uid      = po_json_ull(p, "off_uid", &s->off_uid);
+        s->has_parent   = po_json_ull(p, "off_parent", &s->off_parent);
+        s->has_throw    = po_json_ull(p, "throw_rva", &s->throw_rva);
+        s->has_rawrun   = po_json_ull(p, "rawrun_rva", &s->rawrun_rva);
+        s->has_f_call   = po_json_ull(p, "f_call_rva", &s->f_call_rva);
+        unsigned long long dv = 0;
+        s->has_delta = po_json_ull(p, "delta_rawrun_throw", &dv); s->delta_rawrun_throw = (long long)dv;
+        po_json_hex_aob(p, "aob_throw", s->aob_throw, &s->aob_throw_len);
+        po_json_hex_aob(p, "aob_rawrun", s->aob_rawrun, &s->aob_rawrun_len);
+        po_json_hex_aob(p, "aob_f_call", s->aob_f_call, &s->aob_f_call_len);
+        po_json_str(p, "measured", s->measured, sizeof(s->measured));
+        n++;
+        p++;
+    }
+    free(buf);
+    return n;
+}
+
+const PoBuildSig* po_build_sig_find(const PoBuildSig* list, int n, const char* build_id) {
+    if (!list || !build_id || !build_id[0]) return NULL;
+    for (int i = 0; i < n; i++) if (!strcmp(list[i].build_id, build_id)) return &list[i];
+    return NULL;
+}
+
+// --- varredura por regioes (uma leitura unica grande falha: medido, 1 MB falha onde 16 B passa) ---
+static unsigned long long po_scan_patterns(HANDLE hp, unsigned long long base, unsigned long long size,
+                                           const unsigned char** pats, const int* plens, int npats,
+                                           unsigned long long* hits, int maxhits, int* hit_counts,
+                                           unsigned long long* e8_sites, unsigned long long* e8_tgt,
+                                           int max_e8, int* n_e8,
+                                           unsigned long long* lea_sites, unsigned long long* lea_tgt,
+                                           int max_lea, int* n_lea) {
+    unsigned long long scanned = 0, a = base, end = base + size;
+    unsigned char* chunk = (unsigned char*)malloc(0x10000 + 16);
+    if (!chunk) return 0;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+        if (!VirtualQueryEx(hp, (LPCVOID)(ULONG_PTR)a, &mbi, sizeof(mbi))) break;
+        unsigned long long b0 = (unsigned long long)(ULONG_PTR)mbi.BaseAddress;
+        unsigned long long rs = (unsigned long long)mbi.RegionSize;
+        if (!rs) break;
+        if (b0 + rs > end) rs = end - b0;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) && !(mbi.Protect & PAGE_NOACCESS)) {
+            unsigned long long off = 0;
+            while (off < rs) {
+                size_t n = (size_t)((rs - off) < 0x10000 ? (rs - off) : 0x10000);
+                SIZE_T g = 0;
+                if (ReadProcessMemory(hp, (LPCVOID)(ULONG_PTR)(b0 + off), chunk, n, &g) && g == n) {
+                    scanned += n;
+                    for (int k = 0; k < npats; k++) {
+                        if (plens[k] <= 0) continue;
+                        for (size_t i = 0; i + (size_t)plens[k] <= n; i++) {
+                            if (chunk[i] != pats[k][0]) continue;
+                            if (memcmp(chunk + i, pats[k], (size_t)plens[k])) continue;
+                            if (hit_counts[k] < maxhits) hits[(size_t)k * (size_t)maxhits + hit_counts[k]] = (b0 + off + i) - base;
+                            hit_counts[k]++;
+                        }
+                    }
+                    for (size_t i = 0; i + 8 < n; i++) {
+                        unsigned long long rva = (b0 + off + i) - base;
+                        if (chunk[i] == 0xE8 && *n_e8 < max_e8) {
+                            int d = 0; memcpy(&d, chunk + i + 1, 4);
+                            e8_sites[*n_e8] = rva;
+                            e8_tgt[*n_e8] = (unsigned long long)((long long)rva + 5 + d);
+                            (*n_e8)++;
+                        } else if (chunk[i] == 0x48 && chunk[i+1] == 0x8D && chunk[i+2] == 0x15 && *n_lea < max_lea) {
+                            int d = 0; memcpy(&d, chunk + i + 3, 4);
+                            lea_sites[*n_lea] = rva;
+                            lea_tgt[*n_lea] = (unsigned long long)((long long)rva + 7 + d);
+                            (*n_lea)++;
+                        }
+                    }
+                }
+                off += n;
+            }
+        }
+        a = b0 + rs;
+    }
+    free(chunk);
+    return scanned;
+}
+
+int po_derive_vm_functions(DWORD pid, const char* module, const PoBuildSig* ref, PoDeriveReport* out) {
+    memset(out, 0, sizeof(*out));
+    unsigned long long lo = 0, hi = 0;
+    if (!po_modrange(pid, module, &lo, &hi)) { snprintf(out->error, sizeof(out->error), "ERROR_MODULE"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->error, sizeof(out->error), "ERROR_OPEN"); return 0; }
+    out->base = lo;
+    unsigned char a_th[32], a_rr[32], a_fc[32]; int l_th = 0, l_rr = 0, l_fc = 0;
+    unsigned char b_th[32] = {0x48,0x83,0xEC,0x58,0x44,0x8B,0xC2,0x48,0x8B,0xD1,0x48,0x8D,0x4C,0x24,0x20};
+    unsigned char b_rr[32] = {0x48,0x89,0x4C,0x24,0x08,0x48,0x83,0xEC,0x38,0x48,0x8B,0xC2};
+    unsigned char b_fc[32] = {0x40,0x53,0x55,0x56,0x48,0x81,0xEC,0x80,0x00,0x00,0x00};
+    if (ref && ref->aob_throw_len) { memcpy(a_th, ref->aob_throw, ref->aob_throw_len); l_th = ref->aob_throw_len; }
+    else { memcpy(a_th, b_th, 15); l_th = 15; }
+    if (ref && ref->aob_rawrun_len) { memcpy(a_rr, ref->aob_rawrun, ref->aob_rawrun_len); l_rr = ref->aob_rawrun_len; }
+    else { memcpy(a_rr, b_rr, 12); l_rr = 12; }
+    if (ref && ref->aob_f_call_len) { memcpy(a_fc, ref->aob_f_call, ref->aob_f_call_len); l_fc = ref->aob_f_call_len; }
+    else { memcpy(a_fc, b_fc, 11); l_fc = 11; }
+
+    size_t maxh = 64;
+    unsigned long long* hits = (unsigned long long*)calloc((size_t)3 * maxh, sizeof(unsigned long long));
+    int hc[3] = {0, 0, 0};
+    size_t max_e8 = 400000, max_lea = 400000;
+    unsigned long long* e8s = (unsigned long long*)malloc(max_e8 * sizeof(unsigned long long));
+    unsigned long long* e8t = (unsigned long long*)malloc(max_e8 * sizeof(unsigned long long));
+    unsigned long long* lds = (unsigned long long*)malloc(max_lea * sizeof(unsigned long long));
+    unsigned long long* ldt = (unsigned long long*)malloc(max_lea * sizeof(unsigned long long));
+    int n_e8 = 0, n_lea = 0;
+    if (hits && e8s && e8t && lds && ldt) {
+        const unsigned char* pats[3] = { a_th, a_rr, a_fc };
+        int plens[3] = { l_th, l_rr, l_fc };
+        out->scanned = po_scan_patterns(hp, lo, hi - lo, pats, plens, 3, hits, (int)maxh, hc,
+                                        e8s, e8t, (int)max_e8, &n_e8, lds, ldt, (int)max_lea, &n_lea);
+    }
+    out->throw_hits = hc[0];
+    out->rawrun_hits = hc[1];
+    out->fcall_aob_hits = hc[2];
+    // throw: aceito SO' se UNICO (a AOB de 16 B e' exata; >1 = build diferente do mapa)
+    if (hc[0] == 1) out->throw_rva = hits[0];
+    // rawrun: AOB unica E delta coerente com o mapa (fail-closed se discordar)
+    if (hc[1] == 1) {
+        out->rawrun_rva = hits[maxh];
+        out->delta_rawrun_throw = (out->throw_rva && out->rawrun_rva)
+                                ? (long long)out->rawrun_rva - (long long)out->throw_rva : 0;
+        if (ref && ref->has_delta && out->rawrun_rva && out->delta_rawrun_throw != ref->delta_rawrun_throw) {
+            snprintf(out->error, sizeof(out->error), "ERROR_DELTA_MISMATCH");
+            out->rawrun_rva = 0;
+        }
+    }
+    // f_call: AOB pode dar varios; desambigua por XREF a luaD_rawrunprotected (o Pfunc no `lea rdx`)
+    out->fcall_xref_sites = 0;
+    if (out->rawrun_rva && hc[2] >= 1) {
+        unsigned long long best = 0; int best_sites = 0, empates = 0;
+        for (int k = 0; k < hc[2] && k < (int)maxh; k++) {
+            unsigned long long cand = hits[(size_t)2 * maxh + k];
+            int sites = 0;
+            for (int i = 0; i < n_lea; i++) {
+                if (ldt[i] != cand) continue;
+                for (int j = 0; j < n_e8; j++)
+                    if (e8t[j] == out->rawrun_rva && e8s[j] >= lds[i] && e8s[j] <= lds[i] + 24) { sites++; break; }
+            }
+            if (sites > best_sites) { best_sites = sites; best = cand; empates = 1; }
+            else if (sites == best_sites && sites > 0) empates++;
+        }
+        out->fcall_xref_sites = best_sites;
+        if (best_sites == 1 && empates == 1) out->f_call_rva = best;
+        else if (best_sites > 1) snprintf(out->error, sizeof(out->error), "ERROR_FCALL_AMBIGUOUS");
+    }
+    out->ok = (out->throw_rva && out->rawrun_rva && out->f_call_rva) ? 1 : 0;
+    if (!out->ok && !out->error[0]) snprintf(out->error, sizeof(out->error), "ERROR_DERIVE_INCOMPLETE");
+    int ref_match = 0;
+    if (ref && ref->has_throw && ref->has_rawrun && ref->has_f_call)
+        ref_match = (ref->throw_rva == out->throw_rva && ref->rawrun_rva == out->rawrun_rva &&
+                     ref->f_call_rva == out->f_call_rva) ? 1 : 0;
+    snprintf(out->verdict, sizeof(out->verdict),
+             "throw=0x%llX(hits=%d) rawrun=0x%llX(hits=%d delta=%lld) f_call=0x%llX(aob_hits=%d xref=%d) "
+             "scanned=%.1fMB mapa=%s",
+             out->throw_rva, hc[0], out->rawrun_rva, hc[1], out->delta_rawrun_throw, out->f_call_rva,
+             hc[2], out->fcall_xref_sites, out->scanned / 1048576.0, ref_match ? "IGUAL" : "DIVERGE");
+    free(hits); free(e8s); free(e8t); free(lds); free(ldt);
+    CloseHandle(hp);
+    return out->ok;
+}
+
+// Escreve os RVAs derivados no mapa local (--update-signatures). Reescreve o arquivo inteiro a partir da
+// lista carregada + a entrada atualizada, preservando as demais entradas.
+int po_update_signatures(const char* path, const PoBuildSig* list, int n, const char* build_id,
+                         const PoDeriveReport* d, char* why, size_t cap) {
+    FILE* f = fopen(path, "wb");
+    if (!f) { snprintf(why, cap, "nao abriu %s", path); return 0; }
+    fprintf(f, "{\n  \"_comment\": \"Mapa de builds do hv-1 (atualizado por --update-signatures). Campo null = nao medido.\",\n"
+               "  \"_schema\": 1,\n  \"builds\": [\n");
+    int upd = 0;
+    for (int i = 0; i < n; i++) {
+        const PoBuildSig* s = &list[i];
+        int is_t = !strcmp(s->build_id, build_id);
+        if (is_t) upd = 1;
+        fprintf(f, "    {\n      \"build_id\": \"%s\",\n      \"hash\": %s%s%s,\n",
+                s->build_id, s->has_hash ? "\"" : "", s->has_hash ? s->hash : "null", s->has_hash ? "\"" : "");
+        fprintf(f, "      \"off_place_id\": %llu,\n      \"off_children\": %llu,\n",
+                s->has_place_id ? s->off_place_id : 0ULL, s->has_children ? s->off_children : 0ULL);
+        fprintf(f, "      \"off_uid\": %s%llu%s,\n      \"off_parent\": %s%llu%s,\n",
+                s->has_uid ? "" : "null", s->has_uid ? s->off_uid : 0ULL, s->has_uid ? "" : "",
+                s->has_parent ? "" : "null", s->has_parent ? s->off_parent : 0ULL, s->has_parent ? "" : "");
+        if (is_t && d && d->ok)
+            fprintf(f, "      \"throw_rva\": %llu,\n      \"rawrun_rva\": %llu,\n      \"f_call_rva\": %llu,\n"
+                       "      \"delta_rawrun_throw\": %lld,\n      \"measured\": \"derivado por po_derive_vm_functions em %s (throw hits=%d, rawrun hits=%d, f_call aob=%d xref=%d)\"\n",
+                    d->throw_rva, d->rawrun_rva, d->f_call_rva, d->delta_rawrun_throw, build_id,
+                    d->throw_hits, d->rawrun_hits, d->fcall_aob_hits, d->fcall_xref_sites);
+        else
+            fprintf(f, "      \"throw_rva\": %s%llu%s,\n      \"rawrun_rva\": %s%llu%s,\n      \"f_call_rva\": %s%llu%s,\n"
+                       "      \"delta_rawrun_throw\": %s%lld%s,\n      \"measured\": \"%s\"\n",
+                    s->has_throw ? "" : "null", s->has_throw ? s->throw_rva : 0ULL, s->has_throw ? "" : "",
+                    s->has_rawrun ? "" : "null", s->has_rawrun ? s->rawrun_rva : 0ULL, s->has_rawrun ? "" : "",
+                    s->has_f_call ? "" : "null", s->has_f_call ? s->f_call_rva : 0ULL, s->has_f_call ? "" : "",
+                    s->has_delta ? "" : "null", s->delta_rawrun_throw, s->has_delta ? "" : "", s->measured);
+        fprintf(f, "    }%s\n", (i + 1 < n) ? "," : "");
+    }
+    fprintf(f, "  ]\n}\n");
+    fclose(f);
+    if (why && cap) snprintf(why, cap, "%s (%s)", upd ? "entrada atualizada" : "entrada nova", path);
+    return upd;
+}
+
+// ---- UID da sessao: MEMORIA vence o log ----
+// Certifica o LocalPlayer pelo back-pointer do Parent e le o UserId do proprio objeto (off_uid do mapa).
+// Se o uid do hint divergir do que esta na memoria -> WARNING_UID_MISMATCH e a MEMORIA e' a verdade.
+int po_extract_session_uid(DWORD pid, unsigned long long players_va, unsigned long long uid_hint,
+                           unsigned int off_uid, unsigned int off_parent, PoSessionUid* out) {
+    memset(out, 0, sizeof(*out));
+    out->uid_hint = uid_hint; out->players_va = players_va; out->off_uid = off_uid; out->off_parent = off_parent;
+    if (!players_va || !off_parent) { snprintf(out->why, sizeof(out->why), "sem Players/off_parent (mapa incompleto)"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError()); return 0; }
+    unsigned char* buf = (unsigned char*)malloc(0x8000);
+    if (!buf) { CloseHandle(hp); return 0; }
+    unsigned long long got = po_rd_best(hp, players_va, buf, 0x8000, 0x200);
+    if (!got) { snprintf(out->why, sizeof(out->why), "janela do Players ilegivel"); free(buf); CloseHandle(hp); return 0; }
+    unsigned long long cands[64]; int nc = 0;
+    for (unsigned long long o = 0; o + 8 <= got; o += 8) {
+        unsigned long long v = 0; memcpy(&v, buf + o, 8);
+        if (v < 0x10000 || v > 0x7FFFFFFFFFFFULL || v == players_va) continue;
+        int dup = 0; for (int i = 0; i < nc; i++) if (cands[i] == v) { dup = 1; break; }
+        if (!dup && nc < 64) cands[nc++] = v;
+    }
+    unsigned char* ob = (unsigned char*)malloc(0x1000);
+    unsigned long long found = 0; unsigned long long uid_mem = 0; int n_uid = 0, n_par = 0;
+    if (ob) {
+        for (int i = 0; i < nc; i++) {
+            unsigned long long win = po_rd_best(hp, cands[i], ob, 0x1000, 0x100);
+            if (!win) continue;
+            unsigned long long par = 0, u = 0;
+            if (off_parent + 8 <= win && off_uid + 8 <= win) {
+                memcpy(&par, ob + off_parent, 8); memcpy(&u, ob + off_uid, 8);
+                if (par == players_va) { n_par++; if (u && u < 0xFFFFFFFFULL) { n_uid++; found = cands[i]; uid_mem = u; } }
+            }
+        }
+    }
+    free(ob); free(buf); CloseHandle(hp);
+    out->candidates = n_par;
+    if (n_uid == 1) {
+        out->ok = 1; out->player_va = found; out->uid_memory = uid_mem;
+        out->mismatch = (uid_hint && uid_hint != uid_mem) ? 1 : 0;
+        snprintf(out->why, sizeof(out->why), "LocalPlayer 0x%llX uid_memoria=%llu uid_hint=%llu%s",
+                 found, uid_mem, uid_hint, out->mismatch ? " WARNING_UID_MISMATCH (memoria vence)" : "");
+    } else {
+        snprintf(out->why, sizeof(out->why),
+                 "LocalPlayer nao certificado: %d objetos com Parent, %d com uid (exige exatamente 1)", n_par, n_uid);
+    }
+    printf("MEASURE uid: ok=%d player=0x%llX uid_mem=%llu uid_hint=%llu mismatch=%d (%d com parent, %d com uid)\n",
+           out->ok, out->player_va, out->uid_memory, out->uid_hint, out->mismatch, n_par, n_uid);
+    return out->ok;
+}
+
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {
