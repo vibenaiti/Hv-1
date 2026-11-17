@@ -512,6 +512,15 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
     ck "$([ -n "$LIVE_DM" ] && echo 1 || echo 0)" 1 "endereco do DM derivado por execucao ($LIVE_DM)"
     if [ -n "$LIVE_DM" ]; then
       OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
+      # o DM do cliente gira em rejoin/teleport (endereco e' por sessao): se nao validar, re-deriva 1x
+      if ! echo "$OUT" | grep -q 'functional=1'; then
+        echo "    DM nao validou (provável rejoin) -> re-derivando uma vez"
+        timeout 200 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
+        LIVE_DM=$("$PY" -c "import json;d=json.load(open(r'C:/hv/derive.json'));print(d.get('sc',''))" 2>&1)
+        LOFF=$(grep -oE 'off_placeId=0x[0-9A-Fa-f]+' C:/hv/derive.log | head -1 | cut -d= -f2); LOFF=${LOFF:-0x368}
+        echo "    re-derivado DM=$LIVE_DM off=$LOFF"
+        OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
+      fi
       echo "$OUT" | grep -E '^DMFUNC dm=' | sed 's/^/    /'
       ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + Players; 752 na 0.747)"
       ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c "off_place=$LOFF")" 1 "cliente vivo: offset do placeId medido (desta build)"
