@@ -507,7 +507,7 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
     if [ -n "$LIVE_DM" ]; then
       OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
       echo "$OUT" | grep -E '^DMFUNC dm=' | sed 's/^/    /'
-      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + 748 filhos + Players)"
+      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + Players; 752 na 0.747)"
       ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c "off_place=$LOFF")" 1 "cliente vivo: offset do placeId medido (desta build)"
       "${SELFTEST}" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1           | grep -oE 'servico_va=0x[0-9A-F]+' | head -1 | cut -d= -f2 > C:/hv/live_svc.txt
       echo "$LIVE_DM" > C:/hv/live_dm.txt

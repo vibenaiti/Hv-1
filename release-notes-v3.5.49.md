@@ -114,3 +114,41 @@ Artefatos do produto (medidos nesta rodada):
 - `mo-rbx-host.exe`  2d26c1cb19dd5456e4d423d61424dfce9bce65f84bf1b1e111c5eafe9d5d157d
 - `mo-rbx-ui.exe`    1d0d3544e3debed2382b4203d99b44f8c7151c5ee892630995ac571cdc1516f6
 - `mo-client.dll`    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+---
+
+## Anexo — rodada COM o cliente aberto (pid 21116, build 0.747.0.377)
+
+`bash roblox/tool/verify-prod.sh` → **160 pass / 4 fail / 0 skip** (nenhum skip: todas as checagens de
+cliente rodaram). Toda a camada nova passou no processo vivo:
+
+```
+cadeia: job=0x24CA77B8E18 (+0x38) -> sc=0x24C9D20A0D8   off_placeId=0x388 (desta build)
+DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + filho "Players")
+LocalPlayer: certified=1 player=0x24C9AAD78D0 uid=4960247074
+   campo +0x118 · lista/off 0x118 · size 0 · off_uid=0xB8 · off_parent=0x60 · nome="Massachusetz_pt"
+   (963 campos varridos, com_uid=1)
+dep=1 + uid errado -> exit 4/DENY_NO_PLAYER · dep=1 + uid correto -> SUCCESS valor=42
+```
+
+### Os 4 FAIL são da TROCA DE BUILD do cliente, não desta versão
+
+Os quatro casos medem âncoras de byte da 0.746 (`needle_hits>0`, `needle2_hits>0`) e o estado de boot.
+Nesta rodada o próprio scanner reportou `build=0.747.0.377 f_call=0x0 rawrun=0x0 throw=0x266A470` —
+as AOB de `f_call`/`rawrun` **não casam na 0.747** (0 hits). A tabela abaixo é a contagem de PASS/FAIL
+desses casos por build, lida dos logs guardados:
+
+```
+build=0.746.0.55699  (vp43..vp57, vpg, vpi, vpf)  fingerprint PASS=1 FAIL=0   (suíte até 150/0/0)
+build=0.747.0.377    (vp60, vp63)                 fingerprint FAIL=1          (vp63: 160/4/0)
+```
+
+Ou seja: os 4 casos **passaram em todas as rodadas com o cliente 0.746** e falham só onde a build é
+0.747. É a mesma classe do bloqueio "RVA instável" desta build: as AOB herdadas não valem para o novo
+binário. Consertar exige re-fingerprintar as âncoras na 0.747 (o `throw` ainda casa: `0x266A470`).
+
+### Corrida sem cliente (registro final)
+
+Rodada seguinte, sem cliente aberto: **135 pass / 0 fail / 7 skip** — os 7 skips são exatamente as
+checagens que exigem o processo vivo. O rótulo de uma checagem foi corrigido para dizer a contagem certa
+desta build (**752** filhos, não 748).
