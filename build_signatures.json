@@ -1,0 +1,55 @@
+{
+  "_comment": "Mapa de builds do hv-1. TODA entrada aqui e' MEDIDA numa build concreta; campo nao medido fica null e o loader entra em fail-closed nomeado (ERROR_INCOMPLETE_SIGNATURE). O throw (luaD_throw) e' a ancora: AOB unica de 16 B. rawrun e' derivado por AOB unica (delta -0x30 em relacao ao throw nesta familia) e f_call por XREF (o Pfunc passado a luaD_rawrunprotected) \u2014 a AOB de 11 B de f_call tem 3 ocorrencias na .text, entao AOB sozinha NAO certifica.",
+  "_schema": 1,
+  "_offsets": "off_place_id/off_children = campos do DM; off_uid/off_parent = campos do objeto do jogador (LocalPlayer)",
+  "builds": [
+    {
+      "build_id": "0.747.0.377",
+      "hash": "4ea8e85481e34f46",
+      "off_place_id": 904,
+      "off_children": 640,
+      "off_uid": 184,
+      "off_parent": 96,
+      "throw_rva": 40281200,
+      "rawrun_rva": 40281152,
+      "f_call_rva": 40425200,
+      "aob_throw": "4883EC58448BC2488BD1488D4C2420",
+      "aob_rawrun": "48894C24084883EC38488BC2",
+      "aob_f_call": "405355564881EC80000000",
+      "delta_rawrun_throw": -48,
+      "measured": "2026-11-17, cliente vivo pid 23736 (74 MB da .text = 47.5%): throw AOB hits=1, rawrun AOB hits=1 (delta -0x30), f_call AOB hits=3 -> desambiguado por xref a luaD_rawrunprotected (1 site lea rdx,[rip+Pfunc]); DM placeId em +0x388, LocalPlayer +0x118 (uid +0xB8, parent +0x60, nome Massachusetz_pt)"
+    },
+    {
+      "build_id": "0.747.0.7471481",
+      "hash": "4ea8e85481e34f46",
+      "off_place_id": 904,
+      "off_children": 640,
+      "off_uid": 184,
+      "off_parent": 96,
+      "throw_rva": 40281200,
+      "rawrun_rva": 40281152,
+      "f_call_rva": 40425200,
+      "aob_throw": "4883EC58448BC2488BD1488D4C2420",
+      "aob_rawrun": "48894C24084883EC38488BC2",
+      "aob_f_call": "405355564881EC80000000",
+      "delta_rawrun_throw": -48,
+      "measured": "alias do MESMO binario (hash 4ea8e85481e34f46): o recurso do modulo diz 0.747.0.377 e o nome do log diz 0.747.0.7471481"
+    },
+    {
+      "build_id": "0.746.0.55699",
+      "hash": null,
+      "off_place_id": 872,
+      "off_children": 640,
+      "off_uid": null,
+      "off_parent": null,
+      "throw_rva": 40067296,
+      "rawrun_rva": null,
+      "f_call_rva": null,
+      "aob_throw": "4883EC58448BC2488BD1488D4C2420",
+      "aob_rawrun": null,
+      "aob_f_call": null,
+      "delta_rawrun_throw": null,
+      "measured": "0.746.0.55699: placeId +0x368 e 748 filhos medidos; throw estavel em 0x26360E0 (AOB de 16 B); rawrun/f_call NAO resolvidos nesta build (a AOB CallS deu 0 hits) e os campos do objeto do jogador nao foram medidos -> null de proposito"
+    }
+  ]
+}

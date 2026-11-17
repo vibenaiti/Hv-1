@@ -15,6 +15,8 @@
 !/release-notes-*.md
 !/release-notes-*.sha256
 !/version.json
+!/build_signatures.json
+!/OPERATIONS.md
 !/CHANGELOG.md
 
 # Generated outputs and caches inside the canonical tree.
