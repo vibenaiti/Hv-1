@@ -459,6 +459,9 @@ static unsigned long long g_debounce_interval = 100;         // --debounce-inter
 static int g_no_player_dep = 0;                              // --no-player-dep (fallback de contexto minimo)
 static unsigned long long g_place_id = 0;                    // --place-id (explicito)
 static int g_place_id_set = 0;
+static unsigned long long g_dm_va = 0;                       // --dm-va: DM_FUNCIONAL medido (memoria)
+static unsigned int g_dm_place_off = 0x368;                  // offset medido no cliente 0.746
+static unsigned int g_dm_children_off = 0x280;               // idem (vetor de filhos)
 // relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
 // censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
 static unsigned long long qpc_us(void) {
@@ -667,9 +670,26 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         // ---- place_id da MEMORIA do DataModel (fonte de verdade) + timeout adaptativo ----
         // A memoria vence o log: o log so' entra como hint para MEDIR o offset uma vez. Divergencia entre
         // os dois e' publicada em vez de escondida.
-        mem_ok = po_place_id_from_memory(pid, modname, crep.dm, hint_known ? hint_pid : 0, &mem_pid, &mem_off,
-                                         mwhy, sizeof(mwhy));
-        if (mem_ok) {
+        // ---- DM_FUNCIONAL (memoria vence o log): se --dm-va foi dado, o place_id SAI DA MEMORIA ----
+                // Criterios de conteudo: selo placeId em dm+off, vetor de filhos em dm+off_children e um filho
+                // com o nome do servico. Sem teste de classe (medido: o class id 0xCBE nao aparece no objeto).
+                PoDmReport dmrep; memset(&dmrep, 0, sizeof(dmrep));
+                int dm_func = 0;
+                if (g_dm_va) {
+                    dm_func = dm_is_functional(pid, g_dm_va, hint_known ? hint_pid : 0, g_dm_place_off,
+                                               g_dm_children_off, "Players", &dmrep);
+                    printf("RUN dm_func=%d place=%llu esperado=%llu filhos=%d servico_idx=%d why=\"%s\"\n",
+                           dm_func, dmrep.place_id, dmrep.place_expected, dmrep.n_children, dmrep.service_index,
+                           dmrep.why);
+                }
+                mem_ok = po_place_id_from_memory(pid, modname, crep.dm, hint_known ? hint_pid : 0, &mem_pid, &mem_off,
+                                                 mwhy, sizeof(mwhy));
+                if (dm_func) {
+                    // a memoria e' a fonte: o log/hint so' serve de conferencia
+                    place_id = dmrep.place_id; place_known = 1; mem_ok = 1; mem_pid = dmrep.place_id; mem_off = g_dm_place_off;
+                    if (hint_known && hint_pid && hint_pid != dmrep.place_id) place_divergence = 1;
+                    snprintf(mwhy, sizeof(mwhy), "DM_FUNCIONAL 0x%llX +0x%X = %llu", g_dm_va, g_dm_place_off, dmrep.place_id);
+                } else if (mem_ok) {
             place_id = mem_pid; place_known = 1;
             if (hint_known && hint_pid && hint_pid != mem_pid) place_divergence = 1;
         } else if (hint_known) {
@@ -677,7 +697,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         }
         applied_timeout = g_debounce_ms ? g_debounce_ms : po_debounce_timeout_for(place_id, place_known);
         printf("RUN place_id=%llu fonte=%s off=%s hint=%llu(%s) timeout=%llu ms div=%d\n",
-                   place_id, mem_ok ? "memoria" : (hint_known ? (hint_is_log ? "log" : "explicito") : "desconhecido"),
+                           place_id, dm_func ? "memoria(dm_funcional)" : (mem_ok ? "memoria" : (hint_known ? (hint_is_log ? "log" : "explicito") : "desconhecido")),
                mem_ok ? "medido" : "-", hint_pid, hint_known ? "conhecido" : "nao", applied_timeout,
                place_divergence);
         printf("RUN place_id memoria: %s | hint: %s\n", mem_ok ? mwhy : (mem_ok ? "" : mwhy), pwhy);
@@ -1301,6 +1321,9 @@ int main(int argc, char** argv) {
                 if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
                 if (!strcmp(argv[i], "--debounce-ms") && i + 1 < argc) g_debounce_ms = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--place-id") && i + 1 < argc) { g_place_id = strtoull(argv[++i], NULL, 0); g_place_id_set = 1; }
+        if (!strcmp(argv[i], "--dm-va") && i + 1 < argc) g_dm_va = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--dm-place-off") && i + 1 < argc) g_dm_place_off = (unsigned)strtoul(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--dm-children-off") && i + 1 < argc) g_dm_children_off = (unsigned)strtoul(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {

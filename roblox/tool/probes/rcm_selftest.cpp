@@ -543,6 +543,26 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --dm-functional <pid> <dm_va> <place_esperado> [off_place] [off_children] [servico]
+    if (!strcmp(argv[1], "--dm-functional")) {
+        if (argc < 5) { printf("uso: --dm-functional <pid> <dm_va> <place> [off_place] [off_children] [servico]\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        unsigned long long dm = strtoull(argv[3], NULL, 0);
+        unsigned long long place = strtoull(argv[4], NULL, 0);
+        unsigned int op = argc > 5 ? (unsigned)strtoul(argv[5], NULL, 0) : 0x368;
+        unsigned int oc = argc > 6 ? (unsigned)strtoul(argv[6], NULL, 0) : 0x280;
+        const char* svc = argc > 7 ? argv[7] : "Players";
+        PoDmReport rep; memset(&rep, 0, sizeof(rep));
+        int ok = dm_is_functional(vpid, dm, place, op, oc, svc, &rep);
+        printf("DMFUNC dm=0x%llX place=%llu esperado=%llu off_place=0x%X off_children=0x%X filhos=%d "
+               "servico=%s idx=%d functional=%d\n",
+               rep.dm, rep.place_id, rep.place_expected, rep.off_place, rep.off_children, rep.n_children,
+               rep.name_ok ? rep.service_name : "-", rep.service_index, ok);
+        printf("DMFUNC why=\"%s\"\n", rep.why);
+        printf("DMFUNC=%s\n", ok ? "YES" : "NO");
+        return ok ? 0 : 2;
+    }
+
     // --concat-unit : prova o rastreador de registradores do oraculo de CONCATENACAO com um blob
     // SINTETICO montado aqui (LOADK R1 "Lo"; LOADK R2 "calPlayer"; CONCAT R0 R1 2).
     // Por que sintetico: o compilador do Luau (optLevel=1) DOBRA concatenacao de literais — medido em

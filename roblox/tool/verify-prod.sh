@@ -238,6 +238,7 @@ fi
 
 echo "== 5m. pipeline --run (arquivo -> blob -> luau_load -> f_call) e a fronteira do cliente =="
 BAITDIR=C:/Users/Administrator/work/hv-1/roblox/tool/baits
+TOOLPROBES=C:/Users/Administrator/work/hv-1/roblox/tool/probes
 if tasklist | grep -qi 'RobloxPlayerBeta'; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
   "$SELFTEST" --svc-scan "$RPID" RobloxPlayerBeta.exe > C:/hv/svc_live.txt 2>&1
@@ -456,6 +457,51 @@ CONCAT_US=$("$SELFTEST" --concat-scan C:/hv/big_concat.luac 2>&1 | grep -oE 'us=
 CONST_US=$("$SELFTEST" --dep-scan C:/hv/big_concat.luac 2>&1 | grep -oE 'us=[0-9]+' | cut -d= -f2)
 echo "    concat_us=$CONCAT_US const_us=$CONST_US (blob $(stat -c%s C:/hv/big_concat.luac) B)"
 ck "$([ "${CONCAT_US:-0}" -ge 1 ] && [ "${CONCAT_US:-0}" -lt 5000 ] && echo 1 || echo 0)" 1 "overhead do concat < 5 ms em 100 KB"
+
+echo "== 5r. DM_FUNCIONAL por conteudo (sem teste de classe) e timeout pela memoria =="
+rm -f C:/hv/place_off.json
+start_victim
+DMV=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+ck "$([ -n "$DMV" ] && echo 1 || echo 0)" 1 "DM da fixture resolvido pelo censo (dm=$DMV)"
+"$SELFTEST" --dm-functional "$PID" "$DMV" 987654321 0x1A0 0x70 Players > C:/hv/dmf_fix.txt 2>&1
+grep -E '^DMFUNC ' C:/hv/dmf_fix.txt | sed 's/^/    /'
+ck "$(grep -c 'filhos=3 servico=Players idx=0 functional=1' C:/hv/dmf_fix.txt)" 1 "DM_FUNCIONAL: selo + vetor (3 filhos) + filho Players = YES"
+ck "$("$SELFTEST" --dm-functional "$PID" "$DMV" 4242 0x1A0 0x70 Players 2>&1 | grep -m1 '^DMFUNC why' | grep -c 'selo=0')" 1 "place esperado errado -> selo=0 (refuta)"
+ck "$("$SELFTEST" --dm-functional "$PID" "$DMV" 987654321 0x1A0 0x70 NaoExiste 2>&1 | grep -m1 '^DMFUNC why' | grep -c 'nao achei o filho')" 1 "servico inexistente -> refuta por conteudo"
+# timeout EXCLUSIVAMENTE pela memoria (dm_funcional), sem depender do log
+"$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --dm-va "$DMV" --dm-place-off 0x1A0 --dm-children-off 0x70 \
+    --place-id 987654321 --out C:/hv/dmf_mem.json 2>&1 | grep -E 'RUN (dm_func|place_id=)' | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/dmf_mem.json'));print(d['place_id_source'],d['place_id'],d['applied_timeout_ms'])" 2>&1)" \
+   "memory 987654321 2000" "place_id e timeout vem da memoria (fonte=memory, 2000 ms)"
+ck "$("$PY" -c "print(__import__('json').load(open(r'C:/hv/dmf_mem.json'))['applied_timeout_ms']==2000)" 2>&1)" "True" "mem_place_id>0 -> 2000 ms"
+
+# cliente vivo: DERIVA o endereco do DM (cadeia por execucao) e valida por conteudo
+if tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  CLOG=$(ls -t "$HOME/AppData/Local/Roblox/logs"/*Player*.log 2>/dev/null | head -1)
+  PLACE="${HV_PLACE:-$(grep -oE 'placeid:[0-9]+' "$CLOG" 2>/dev/null | tail -1 | cut -d: -f2)}"
+  UIDS="${HV_UID:-$(grep -oE 'userid:[0-9]+' "$CLOG" 2>/dev/null | tail -1 | cut -d: -f2)}"
+  echo "    cliente pid=$RPID place=$PLACE user=$UIDS"
+  if [ -n "${PLACE:-}" ] && [ -n "${UIDS:-}" ]; then
+    timeout 200 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
+    DERR=$?
+    grep -E 'cadeia:' C:/hv/derive.log | sed 's/^/    /'
+    LIVE_DM=$("$PY" -c "import json;d=json.load(open(r'C:/hv/derive.json'));print(d.get('sc',''))" 2>&1)
+    ck "$DERR" 0 "derivacao da cadeia no cliente vivo terminou (exit 0)"
+    ck "$([ -n "$LIVE_DM" ] && echo 1 || echo 0)" 1 "endereco do DM derivado por execucao ($LIVE_DM)"
+    if [ -n "$LIVE_DM" ]; then
+      OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" 0x368 0x280 Players 2>&1)
+      echo "$OUT" | grep -E '^DMFUNC dm=' | sed 's/^/    /'
+      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + 748 filhos + Players)"
+      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'off_place=0x368')" 1 "cliente vivo: offset do placeId medido = +0x368"
+    fi
+  else
+    sk "log do cliente sem placeid/userid: derivacao no cliente nao rodou"
+  fi
+else
+  sk "sem cliente vivo: derivacao da cadeia no cliente nao roda"
+fi
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)

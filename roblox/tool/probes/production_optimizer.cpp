@@ -1066,6 +1066,70 @@ int po_place_id_from_memory(DWORD pid, const char* module, unsigned long long dm
     return 1;
 }
 
+// ---- DM_FUNCIONAL: aceitacao por CONTEUDO (o "selo" + o filho servico), sem teste de classe ----
+int dm_is_functional(DWORD pid, unsigned long long dm, unsigned long long place_expected,
+                     unsigned int off_place, unsigned int off_children,
+                     const char* service_name, PoDmReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->dm = dm;
+    out->place_expected = place_expected;
+    out->off_place = off_place;
+    out->off_children = off_children;
+    snprintf(out->service_name, sizeof(out->service_name), "%s", service_name ? service_name : "Players");
+    if (!dm) { snprintf(out->why, sizeof(out->why), "sem endereco de DM"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError()); return 0; }
+    out->place_id = 0;
+    out->place_ok = po_rd(hp, dm + off_place, &out->place_id, 8) ? 1 : 0;
+    if (!out->place_ok) { snprintf(out->why, sizeof(out->why), "campo place em +0x%X ilegivel", off_place); CloseHandle(hp); return 0; }
+    // (a) selo: quando um valor esperado e' dado, ele TEM de bater
+    int seal = (!place_expected || out->place_id == place_expected) ? 1 : 0;
+    // (b) vetor de filhos: DOIS modelos medidos, tentados em ordem —
+        //   modelo 1 (cliente 0.746): vetor INLINE no objeto ({start,end,cap} em dm+off)
+        //   modelo 2: dm+off e' PONTEIRO para a struct do vetor (fixture/outras builds)
+        unsigned long long start = 0, end = 0, v2 = 0;
+        out->vec_ok = 0; out->vec_model = 0;
+        if (po_rd(hp, dm + off_children, &start, 8) && po_rd(hp, dm + off_children + 8, &end, 8) &&
+            start >= 0x10000 && end > start && (end - start) % 8 == 0 && (end - start) <= 8ULL * 8192) {
+            out->vec_ok = 1; out->vec_model = 1;
+        } else if (po_rd(hp, dm + off_children, &v2, 8) && v2 >= 0x10000 &&
+                   po_rd(hp, v2, &start, 8) && po_rd(hp, v2 + 8, &end, 8) &&
+                   start >= 0x10000 && end > start && (end - start) % 8 == 0 && (end - start) <= 8ULL * 8192) {
+            out->vec_ok = 1; out->vec_model = 2;
+        }
+        if (out->vec_ok) out->n_children = (int)((end - start) / 8);
+    // (c) filho cujo NOME e' o do servico
+    out->service_index = -1; out->name_ok = 0;
+    if (out->vec_ok) {
+        int cap = out->n_children < 4096 ? out->n_children : 4096;
+        for (int i = 0; i < cap; i++) {
+            unsigned long long kid = 0;
+            if (!po_rd(hp, start + (unsigned long long)i * 8, &kid, 8) || kid < 0x10000) continue;
+            unsigned long long sp = 0;
+            if (!po_rd(hp, kid + 0x68, &sp, 8) || sp < 0x10000) continue;
+            unsigned long long len = 0;
+            if (!po_rd(hp, sp + 0x10, &len, 8) || !len || len > 64) continue;
+            char nm[80] = {0};
+            int ok = (len < 16) ? po_rd(hp, sp, nm, (size_t)len)
+                                : (po_rd(hp, sp, &sp, 8) && sp >= 0x10000 && po_rd(hp, sp, nm, (size_t)len));
+            if (!ok) continue;
+            nm[len] = 0;
+            if (!strcmp(nm, out->service_name)) {
+                out->service = kid; out->service_index = i; out->name_ok = 1;
+                break;
+            }
+        }
+    }
+    out->functional = (seal && out->vec_ok && out->name_ok) ? 1 : 0;
+    snprintf(out->why, sizeof(out->why),
+                 "DM 0x%llX selo=%d (place=%llu esperado=%llu) vetor[+0x%X,modelo %d]=%d filhos nome[+0x68]=\"%s\"%s",
+                 dm, seal, out->place_id, place_expected, off_children, out->vec_model, out->n_children,
+                 out->name_ok ? out->service_name : "-", out->name_ok ? "" : " (nao achei o filho)");
+    CloseHandle(hp);
+    printf("MEASURE dmfunc: %s functional=%d\n", out->why, out->functional);
+    return out->functional;
+}
+
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {

@@ -220,10 +220,30 @@ unsigned long long po_debounce_timeout_for(unsigned long long place_id, int plac
 // DataModel e mede em que offset ele aparece — e' o unico jeito de PROVAR o offset sem tabela por
 // build. Depois de medido, `po_set_place_off()` guarda o offset e as leituras seguintes vao direto
 // nele, sem log. Sem referencia e sem offset medido, devolve 0 com motivo (nao inventa offset).
-int  po_place_id_from_memory(DWORD pid, const char* module, unsigned long long dm, unsigned long long hint,
-                             unsigned long long* out_value, unsigned int* out_off, char* why, size_t cap);
+int po_place_id_from_memory(DWORD pid, const char* module, unsigned long long dm, unsigned long long hint,
+                            unsigned long long* out_value, unsigned int* out_off, char* why, size_t cap);
 void po_set_place_off(unsigned int off);
 unsigned int po_get_place_off(void);
+
+// ---- DM_FUNCIONAL (aceitacao por CONTEUDO, nao por classe) ----
+// Critérios operacionais medidos no cliente (build 0.746.0.55699):
+//   (a) qword em dm+off_place == place_id da sessao;
+//   (b) vetor de filhos em dm+off_children com contagem plausivel;
+//   (c) entre os filhos, um objeto cujo NOME (std::string em +0x68) e' o nome do servico.
+// A classe NAO entra: nesta build o class id do bloco "DataModel" (0xCBE) nao aparece no objeto,
+// e exigir classe foi o que travou a rodada anterior. Offset medido != offset herdado: os valores
+// usados vao publicados no relatorio (off_place/off_children), nunca escondidos.
+struct PoDmReport {
+    int functional;
+    unsigned long long dm, place_id, place_expected, service;
+    unsigned int off_place, off_children;
+    int n_children, service_index, name_ok, place_ok, vec_ok, vec_model;   // vec_model: 1=inline, 2=ponteiro
+    char service_name[32];
+    char why[192];
+};
+int dm_is_functional(DWORD pid, unsigned long long dm, unsigned long long place_expected,
+                     unsigned int off_place, unsigned int off_children,
+                     const char* service_name, PoDmReport* out);
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).
