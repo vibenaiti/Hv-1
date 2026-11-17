@@ -1423,7 +1423,10 @@ int po_derive_vm_functions(DWORD pid, const char* module, const PoBuildSig* ref,
     out->fcall_aob_hits = hc[2];
     // throw: aceito SO' se UNICO (a AOB de 16 B e' exata; >1 = build diferente do mapa)
     if (hc[0] == 1) out->throw_rva = hits[0];
-    // rawrun: AOB unica E delta coerente com o mapa (fail-closed se discordar)
+    // rawrun: AOB unica E delta coerente com o mapa (fail-closed se discordar).
+    // MEDIDO na 0.748 (063): a AOB de 12 B do rawrun passou a dar 2 hits depois do update — nesse caso
+    // desambigua pelo DELTA do mapa (throw + delta), exigindo que UM hit case o delta. Se nenhum casar
+    // ou mais de um casar -> fail-closed (nada de escolher "o primeiro").
     if (hc[1] == 1) {
         out->rawrun_rva = hits[maxh];
         out->delta_rawrun_throw = (out->throw_rva && out->rawrun_rva)
@@ -1431,6 +1434,22 @@ int po_derive_vm_functions(DWORD pid, const char* module, const PoBuildSig* ref,
         if (ref && ref->has_delta && out->rawrun_rva && out->delta_rawrun_throw != ref->delta_rawrun_throw) {
             snprintf(out->error, sizeof(out->error), "ERROR_DELTA_MISMATCH");
             out->rawrun_rva = 0;
+        }
+    } else if (hc[1] > 1 && out->throw_rva && ref && ref->has_delta) {
+        int match = 0; unsigned long long chosen = 0;
+        for (int k = 0; k < hc[1]; k++) {
+            unsigned long long cand = hits[maxh + k];
+            if ((long long)cand - (long long)out->throw_rva == ref->delta_rawrun_throw) { match++; chosen = cand; }
+        }
+        if (match == 1) {
+            out->rawrun_rva = chosen;
+            out->delta_rawrun_throw = (long long)chosen - (long long)out->throw_rva;
+            out->rawrun_disambiguated_by_delta = 1;
+            printf("MEASURE derive: rawrun AOB com %d hits -> escolhido 0x%llX pelo delta %lld\n",
+                   hc[1], chosen, (long long)ref->delta_rawrun_throw);
+        } else {
+            snprintf(out->error, sizeof(out->error), "ERROR_RAWRUN_AMBIGUOUS");
+            printf("MEASURE derive: rawrun AOB com %d hits e %d casam o delta -> fail-closed\n", hc[1], match);
         }
     }
     // f_call: AOB pode dar varios; desambigua por XREF a luaD_rawrunprotected (o Pfunc no `lea rdx`)

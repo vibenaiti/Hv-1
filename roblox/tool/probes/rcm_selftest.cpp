@@ -691,6 +691,16 @@ int main(int argc, char** argv) {
         return ok ? 0 : 2;
     }
 
+    // --derive-vm-raw <pid> <module> : deriva com as AOBs EMBUTIDAS (sem mapa) — caminho da auto-calibracao
+    if (!strcmp(argv[1], "--derive-vm-raw")) {
+        if (argc < 4) { printf("uso: --derive-vm-raw <pid> <module>\n"); return 1; }
+        PoDeriveReport d; memset(&d, 0, sizeof(d));
+        int ok = po_derive_vm_functions((DWORD)strtoul(argv[2], NULL, 10), argv[3], NULL, &d);
+        printf("DERIVERAW %s erro=%s\n", d.verdict, d.error);
+        printf("DERIVERAW=%s\n", ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
+    }
+
     // --session-fsm <ticks> [place2] [place3] : mudanca de mundo com recert/reinject/limpeza de ancoras
     if (!strcmp(argv[1], "--session-fsm")) {
         int ticks = argc > 2 ? atoi(argv[2]) : 3;

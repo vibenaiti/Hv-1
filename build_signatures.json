@@ -4,6 +4,38 @@
   "_offsets": "off_place_id/off_children = campos do DM; off_uid/off_parent = campos do objeto do jogador (LocalPlayer)",
   "builds": [
     {
+      "build_id": "0.748.0.10422",
+      "hash": "2c6fd5e09aaf4cfa",
+      "off_place_id": 904,
+      "off_children": 640,
+      "off_uid": 184,
+      "off_parent": 96,
+      "throw_rva": 39132080,
+      "rawrun_rva": 39132032,
+      "f_call_rva": 39272016,
+      "aob_throw": "4883EC58448BC2488BD1488D4C2420",
+      "aob_rawrun": "48894C24084883EC38488BC2",
+      "aob_f_call": "405355564881EC80000000",
+      "delta_rawrun_throw": -48,
+      "measured": "2026-11-17, cliente vivo pid 17728 (build 0.748.0.10422, hash 2c6fd5e09aaf4cfa) apos o update 0.747->0.748: derivacao com AOBs embutidas (caminho da auto-calibracao) throw=0x2551BB0 hits=1, rawrun=0x2551B80 hits=1 (delta -0x30), f_call=0x2573E50 (AOB 3 hits -> xref=1); DM placeId +0x388 com 756 filhos e Players idx=30; LocalPlayer certificado com off_uid +0xB8 e off_parent +0x60 (drift=0)"
+    },
+    {
+      "build_id": "0.748.0.7481526",
+      "hash": "2c6fd5e09aaf4cfa",
+      "off_place_id": 904,
+      "off_children": 640,
+      "off_uid": 184,
+      "off_parent": 96,
+      "throw_rva": 39132080,
+      "rawrun_rva": 39132032,
+      "f_call_rva": 39272016,
+      "aob_throw": "4883EC58448BC2488BD1488D4C2420",
+      "aob_rawrun": "48894C24084883EC38488BC2",
+      "aob_f_call": "405355564881EC80000000",
+      "delta_rawrun_throw": -48,
+      "measured": "alias do MESMO binario (hash 2c6fd5e09aaf4cfa): o recurso do modulo diz 0.748.0.10422 e o nome do log diz 0.748.0.7481526"
+    },
+    {
       "build_id": "0.747.0.377",
       "hash": "4ea8e85481e34f46",
       "off_place_id": 904,

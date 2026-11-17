@@ -238,6 +238,8 @@ fi
 echo "== 5m. pipeline --run (arquivo -> blob -> luau_load -> f_call) e a fronteira do cliente =="
 BAITDIR=C:/Users/Administrator/work/hv-1/roblox/tool/baits
 TOOLPROBES=C:/Users/Administrator/work/hv-1/roblox/tool/probes
+CLOG=$(ls -t "$HOME/AppData/Local/Roblox/logs"/*Player*.log 2>/dev/null | head -1)
+LOGVER=$(basename "$CLOG" 2>/dev/null | cut -d_ -f1); LOGVER=${LOGVER:-0.747.0.7471481}   # versao que o bd_detect tira do log
 if tasklist | grep -qi 'RobloxPlayerBeta'; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
   "$SELFTEST" --svc-scan "$RPID" RobloxPlayerBeta.exe > C:/hv/svc_live.txt 2>&1
@@ -556,7 +558,7 @@ echo "== 5t. Sistema de Gestao de Assinaturas (mapa por build, derivacao por thr
 SIGREAL=/c/Users/Administrator/work/hv-1/build_signatures.json
 "$SELFTEST" --builds C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/sigs.txt 2>&1
 grep -E '^BUILD id=' C:/hv/sigs.txt | sed 's/^/    /'
-ck "$(grep -m1 '^BUILDS ' C:/hv/sigs.txt | grep -oE 'n=[0-9]+')" "n=3" "mapa carrega 3 entradas (0.747.0.377 + alias do log + 0.746)"
+ck "$(grep -m1 '^BUILDS ' C:/hv/sigs.txt | grep -oE 'n=[0-9]+')" "n=5" "mapa carrega 5 entradas (0.748 + alias + 0.747 + alias do log + 0.746)"
 ck "$(grep -m1 '^BUILD id=0.747.0.377' C:/hv/sigs.txt | grep -c 'throw=0x266A470 rawrun=0x266A440 f_call=0x268D6F0')" 1 "entrada 0.747 traz os RVAs medidos no mapa"
 ck "$(grep -m1 '^BUILD id=0.746.0.55699' C:/hv/sigs.txt | grep -c 'off_uid=?0x0 off_parent=?0x0')" 1 "0.746 publica null no que NAO foi medido (nao inventa offset)"
 # mapa de teste sem a build do cliente + mapa de bancada com os offsets da fixture
@@ -565,7 +567,7 @@ import json,io
 d=json.load(open(r'C:/Users/Administrator/work/hv-1/build_signatures.json'))
 d['builds']=[b for b in d['builds'] if b['build_id']=='0.746.0.55699']
 io.open(r'C:/hv/sig_sem_747.json','w',encoding='utf-8').write(json.dumps(d,indent=2))
-fix={'builds':[{'build_id':'0.747.0.7471481','hash':'fixture','off_place_id':416,'off_children':112,'off_uid':72,'off_parent':64,'throw_rva':None,'rawrun_rva':None,'f_call_rva':None,'measured':'entrada de BANCADA (offsets da fixture)'}]}
+fix={'builds':[{'build_id':'$LOGVER','hash':'fixture','off_place_id':416,'off_children':112,'off_uid':72,'off_parent':64,'throw_rva':None,'rawrun_rva':None,'f_call_rva':None,'measured':'entrada de BANCADA (offsets da fixture)'}]}
 io.open(r'C:/hv/sig_fix.json','w',encoding='utf-8').write(json.dumps(fix,indent=2))
 print('mapas de teste criados')" 2>&1 | sed 's/^/    /'
 start_victim
@@ -596,8 +598,9 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   timeout 600 "$SELFTEST" --derive-vm "$RPID" RobloxPlayerBeta.exe C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/derivevm.txt 2>&1
   grep -E '^DERIVE' C:/hv/derivevm.txt | sed 's/^/    /'
   ck "$(grep -c '^DERIVE=OK' C:/hv/derivevm.txt)" 1 "throw/rawrun/f_call derivados no cliente vivo"
-  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'hits=1) rawrun=0x266A440(hits=1')" 1 "AOB do throw e do rawrun com 1 hit cada (unicidade)"
-  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'f_call=0x268D6F0(aob_hits=3 xref=1)')" 1 "f_call desambiguado por xref (AOB tinha 3 hits)"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -cE 'throw=0x[0-9A-F]+\(hits=1\) rawrun=0x[0-9A-F]+\(hits=[0-9]')" 1 "throw com 1 hit; rawrun resolvido (unicidade ou delta)"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'delta=-48')" 1 "rawrun a throw-0x30 (delta do mapa)"
+  ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'aob_hits=3 xref=1')" 1 "f_call desambiguado por xref (AOB tinha 3 hits)"
   ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'mapa=IGUAL')" 1 "derivacao == mapa (fail-closed se divergir)"
 else
   sk "sem cliente vivo: derivacao por ancora nao rodou"
@@ -610,7 +613,7 @@ cp /c/Users/Administrator/work/hv-1/build_signatures.json C:/hv/sig_persist.json
 grep -E 'SIGAPPEND' C:/hv/sigapp.txt | sed 's/^/    /'
 ck "$(grep -m1 'SIGAPPEND=' C:/hv/sigapp.txt)" "SIGAPPEND=OK" "entrada nova gravada e recarregada (persistencia)"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/sig_persist.json'));print(len(d['builds']),d['builds'][-1]['build_id'],d['builds'][-1]['throw_rva'])" 2>&1)" \
-   "4 0.999.0.test 273" "mapa apos append: 4 builds, JSON valido, RVAs derivados dentro"
+   "6 0.999.0.test 273" "mapa apos append: 6 builds, JSON valido, RVAs derivados dentro"
 # (b) auto-calibracao que FALHA (alvo sem as AOBs) -> erro nomeado + exit 5
 start_victim
 DMA=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
@@ -622,10 +625,11 @@ ck "$RC" 5 "auto-calibracao falhou -> exit 5 (nao executa)"
 grep -E 'RUN auto-calib' C:/hv/d1_autocal.log | sed 's/^/    /'
 ck "$(grep -c 'auto-calibracao falhou: ERROR_DERIVE_INCOMPLETE' C:/hv/d1_autocal.log)" 1 "o log nomeia a etapa que falhou"
 ck "$(grep -m1 'RUN auto-calib: throw=' C:/hv/d1_autocal.log | grep -cE 'throw=0x0\(hits=[2-9]')" 1 "AOB do throw repete na bancada (hits>=2) -> unicidade recusa (fail-closed)"
-# (c) alias de build: 0.747.0.7471481 resolve para o hash 4ea8e85481e34f46
+# (c) alias de build: a versao do log resolve para o hash REAL da build (lido do mapa)
+HASHLOG=$("$PY" -c "import json;d=json.load(open(r'C:/Users/Administrator/work/hv-1/build_signatures.json'));print(next((x['hash'] for x in d['builds'] if x['build_id']=='$LOGVER' and x.get('hash')), 'desconhecido'))" 2>&1)
 "$PY" -c "
 import json,io
-m={'builds':[{'build_id':'0.747.0.7471481','hash':'4ea8e85481e34f46','off_place_id':416,'off_children':112,
+m={'builds':[{'build_id':'$LOGVER','hash':'$HASHLOG','off_place_id':416,'off_children':112,
               'off_uid':72,'off_parent':64,'throw_rva':None,'rawrun_rva':None,'f_call_rva':None,
               'measured':'alias de teste (offsets da bancada, hash real do cliente)'}]}
 io.open(r'C:/hv/sig_alias.json','w',encoding='utf-8').write(json.dumps(m,indent=2))" 2>&1 | sed 's/^/    /'
@@ -636,7 +640,7 @@ DMB=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&
     --dm-va "$DMB" --out C:/hv/alias.json > C:/hv/alias.log 2>&1
 grep -E 'RUN sig: build=|RUN sig: off_place' C:/hv/alias.log | sed 's/^/    /'
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/alias.json'));print(d['signature_build'],d['signature_hash'],d['signature_source'])" 2>&1)" \
-   "0.747.0.7471481 4ea8e85481e34f46 map" "alias resolve para o hash do cliente e a fonte e' o mapa"
+   "$LOGVER $HASHLOG map" "alias resolve para o hash do cliente e a fonte e' o mapa"
 # (d) stress REBOOT: PID muda, certificacao e place_id continuam
 start_victim
 P1=$PID; L1=$L

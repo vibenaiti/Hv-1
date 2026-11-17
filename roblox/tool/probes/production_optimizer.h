@@ -282,7 +282,7 @@ const PoBuildSig* po_build_sig_find(const PoBuildSig* list, int n, const char* b
 struct PoDeriveReport {
     int ok;
     unsigned long long base, scanned, throw_rva, rawrun_rva, f_call_rva;
-    int throw_hits, rawrun_hits, fcall_aob_hits, fcall_xref_sites;
+    int throw_hits, rawrun_hits, fcall_aob_hits, fcall_xref_sites, rawrun_disambiguated_by_delta;
     long long delta_rawrun_throw;
     char error[48], verdict[360];
 };

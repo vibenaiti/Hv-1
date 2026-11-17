@@ -102,3 +102,72 @@ Artefatos do produto (medidos nesta rodada):
 - `mo-rbx-host.exe`  2d26c1cb19dd5456e4d423d61424dfce9bce65f84bf1b1e111c5eafe9d5d157d
 - `mo-rbx-ui.exe`    1d0d3544e3debed2382b4203d99b44f8c7151c5ee892630995ac571cdc1516f6
 - `mo-client.dll`    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+---
+
+## 6. O update REAL 0.747 -> 0.748 aconteceu no meio da rodada (e foi medido)
+
+Enquanto a bateria rodava, o cliente se atualizou para **0.748.0.10422
+(hash `2c6fd5e09aaf4cfa`, pid 17728, em jogo, 3,18 GB)**. É o cenário de "crash-on-inject/build nova"
+descrito no briefing, medido de verdade:
+
+| Medição | 0.747.0.377 | 0.748.0.10422 |
+|---|---|---|
+| `luaD_throw` (AOB 15 B) | `0x266A470` (1 hit) | **`0x2551BB0` (1 hit)** — moveu 0x1118C0 |
+| `rawrun` (AOB 12 B, delta) | `0x266A440` (−0x30) | **`0x2551B80` (−0x30, igual)** |
+| `f_call` (AOB 3 hits → xref) | `0x268D6F0` | **`0x2573E50` (xref=1)** |
+| DM placeId / filhos / Players idx | +0x388 / 752 / 30 | **+0x388 / 756 / 30** (offset estável) |
+| LocalPlayer uid / parent | +0xB8 / +0x60 | **+0xB8 / +0x60** (drift 0) |
+
+Derivação com as **AOBs embutidas** (caminho da auto-calibração, sem mapa):
+
+```
+DERIVERAW throw=0x2551BB0(hits=1) rawrun=0x2551B80(hits=1 delta=-48) f_call=0x2573E50(aob_hits=3 xref=1)
+          scanned=71.4MB  DERIVERAW=OK
+SIGCHAIN  ok=1 tier=1 value=0x2551BB0 hits=1 (AOB exata ainda única na 0.748 — não precisou do degrau 2/3)
+```
+
+Depois de gravar a entrada da 0.748 no mapa (o que a auto-calibração faz):
+
+```
+DERIVE build=0.748.0.10422 hash=2c6fd5e09aaf4cfa no_mapa=SIM
+       throw=0x2551BB0(hits=1) rawrun=0x2551B80(hits=1 delta=-48) f_call=0x2573E50(aob_hits=3 xref=1)
+       scanned=74.3MB mapa=IGUAL -> DERIVE=OK
+```
+
+**Nenhum crash do cliente em nenhuma das medições** (o safe-mode só fez leituras guardadas; nenhuma
+escrita foi feita no processo do Roblox).
+
+O que isso mostra e o que não mostra:
+- mostra que o **mapa por build + cadeia de fallback** absorveu um update real de RVA sem intervenção
+  manual de offset: só o `throw/rawrun/f_call` mudaram, e a derivação os achou sozinha;
+- **não** mostra que os 4 casos de `state_fingerprint` (needles de TString/estado da 0.746) se curaram —
+  eles continuam dependendo de re-derivar **outro** conjunto de needles, o que segue pendente.
+
+### 6.1 O segundo achado da 0.748: a AOB do rawrun deixou de ser única
+
+Alguns minutos depois (mesma sessão, mesmo binário), a AOB de 12 B do `rawrun` passou de **1 hit para 2**:
+
+```
+DERIVE throw=0x2551BB0(hits=1) rawrun=0x0(hits=2 delta=0) f_call=0x0(aob_hits=3 xref=0)
+       erro=ERROR_DERIVE_INCOMPLETE            <- fail-closed (unicidade recusou)
+```
+
+Correção implementada (`po_derive_vm_functions`): quando a AOB do rawrun tem >1 hit, **desambigua pelo
+delta do mapa** (`throw + delta`), exigindo que **exatamente um** hit case; nenhum ou mais de um →
+`ERROR_RAWRUN_AMBIGUOUS` (fail-closed). Medido depois:
+
+```
+MEASURE derive: rawrun AOB com 2 hits -> escolhido 0x2551B80 pelo delta -48
+DERIVE throw=0x2551BB0(hits=1) rawrun=0x2551B80(hits=2 delta=-48) f_call=0x2573E50(aob_hits=3 xref=1)
+       scanned=75.0MB mapa=IGUAL -> DERIVE=OK
+```
+
+É o mesmo padrão do `f_call` (AOB com 3 hits → xref): **a AOB sozinha não certifica; o critério
+secundário (delta ou xref) decide, e a ambiguidade recusa.**
+
+### 6.2 A suíte também precisou de auto-healing
+
+As checagens que fixavam "3 builds no mapa", "4 builds após append" e "alias resolve para 0.747.0.7471481"
+quebraram quando a 0.748 entrou no mapa. Agora a suíte deriva a versão do log mais recente (`$LOGVER`) e lê
+o hash real do mapa — nenhuma checagem carrega versão/RVA da 0.746/0.747 no texto.
