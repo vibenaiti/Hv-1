@@ -8,7 +8,7 @@
 #include "lua.h"
 #include "lualib.h"
 
-#define RBX_VERSION      "2.8.0"
+#define RBX_VERSION      "2.9.0"
 #define RBX_EXECUTOR     "HV-2"
 #define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
 #define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"
@@ -86,6 +86,18 @@ int  enc_selftest(int* pass, int* fail);
 int  exec_source(lua_State* L, const char* src, size_t len, const char* chunkname);
 // apenas compila (nao executa): 0 = sintaxe ok. Usado por `--check`.
 int  check_source(lua_State* L, const char* src, size_t len, const char* chunkname);
+
+// ---- debugger (v1.1): interceptacao de erro + mapeamento linha -> fonte ----
+// Registra o fonte de um chunk para o mapeamento bytecode->linha. Chamado por exec_source/require.
+void debugger_register_chunk(const char* chunkname, const char* src, size_t len);
+// Message handler do Luau: registra o erro (com traceback) e devolve o objeto de erro INTACTO.
+int  debugger_msgh(lua_State* L);
+
+// ---- compilacao com nivel de debug explicito (prova de que a linha vem do bytecode) ----
+// debug_level 0 = sem tabela de linhas; 1 = linhas/funcao mantidas (default de producao).
+int  compile_source_level(const char* src, size_t len, int debug_level, char** blob, size_t* bloblen);
+// sha256 hex (64 chars) de um buffer; usado pelo encoder selftest e pelo marketplace.
+bool sha256_hex(const void* data, size_t n, char out[65]);
 
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);

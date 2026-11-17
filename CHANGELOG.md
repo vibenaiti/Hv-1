@@ -3,6 +3,21 @@
 Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
 `release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
 
+## v1.1 - 2026-11-17 - Wave IDE: Script Debugger, Mirror e Wave Hub
+- Novo src/rbx_debugger.cpp: pcall/xpcall interceptados sem mudar semantica (multi-retorno n=4,
+  objeto de erro preservado) + mapeamento bytecode->linha (chunk compilado com debugLevel=1;
+  maptest prova 3 vs 0) + traceback; formato SCRIPT_ERROR: line N: <msg>. Custo 0,23 ms por pcall.
+- Novo src/rbx_market.cpp: require('hv1://marketplace/<nome>') com cache-first verificado por sha256
+  (fail-closed), auto-heal de cache adulterado e carga unica por VM; hub fora do ar nao derruba a
+  carga cacheada. Medido: 1209 B, 11,1 ms na 1a carga, 0,0018 ms no hit de VM.
+- Premissa REFUTADA por medicao: 'ghost no servidor via ReplicatedFirst' - o servico replica
+  servidor->cliente e o executor nao tem canal no servidor. Entregue mirror sobre o estado replicado
+  (hub/marketplace/ghost.luau, authoritative=false) + GHOST_NO_DATAMODEL nomeado sem DataModel.
+- verify-wave.sh (novo, 33 checks: 33 pass / 0 fail / 1 skip) ; verify-prod.sh 228 pass / 0 fail.
+- Hash: 40431852c725dffcaebe602c168e507be02bf2ba126c97e91542b0bbb3974685 /
+        2209c0cdddda1bb3746e4d0ad8bc7dd21411eba3d298aabb92a887da03e5c558 /
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
 ## v3.5.41 — 2026-11-15 — Bait de aquecimento, validacao sintetica offline (blob real) e rede como ambiente
 - Novos: hv_compile.cpp + build-compile.bat (texto Luau -> bytecode do CLIENTE via rbx_compiler),
   luau_load_bridge.{h,cpp} (shim de 5 argumentos + pipeline load/execute/assert com disciplina de

@@ -234,6 +234,10 @@ int check_source(lua_State* L, const char* src, size_t len, const char* chunknam
 }
 
 int exec_source(lua_State* L, const char* src, size_t len, const char* chunkname) {
+    // o fonte fica registrado ANTES de compilar: se o chunk estourar, o mapeamento linha->fonte
+    // (e o texto da linha no laudo) ja' existe.
+    debugger_register_chunk(chunkname ? chunkname : "=chunk", src, len);
+
     char* blob = NULL;
     size_t blen = 0;
     int c = compile_source(src, len, &blob, &blen);
@@ -244,7 +248,15 @@ int exec_source(lua_State* L, const char* src, size_t len, const char* chunkname
     int r = luau_load(L, chunkname ? chunkname : "=chunk", blob, blen, 0);
     free(blob);
     if (r != 0) return r;
-    return lua_pcall(L, 0, 0, 0);
+    // message handler: registra o erro com linha + traceback e devolve o objeto ORIGINAL, entao a
+    // mensagem que chega ao chamador continua identica a de antes do v1.1.
+    // Indices RELATIVOS ao topo: exec_source roda tambem no meio de outra pilha (require).
+    int base = lua_gettop(L);              // fn do chunk
+    lua_pushcclosurek(L, debugger_msgh, "dbg_msgh", 0, NULL);
+    lua_insert(L, -2);                     // [msgh(base), fn(base+1)]
+    r = lua_pcall(L, 0, 0, base);
+    lua_remove(L, base);
+    return r;
 }
 
 // ---- W2S (movido de mo-rbx-ui.cpp em 2026-11-15: UI e CLI usam o mesmo dono) ----

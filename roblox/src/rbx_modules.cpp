@@ -73,6 +73,15 @@ static const char* F_META[] = { "getrawmetatable", "setreadonly", "hookmetametho
 static const char* F_CONN[] = { "getconnections", "firesignal", "fireclickdetector", NULL };
 static const char* F_WS[] = { "WebSocket.connect", NULL };
 static const char* F_COMPILER[] = { "rbxcc downlevel", "rbxcc bundle", "rbxcc minify", NULL };
+static const char* F_DEBUGGER[] = {
+    "hv1.debugger.errors", "hv1.debugger.last", "hv1.debugger.count", "hv1.debugger.clear",
+    "hv1.debugger.verbose", "hv1.debugger.chunk", "hv1.debugger.source_line",
+    "hv1.debugger.maptest", "hv1.debugger.trace", NULL
+};
+static const char* F_MARKET[] = {
+    "require", "hv1.marketplace.status", "hv1.marketplace.origin",
+    "hv1.marketplace.root", "hv1.marketplace.clear", NULL
+};
 
 // ---------------- manifesto ----------------
 static RbxModule g_modules[] = {
@@ -112,6 +121,11 @@ static RbxModule g_modules[] = {
       "biblioteca bit estilo LuaJIT sobre uint32 (Luarmor e hubs antigos pedem)" },
     { "compiler",   "tool",           F_COMPILER, NULL,            RBX_MOD_FULL,
       "darklua 0.19.0 pinado: downlevel Luau -> Lua 5.1 e bundle de require('./x')" },
+    // v1.1 (Wave IDE): as duas arestas que faltavam para o usuario depurar e consumir scripts
+    { "debugger",   "wave-ide",       F_DEBUGGER, register_debugger, RBX_MOD_FULL,
+      "pcall/xpcall interceptados (semantica intacta) + linha->fonte do chunk compilado com debugLevel=1; maptest prova a origem da linha" },
+    { "marketplace","wave-hub",       F_MARKET,   register_market,   RBX_MOD_FULL,
+      "require('hv1://marketplace/<nome>'): cache-first em C:\\hv\\marketplace, sha256 conferido (fail-closed), carga unica" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

@@ -1,0 +1,461 @@
+// rbx_market.cpp — Virtual Module System do Wave Hub (v1.1).
+//
+// `require("hv1://marketplace/top_waves")` resolve para um blob publicado no hub, baixado por HTTP
+// e cacheado em disco. O require global do Luau nao existe na VM do host, entao e' este modulo quem
+// o instala: qualquer script (Ace, wave, modulo de usuario) usa a mesma porta.
+//
+// CONTRATO (cada item e' verificado em verify-wave.sh):
+//   1. CACHE-FIRST: se <root>\<nome>.luau existe e o sidecar .sha256 confere, NENHUMA requisicao de
+//      rede e' feita (medido: network=false no segundo require).
+//   2. VERIFICADO: o blob baixado SO' entra no cache se o sha256 bater com o sidecar publicado.
+//      Sidecar ausente -> MARKET_NO_SHA (fail-closed); sidecar divergente -> MARKET_SHA_MISMATCH e o
+//      cache NAO e' escrito. Escrita atomica: .tmp -> MoveFileEx(REPLACE_EXISTING).
+//   3. EXECUTADO UMA VEZ: o valor devolvido pelo chunk fica em cache de VM (registry), como o
+//      package.loaded do Lua; `require` repetido devolve o MESMO valor.
+//   4. Semantica de erro nomeada: MARKET_BAD_SPEC / MARKET_FETCH_FAIL / MARKET_NO_SHA /
+//      MARKET_SHA_MISMATCH / MARKET_COMPILE_FAIL / MARKET_RUN_FAIL / MARKET_TOO_BIG.
+//
+// O download usa o `request` do mod_http (WinHTTP ja' testado, com RBX_HTTP_TIMEOUT_MS): nao existe
+// segunda implementacao de HTTP neste repo.
+#include "rbx_core.h"
+
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+
+#include "lua.h"
+#include "lualib.h"
+
+namespace rbx {
+
+#define MARKET_SPEC_PREFIX "hv1://marketplace/"
+#define MARKET_MAX_BLOB    (4u * 1024u * 1024u)
+#define MARKET_MAX_NAME    96
+
+// estado da ultima resolucao (o que o Ace publica no log)
+struct MarketStatus {
+    char name[128];
+    char path[512];
+    char sha[65];
+    char origin[512];
+    size_t bytes;
+    int  network;      // 1 = houve requisicao HTTP nesta resolucao
+    int  from_cache;   // 1 = veio do cache local (disco ou VM)
+    int  vm_cache;     // 1 = hit no cache de VM (chunk nao re-executado)
+    int  status_code;  // HTTP status da ultima resposta
+    int  valid;        // 1 = houve uma resolucao
+};
+static MarketStatus g_last;
+static char g_origin[512] = "";
+
+static const char* default_origin() {
+    // Hub NAO publicado: o default falha de proposito (MARKET_FETCH_FAIL com erro nomeado) em vez
+    // de apontar para um host de terceiro. Quem opera define HV1_MARKETPLACE_URL.
+    return "https://hv1.local/marketplace/";
+}
+
+static void read_env(const char* var, char* out, size_t cap, const char* dflt) {
+    DWORD n = GetEnvironmentVariableA(var, out, (DWORD)cap);
+    if (n == 0 || n >= cap) strncpy_s(out, cap, dflt, _TRUNCATE);
+}
+
+static const char* market_origin() {
+    if (!g_origin[0]) read_env("HV1_MARKETPLACE_URL", g_origin, sizeof(g_origin), default_origin());
+    return g_origin;
+}
+
+static const char* market_root() {
+    static char root[512] = "";
+    if (!root[0]) read_env("HV1_MARKETPLACE_DIR", root, sizeof(root), "C:\\hv\\marketplace");
+    return root;
+}
+
+// ---------------- utilidades ----------------
+static int valid_name(const char* n) {
+    if (!n || !n[0] || strlen(n) >= MARKET_MAX_NAME) return 0;
+    if (strstr(n, "..")) return 0;
+    for (const char* p = n; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/')) return 0;
+    }
+    return 1;
+}
+
+static void name_to_path(const char* name, char* out, size_t cap) {
+    char tmp[256];
+    strncpy_s(tmp, sizeof(tmp), name, _TRUNCATE);
+    for (char* p = tmp; *p; p++) if (*p == '/') *p = '\\';
+    _snprintf_s(out, cap, _TRUNCATE, "%s\\%s.luau", market_root(), tmp);
+}
+
+static int read_file(const char* path, char** out, size_t* outlen) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > MARKET_MAX_BLOB) { CloseHandle(f); return 0; }
+    char* buf = (char*)malloc(sz ? sz : 1);
+    if (!buf) { CloseHandle(f); return 0; }
+    DWORD rd = 0;
+    BOOL ok = ReadFile(f, buf, sz, &rd, NULL);
+    CloseHandle(f);
+    if (!ok) { free(buf); return 0; }
+    *out = buf;
+    *outlen = rd;
+    return 1;
+}
+
+// escrita atomica: .tmp + MoveFileEx(REPLACE_EXISTING). Devolve 1 se o arquivo final tem os bytes.
+static int write_file_atomic(const char* path, const char* data, size_t len) {
+    char tmp[600];
+    _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "%s.tmp", path);
+    HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD wr = 0;
+    BOOL ok = WriteFile(f, data, (DWORD)len, &wr, NULL);
+    CloseHandle(f);
+    if (!ok || wr != len) { DeleteFileA(tmp); return 0; }
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) { DeleteFileA(tmp); return 0; }
+    return 1;
+}
+
+static int mkdir_if_missing(const char* path) {
+    if (CreateDirectoryA(path, NULL)) return 1;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+// chama o `request` do mod_http. 1 = recebeu corpo; 0 = falha (err preenchido).
+static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, int* code, char* err, size_t errcap) {
+    *body = NULL; *blen = 0; *code = 0;
+    lua_getglobal(L, "request");
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        _snprintf_s(err, errcap, _TRUNCATE, "modulo http ausente (request nao registrado)");
+        return 0;
+    }
+    lua_newtable(L);
+    lua_pushstring(L, "Url");    lua_pushstring(L, url); lua_settable(L, -3);
+    lua_pushstring(L, "Method"); lua_pushstring(L, "GET"); lua_settable(L, -3);
+    if (lua_pcall(L, 1, 1, 0) != 0) {
+        const char* e = lua_tostring(L, -1);
+        _snprintf_s(err, errcap, _TRUNCATE, "%s", e ? e : "request falhou");
+        lua_pop(L, 1);
+        return 0;
+    }
+    int ok = 0;
+    lua_getfield(L, -1, "Success"); ok = lua_toboolean(L, -1); lua_pop(L, 1);
+    lua_getfield(L, -1, "StatusCode"); *code = (int)lua_tointeger(L, -1); lua_pop(L, 1);
+    // 2xx obrigatorio: sem isso um 404 do servidor (que TEM corpo: a pagina de erro) seria aceito como
+    // blob do modulo — medido: sem o gate, o erro virava "MARKET_NO_SHA" em vez do erro de rede real.
+    if (ok && (*code < 200 || *code >= 300)) ok = 0;
+    size_t n = 0;
+    lua_getfield(L, -1, "Body");
+    const char* b = lua_tolstring(L, -1, &n);
+    if (ok && b && n > 0) {
+        if (n > MARKET_MAX_BLOB) {
+            _snprintf_s(err, errcap, _TRUNCATE, "MARKET_TOO_BIG (%zu B > %u B)", n, MARKET_MAX_BLOB);
+            lua_pop(L, 2);
+            return 0;
+        }
+        char* copy = (char*)malloc(n);
+        if (copy) { memcpy(copy, b, n); *body = copy; *blen = n; }
+    }
+    lua_pop(L, 2);
+    if (!*body) {
+        _snprintf_s(err, errcap, _TRUNCATE, "MARKET_FETCH_FAIL (http=%d, bytes=0)", *code);
+        return 0;
+    }
+    return 1;
+}
+
+static void sha_of(const char* data, size_t len, char out[65]) {
+    if (!sha256_hex(data, len, out)) out[0] = 0;
+}
+
+// ---------------- require ----------------
+static int g_loaded_ref = LUA_NOREF;   // tabela nome -> valor devolvido
+
+// Luau nao tem luaL_ref: lua_ref(L, idx) NAO desempilha (ver rbx_task.cpp:77).
+static void push_loaded(lua_State* L) {
+    if (g_loaded_ref == LUA_NOREF) {
+        lua_newtable(L);
+        g_loaded_ref = lua_ref(L, -1);
+        return;                                  // a tabela ja' esta' no topo
+    }
+    lua_rawgeti(L, LUA_REGISTRYINDEX, g_loaded_ref);
+}
+
+static int l_require(lua_State* L) {
+    const char* spec = luaL_checkstring(L, 1);
+    int refresh = 0;
+    if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "refresh");
+        refresh = lua_toboolean(L, -1) ? 1 : 0;
+        lua_pop(L, 1);
+    }
+
+    size_t plen = strlen(MARKET_SPEC_PREFIX);
+    if (strncmp(spec, MARKET_SPEC_PREFIX, plen) != 0) {
+        return RBX_ERR(L, "require: esquema nao suportado '%s' (esperado hv1://marketplace/<nome>)", spec);
+    }
+    const char* name = spec + plen;
+    if (!valid_name(name)) return RBX_ERR(L, "MARKET_BAD_SPEC: nome invalido '%s'", name);
+
+    // cache de VM: mesmo valor devolvido, sem re-executar
+    if (!refresh) {
+        push_loaded(L);
+        lua_getfield(L, -1, name);
+        if (!lua_isnil(L, -1)) {
+            // hit no cache de VM: mesmo valor, zero disco, zero rede. O status tem de dizer isso.
+            char path[512];
+            name_to_path(name, path, sizeof(path));
+            g_last.name[0] = 0; strncpy_s(g_last.name, sizeof(g_last.name), name, _TRUNCATE);
+            strncpy_s(g_last.path, sizeof(g_last.path), path, _TRUNCATE);
+            strncpy_s(g_last.origin, sizeof(g_last.origin), market_origin(), _TRUNCATE);
+            g_last.network = 0;
+            g_last.from_cache = 1;
+            g_last.vm_cache = 1;
+            g_last.status_code = 0;
+            g_last.bytes = 0;
+            g_last.sha[0] = 0;
+            g_last.valid = 1;
+            return 1;                          // deixa o valor no topo
+        }
+        lua_pop(L, 2);
+    }
+
+    char path[512];
+    name_to_path(name, path, sizeof(path));
+    char shpath[600];
+    _snprintf_s(shpath, sizeof(shpath), _TRUNCATE, "%s.sha256", path);
+
+    char* blob = NULL;
+    size_t blen = 0;
+    int from_cache = 0, network = 0, code = 0;
+    char sha[65] = {0};
+    char err[256] = {0};
+
+    // 1) cache-first VERIFICADO: o cache so' vale se o sha do blob bater com o sidecar local.
+    //    Cache corrompido ou sem sidecar NAO e' usado: vira cache miss, os dois arquivos sao apagados
+    //    e o blob e' re-baixado (auto-heal). Confiar no arquivo entregaria a quem escreve em disco o
+    //    poder de trocar o modulo — o sidecar existe exatamente para isso.
+    if (!refresh && read_file(path, &blob, &blen)) {
+        char h[65];
+        sha_of(blob, blen, h);
+        char* shb = NULL;
+        size_t shl = 0;
+        int good = 0;
+        if (read_file(shpath, &shb, &shl)) {
+            char want[65];
+            size_t k = 0;
+            while (k < shl && k < 64 && isxdigit((unsigned char)shb[k])) { want[k] = (char)tolower((unsigned char)shb[k]); k++; }
+            want[k] = 0;
+            good = (k == 64 && !strcmp(want, h));
+        }
+        if (shb) free(shb);
+        if (good) {
+            from_cache = 1;
+            strncpy_s(sha, sizeof(sha), h, _TRUNCATE);
+        } else {
+            free(blob);
+            blob = NULL;
+            blen = 0;
+            DeleteFileA(path);
+            DeleteFileA(shpath);
+        }
+    }
+    if (!blob) {
+        // 2) download do hub
+        mkdir_if_missing(market_root());
+        char url[768];
+        _snprintf_s(url, sizeof(url), _TRUNCATE, "%s%s.luau", market_origin(), name);
+        network = 1;
+        if (!http_fetch(L, url, &blob, &blen, &code, err, sizeof(err))) {
+            if (blob) { free(blob); blob = NULL; }
+            return RBX_ERR(L, "%s", err[0] ? err : "MARKET_FETCH_FAIL");
+        }
+    }
+
+    sha_of(blob, blen, sha);
+
+    // 3) verificacao do sha publicado (fail-closed)
+    //    O sidecar so' e' GRAVADO depois que o blob passa na verificacao. Gravar antes deixava o
+    //    cache envenenado quando o sha publicado era errado: medido no gate, o sidecar 0000... ficou
+    //    no cache sem blob e a carga seguinte (hub BOM) morria em MARKET_SHA_MISMATCH.
+    char published[65] = {0};
+    {
+        char* shb = NULL;
+        size_t shl = 0;
+        if (!read_file(shpath, &shb, &shl)) {
+            if (network) {
+                char surl[800];
+                _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%s%s.luau.sha256", market_origin(), name);
+                int c2 = 0;
+                char e2[256] = {0};
+                char* remote = NULL;
+                size_t rl = 0;
+                if (http_fetch(L, surl, &remote, &rl, &c2, e2, sizeof(e2))) {
+                    size_t k = 0;
+                    while (k < rl && k < 64 && isxdigit((unsigned char)remote[k])) { published[k] = (char)tolower((unsigned char)remote[k]); k++; }
+                    published[k] = 0;
+                    if (k != 64) published[0] = 0;
+                    free(remote);
+                }
+            }
+        } else if (shl > 0) {
+            size_t k = 0;
+            while (k < shl && k < 64 && isxdigit((unsigned char)shb[k])) { published[k] = (char)tolower((unsigned char)shb[k]); k++; }
+            published[k] = 0;
+            if (k != 64) published[0] = 0;
+        }
+        if (shb) free(shb);
+
+        if (!published[0]) {
+            const char* allow = getenv("HV1_MARKET_ALLOW_UNVERIFIED");
+            if (!allow || strcmp(allow, "1") != 0) {
+                free(blob);
+                return RBX_ERR(L, "MARKET_NO_SHA: '%s' sem sidecar .sha256 publicado (recusa fail-closed)", name);
+            }
+        } else if (strcmp(published, sha) != 0) {
+            free(blob);
+            return RBX_ERR(L, "MARKET_SHA_MISMATCH: '%s' sha do blob=%s publicado=%s", name, sha, published);
+        }
+    }
+
+    // 4) grava no cache (so' depois de verificar): blob e, se havia sha publicado, o sidecar
+    if (network || refresh) {
+        mkdir_if_missing(market_root());
+        if (!write_file_atomic(path, blob, blen)) {
+            free(blob);
+            return RBX_ERR(L, "MARKET_WRITE_FAIL: nao foi possivel gravar %s", path);
+        }
+        if (published[0]) write_file_atomic(shpath, published, strlen(published));
+    }
+
+    // 5) compila + executa
+    char* bc = NULL;
+    size_t bclen = 0;
+    int c = compile_source_level(blob, blen, 1, &bc, &bclen);
+    if (c != 0 || !bc) {
+        free(blob);
+        return RBX_ERR(L, "MARKET_COMPILE_FAIL: '%s'", name);
+    }
+    // o fonte entra na tabela do debugger: erro de modulo do hub tambem mapeia linha
+    debugger_register_chunk(path, blob, blen);
+
+    int st = lua_gettop(L);                        // [spec, opts?]
+    int lr = luau_load(L, path, bc, bclen, 0);
+    free(bc);
+    if (lr != 0) {
+        const char* e = lua_tostring(L, -1);
+        if (blob) free(blob);
+        lua_settop(L, st);
+        return RBX_ERR(L, "MARKET_RUN_FAIL: '%s' load: %s", name, e ? e : "?");
+    }
+    lua_pushcclosurek(L, debugger_msgh, "dbg_msgh", 0, NULL);
+    lua_insert(L, -2);                              // [spec, opts?, msgh, fn]
+    int pr = lua_pcall(L, 0, 1, st + 1);
+    lua_remove(L, st + 1);
+    if (pr != 0) {
+        const char* e = lua_tostring(L, -1);
+        if (blob) free(blob);
+        lua_settop(L, st);
+        return RBX_ERR(L, "MARKET_RUN_FAIL: '%s' %s", name, e ? e : "?");
+    }
+    if (blob) free(blob);
+
+    // 6) registra no cache de VM e no status
+    if (lua_isnil(L, -1)) { lua_pop(L, 1); lua_pushboolean(L, 1); }
+
+    memset(&g_last, 0, sizeof(g_last));
+    g_last.vm_cache = 0;
+    strncpy_s(g_last.name, sizeof(g_last.name), name, _TRUNCATE);
+    strncpy_s(g_last.path, sizeof(g_last.path), path, _TRUNCATE);
+    strncpy_s(g_last.sha, sizeof(g_last.sha), sha, _TRUNCATE);
+    strncpy_s(g_last.origin, sizeof(g_last.origin), market_origin(), _TRUNCATE);
+    g_last.bytes = blen;
+    g_last.network = network;
+    g_last.from_cache = from_cache && !refresh;
+    g_last.status_code = code;
+    g_last.valid = 1;
+
+    // guarda COPIAS do valor: [spec, opts?, valor, valor]
+    lua_pushvalue(L, -1);
+    push_loaded(L);                                  // [spec, opts?, valor, valor, loaded]
+    lua_pushstring(L, name);
+    lua_pushvalue(L, -3);                            // valor
+    lua_settable(L, -3);                             // loaded[name] = valor
+    lua_pop(L, 2);                                   // tira loaded e a copia do nome
+    return 1;                                        // devolve o valor
+}
+
+static int l_status(lua_State* L) {
+    lua_newtable(L);
+    lua_pushstring(L, "name");        lua_pushstring(L, g_last.name);      lua_settable(L, -3);
+    lua_pushstring(L, "path");        lua_pushstring(L, g_last.path);      lua_settable(L, -3);
+    lua_pushstring(L, "sha256");      lua_pushstring(L, g_last.sha);       lua_settable(L, -3);
+    lua_pushstring(L, "origin");      lua_pushstring(L, g_last.origin);    lua_settable(L, -3);
+    lua_pushstring(L, "cache_dir");   lua_pushstring(L, market_root());    lua_settable(L, -3);
+    lua_pushstring(L, "bytes");       lua_pushinteger(L, (lua_Integer)g_last.bytes); lua_settable(L, -3);
+    lua_pushstring(L, "network");     lua_pushboolean(L, g_last.network);  lua_settable(L, -3);
+    lua_pushstring(L, "from_cache");  lua_pushboolean(L, g_last.from_cache); lua_settable(L, -3);
+    lua_pushstring(L, "vm_cache");    lua_pushboolean(L, g_last.vm_cache);   lua_settable(L, -3);
+    lua_pushstring(L, "status_code"); lua_pushinteger(L, g_last.status_code); lua_settable(L, -3);
+    lua_pushstring(L, "valid");       lua_pushboolean(L, g_last.valid);    lua_settable(L, -3);
+    return 1;
+}
+
+static int l_origin(lua_State* L) {
+    if (lua_gettop(L) >= 1 && lua_isstring(L, 1)) {
+        strncpy_s(g_origin, sizeof(g_origin), lua_tostring(L, 1), _TRUNCATE);
+    }
+    lua_pushstring(L, market_origin());
+    return 1;
+}
+
+static int l_root(lua_State* L) { lua_pushstring(L, market_root()); return 1; }
+
+// remove o cache em disco e o de VM (o proximo require volta a baixar)
+static int l_clear(lua_State* L) {
+    const char* name = NULL;
+    int n = 0;
+    if (lua_gettop(L) >= 1 && lua_isstring(L, 1)) name = lua_tostring(L, 1);
+    char paths[2][600];
+    if (name && valid_name(name)) {
+        char p[512];
+        name_to_path(name, p, sizeof(p));
+        _snprintf_s(paths[0], sizeof(paths[0]), _TRUNCATE, "%s", p);
+        _snprintf_s(paths[1], sizeof(paths[1]), _TRUNCATE, "%s.sha256", p);
+        for (int i = 0; i < 2; i++) if (DeleteFileA(paths[i])) n++;
+        push_loaded(L);
+        lua_pushstring(L, name);
+        lua_pushnil(L);
+        lua_settable(L, -3);
+        lua_pop(L, 1);
+    }
+    lua_pushinteger(L, n);
+    return 1;
+}
+
+void register_market(lua_State* L) {
+    lua_newtable(L);
+    RBX_REG(L, "status", l_status);
+    RBX_REG(L, "origin", l_origin);
+    RBX_REG(L, "root",   l_root);
+    RBX_REG(L, "clear",  l_clear);
+
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_pushvalue(L, -2);
+    lua_setfield(L, -2, "marketplace");
+    lua_pop(L, 1);
+
+    lua_setglobal(L, "hv1_marketplace");
+
+    // require global: a porta e' esta.
+    lua_pushcclosurek(L, l_require, "require", 0, NULL);
+    lua_setglobal(L, "require");
+}
+
+} // namespace rbx

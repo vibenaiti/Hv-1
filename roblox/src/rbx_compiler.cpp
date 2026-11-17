@@ -165,10 +165,10 @@ private:
     uint32_t k_;
 };
 
-static bool compile_impl(const char* src, size_t len, Luau::BytecodeEncoder* enc, std::string* out) {
+static bool compile_impl_level(const char* src, size_t len, Luau::BytecodeEncoder* enc, int debug_level, std::string* out) {
     Luau::CompileOptions opts;
     opts.optimizationLevel = 1;   // 1 = otimizacoes seguras (mesmo default do studio)
-    opts.debugLevel = 1;          // mantem linha/funcao para traceback
+    opts.debugLevel = debug_level; // 1 mantem linha/funcao para traceback; 0 remove a tabela de linhas
     try {
         *out = Luau::compile(std::string(src, len), opts, Luau::ParseOptions(), enc);
     } catch (const std::exception&) {
@@ -176,6 +176,10 @@ static bool compile_impl(const char* src, size_t len, Luau::BytecodeEncoder* enc
     }
     // blob de erro do Luau comeca com byte 0 (BytecodeBuilder::getError); bytecode valido nao.
     return !out->empty() && (unsigned char)(*out)[0] != 0;
+}
+
+static bool compile_impl(const char* src, size_t len, Luau::BytecodeEncoder* enc, std::string* out) {
+    return compile_impl_level(src, len, enc, 1, out);
 }
 
 static int copy_out(const std::string& s, char** blob, size_t* bloblen) {
@@ -200,6 +204,20 @@ int compile_source(const char* src, size_t len, char** blob, size_t* bloblen) {
 
 int compile_source_client(const char* src, size_t len, char** blob, size_t* bloblen) {
     return compile_source_variant(src, len, 1, blob, bloblen, NULL, NULL);
+}
+
+// Compilacao com debugLevel explicito: e' a prova de que a LINHA de um erro vem da tabela de linhas
+// do bytecode (debugLevel=1) e nao de heuristica de texto — com level 0 a mensagem sai sem
+// "chunk:linha:". Usado por hv1.debugger.maptest().
+int compile_source_level(const char* src, size_t len, int debug_level, char** blob, size_t* bloblen) {
+    if (!src || !blob || !bloblen) return -1;
+    std::string out;
+    if (!compile_impl_level(src, len, NULL, debug_level, &out)) {
+        *blob = NULL;
+        *bloblen = 0;
+        return -2;
+    }
+    return copy_out(out, blob, bloblen);
 }
 
 // Igual ao compile_source_client(), mas quando o fonte tem erro de SINTAXE devolve a localizacao:
@@ -267,7 +285,8 @@ int compile_source_variant(const char* src, size_t len, int variant, char** blob
 }
 
 // ---------------- selftest do encoder (roda DENTRO do binario, no --selftest) ----------------
-static bool sha256_hex(const void* data, size_t n, char out[65]) {
+// sha256 hex: exportado (rbx_core.h) — o encoder selftest e o marketplace usam a MESMA implementacao.
+bool sha256_hex(const void* data, size_t n, char out[65]) {
     out[0] = 0;
     BCRYPT_ALG_HANDLE alg = NULL;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0) return false;
