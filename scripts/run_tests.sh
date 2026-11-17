@@ -27,9 +27,15 @@ echo "== verify-prod (build + checagens) =="
 bash roblox/tool/verify-prod.sh > "$PROD_OUT" 2>&1; PROD=$?
 grep -E '^TOTAL' "$PROD_OUT" || tail -3 "$PROD_OUT"
 
+# v1.1: debugger / mirror / hub. Sem esta linha o gate novo existiria e ninguem o executaria.
+WAVE_OUT=${WAVE_OUT:-C:/hv/run_tests_wave.txt}
+echo "== verify-wave (v1.1: debugger, mirror, hub) =="
+bash roblox/tool/verify-wave.sh > "$WAVE_OUT" 2>&1; WAVE=$?
+grep -E '^TOTAL|SKIP ' "$WAVE_OUT" || tail -3 "$WAVE_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION verify-prod=$PROD verify-all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION verify-prod=$PROD verify-wave=$WAVE verify-all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$ALL" -eq 0 ]
