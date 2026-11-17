@@ -470,7 +470,12 @@ static PoBuildSig g_sig[16]; static int g_sig_n = 0;         // mapa carregado (
 static int g_upd_sig = 0;                                    // --update-signatures (escreve a derivacao no mapa)
 static int g_uid_strict = 0;                                 // --uid-strict: proibe a memoria de corrigir o hint
 static int g_sig_strict_build = 0;                          // --sig-strict-build (teste: usa a versao mesmo nao confiavel)
-static const PoBuildSig* g_sig_hit = NULL;                    // entrada do mapa que casou (NULL = bancada)                  // --players-va (opcional: se --dm-va veio, usa o servico medido)
+static const PoBuildSig* g_sig_hit = NULL;                    // entrada do mapa que casou (NULL = bancada)
+static int g_no_auto_cal = 0;                                 // --no-auto-calibrate (volta ao fail-closed puro)
+static int g_auto_cal = 0, g_sig_persisted = 0;               // resultado da auto-calibracao (Day-1)
+static char g_auto_cal_verdict[360] = {0};
+static unsigned long long g_stress_prev_pid = 0;              // --stress-test <pid antigo> (cenario de reboot)
+static char g_stress_result[160] = "n/a";                  // --players-va (opcional: se --dm-va veio, usa o servico medido)
 // relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
 // censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
 static unsigned long long qpc_us(void) {
@@ -726,7 +731,38 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                    build_known ? bd.version : "-", bd.hash, sig ? "HIT" : (build_known ? "MISS" : "N/A"),
                    g_sig_n, sp);
             if (build_known && !sig) {
-                printf("RUN=REFUSED ERROR_UNKNOWN_BUILD (build %s nao esta no mapa %s)\n", bd.version, sp);
+                // ---- AUTO-CALIBRACAO (Day-1): build nova -> deriva pela ancora e PERSISTE no mapa ----
+                if (g_no_auto_cal) {
+                    printf("RUN=REFUSED ERROR_UNKNOWN_BUILD (build %s fora do mapa; --no-auto-calibrate)\n", bd.version);
+                    write_refused_json(out_json, "", "ERROR_UNKNOWN_BUILD", "N/A", "DENY_UNKNOWN_BUILD", 0, 0, 0, 0,
+                                       0, place_known ? hint_pid : 0, applied_timeout, "false", "-", 0, modname, pid, "");
+                    return 5;
+                }
+                PoDeriveReport dv; memset(&dv, 0, sizeof(dv));
+                int dvok = po_derive_vm_functions(pid, modname, NULL, &dv);
+                printf("RUN auto-calib: build %s nao esta no mapa -> derivacao=%s erro=%s\n",
+                       bd.version, dvok ? "OK" : "FAIL", dv.error);
+                printf("RUN auto-calib: %s\n", dv.verdict);
+                g_auto_cal = dvok ? 1 : 0;
+                snprintf(g_auto_cal_verdict, sizeof(g_auto_cal_verdict), "%s", dv.verdict);
+                if (dvok) {
+                    char why[220] = {0};
+                    po_update_signatures(sp, g_sig, g_sig_n, bd.version, &dv, why, sizeof(why));
+                    g_sig_persisted = 1;
+                    printf("RUN auto-calib: %s\n", why);
+                    g_sig_n = po_load_build_signatures(sp, g_sig, 16);     // a entrada nova vale JA nesta execucao
+                    sig = po_build_sig_find(g_sig, g_sig_n, bd.version);
+                    g_sig_hit = sig;
+                    printf("RUN auto-calib: mapa recarregado n=%d entrada=%s\n", g_sig_n, sig ? "HIT" : "MISS");
+                } else {
+                    printf("RUN=REFUSED ERROR_UNKNOWN_BUILD (build %s: auto-calibracao falhou: %s)\n", bd.version, dv.error);
+                    write_refused_json(out_json, "", "ERROR_UNKNOWN_BUILD", "N/A", "DENY_UNKNOWN_BUILD", 0, 0, 0, 0,
+                                       0, place_known ? hint_pid : 0, applied_timeout, "false", "-", 0, modname, pid, "");
+                    return 5;
+                }
+            }
+            if (build_known && !sig) {
+                printf("RUN=REFUSED ERROR_UNKNOWN_BUILD (build %s continua fora do mapa apos auto-calibracao)\n", bd.version);
                 write_refused_json(out_json, "", "ERROR_UNKNOWN_BUILD", "N/A", "DENY_UNKNOWN_BUILD", 0, 0, 0, 0,
                                    0, place_known ? hint_pid : 0, applied_timeout, "false", "-", 0, modname, pid, "");
                 return 5;
@@ -930,6 +966,23 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                          su.mismatch ? "true" : "false", nl,
                          g_sig_hit ? g_sig_hit->build_id : "-", nl,
                          g_sig_hit ? "map" : "flags", nl);
+                strncat(pextra, tail, sizeof(pextra) - strlen(pextra) - 1);
+            }
+            {   // auto-calibracao (Day-1) + stress test: sempre publicados
+                char nl = (char)10;
+                char tail[420];
+                snprintf(g_stress_result, sizeof(g_stress_result), "%s",
+                         !g_stress_prev_pid ? "n/a" :
+                         (g_stress_prev_pid != (unsigned long long)pid && pr.certified && place_known)
+                             ? "REBOOT_OK" : "REBOOT_FAIL");
+                snprintf(tail, sizeof(tail),
+                         ",%c  \"auto_calibrated\": %s,%c  \"signature_persisted\": %s,%c"
+                         "  \"auto_calibration\": \"%s\",%c  \"signature_hash\": \"%s\",%c"
+                         "  \"stress_test_result\": \"%s\",%c  \"stress_prev_pid\": %llu%c",
+                         nl, g_auto_cal ? "true" : "false", nl, g_sig_persisted ? "true" : "false", nl,
+                         g_auto_cal_verdict[0] ? g_auto_cal_verdict : "-", nl,
+                         g_sig_hit && g_sig_hit->has_hash ? g_sig_hit->hash : "-", nl,
+                         g_stress_result, nl, g_stress_prev_pid, nl);
                 strncat(pextra, tail, sizeof(pextra) - strlen(pextra) - 1);
             }
             if (!pr.certified) {
@@ -1460,6 +1513,8 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--update-signatures")) g_upd_sig = 1;
         if (!strcmp(argv[i], "--uid-strict")) g_uid_strict = 1;
         if (!strcmp(argv[i], "--sig-strict-build")) g_sig_strict_build = 1;
+        if (!strcmp(argv[i], "--no-auto-calibrate")) g_no_auto_cal = 1;
+        if (!strcmp(argv[i], "--stress-test") && i + 1 < argc) g_stress_prev_pid = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--players-va") && i + 1 < argc) g_players_va = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;

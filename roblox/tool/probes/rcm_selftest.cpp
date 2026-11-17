@@ -543,6 +543,26 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --sig-append <path> <build_id> <throw> <rawrun> <fcall> <delta> : testa a PERSISTENCIA do mapa
+    if (!strcmp(argv[1], "--sig-append")) {
+        if (argc < 7) { printf("uso: --sig-append <path> <build_id> <throw> <rawrun> <fcall> <delta>\n"); return 1; }
+        PoBuildSig list[16]; int n = po_load_build_signatures(argv[2], list, 16);
+        if (n < 0) { printf("SIGAPPEND=FAIL mapa ilegivel\n"); return 2; }
+        PoDeriveReport d; memset(&d, 0, sizeof(d));
+        d.ok = 1; d.throw_rva = strtoull(argv[4], NULL, 0); d.rawrun_rva = strtoull(argv[5], NULL, 0);
+        d.f_call_rva = strtoull(argv[6], NULL, 0); d.delta_rawrun_throw = (long long)strtoll(argv[7], NULL, 0);
+        d.throw_hits = 1; d.rawrun_hits = 1; d.fcall_aob_hits = 3; d.fcall_xref_sites = 1;
+        char why[220] = {0};
+        int r = po_update_signatures(argv[2], list, n, argv[3], &d, why, sizeof(why));
+        printf("SIGAPPEND r=%d n_antes=%d %s\n", r, n, why);
+        int n2 = po_load_build_signatures(argv[2], list, 16);
+        const PoBuildSig* s = po_build_sig_find(list, n2, argv[3]);
+        printf("SIGAPPEND n_depois=%d entrada=%s throw=0x%llX rawrun=0x%llX f_call=0x%llX\n",
+               n2, s ? "HIT" : "MISS", s ? s->throw_rva : 0, s ? s->rawrun_rva : 0, s ? s->f_call_rva : 0);
+        printf("SIGAPPEND=%s\n", (s && s->throw_rva == d.throw_rva) ? "OK" : "FAIL");
+        return (s && s->throw_rva == d.throw_rva) ? 0 : 2;
+    }
+
     // --builds <path> : lista o mapa de assinaturas
     if (!strcmp(argv[1], "--builds")) {
         const char* path = argc > 2 ? argv[2] : "C:/Users/Administrator/work/hv-1/build_signatures.json";

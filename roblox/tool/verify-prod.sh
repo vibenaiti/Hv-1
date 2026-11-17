@@ -604,6 +604,57 @@ else
   sk "sem cliente vivo: derivacao por ancora nao rodou"
 fi
 
+echo "== 5u. Day-1: auto-calibracao, persistencia do mapa, alias de build e stress de reboot =="
+# (a) persistencia: entrada nova entra no mapa e o mapa continua JSON valido
+cp /c/Users/Administrator/work/hv-1/build_signatures.json C:/hv/sig_persist.json
+"$SELFTEST" --sig-append C:/hv/sig_persist.json 0.999.0.test 0x111 0x222 0x333 -48 > C:/hv/sigapp.txt 2>&1
+grep -E 'SIGAPPEND' C:/hv/sigapp.txt | sed 's/^/    /'
+ck "$(grep -m1 'SIGAPPEND=' C:/hv/sigapp.txt)" "SIGAPPEND=OK" "entrada nova gravada e recarregada (persistencia)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/sig_persist.json'));print(len(d['builds']),d['builds'][-1]['build_id'],d['builds'][-1]['throw_rva'])" 2>&1)" \
+   "4 0.999.0.test 273" "mapa apos append: 4 builds, JSON valido, RVAs derivados dentro"
+# (b) auto-calibracao que FALHA (alvo sem as AOBs) -> erro nomeado + exit 5
+start_victim
+DMA=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_sem_747.json --sig-strict-build \
+    --dm-va "$DMA" --out C:/hv/d1_autocal.json > C:/hv/d1_autocal.log 2>&1
+RC=$?
+ck "$RC" 5 "auto-calibracao falhou -> exit 5 (nao executa)"
+grep -E 'RUN auto-calib' C:/hv/d1_autocal.log | sed 's/^/    /'
+ck "$(grep -c 'auto-calibracao falhou: ERROR_DERIVE_INCOMPLETE' C:/hv/d1_autocal.log)" 1 "o log nomeia a etapa que falhou"
+ck "$(grep -c 'hits=5' C:/hv/d1_autocal.log)" 1 "AOB do throw com 5 hits na bancada -> unicidade recusa (fail-closed)"
+# (c) alias de build: 0.747.0.7471481 resolve para o hash 4ea8e85481e34f46
+"$PY" -c "
+import json,io
+m={'builds':[{'build_id':'0.747.0.7471481','hash':'4ea8e85481e34f46','off_place_id':416,'off_children':112,
+              'off_uid':72,'off_parent':64,'throw_rva':None,'rawrun_rva':None,'f_call_rva':None,
+              'measured':'alias de teste (offsets da bancada, hash real do cliente)'}]}
+io.open(r'C:/hv/sig_alias.json','w',encoding='utf-8').write(json.dumps(m,indent=2))" 2>&1 | sed 's/^/    /'
+start_victim
+DMB=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_alias.json --sig-strict-build \
+    --dm-va "$DMB" --out C:/hv/alias.json > C:/hv/alias.log 2>&1
+grep -E 'RUN sig: build=|RUN sig: off_place' C:/hv/alias.log | sed 's/^/    /'
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/alias.json'));print(d['signature_build'],d['signature_hash'],d['signature_source'])" 2>&1)" \
+   "0.747.0.7471481 4ea8e85481e34f46 map" "alias resolve para o hash do cliente e a fonte e' o mapa"
+# (d) stress REBOOT: PID muda, certificacao e place_id continuam
+start_victim
+P1=$PID; L1=$L
+"$HVDR" "$P1" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L1" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_fix.json --sig-strict-build \
+    --dm-va "$DMA" --stress-test 999999 --out C:/hv/stress1.json > C:/hv/stress1.log 2>&1
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+start_victim
+P2=$PID
+DM2=$("$SELFTEST" --census "$P2" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+"$HVDR" "$P2" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --signatures C:/hv/sig_fix.json --sig-strict-build \
+    --dm-va "$DM2" --stress-test "$P1" --out C:/hv/stress2.json > C:/hv/stress2.log 2>&1
+echo "    pid_antes=$P1 pid_depois=$P2"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/stress2.json'));print(d['stress_test_result'],d['stress_prev_pid'],d['player_certified'],d['place_id'],d['ret_num'])" 2>&1)" \
+   "REBOOT_OK $P1 True 987654321 42" "reboot: PID novo, LocalPlayer certificado, place_id e retorno 42"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

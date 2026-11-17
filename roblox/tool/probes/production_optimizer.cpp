@@ -1474,37 +1474,59 @@ int po_update_signatures(const char* path, const PoBuildSig* list, int n, const 
                          const PoDeriveReport* d, char* why, size_t cap) {
     FILE* f = fopen(path, "wb");
     if (!f) { snprintf(why, cap, "nao abriu %s", path); return 0; }
-    fprintf(f, "{\n  \"_comment\": \"Mapa de builds do hv-1 (atualizado por --update-signatures). Campo null = nao medido.\",\n"
-               "  \"_schema\": 1,\n  \"builds\": [\n");
     int upd = 0;
+    int append_new = (d && d->ok) ? 1 : 0;                 // build fora do mapa: a derivacao ENTRA no arquivo
+    for (int i = 0; i < n; i++) if (!strcmp(list[i].build_id, build_id)) append_new = 0;
+    fprintf(f, "{\n  \"_comment\": \"Mapa de builds do hv-1 (auto-calibrado/atualizado). null = nao medido.\",\n"
+               "  \"_schema\": 1,\n  \"builds\": [\n");
     for (int i = 0; i < n; i++) {
         const PoBuildSig* s = &list[i];
         int is_t = !strcmp(s->build_id, build_id);
         if (is_t) upd = 1;
-        fprintf(f, "    {\n      \"build_id\": \"%s\",\n      \"hash\": %s%s%s,\n",
-                s->build_id, s->has_hash ? "\"" : "", s->has_hash ? s->hash : "null", s->has_hash ? "\"" : "");
-        fprintf(f, "      \"off_place_id\": %llu,\n      \"off_children\": %llu,\n",
-                s->has_place_id ? s->off_place_id : 0ULL, s->has_children ? s->off_children : 0ULL);
-        fprintf(f, "      \"off_uid\": %s%llu%s,\n      \"off_parent\": %s%llu%s,\n",
-                s->has_uid ? "" : "null", s->has_uid ? s->off_uid : 0ULL, s->has_uid ? "" : "",
-                s->has_parent ? "" : "null", s->has_parent ? s->off_parent : 0ULL, s->has_parent ? "" : "");
-        if (is_t && d && d->ok)
+        fprintf(f, "    {\n      \"build_id\": \"%s\",\n", s->build_id);
+        if (s->has_hash) fprintf(f, "      \"hash\": \"%s\",\n", s->hash);
+        else             fprintf(f, "      \"hash\": null,\n");
+        if (s->has_place_id) fprintf(f, "      \"off_place_id\": %llu,\n", s->off_place_id);
+        else                 fprintf(f, "      \"off_place_id\": null,\n");
+        if (s->has_children) fprintf(f, "      \"off_children\": %llu,\n", s->off_children);
+        else                 fprintf(f, "      \"off_children\": null,\n");
+        if (s->has_uid) fprintf(f, "      \"off_uid\": %llu,\n", s->off_uid);
+        else            fprintf(f, "      \"off_uid\": null,\n");
+        if (s->has_parent) fprintf(f, "      \"off_parent\": %llu,\n", s->off_parent);
+        else               fprintf(f, "      \"off_parent\": null,\n");
+        if (is_t && d && d->ok) {
             fprintf(f, "      \"throw_rva\": %llu,\n      \"rawrun_rva\": %llu,\n      \"f_call_rva\": %llu,\n"
-                       "      \"delta_rawrun_throw\": %lld,\n      \"measured\": \"derivado por po_derive_vm_functions em %s (throw hits=%d, rawrun hits=%d, f_call aob=%d xref=%d)\"\n",
+                       "      \"delta_rawrun_throw\": %lld,\n"
+                       "      \"measured\": \"derivado por po_derive_vm_functions em %s (throw hits=%d, rawrun hits=%d, f_call aob=%d xref=%d)\"\n",
                     d->throw_rva, d->rawrun_rva, d->f_call_rva, d->delta_rawrun_throw, build_id,
                     d->throw_hits, d->rawrun_hits, d->fcall_aob_hits, d->fcall_xref_sites);
-        else
-            fprintf(f, "      \"throw_rva\": %s%llu%s,\n      \"rawrun_rva\": %s%llu%s,\n      \"f_call_rva\": %s%llu%s,\n"
-                       "      \"delta_rawrun_throw\": %s%lld%s,\n      \"measured\": \"%s\"\n",
-                    s->has_throw ? "" : "null", s->has_throw ? s->throw_rva : 0ULL, s->has_throw ? "" : "",
-                    s->has_rawrun ? "" : "null", s->has_rawrun ? s->rawrun_rva : 0ULL, s->has_rawrun ? "" : "",
-                    s->has_f_call ? "" : "null", s->has_f_call ? s->f_call_rva : 0ULL, s->has_f_call ? "" : "",
-                    s->has_delta ? "" : "null", s->delta_rawrun_throw, s->has_delta ? "" : "", s->measured);
-        fprintf(f, "    }%s\n", (i + 1 < n) ? "," : "");
+        } else {
+            if (s->has_throw) fprintf(f, "      \"throw_rva\": %llu,\n", s->throw_rva);
+            else              fprintf(f, "      \"throw_rva\": null,\n");
+            if (s->has_rawrun) fprintf(f, "      \"rawrun_rva\": %llu,\n", s->rawrun_rva);
+            else               fprintf(f, "      \"rawrun_rva\": null,\n");
+            if (s->has_f_call) fprintf(f, "      \"f_call_rva\": %llu,\n", s->f_call_rva);
+            else               fprintf(f, "      \"f_call_rva\": null,\n");
+            if (s->has_delta) fprintf(f, "      \"delta_rawrun_throw\": %lld,\n", s->delta_rawrun_throw);
+            else              fprintf(f, "      \"delta_rawrun_throw\": null,\n");
+            fprintf(f, "      \"measured\": \"%s\"\n", s->measured);
+        }
+        fprintf(f, "    }%s\n", (i + 1 < n || append_new) ? "," : "");
+    }
+    if (append_new) {
+        fprintf(f, "    {\n      \"build_id\": \"%s\",\n      \"hash\": null,\n"
+                   "      \"off_place_id\": null,\n      \"off_children\": null,\n"
+                   "      \"off_uid\": null,\n      \"off_parent\": null,\n"
+                   "      \"throw_rva\": %llu,\n      \"rawrun_rva\": %llu,\n      \"f_call_rva\": %llu,\n"
+                   "      \"delta_rawrun_throw\": %lld,\n"
+                   "      \"measured\": \"AUTO-CALIBRADO pela ancora do throw em %s (throw hits=%d, rawrun hits=%d, f_call aob=%d xref=%d). off_* NAO medidos: meca os campos do DM/do jogador nesta build\"\n    }\n",
+                build_id, d->throw_rva, d->rawrun_rva, d->f_call_rva, d->delta_rawrun_throw, build_id,
+                d->throw_hits, d->rawrun_hits, d->fcall_aob_hits, d->fcall_xref_sites);
+        upd = 1;
     }
     fprintf(f, "  ]\n}\n");
     fclose(f);
-    if (why && cap) snprintf(why, cap, "%s (%s)", upd ? "entrada atualizada" : "entrada nova", path);
+    if (why && cap) snprintf(why, cap, "%s (%s)", upd ? "entrada atualizada/nova" : "nada a atualizar", path);
     return upd;
 }
 
