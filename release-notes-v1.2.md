@@ -2,7 +2,7 @@
 
 Data: 2026-11-17
 Base: v1.1 (228/228 prod + 39/39 wave-gate). **Sem regressão:** `verify-prod.sh` 228 pass / 0 fail,
-`verify-wave.sh` 39 pass / 0 fail, gate novo `verify-composer.sh` 27 pass / 0 fail.
+`verify-wave.sh` 39 pass / 0 fail, gate novo `verify-composer.sh` 30 pass / 0 fail.
 
 ## O que entra
 
@@ -37,7 +37,7 @@ Base: v1.1 (228/228 prod + 39/39 wave-gate). **Sem regressão:** `verify-prod.sh
 
 | Medida | Valor |
 |---|---|
-| Gate v1.2 `verify-composer.sh` | **27 pass / 0 fail / 0 skip** |
+| Gate v1.2 `verify-composer.sh` | **30 pass / 0 fail / 0 skip** |
 | Gate v1.1 `verify-wave.sh` | 39 pass / 0 fail / 1 skip (mirror sem DataModel) |
 | Suíte v1.0 `verify-prod.sh` | **228 pass / 0 fail / 0 skip** |
 | Selftest Luau + encoder | 89 pass / 0 fail |
@@ -48,6 +48,15 @@ Base: v1.1 (228/228 prod + 39/39 wave-gate). **Sem regressão:** `verify-prod.sh
 | Ace v1.2 | 16 PASS / 0 FAIL (blob 5410 B) |
 
 Provas: `C:/hv/v12-composer-gate.log`, `C:/hv/v12_wave.out.luau`, `roblox/docs/WAVE-COMPOSER-v1.2.md`.
+
+## Correções nascidas da medição (nesta versão)
+
+1. **`pcall` aninhado contava duas vezes** → `HV_CPU` dava 112,70 % do frame. Guarda de profundidade
+   (`prof_hook_enter/leave`); regressão no gate (`cpu_ms <= frame_ms`, `bad=0`).
+2. **`stress()` escrevia no slot `pcall`** — tempo sintético virava custo atribuído ao produto no
+   relatório seguinte. O stress agora devolve `total_ms`/`per_call_us` sem tocar em slot nenhum.
+3. **`hv_dr 0 --compose` morria em "alvo nao encontrado"** antes de compor: `--compose` é resolvido
+   antes do PID.
 
 ## Limites declarados
 
@@ -61,10 +70,10 @@ Provas: `C:/hv/v12-composer-gate.log`, `C:/hv/v12_wave.out.luau`, `roblox/docs/W
 ## Binários
 
 ```
-mo-rbx-host.exe  68a74236a61dbc3d6d985a268fba0f9277b9fd6eedc83970d71d6d8c63df4376
-mo-rbx-ui.exe    1508d1e7b86cc5ac67e82cd23b340981efd20cfd1186f332157913432906058a
+mo-rbx-host.exe  3e525f0afd7400e3931aa2591a221fdcd8b9ddc28d28a998549a1f34206748d3
+mo-rbx-ui.exe    def5a5ac11efd8696d734630b4ff3eebbb224f264551717cb8fc1dcdf31281d4
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-hv_dr.exe        a9719c7a961a6c273621387f862527435fce76c2b2d28b216d0d82ee1f4d140f
+hv_dr.exe        23eecba55da8c6a1b01e0b117184fcda97c2d4a8c1ba63c001ec7194acbde221
 ```
 
 ## Arquivos
@@ -91,7 +100,7 @@ roblox/docs/WAVE-COMPOSER-v1.2.md           (novo)  laudo
 ## Upgrade
 
 ```
-bash roblox/tool/verify-composer.sh   # 27/0/0
+bash roblox/tool/verify-composer.sh   # 30/0/0 (sem --no-build)
 bash roblox/tool/verify-wave.sh       # 39/0/1 (skip = mirror sem DataModel)
 bash roblox/tool/verify-prod.sh       # 228/0/0
 ```

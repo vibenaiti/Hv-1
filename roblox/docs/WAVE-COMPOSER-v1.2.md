@@ -80,6 +80,10 @@ interno. Conserto: guarda de profundidade (`prof_hook_enter/leave`) — só o ho
 registra, e o `require` participa do mesmo guarda. Regressão no gate:
 `cpu_ms <= frame_ms (sem contagem dupla)` com `bad=0` em 30 frames.
 
+**Segundo bug, também da medição:** `hv1.profiler.stress()` somava o tempo sintético no slot `pcall`,
+então o relatório seguinte atribuía ao produto um custo que não houve. Agora o stress devolve
+`total_ms`/`per_call_us` sem escrever em slot nenhum.
+
 **HUD:** `HV_CPU: 0.08ms/frame` (formato verificado por regex no gate). `Instance.new` não existe
 neste VM (ABSENT desde a v1.0), então o Ace tenta criar o `TextLabel` e, quando não consegue, emite as
 mesmas linhas no console com `ACE HUD_MODE=console` — HUD que finge existir seria pior que a ausência.
@@ -140,7 +144,7 @@ ACE DONE pass=16 fail=0
 
 | Artefato | Caminho |
 |---|---|
-| Gate v1.2 (27 PASS / 0 FAIL / 0 SKIP) | `C:/hv/v12-composer-gate.log` |
+| Gate v1.2 (30 PASS / 0 FAIL / 0 SKIP) | `C:/hv/v12-composer-gate.log` |
 | Suíte canônica (3 gates + v1.2) | `C:/hv/run_tests_*.txt` |
 | Wave composto pelo gate | `C:/hv/v12_wave.out.luau` (+ `v12_wave.luac`) |
 | Log do hub | `C:/hv/v12-hub-server.log` |

@@ -48,22 +48,38 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
-## v1.2 - 2026-11-17 - Wave Composer (JSON->Luau), Performance Profiler e Community Hub
-- Novo src/rbx_composer.cpp (nucleo puro, linkado no hv_dr e no host) + rbx_composer_lua.cpp:
-  JSON -> Luau autocontido (Core Runtime inlined). Primitivas teleport/afk/mirror com validacao de
-  campo; kind desconhecido e JSON truncado = COMPOSE_FAIL sem gravar script. Medido: 3 primitivas ->
-  3577 B de fonte, 3656 B no encoder do cliente.
-- hv_dr --compose resolvido ANTES do PID (compor nao toca no alvo).
-- Novo src/rbx_profiler.cpp: QPC por hook (pcall/xpcall/require/heartbeat), HV_CPU = cpu_ms/frame.
-  Medido no stress: 0.080 ms/frame (criterio < 2 ms). Bug de contagem dupla (112,70% do frame)
-  corrigido com guarda de profundidade + regressao no gate.
-- rbx_market: namespace hv1://community/<autor>/<wave>, cache por autor, log MARKET_RESOLVED (2512 B).
-- verify-composer.sh (novo, 27 checks) ; run_tests.sh roda as 4 suites ; verify-prod 228 / verify-wave
-  39 sem regressao.
-- Hash: 68a74236a61dbc3d6d985a268fba0f9277b9fd6eedc83970d71d6d8c63df4376 /
-        1508d1e7b86cc5ac67e82cd23b340981efd20cfd1186f332157913432906058a /
-        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-
+## v1.2 - 2026-11-17 - Wave Composer (JSON->Luau), Performance Profiler e Community Hub
+
+- Novo src/rbx_composer.cpp (nucleo puro, linkado no hv_dr e no host) + rbx_composer_lua.cpp:
+
+  JSON -> Luau autocontido (Core Runtime inlined). Primitivas teleport/afk/mirror com validacao de
+
+  campo; kind desconhecido e JSON truncado = COMPOSE_FAIL sem gravar script. Medido: 3 primitivas ->
+
+  3577 B de fonte, 3656 B no encoder do cliente.
+
+- hv_dr --compose resolvido ANTES do PID (compor nao toca no alvo).
+
+- Novo src/rbx_profiler.cpp: QPC por hook (pcall/xpcall/require/heartbeat), HV_CPU = cpu_ms/frame.
+
+  Medido no stress: 0.080 ms/frame (criterio < 2 ms). Bug de contagem dupla (112,70% do frame)
+
+  corrigido com guarda de profundidade + regressao no gate.
+
+- rbx_market: namespace hv1://community/<autor>/<wave>, cache por autor, log MARKET_RESOLVED (2512 B).
+
+- verify-composer.sh (novo, 30 checks) ; run_tests.sh roda as 4 suites ; verify-prod 228 / verify-wave
+
+  39 sem regressao.
+
+- Hash: 3e525f0afd7400e3931aa2591a221fdcd8b9ddc28d28a998549a1f34206748d3 /
+
+        def5a5ac11efd8696d734630b4ff3eebbb224f264551717cb8fc1dcdf31281d4 /
+
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+
+
 ## v1.1 - 2026-11-17 - Wave IDE: Script Debugger, Mirror e Wave Hub
 - Novo src/rbx_debugger.cpp: pcall/xpcall interceptados sem mudar semantica (multi-retorno n=4,
   objeto de erro preservado) + mapeamento bytecode->linha (chunk compilado com debugLevel=1;

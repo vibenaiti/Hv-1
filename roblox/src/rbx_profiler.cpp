@@ -186,8 +186,10 @@ static int l_prof_reset(lua_State* L) {
     return 1;
 }
 
-// stress(n, kind): exercita o caminho quente n vezes (mede o HOOK, nao o script) e devolve o
-// custo total do lote. E' a base do "stress test" do Ace — sem inventar teleporte nenhum.
+// stress(n): exercita um corpo com o MESMO perfil do caminho quente n vezes e devolve o custo do
+// lote. NAO escreve em slot nenhum: o tempo e' sintetico e cair no slot "pcall" faria o relatorio
+// seguinte atribuir ao produto um custo que nao houve (medido no proprio gate: o total do slot
+// subia so' por causa do stress).
 static int l_prof_stress(lua_State* L) {
     int n = (int)luaL_optinteger(L, 1, 100);
     if (n < 1) n = 1;
@@ -195,12 +197,10 @@ static int l_prof_stress(lua_State* L) {
     unsigned long long t0 = prof_now();
     volatile double acc = 0;
     for (int i = 0; i < n; i++) {
-        unsigned long long a = prof_now();
         // corpo sintetico com o mesmo perfil do hook (chamada + formatacao)
         char b[64];
         _snprintf_s(b, sizeof(b), _TRUNCATE, "s%d", i);
         acc += (double)(unsigned char)b[0];
-        prof_add(PROF_SLOT_PCALL, to_ns(prof_now() - a));
     }
     unsigned long long total = to_ns(prof_now() - t0);
     (void)acc;
