@@ -316,8 +316,7 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_go.json'));print(d['gate
    "ALLOW_GO 1 0 False" "GO imediato: 1 tentativa, sem debounce"
 
 # (b) PROMOCAO: LocalPlayer tardio -> o debounce re-caminha o censo e promove
-start_victim 4000
-sleep 3   # janela do LP tardio: este caso testa o debounce, entao precisa comecar ~3 s apos o fixture
+start_victim 1200   # LP tardio DENTRO do orcamento do debounce (2000 ms): promove com ~800 ms de folga
 "$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
     --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
     --out C:/hv/db_promo.json 2>&1 | grep -E 'CENSUS (DEBOUNCING tentativa=1 |PROMOVIDO|debounce)' | sed 's/^/    /'
