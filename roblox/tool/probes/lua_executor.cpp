@@ -600,6 +600,195 @@ int lx_wave_anchor_verify(unsigned long long L, unsigned long long place_id, uns
     return 0;
 }
 
+// ================== SAFE-MODE: leitura/escrita guardada (sem AV no alvo) ==================
+// Nenhuma leitura "crua" em ponteiro de jogo. Antes de cada ReadProcessMemory/WriteProcessMemory o
+// intervalo e' validado com VirtualQueryEx: tem de estar COMMIT e sem PAGE_NOACCESS/PAGE_GUARD. Se nao
+// estiver, devolve "safe null" e registra MEMORY_FAULT com a VA e o OFFSET exatos — o processo do loader
+// e o do alvo continuam vivos.
+int g_sm_faults = 0;
+int g_sm_reads = 0;
+int g_sm_writes = 0;
+
+const char* sm_fault_name(DWORD code) {
+    switch (code) {
+        case 0: return "NONE";
+        case 1: return "UNMAPPED";       // VirtualQuery falhou / sem regiao
+        case 2: return "NOT_COMMITTED";  // MEM_RESERVE sem commit
+        case 3: return "NOACCESS";       // PAGE_NOACCESS / PAGE_GUARD
+        case 4: return "READ_FAILED";    // RPM falhou mesmo com a regiao valida
+        case 5: return "SHORT_READ";
+        case 6: return "WRITE_FAILED";
+        default: return "?";
+    }
+}
+
+// Verifica se [va, va+n) e' legivel. Devolve 0 quando ok, ou o codigo da falha.
+static DWORD sm_check_span(HANDLE hp, unsigned long long va, size_t n, unsigned long long* bad_va, size_t* bad_len) {
+    unsigned long long cur = va, end = va + n;
+    if (!va || end < va) { if (bad_va) *bad_va = va; if (bad_len) *bad_len = n; return 1; }
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+        if (!VirtualQueryEx(hp, (LPCVOID)(ULONG_PTR)cur, &mbi, sizeof(mbi))) {
+            if (bad_va) *bad_va = cur; if (bad_len) *bad_len = (size_t)(end - cur); return 1;
+        }
+        unsigned long long b0 = (unsigned long long)(ULONG_PTR)mbi.BaseAddress, rs = (unsigned long long)mbi.RegionSize;
+        if (!rs) { if (bad_va) *bad_va = cur; if (bad_len) *bad_len = (size_t)(end - cur); return 1; }
+        if (mbi.State != MEM_COMMIT) { if (bad_va) *bad_va = cur; if (bad_len) *bad_len = (size_t)((b0 + rs) - cur); return 2; }
+        if ((mbi.Protect & PAGE_NOACCESS) || (mbi.Protect & PAGE_GUARD)) {
+            if (bad_va) *bad_va = cur; if (bad_len) *bad_len = (size_t)((b0 + rs) - cur); return 3;
+        }
+        if (b0 + rs <= cur) break;
+        cur = b0 + rs;
+    }
+    return 0;
+}
+
+int sm_read(HANDLE hp, unsigned long long va, void* dst, size_t n, SmFault* f) {
+    if (f) { memset(f, 0, sizeof(*f)); f->va = va; }
+    unsigned long long bad = 0; size_t badlen = 0;
+    DWORD why = sm_check_span(hp, va, n, &bad, &badlen);
+    if (why) {
+        g_sm_faults++;
+        if (f) { f->code = (int)why; f->off = (bad >= va) ? (bad - va) : 0; f->bad_va = bad; f->len = badlen;
+                 snprintf(f->why, sizeof(f->why), "MEMORY_FAULT %s va=0x%llX off=+0x%llX len=%llu",
+                          sm_fault_name(why), va, (unsigned long long)f->off, (unsigned long long)badlen); }
+        printf("MEASURE safemode: MEMORY_FAULT %s va=0x%llX off=+0x%llX (leitura de %llu B negada)\n",
+               sm_fault_name(why), va, (unsigned long long)((bad >= va) ? (bad - va) : 0), (unsigned long long)n);
+        memset(dst, 0, n);                       // safe null
+        return 0;
+    }
+    SIZE_T got = 0;
+    g_sm_reads++;
+    if (!ReadProcessMemory(hp, (LPCVOID)(ULONG_PTR)va, dst, n, &got) || got != n) {
+        g_sm_faults++;
+        if (f) { f->code = 4; f->off = (unsigned long long)(n - got); f->bad_va = va + got; f->len = n - got;
+                 snprintf(f->why, sizeof(f->why), "MEMORY_FAULT READ_FAILED va=0x%llX off=+0x%llX", va, (unsigned long long)(n - got)); }
+        printf("MEASURE safemode: MEMORY_FAULT READ_FAILED va=0x%llX off=+0x%llX\n", va, (unsigned long long)(n - got));
+        memset(dst, 0, n);
+        return 0;
+    }
+    return 1;
+}
+
+int sm_write(HANDLE hp, unsigned long long va, const void* src, size_t n, SmFault* f) {
+    if (f) { memset(f, 0, sizeof(*f)); f->va = va; }
+    unsigned long long bad = 0; size_t badlen = 0;
+    DWORD why = sm_check_span(hp, va, n, &bad, &badlen);
+    if (why) {
+        g_sm_faults++;
+        if (f) { f->code = (int)why; f->off = (bad >= va) ? (bad - va) : 0; f->bad_va = bad; f->len = badlen;
+                 snprintf(f->why, sizeof(f->why), "MEMORY_FAULT(wr) %s va=0x%llX off=+0x%llX", sm_fault_name(why), va, (unsigned long long)f->off); }
+        printf("MEASURE safemode: MEMORY_FAULT(wr) %s va=0x%llX off=+0x%llX\n",
+               sm_fault_name(why), va, (unsigned long long)((bad >= va) ? (bad - va) : 0));
+        return 0;
+    }
+    SIZE_T done = 0;
+    g_sm_writes++;
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)va, src, n, &done) || done != n) {
+        g_sm_faults++;
+        if (f) { f->code = 6; f->off = (unsigned long long)(n - done); f->bad_va = va + done;
+                 snprintf(f->why, sizeof(f->why), "MEMORY_FAULT(wr) WRITE_FAILED va=0x%llX off=+0x%llX", va, (unsigned long long)(n - done)); }
+        printf("MEASURE safemode: MEMORY_FAULT(wr) WRITE_FAILED va=0x%llX off=+0x%llX\n", va, (unsigned long long)(n - done));
+        return 0;
+    }
+    return 1;
+}
+
+// Cadeia de ponteiros: cada salto e' guardado; o relatorio diz em QUAL offset a cadeia quebrou.
+int sm_read_chain(HANDLE hp, unsigned long long base, const unsigned int* offs, int n,
+                  unsigned long long* out, SmFault* f) {
+    unsigned long long cur = base;
+    for (int i = 0; i < n; i++) {
+        unsigned long long next = 0;
+        if (!sm_read(hp, cur + offs[i], &next, 8, f)) {
+            if (f) snprintf(f->why, sizeof(f->why), "%s (salto %d/%d, off +0x%X)", f->why, i + 1, n, offs[i]);
+            printf("MEASURE safemode: cadeia quebrou no salto %d/%d (+0x%X) a partir de 0x%llX\n", i + 1, n, offs[i], base);
+            return 0;
+        }
+        if (next < 0x10000 || next > 0x7FFFFFFFFFFFULL) {
+            g_sm_faults++;
+            if (f) { f->code = 7; f->off = offs[i]; f->bad_va = next;
+                     snprintf(f->why, sizeof(f->why), "MEMORY_FAULT PTR_IMPLAUSIVEL salto %d/%d (+0x%X) valor=0x%llX",
+                              i + 1, n, offs[i], next); }
+            printf("MEASURE safemode: ponteiro implausivel no salto %d/%d (+0x%X) = 0x%llX\n", i + 1, n, offs[i], next);
+            return 0;
+        }
+        cur = next;
+    }
+    if (out) *out = cur;
+    return 1;
+}
+
+// ================== INJECTION SCHEDULER (janela limpa) ==================
+// Injeta SO' num frame em que o host nao esta' dentro de callback de frame: o chamador publica
+// frame_busy(); o scheduler espera a janela, com teto de frames e backoff de 1 ms (nunca Sleep cego de
+// centenas de ms). Se o teto estourar, NAO injeta (fail-closed) e publica quantos frames ficaram ocupados.
+int po_inject_scheduled(int (*frame_busy)(void*), void* ctx, int max_frames,
+                        int (*do_inject)(void*), PoInjectScheduler* st) {
+    memset(st, 0, sizeof(*st));
+    unsigned long long t0 = GetTickCount64();
+    for (int i = 0; i < max_frames; i++) {
+        st->attempts++;
+        st->frames_seen++;
+        if (frame_busy && frame_busy(ctx)) { st->busy_skips++; Sleep(1); continue; }
+        st->window_frame = i;
+        if (do_inject) st->injected = do_inject(ctx) ? 1 : 0;
+        st->waited_ms = GetTickCount64() - t0;
+        printf("MEASURE inject: janela limpa no frame %d (pulos=%d espera=%llu ms) injetado=%d\n",
+               i, st->busy_skips, st->waited_ms, st->injected);
+        return st->injected;
+    }
+    st->waited_ms = GetTickCount64() - t0;
+    printf("MEASURE inject: NENHUMA janela limpa em %d frames (pulos=%d) -> nao injeta (fail-closed)\n",
+           max_frames, st->busy_skips);
+    return 0;
+}
+// ================== BURST-FREE WRITING (coerencia temporal) ==================
+// Escrita fatiada com orcamento por burst e pausa curta entre bursts: o objetivo medivel aqui e'
+// NAO monopolizar a CPU do host em blocos grandes (um WriteProcessMemory de centenas de KB segura o
+// loader e provoca stall), e sim distribuir as escritas em fatias com folga. NAO e' mascaramento para
+// escapar de scanner: e' controle de rajada, medido por bursts/bytes/gaps.
+int po_burst_free_write(HANDLE hp, unsigned long long va, const unsigned char* src, size_t len,
+                        int chunk, int gap_us, PoBurstReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->chunk = chunk; out->gap_us = gap_us; out->len = len;
+    if (!hp || !src || !len || chunk <= 0) { snprintf(out->why, sizeof(out->why), "parametros"); return 0; }
+    LARGE_INTEGER fr, q0, q1; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&q0);
+    size_t off = 0;
+    while (off < len) {
+        size_t n = ((len - off) < (size_t)chunk) ? (len - off) : (size_t)chunk;
+        SmFault f;
+        LARGE_INTEGER bq0, bq1; QueryPerformanceCounter(&bq0);
+        if (!sm_write(hp, va + off, src + off, n, &f)) {
+            snprintf(out->why, sizeof(out->why), "burst %d falhou: %s", out->bursts, f.why);
+            printf("MEASURE burst: %s\n", out->why);
+            return 0;
+        }
+        QueryPerformanceCounter(&bq1);
+        long long bus = (bq1.QuadPart - bq0.QuadPart) * 1000000LL / fr.QuadPart;
+        out->bursts++; out->bytes_written += n;
+        if (n > out->max_burst) out->max_burst = n;
+        if ((int)bus > out->max_burst_us) out->max_burst_us = (int)bus;
+        out->total_us += (unsigned long long)bus;
+        off += n;
+        if (off < len && gap_us > 0) {
+            if (gap_us >= 1000) Sleep((DWORD)(gap_us / 1000));
+            else { LARGE_INTEGER f0, f1, fr; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&f0);
+                   do { QueryPerformanceCounter(&f1); } while (((f1.QuadPart - f0.QuadPart) * 1000000LL / fr.QuadPart) < gap_us); }
+            out->gaps_total_us += gap_us;
+        }
+    }
+    QueryPerformanceCounter(&q1);
+    out->total_us += (unsigned long long)((q1.QuadPart - q0.QuadPart) * 1000000LL / fr.QuadPart);
+    out->total_ms = out->total_us / 1000;
+    out->ok = 1;
+    snprintf(out->why, sizeof(out->why),
+             "bursts=%d bytes=%llu max_burst=%llu max_burst_us=%d gap=%dus total=%llu us",
+             out->bursts, (unsigned long long)out->bytes_written, (unsigned long long)out->max_burst,
+             out->max_burst_us, gap_us, out->total_us);
+    printf("MEASURE burst: %s\n", out->why);
+    return 1;
+}
 int lx_wave_anchor_reset(unsigned long long place_id) {
     int n = 0;
     for (int i = 0; i < LX_ANCHOR_MAX; i++)

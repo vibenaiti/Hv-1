@@ -69,6 +69,19 @@ static int fsm_clear(void* c) {
     return 1;                                   // 1 ancora limpa (a do mundo antigo)
 }
 
+// ---- callbacks do scheduler de injecao (bancada: N frames ocupados e depois um limpo) ----
+struct sched_ctx_t { int* busy; int injected; };
+static int sched_busy(void* c) {
+    sched_ctx_t* x = (sched_ctx_t*)c;
+    if (*(x->busy) > 0) { (*(x->busy))--; return 1; }
+    return 0;
+}
+static int sched_inject(void* c) {
+    sched_ctx_t* x = (sched_ctx_t*)c;
+    x->injected = 1;
+    return 1;
+}
+
 static volatile long long g_calls = 0;
 
 // Fixture de TESTE: os MESMOS 16 bytes do prólogo de luaD_throw, num objeto de dados deste alvo.
@@ -136,18 +149,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // alvo com VM Lua sintetica: exercita o caminho de diagnostico do validador sem cliente
 static int vmvictim_mode(void) {
+    // area de rascunho de 256 KB para testes de escrita fatiada (burst-free) e readback
+    static void* g_scratch = NULL;
+    g_scratch = VirtualAlloc(NULL, 0x40000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = WndProc; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "RcmVmVictim";
     RegisterClassA(&wc);
     CreateWindowExA(0, "RcmVmVictim", "rcm vm victim", WS_OVERLAPPEDWINDOW, 0, 0, 320, 200, NULL, NULL, wc.hInstance, NULL);
     VmLuaInfo vi; memset(&vi, 0, sizeof(vi));
     if (!vmlua_build(&vi)) { printf("VMVICTIM=FAIL vmlua_build\n"); return 1; }
-    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX anchor=0x%llX profile=0x%llX load5=0x%llX\n",
-           GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call,
+    printf("VMVICTIM pid=%lu L=0x%llX gt=0x%llX ok=0x%llX status=0x%llX fault=0x%llX fcall=0x%llX die=0x%llX anchor=0x%llX profile=0x%llX load5=0x%llX scratch=0x%llX\n",
+               GetCurrentProcessId(), vi.l, vi.gt, vi.rva_ok, vi.rva_status, vi.rva_fault, vi.rva_f_call,
            (unsigned long long)(ULONG_PTR)afi_die_fn - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
            (unsigned long long)(ULONG_PTR)g_selftest_anchor - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
            (unsigned long long)(ULONG_PTR)g_selftest_calls_profile - (unsigned long long)(ULONG_PTR)GetModuleHandleA(NULL),
-           vi.rva_load5);
+           vi.rva_load5, (unsigned long long)(ULONG_PTR)g_scratch);
     fflush(stdout);
     MSG msg;
     for (;;) {
@@ -581,6 +597,85 @@ int main(int argc, char** argv) {
         lbait_pages_free(&pa); lbait_pages_free(&pb);
         printf("CENSUS=PASS\n");
         return 0;
+    }
+
+    // --burst-write <pid> <va> <len> <chunk> <gap_us> : escrita fatiada com orcamento (controle de rajada)
+    if (!strcmp(argv[1], "--burst-write")) {
+        if (argc < 7) { printf("uso: --burst-write <pid> <va> <len> <chunk> <gap_us>\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        unsigned long long va = strtoull(argv[3], NULL, 0);
+        size_t len = (size_t)strtoul(argv[4], NULL, 0);
+        int chunk = atoi(argv[5]), gap = atoi(argv[6]);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, vpid);
+        if (!hp) { printf("BURST=FAIL OpenProcess err=%lu\n", GetLastError()); return 2; }
+        unsigned char* buf = (unsigned char*)malloc(len);
+        if (!buf) { CloseHandle(hp); printf("BURST=FAIL sem memoria\n"); return 2; }
+        for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)(i * 31 + 7);
+        PoBurstReport br; memset(&br, 0, sizeof(br));
+        int ok = po_burst_free_write(hp, va, buf, len, chunk, gap, &br);
+        unsigned char* rb = (unsigned char*)malloc(len);
+        int same = 0;
+        if (rb) { SmFault f; if (sm_read(hp, va, rb, len, &f)) same = (memcmp(rb, buf, len) == 0); free(rb); }
+        printf("BURST ok=%d bursts=%d max_burst=%llu max_burst_us=%d gap=%dus total=%llu ms readback_igual=%d faults=%d\n",
+               ok, br.bursts, (unsigned long long)br.max_burst, br.max_burst_us, gap, br.total_ms, same, g_sm_faults);
+        printf("BURST=%s\n", (ok && same) ? "OK" : "FAIL");
+        free(buf); CloseHandle(hp);
+        return (ok && same) ? 0 : 2;
+    }
+
+    // --crash-sim <pid> <va_bom> [offset_ruim] : leitura guardada em endereco bom e em endereco invalido
+    if (!strcmp(argv[1], "--crash-sim")) {
+        if (argc < 4) { printf("uso: --crash-sim <pid> <va_bom> [offset_ruim]\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        unsigned long long good = strtoull(argv[3], NULL, 0);
+        unsigned long long bad_off = argc > 4 ? strtoull(argv[4], NULL, 0) : 0x100000ULL;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, vpid);
+        if (!hp) { printf("CRASHSIM=FAIL OpenProcess err=%lu\n", GetLastError()); return 2; }
+        SmFault f; unsigned char b[16];
+        int ok_good = sm_read(hp, good, b, 8, &f);
+        printf("CRASHSIM leitura boa va=0x%llX ok=%d bytes=%02X%02X%02X%02X\n", good, ok_good, b[0], b[1], b[2], b[3]);
+        unsigned long long bad = good + bad_off;
+        int ok_bad = sm_read(hp, bad, b, 8, &f);
+        printf("CRASHSIM leitura ruim va=0x%llX (+0x%llX) ok=%d fault=%s off=+0x%llX why=\"%s\"\n",
+               bad, bad_off, ok_bad, sm_fault_name((DWORD)f.code), (unsigned long long)f.off, f.why);
+        // cadeia de ponteiros com salto ruim no fim
+        unsigned int offs[3] = {0x0, 0x100000, 0x8};
+        unsigned long long out = 0; SmFault fc; memset(&fc, 0, sizeof(fc));
+        int ok_chain = sm_read_chain(hp, good, offs, 3, &out, &fc);
+        printf("CRASHSIM cadeia ok=%d (quebrou: %s)\n", ok_chain, fc.why[0] ? fc.why : "-");
+        int alive = 0;
+        { HANDLE t = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, vpid); if (t) { DWORD ec = 0; alive = GetExitCodeProcess(t, &ec) && ec == STILL_ACTIVE; CloseHandle(t); } }
+        printf("CRASHSIM alvo_vivo=%d faults=%d leituras=%d\n", alive, g_sm_faults, g_sm_reads);
+        printf("CRASHSIM=%s\n", (ok_good && !ok_bad && !ok_chain && alive) ? "OK" : "FAIL");
+        CloseHandle(hp);
+        return (ok_good && !ok_bad && !ok_chain && alive) ? 0 : 2;
+    }
+
+    // --inject-sched <max_frames> <frames_ocupados> : agenda a injecao numa janela limpa
+    if (!strcmp(argv[1], "--inject-sched")) {
+        int maxf = argc > 2 ? atoi(argv[2]) : 20;
+        int busy_n = argc > 3 ? atoi(argv[3]) : 5;
+        static int busy_left;
+        busy_left = busy_n;
+        sched_ctx_t sc;
+        sc.busy = &busy_left; sc.injected = 0;
+        PoInjectScheduler st;
+        int ok = po_inject_scheduled(sched_busy, &sc, maxf, sched_inject, &st);
+        printf("INJECT ok=%d attempts=%d frames=%d pulos=%d janela=%d espera=%llu ms injetado=%d\n",
+               ok, st.attempts, st.frames_seen, st.busy_skips, st.window_frame, st.waited_ms, st.injected);
+        printf("INJECT=%s\n", ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
+    }
+
+    // --sig-chain <pid> <module> [last_known] : AOB exata -> estrutural -> anchored guess
+    if (!strcmp(argv[1], "--sig-chain")) {
+        if (argc < 4) { printf("uso: --sig-chain <pid> <module> [last_known]\n"); return 1; }
+        PoSigChain ch; memset(&ch, 0, sizeof(ch));
+        int ok = po_sig_chain((DWORD)strtoul(argv[2], NULL, 10), argv[3],
+                              argc > 4 ? strtoull(argv[4], NULL, 0) : 0, &ch);
+        printf("SIGCHAIN ok=%d tier=%d value=0x%llX hits=%d guessed=%d\n", ok, ch.tier, ch.value, ch.hits, ch.guessed);
+        printf("SIGCHAIN detail=\"%s\"\nSIGCHAIN=%s\n", ch.detail, ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
     }
 
     // --fuzzy-uid <pid> <players_va> <uid> <off_uid> <off_parent> <span> : drift tolerante por CONTEUDO

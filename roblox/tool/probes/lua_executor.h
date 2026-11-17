@@ -87,6 +87,39 @@ int lx_wave_monitor(unsigned long long L, unsigned long long place_id, int ticks
                     unsigned long long (*probe)(void*), int (*reinject)(void*), void* ctx,
                     int (*gc_event)(void*), LxWaveReport* out);
 
+// ================== SAFE-MODE: leitura/escrita guardada + scheduler de injecao ==================
+// Toda leitura/escrita critica passa por aqui: o intervalo e' validado (VirtualQueryEx) ANTES do
+// ReadProcessMemory/WriteProcessMemory. Intervalo invalido -> "safe null" + MEMORY_FAULT (com VA e
+// offset), nunca um AV no alvo.
+struct SmFault {
+    int code;                       // 0 NONE, 1 UNMAPPED, 2 NOT_COMMITTED, 3 NOACCESS, 4 READ_FAILED, 5 SHORT_READ, 6 WRITE_FAILED, 7 PTR_IMPLAUSIVEL
+    unsigned long long va, bad_va, off, len;
+    char why[160];
+};
+extern int g_sm_faults, g_sm_reads, g_sm_writes;
+const char* sm_fault_name(DWORD code);
+int sm_read(HANDLE hp, unsigned long long va, void* dst, size_t n, SmFault* f);
+int sm_write(HANDLE hp, unsigned long long va, const void* src, size_t n, SmFault* f);
+int sm_read_chain(HANDLE hp, unsigned long long base, const unsigned int* offs, int n,
+                  unsigned long long* out, SmFault* f);
+
+struct PoInjectScheduler {
+    int attempts, frames_seen, busy_skips, window_frame, injected;
+    unsigned long long waited_ms;
+};
+int po_inject_scheduled(int (*frame_busy)(void*), void* ctx, int max_frames,
+                        int (*do_inject)(void*), PoInjectScheduler* st);
+
+// Escrita fatiada com orcamento por burst (controle de rajada, medido): nada de bloco unico gigante.
+struct PoBurstReport {
+    int ok, chunk, gap_us, bursts;
+    unsigned long long len, bytes_written, max_burst, total_ms, total_us, gaps_total_us;
+    int max_burst_us;
+    char why[200];
+};
+int po_burst_free_write(HANDLE hp, unsigned long long va, const unsigned char* src, size_t len,
+                        int chunk, int gap_us, PoBurstReport* out);
+
 struct LvReport {
     int attempted, ok;
     unsigned long long load_va, shim_va, scratch_va;

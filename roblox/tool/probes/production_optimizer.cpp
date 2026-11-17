@@ -1695,7 +1695,109 @@ int po_preproc_script(const unsigned char* blob, int len, PoPreprocReport* out) 
              out->has_target, out->has_lock, out->has_resolver, out->sites, out->core_injected);
     printf("MEASURE preproc: %s\n", out->why);
     return out->core_injected;
-}int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
+}// leitura guardada local: production_optimizer.cpp tambem e' compilado no state_scanner, que NAO
+// linka lua_executor.cpp — entao o degrau 3 nao pode depender do sm_read de la.
+static int po_safe_read(HANDLE hp, unsigned long long va, unsigned char* dst, size_t n) {
+    MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+    if (!VirtualQueryEx(hp, (LPCVOID)(ULONG_PTR)va, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_NOACCESS) || (mbi.Protect & PAGE_GUARD)) return 0;
+    unsigned long long b0 = (unsigned long long)(ULONG_PTR)mbi.BaseAddress, rs = (unsigned long long)mbi.RegionSize;
+    if (va + n > b0 + rs) return 0;
+    SIZE_T g = 0;
+    return ReadProcessMemory(hp, (LPCVOID)(ULONG_PTR)va, dst, n, &g) && g == n;
+}
+
+// ================== SIGNATURE FALLBACK CHAIN ==================
+// Tres degraus, do mais forte ao mais fraco, cada um com a SUA validacao:
+//   1. AOB exata (15 B do luaD_throw)                      -> exige 1 hit
+//   2. fingerprint estrutural (nucleo 48 83 EC 58 44 8B C2) -> exige 1 hit com <=2 bytes divergentes
+//   3. anchored guess (ultimo RVA conhecido + drift 0..64)  -> exige prologo plausivel no destino
+// O relatorio diz QUAL degrau venceu e por que os anteriores falharam — nada de "achou" sem criterio.
+static int po_scan_bytes(HANDLE hp, unsigned long long base, unsigned long long size,
+                         const unsigned char* pat, int plen, int maxdiff,
+                         unsigned long long* hits, int maxhits) {
+    int n = 0;
+    unsigned char* chunk = (unsigned char*)malloc(0x10000 + 16);
+    if (!chunk) return 0;
+    unsigned long long a = base, end = base + size;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+        if (!VirtualQueryEx(hp, (LPCVOID)(ULONG_PTR)a, &mbi, sizeof(mbi))) break;
+        unsigned long long b0 = (unsigned long long)(ULONG_PTR)mbi.BaseAddress, rs = (unsigned long long)mbi.RegionSize;
+        if (!rs) break;
+        if (b0 + rs > end) rs = end - b0;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_GUARD) && !(mbi.Protect & PAGE_NOACCESS)) {
+            unsigned long long off = 0;
+            while (off < rs) {
+                size_t len = (size_t)((rs - off) < 0x10000 ? (rs - off) : 0x10000);
+                SIZE_T g = 0;
+                if (ReadProcessMemory(hp, (LPCVOID)(ULONG_PTR)(b0 + off), chunk, len, &g) && g == len) {
+                    for (size_t i = 0; i + (size_t)plen <= len; i++) {
+                        int diff = 0;
+                        for (int k = 0; k < plen && diff <= maxdiff; k++) if (chunk[i + k] != pat[k]) diff++;
+                        if (diff <= maxdiff) {
+                            if (n < maxhits) hits[n] = (b0 + off + i) - base;
+                            n++;
+                        }
+                    }
+                }
+                off += len;
+            }
+        }
+        a = b0 + rs;
+    }
+    free(chunk);
+    return n;
+}
+
+int po_sig_chain(DWORD pid, const char* module, unsigned long long last_known, PoSigChain* out) {
+    memset(out, 0, sizeof(*out));
+    unsigned long long lo = 0, hi = 0;
+    if (!po_modrange(pid, module, &lo, &hi)) { snprintf(out->detail, sizeof(out->detail), "ERROR_MODULE"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->detail, sizeof(out->detail), "ERROR_OPEN"); return 0; }
+    unsigned long long hits[8];
+    // degrau 1: AOB exata do luaD_throw
+    static const unsigned char aob1[15] = {0x48,0x83,0xEC,0x58,0x44,0x8B,0xC2,0x48,0x8B,0xD1,0x48,0x8D,0x4C,0x24,0x20};
+    int n1 = po_scan_bytes(hp, lo, hi - lo, aob1, 15, 0, hits, 8);
+    out->hits = n1;
+    if (n1 == 1) {
+        out->tier = 1; out->value = hits[0];
+        snprintf(out->detail, sizeof(out->detail), "AOB exata: 1 hit -> 0x%llX", hits[0]);
+        CloseHandle(hp); return 1;
+    }
+    // degrau 2: fingerprint estrutural (nucleo 6 B, tolera 2 bytes divergentes nos 14 do prologo)
+    static const unsigned char aob2[14] = {0x48,0x83,0xEC,0x58,0x44,0x8B,0xC2,0x48,0x8B,0xD1,0x48,0x8D,0x4C,0x24};
+    int n2 = po_scan_bytes(hp, lo, hi - lo, aob2, 14, 2, hits, 8);
+    if (n2 == 1) {
+        out->tier = 2; out->value = hits[0]; out->hits = n2;
+        snprintf(out->detail, sizeof(out->detail), "AOB exata falhou (%d hits); fingerprint estrutural (<=2 B diff): 1 hit -> 0x%llX", n1, hits[0]);
+        CloseHandle(hp); return 1;
+    }
+    // degrau 3: anchored guess (ultimo RVA + drift 0..64, prologo plausivel)
+    if (last_known) {
+        for (int d = 0; d <= 64; d += 8) {
+            for (int sign = 0; sign < 2; sign++) {
+                long long va = (long long)last_known + (sign ? -(long long)d : (long long)d);
+                if (va <= 0) continue;
+                unsigned char p[5] = {0};
+                if (!po_safe_read(hp, lo + (unsigned long long)va, p, 5)) continue;
+                if (p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC && p[3] >= 0x20 && p[3] <= 0x78) {
+                    out->tier = 3; out->value = (unsigned long long)va; out->hits = 1; out->guessed = 1;
+                    snprintf(out->detail, sizeof(out->detail),
+                             "AOB exata (%d) e estrutural (%d) falharam; anchored guess: 0x%llX (drift %+lld) com prologo plausivel",
+                             n1, n2, (unsigned long long)va, (long long)va - (long long)last_known);
+                    CloseHandle(hp); return 1;
+                }
+            }
+        }
+    }
+    snprintf(out->detail, sizeof(out->detail),
+             "cadeia falhou: AOB exata=%d, estrutural=%d, anchored guess sem prologo plausivel", n1, n2);
+    CloseHandle(hp);
+    return 0;
+}
+int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {
                     out->allow = 1;

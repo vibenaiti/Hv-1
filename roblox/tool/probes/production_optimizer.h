@@ -329,6 +329,14 @@ struct PoPreprocReport {
 };
 int po_preproc_script(const unsigned char* blob, int len, PoPreprocReport* out);
 
+// ---- SIGNATURE FALLBACK CHAIN (AOB exata -> estrutural -> anchored guess) ----
+struct PoSigChain {
+    int tier, hits, guessed;
+    unsigned long long value;
+    char detail[240];
+};
+int po_sig_chain(DWORD pid, const char* module, unsigned long long last_known, PoSigChain* out);
+
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).

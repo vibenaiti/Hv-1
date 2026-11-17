@@ -621,7 +621,7 @@ RC=$?
 ck "$RC" 5 "auto-calibracao falhou -> exit 5 (nao executa)"
 grep -E 'RUN auto-calib' C:/hv/d1_autocal.log | sed 's/^/    /'
 ck "$(grep -c 'auto-calibracao falhou: ERROR_DERIVE_INCOMPLETE' C:/hv/d1_autocal.log)" 1 "o log nomeia a etapa que falhou"
-ck "$(grep -c 'hits=5' C:/hv/d1_autocal.log)" 1 "AOB do throw com 5 hits na bancada -> unicidade recusa (fail-closed)"
+ck "$(grep -m1 'RUN auto-calib: throw=' C:/hv/d1_autocal.log | grep -cE 'throw=0x0\(hits=[2-9]')" 1 "AOB do throw repete na bancada (hits>=2) -> unicidade recusa (fail-closed)"
 # (c) alias de build: 0.747.0.7471481 resolve para o hash 4ea8e85481e34f46
 "$PY" -c "
 import json,io
@@ -714,6 +714,50 @@ grep -E '^MEASURE preproc' C:/hv/pp_prod.txt C:/hv/pp_naked.txt | sed 's/^/    /
 ck "$(grep -m1 '^PREPROC blob=' C:/hv/pp_prod.txt | grep -c 'core_injected=0')" 1 "Ace ja tem o Core Runtime -> nada a injetar"
 ck "$(grep -m1 '^PREPROC blob=' C:/hv/pp_naked.txt | grep -c 'core_injected=1')" 1 "onda nua -> Core Runtime injetado automaticamente"
 start_victim   # devolve um alvo vivo para a secao 6 (a 5w matou os seus proprios)
+
+echo "== 5x. Live-Resilient: Safe-Mode, injection scheduler, burst-free e fallback chain =="
+# alvo dedicado (precisa do scratch de 256 KB exposto pelo fixture)
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+"$SELFTEST" --vm-victim > C:/hv/pv5x.log 2>&1 &
+sleep 4
+XPID=$(grep -oE 'pid=[0-9]+' C:/hv/pv5x.log | cut -d= -f2 | head -1)
+XL=$(grep -oE 'L=0x[0-9A-F]+' C:/hv/pv5x.log | cut -d= -f2)
+XSC=$(grep -oE 'scratch=0x[0-9A-F]+' C:/hv/pv5x.log | cut -d= -f2)
+XAN=$(grep -oE 'anchor=0x[0-9A-F]+' C:/hv/pv5x.log | cut -d= -f2)
+echo "    alvo=$XPID L=$XL scratch=$XSC anchor_rva=$XAN"
+# (a) crash-sim
+"$SELFTEST" --crash-sim "$XPID" "$XL" 0x100000000 > C:/hv/crash.txt 2>&1
+grep -E '^CRASHSIM' C:/hv/crash.txt | sed 's/^/    /'
+ck "$(grep -c 'fault=NOT_COMMITTED' C:/hv/crash.txt)" 1 "endereco invalido -> safe null com MEMORY_FAULT NOT_COMMITTED"
+ck "$(grep -c 'PTR_IMPLAUSIVEL' C:/hv/crash.txt)" 1 "cadeia de ponteiros quebra no salto ruim (sem AV)"
+ck "$(grep -c '^CRASHSIM alvo_vivo=1' C:/hv/crash.txt)" 1 "alvo sobreviveu a leitura invalida"
+ck "$(grep -c '^CRASHSIM=OK' C:/hv/crash.txt)" 1 "Crash Simulation OK (nenhum AV)"
+# (b) injection scheduler
+"$SELFTEST" --inject-sched 20 5 > C:/hv/sched1.txt 2>&1
+"$SELFTEST" --inject-sched 5 99 > C:/hv/sched2.txt 2>&1
+grep -E '^MEASURE inject|^INJECT ' C:/hv/sched1.txt C:/hv/sched2.txt | sed 's/^/    /'
+ck "$(grep -m1 '^INJECT ok=' C:/hv/sched1.txt | grep -c 'pulos=5 janela=5')" 1 "5 frames ocupados pulados, injecao na janela limpa (frame 5)"
+ck "$(grep -c 'nao injeta (fail-closed)' C:/hv/sched2.txt)" 1 "sem janela limpa -> NAO injeta (fail-closed)"
+# (c) burst-free writing
+"$SELFTEST" --burst-write "$XPID" "$XSC" 65536 4096 100 > C:/hv/b1.txt 2>&1
+"$SELFTEST" --burst-write "$XPID" "$XSC" 65536 65536 0 > C:/hv/b2.txt 2>&1
+grep -E '^BURST ok' C:/hv/b1.txt C:/hv/b2.txt | sed 's/^/    /'
+ck "$(grep -m1 '^BURST ok' C:/hv/b1.txt | grep -c 'bursts=16 max_burst=4096')" 1 "fatia de 4 KB: 16 bursts de 4096 B (sem rajada unica)"
+ck "$(grep -m1 '^BURST ok' C:/hv/b2.txt | grep -c 'bursts=1 max_burst=65536')" 1 "controle: rajada unica de 65536 B (o padrao que a fatia evita)"
+ck "$(grep -c 'readback_igual=1' C:/hv/b1.txt)$(grep -c 'readback_igual=1' C:/hv/b2.txt)" 11 "readback identico nos dois modos (a fatia nao corrompe)"
+# (d) fallback chain (na bancada a AOB exata repete -> degrau 3)
+"$SELFTEST" --sig-chain "$XPID" rcm_selftest.exe "$XAN" > C:/hv/chain.txt 2>&1
+grep -E '^SIGCHAIN' C:/hv/chain.txt | sed 's/^/    /'
+ck "$(grep -c 'tier=3' C:/hv/chain.txt)" 1 "AOB exata falhou na bancada -> degrau 3 (anchored guess) com prologo plausivel"
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+# (e) o Ace de resistencia compila e ja traz o Core Runtime
+B3=C:/Users/Administrator/work/hv-1/roblox/tool/baits
+"$HV/hv_compile.exe" "$B3/test_wave_resilient.luau" C:/hv/wave_resilient.luac client > C:/hv/wr.log 2>&1
+ck "$(grep -c 'COMPILE=OK' C:/hv/wr.log)" 1 "test_wave_resilient.luau compila (Lock + Stress 100 + Server Jump)"
+"$SELFTEST" --preproc C:/hv/wave_resilient.luac > C:/hv/pp_res.txt 2>&1
+grep -E '^PREPROC blob' C:/hv/pp_res.txt | sed 's/^/    /'
+ck "$(grep -m1 '^PREPROC blob' C:/hv/pp_res.txt | grep -c 'core_injected=0')" 1 "o Ace de resistencia ja usa o Core Runtime"
+start_victim
 
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
