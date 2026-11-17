@@ -29,6 +29,29 @@
 #include "luau_load_bridge.h"
 #include "luau_bait.h"
 
+// ---- callbacks do monitor do Wave Runtime (bancada: GC simulado nos ticks 3 e 7) ----
+struct lx_wave_monitor_probe_ctx {
+    unsigned long long L, place, proto;
+    int tick;
+    int gc_at[2];
+};
+static unsigned long long wave_probe(void* c) {
+    lx_wave_monitor_probe_ctx* x = (lx_wave_monitor_probe_ctx*)c;
+    return lx_wave_anchor_current(x->L, x->place);
+}
+static int wave_gc_event(void* c) {
+    lx_wave_monitor_probe_ctx* x = (lx_wave_monitor_probe_ctx*)c;
+    int hit = (x->tick == x->gc_at[0] || x->tick == x->gc_at[1]);
+    x->tick++;
+    return hit;
+}
+static int wave_reinject(void* c) {
+    lx_wave_monitor_probe_ctx* x = (lx_wave_monitor_probe_ctx*)c;
+    x->proto += 0x100;                                  // novo Proto depois da re-injecao
+    lx_wave_anchor_set_proto(x->L, x->place, x->proto);
+    return 1;
+}
+
 static volatile long long g_calls = 0;
 
 // Fixture de TESTE: os MESMOS 16 bytes do prólogo de luaD_throw, num objeto de dados deste alvo.
@@ -541,6 +564,73 @@ int main(int argc, char** argv) {
         lbait_pages_free(&pa); lbait_pages_free(&pb);
         printf("CENSUS=PASS\n");
         return 0;
+    }
+
+    // --wave-runtime <main.luau> <modules_dir> <ticks> : compila, resolve os requires e roda o monitor
+    if (!strcmp(argv[1], "--wave-runtime")) {
+        if (argc < 4) { printf("uso: --wave-runtime <main.luau> <modules_dir> <ticks>\n"); return 1; }
+        const char* main_src = argv[2]; const char* mdir = argv[3];
+        int ticks = argc > 4 ? atoi(argv[4]) : 30;
+        int ival = argc > 5 ? atoi(argv[5]) : 0;   // ms por tick (300 x 100 = 30 s de monitor)
+        // 1) compila o principal e cada modulo do diretorio
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "C:/hv/hv_compile.exe \"%s\" C:/hv/wave_main.luac client > C:/hv/wave_main.log 2>&1", main_src);
+        int rc = system(cmd);
+        printf("WAVE main compile rc=%d\n", rc);
+        LxModuleBlob mods[LX_MODULE_MAX]; memset(mods, 0, sizeof(mods));
+        int nmods = 0;
+        WIN32_FIND_DATAA fd; char pat[512];
+        snprintf(pat, sizeof(pat), "%s/*.luau", mdir);
+        HANDLE hs = FindFirstFileA(pat, &fd);
+        if (hs != INVALID_HANDLE_VALUE) {
+            do {
+                if (nmods >= LX_MODULE_MAX) break;
+                char src[512], dst[512];
+                snprintf(src, sizeof(src), "%s/%s", mdir, fd.cFileName);
+                snprintf(dst, sizeof(dst), "C:/hv/mod_%d.luac", nmods);
+                snprintf(cmd, sizeof(cmd), "C:/hv/hv_compile.exe \"%s\" %s client > C:/hv/mod_%d.log 2>&1", src, dst, nmods);
+                if (system(cmd)) continue;
+                FILE* mf = fopen(dst, "rb");
+                if (!mf) continue;
+                fseek(mf, 0, SEEK_END); long sz = ftell(mf); fseek(mf, 0, SEEK_SET);
+                if (sz <= 0 || sz > 32768) { fclose(mf); continue; }
+                mods[nmods].blob = (unsigned char*)malloc((size_t)sz);
+                if (!mods[nmods].blob) { fclose(mf); continue; }
+                if (fread(mods[nmods].blob, 1, (size_t)sz, mf) != (size_t)sz) { fclose(mf); free(mods[nmods].blob); continue; }
+                fclose(mf);
+                mods[nmods].len = (int)sz;
+                snprintf(mods[nmods].name, sizeof(mods[nmods].name), "%s", fd.cFileName);
+                char* dot = strrchr(mods[nmods].name, '.'); if (dot) *dot = 0;
+                printf("WAVE modulo: %s = %d B\n", mods[nmods].name, mods[nmods].len);
+                nmods++;
+            } while (FindNextFileA(hs, &fd));
+            FindClose(hs);
+        }
+        // 2) varre o blob principal pelos require("_hv1_modules.x") e casa com os blobs
+        FILE* wf = fopen("C:/hv/wave_main.luac", "rb");
+        if (!wf) { printf("WAVE=FAIL sem blob principal\n"); return 2; }
+        fseek(wf, 0, SEEK_END); long wsz = ftell(wf); fseek(wf, 0, SEEK_SET);
+        unsigned char* wb = (unsigned char*)malloc((size_t)(wsz > 0 ? wsz : 1));
+        int wlen = 0;
+        if (wb && wsz > 0 && fread(wb, 1, (size_t)wsz, wf) == (size_t)wsz) wlen = (int)wsz;
+        fclose(wf);
+        printf("WAVE principal: %d B\n", wlen);
+        int sites = 0, bound = lx_wave_module_scan(wb, wlen, mods, nmods, &sites);
+        printf("WAVE requires: sites=%d modulos=%d ligados=%d\n", sites, nmods, bound);
+        // 3) ancora + monitor com GC simulado (tick 3 e 7) — o MESMO laco dos 100 ms
+        unsigned long long L = 0x13371337ULL, PLACE = 987654321ULL, proto = 0xABC0ULL;
+        lx_wave_anchor_register(L, proto, PLACE);
+        lx_wave_monitor_probe_ctx pctx; memset(&pctx, 0, sizeof(pctx));
+        pctx.L = L; pctx.place = PLACE; pctx.gc_at[0] = 3; pctx.gc_at[1] = 7;
+        LxWaveReport wv; memset(&wv, 0, sizeof(wv));
+        int ok = lx_wave_monitor(L, PLACE, ticks, ival, wave_probe, wave_reinject, &pctx, wave_gc_event, &wv);
+        printf("WAVE monitor ok=%d estaveis=%d gc=%d reinjecoes=%d proto=0x%llX\n",
+               ok, wv.stable_ticks, wv.gc_events, wv.reinjections, wv.proto_ptr);
+        free(wb);
+        for (int i = 0; i < nmods; i++) free(mods[i].blob);
+        int good = (bound == nmods && nmods > 0 && ok && wv.reinjections == 2);
+        printf("WAVE=%s\n", good ? "OK" : "FAIL");
+        return good ? 0 : 2;
     }
 
     // --sig-append <path> <build_id> <throw> <rawrun> <fcall> <delta> : testa a PERSISTENCIA do mapa

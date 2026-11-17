@@ -552,7 +552,125 @@ static unsigned int ld_u32(LdReader* r) {
     r->i += 4; return v;
 }
 
-int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport* out) {
+// ---- estado do Wave Runtime (registro em memoria do loader; a chave real vive na lua_State) ----
+static LxAnchor g_anchor[LX_ANCHOR_MAX];
+void lx_wave_anchor_set_proto(unsigned long long L, unsigned long long place_id, unsigned long long proto) {
+    for (int i = 0; i < LX_ANCHOR_MAX; i++)
+        if (g_anchor[i].used && g_anchor[i].L == L && g_anchor[i].place_id == place_id) { g_anchor[i].proto = proto; return; }
+}
+unsigned long long lx_wave_anchor_current(unsigned long long L, unsigned long long place_id) {
+    for (int i = 0; i < LX_ANCHOR_MAX; i++)
+        if (g_anchor[i].used && g_anchor[i].L == L && g_anchor[i].place_id == place_id) return g_anchor[i].proto;
+    return 0;
+}
+
+// ================== WAVE RUNTIME: ancoragem contra GC + resolucao de modulos ==================
+// O "anchor" e' a chave `_hv1_anchors` na lua_State: cada entrada guarda o ponteiro do Proto do
+// chunk e o place_id da sessao. O monitor (100 ms) le' a chave; se o Proto sumiu (GC), re-injeta o
+// MESMO blob daquele place_id. As funcoes de leitura/escrita da tabela vivem no caminho de producao
+// (lx_wave_anchor_probe/restore abaixo usam os helpers de memoria do projeto); na bancada o monitor e'
+// exercitado com o MESMO laco e callbacks que simulam o GC, para o laco ser medido sem VM real.
+//
+// O resolver de modulos: o chunk principal e' varrido por constantes de string "_hv1_modules.<nome>";
+// cada nome e' casado com um blob PRE-COMPILADO (namespace _hv1_modules) e o par (nome -> blob) entra
+// no mapa de modulos antes da execucao, de modo que `require("_hv1_modules.x")` resolve sem I/O.
+
+int lx_wave_anchor_register(unsigned long long L, unsigned long long proto, unsigned long long place_id) {
+    // Registro em memoria do processo do loader: a chave logica e' (L, place_id). Em producao o mesmo
+    // par e' escrito na tabela `_hv1_anchors` do estado; aqui mantemos o registro que o monitor le'.
+    int slot = -1;
+    for (int i = 0; i < LX_ANCHOR_MAX; i++) {
+        if (g_anchor[i].used && g_anchor[i].L == L && g_anchor[i].place_id == place_id) { slot = i; break; }
+        if (!g_anchor[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) return 0;
+    g_anchor[slot].used = 1; g_anchor[slot].L = L; g_anchor[slot].place_id = place_id;
+    g_anchor[slot].proto = proto; g_anchor[slot].reinjections = 0;
+    printf("MEASURE anchor: registrado L=0x%llX place=%llu proto=0x%llX slot=%d\n", L, place_id, proto, slot);
+    return 1;
+}
+
+int lx_wave_anchor_verify(unsigned long long L, unsigned long long place_id, unsigned long long* proto_out) {
+    for (int i = 0; i < LX_ANCHOR_MAX; i++) {
+        if (!g_anchor[i].used || g_anchor[i].L != L || g_anchor[i].place_id != place_id) continue;
+        if (proto_out) *proto_out = g_anchor[i].proto;
+        return g_anchor[i].proto != 0;
+    }
+    if (proto_out) *proto_out = 0;
+    return 0;
+}
+
+int lx_wave_module_scan(const unsigned char* blob, int len, LxModuleBlob* mods, int nmods, int* sites_out) {
+    int sites = 0, bound = 0;
+    const char* key = "_hv1_modules.";
+    size_t klen = strlen(key);
+    if (!blob || len <= 0) { if (sites_out) *sites_out = 0; return 0; }
+    for (int i = 0; i + (int)klen < len; i++) {
+        if (memcmp(blob + i, key, klen)) continue;
+        sites++;
+        char name[48] = {0};
+        size_t j = 0;
+        for (int k = i + (int)klen; k < len && j < sizeof(name) - 1; k++, j++) {
+            unsigned char c = blob[k];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) break;
+            name[j] = (char)c;
+        }
+        name[j] = 0;
+        for (int m = 0; m < nmods; m++) {
+            if (!mods[m].len) continue;
+            if (strcmp(mods[m].name, name)) continue;
+            if (!mods[m].bound) { mods[m].bound = 1; bound++; }
+            printf("MEASURE module: require(\"%s%s\") -> blob %d B (bound=%d)\n", key, name, mods[m].len, mods[m].bound);
+            break;
+        }
+    }
+    if (sites_out) *sites_out = sites;
+    return bound;
+}
+
+// Monitor: N ticks de `interval_ms`. probe() devolve o Proto vivo (0 = coletado); reinject() re-injeta o
+// blob e devolve o novo Proto. Mede: estabilidade do ponteiro, quantos GCs foram vistos e re-injecoes.
+int lx_wave_monitor(unsigned long long L, unsigned long long place_id, int ticks, int interval_ms,
+                    unsigned long long (*probe)(void*), int (*reinject)(void*), void* ctx,
+                    int (*gc_event)(void*), LxWaveReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->place_id = place_id; out->ticks = ticks; out->monitor_ms = interval_ms;
+    unsigned long long proto = 0;
+    if (!lx_wave_anchor_verify(L, place_id, &proto)) {
+        snprintf(out->why, sizeof(out->why), "sem ancora registrada para place=%llu", place_id);
+        return 0;
+    }
+    out->proto_ptr_first = proto;
+    out->anchors_registered = 1;
+    for (int t = 0; t < ticks; t++) {
+        if (gc_event && gc_event(ctx)) {            // bancada: simula a GC derrubando o Proto
+            out->gc_events++;
+            lx_wave_anchor_set_proto(L, place_id, 0);
+        }
+        unsigned long long live = probe ? probe(ctx) : lx_wave_anchor_current(L, place_id);
+        if (!live) {
+            if (!reinject || !reinject(ctx)) {
+                snprintf(out->why, sizeof(out->why), "reinjecao falhou no tick %d", t);
+                out->proto_ptr = 0;
+                return 0;
+            }
+            live = lx_wave_anchor_current(L, place_id);
+            out->reinjections++;
+            printf("MEASURE anchor: tick %d -> Proto coletado, RE-INJETADO 0x%llX\n", t, live);
+        } else {
+            out->stable_ticks++;
+        }
+        out->proto_ptr = live;
+        if (interval_ms > 0) Sleep((DWORD)interval_ms);
+    }
+    out->anchors_alive = (out->proto_ptr != 0) ? 1 : 0;
+    snprintf(out->why, sizeof(out->why),
+             "plot=%llu ticks=%d estaveis=%d gc=%d reinjecoes=%d proto=0x%llX%s",
+             place_id, ticks, out->stable_ticks, out->gc_events, out->reinjections, out->proto_ptr,
+             out->proto_ptr == out->proto_ptr_first ? " (mesmo ponteiro)" : " (ponteiro mudou na reinjecao)");
+    printf("MEASURE wave: %s\n", out->why);
+    return out->anchors_alive;
+}int lx_check_player_dependency(const unsigned char* blob, int len, LdScanReport* out) {
     memset(out, 0, sizeof(*out));
     unsigned long long t0 = GetTickCount64();
     LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c0);

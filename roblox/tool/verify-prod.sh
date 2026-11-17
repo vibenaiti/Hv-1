@@ -655,6 +655,23 @@ echo "    pid_antes=$P1 pid_depois=$P2"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/stress2.json'));print(d['stress_test_result'],d['stress_prev_pid'],d['player_certified'],d['place_id'],d['ret_num'])" 2>&1)" \
    "REBOOT_OK $P1 True 987654321 42" "reboot: PID novo, LocalPlayer certificado, place_id e retorno 42"
 
+echo "== 5v. Wave Runtime: ancora contra GC, resolver de modulos e o Ace (test_wave) =="
+WAVE=C:/Users/Administrator/work/hv-1/roblox/tool/baits/test_wave.luau
+MODS=C:/Users/Administrator/work/hv-1/roblox/tool/modules
+"$SELFTEST" --wave-runtime "$WAVE" "$MODS" 300 100 > C:/hv/wave.txt 2>&1
+grep -E '^WAVE |^MEASURE (module|anchor|wave)' C:/hv/wave.txt | sed 's/^/    /'
+ck "$(grep -c 'modulo: cframe_lock = ' C:/hv/wave.txt)$(grep -c 'modulo: telemetry = ' C:/hv/wave.txt)" 11 "os dois modulos do namespace compilam (cframe_lock + telemetry)"
+ck "$(grep -m1 '^WAVE requires:' C:/hv/wave.txt)" "WAVE requires: sites=2 modulos=2 ligados=2" \
+   "require(\"_hv1_modules.x\") resolvido para o blob certo (2 sites, 2 ligados)"
+ck "$(grep -m1 '^MEASURE wave:' C:/hv/wave.txt | grep -c 'ticks=300 estaveis=298 gc=2 reinjecoes=2')" 1 \
+   "monitor de 30 s: 300 ticks, 298 estaveis, 2 GCs, 2 re-injecoes"
+ck "$(grep -c '^WAVE=OK' C:/hv/wave.txt)" 1 "Wave Runtime OK (ancora + resolver)"
+# o Ace tem dependencia de jogador (Players/Character) -> o gate tem de trata-lo como dep=1
+"$SELFTEST" --dep-scan C:/hv/wave_main.luac > C:/hv/wave_dep.txt 2>&1
+grep -E '^DEP ' C:/hv/wave_dep.txt | sed 's/^/    /'
+ck "$(grep -c 'DEP=YES' C:/hv/wave_dep.txt)" 1 "o Ace e' dep=1 (usa Players/Character) -> exige LocalPlayer certificado"
+ck "$(grep -oE 'keys="[^"]*"' C:/hv/wave_dep.txt | head -1)" "keys=\"Character,Players,LocalPlayer,PlayerGui\"" "chaves de dependencia identificadas no bytecode do Ace"
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"

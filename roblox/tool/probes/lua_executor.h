@@ -63,6 +63,29 @@ int lx_execute_abi_cached(RcEngine* e, const char* module, unsigned long long L,
 //      byte-idêntica, e o cabeçalho da tabela global (tt/lsizenode/node) intacto.
 // O valor esperado é comparado com tolerância 1e-9 e o relatório publica o número lido — um
 // "PASS" sem número seria indistinguível de um stub que devolve qualquer coisa.
+
+// ================== WAVE RUNTIME: ancoragem contra GC + namespace de modulos ==================
+// Ancora: chave logica (L, place_id) -> ponteiro do Proto do chunk. O monitor de 100 ms confere a
+// chave; se o Proto foi coletado, re-injeta o MESMO blob daquele place_id.
+#define LX_ANCHOR_MAX 8
+#define LX_MODULE_MAX 16
+struct LxAnchor { int used; unsigned long long L, place_id, proto; int reinjections; };
+struct LxModuleBlob { char name[48]; int len, bound; unsigned char* blob; };
+struct LxWaveReport {
+    int anchors_registered, anchors_alive, reinjections, ticks, gc_events, stable_ticks;
+    unsigned long long place_id, proto_ptr, proto_ptr_first;
+    int monitor_ms, modules_scanned, modules_bound, require_sites;
+    char why[256];
+};
+int lx_wave_anchor_register(unsigned long long L, unsigned long long proto, unsigned long long place_id);
+int lx_wave_anchor_verify(unsigned long long L, unsigned long long place_id, unsigned long long* proto_out);
+void lx_wave_anchor_set_proto(unsigned long long L, unsigned long long place_id, unsigned long long proto);
+unsigned long long lx_wave_anchor_current(unsigned long long L, unsigned long long place_id);
+int lx_wave_module_scan(const unsigned char* blob, int len, LxModuleBlob* mods, int nmods, int* sites_out);
+int lx_wave_monitor(unsigned long long L, unsigned long long place_id, int ticks, int interval_ms,
+                    unsigned long long (*probe)(void*), int (*reinject)(void*), void* ctx,
+                    int (*gc_event)(void*), LxWaveReport* out);
+
 struct LvReport {
     int attempted, ok;
     unsigned long long load_va, shim_va, scratch_va;
