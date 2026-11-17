@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "hde64.h"
+#include "rbx_composer.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
 #include "luau_xref_scanner.h"
@@ -450,7 +451,8 @@ static const char HV_SNIPPET[] =
 // FRONTEIRA: o modulo do alvo e' checado ANTES de qualquer OpenProcess. Executar script externo
 // dentro de RobloxPlayerBeta.exe / RobloxPlayer.exe e' o caminho de executor (anti-cheat/ToS); este
 // binario recusa e devolve exit 3. A recusa e' exercitada por verify-prod (5m) contra o cliente vivo.
-static const char* g_run_file = NULL;                        // --run <script.luau>
+static const char* g_run_file = NULL;
+static const char* g_compose_file = NULL;   // v1.2: --compose <json>                        // --run <script.luau>
 static unsigned long long g_load_rva = 0, g_fcall_rva = 0;   // --load-rva / --f-call-rva
 static unsigned long long g_expect_user_id = 0;              // --user-id (prova de identidade do censo)
 static const char* g_vm_status = NULL;                       // --vm-status VM_COM_ANCORA|...
@@ -1455,7 +1457,66 @@ static int run_lua_exec(DWORD pid, const char* out_json, const char* modname,
     return xs.lua_pcall_rva ? 0 : 3;
 }
 
+// ---------------- v1.2: Wave Composer (JSON -> Luau) ----------------
+// Roda ANTES de qualquer acesso ao processo: compor um wave nao precisa de alvo, e falhar aqui nao
+// pode custar um attach. O binario gerado e' autocontido (Core Runtime inlined).
+static int run_compose(const char* json_path, const char* out_path) {
+    FILE* f = NULL;
+    if (fopen_s(&f, json_path, "rb") != 0 || !f) {
+        printf("COMPOSE_FAIL: nao foi possivel abrir %s\n", json_path);
+        return 2;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 256 * 1024) { fclose(f); printf("COMPOSE_FAIL: json vazio ou grande demais (%ld B)\n", sz); return 2; }
+    char* js = (char*)malloc((size_t)sz + 1);
+    if (!js) { fclose(f); printf("COMPOSE_FAIL: sem memoria\n"); return 2; }
+    size_t rd = fread(js, 1, (size_t)sz, f);
+    fclose(f);
+    js[rd] = 0;
+
+    char err[256] = {0};
+    char* src = NULL;
+    size_t slen = 0;
+    int nprims = 0;
+    int rc = rbx::compose_json(js, rd, NULL, &src, &slen, &nprims, err, sizeof(err));
+    free(js);
+    if (rc != 0 || !src) {
+        printf("COMPOSE_FAIL: rc=%d %s\n", rc, err[0] ? err : "?");
+        return 1;
+    }
+
+    char dest[600];
+    if (out_path) _snprintf_s(dest, sizeof(dest), _TRUNCATE, "%s", out_path);
+    else          _snprintf_s(dest, sizeof(dest), _TRUNCATE, "%s.luau", json_path);
+
+    FILE* o = NULL;
+    if (fopen_s(&o, dest, "wb") != 0 || !o) {
+        free(src);
+        printf("COMPOSE_FAIL: nao foi possivel gravar %s\n", dest);
+        return 2;
+    }
+    fwrite(src, 1, slen, o);
+    fclose(o);
+    free(src);
+
+    printf("COMPOSE_OK: %d primitives -> %zuB Luau blob\n", nprims, slen);
+    printf("COMPOSE_OUT: %s\n", dest);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    // v1.2: --compose e' resolvido ANTES do pid — compor um wave nao toca no alvo, e exigir um pid
+    // vivo so' para gerar texto seria acoplar duas coisas independentes (medido: `hv_dr 0 --compose`
+    // morria em "alvo nao encontrado" antes de chegar no compose).
+    for (int i = 1; i + 1 < argc; i++) {
+        if (!strcmp(argv[i], "--compose")) {
+            const char* out = NULL;
+            for (int k = 1; k + 1 < argc; k++) if (!strcmp(argv[k], "--out")) out = argv[k + 1];
+            return run_compose(argv[i + 1], out);
+        }
+    }
     if (argc < 3) {
         printf("uso: hv_dr.exe <pid|nome.exe> --dll C:/hv/dr_interceptor.dll --targets 0xVA[,0xVA...]\n"
                "                 [--shm Global\\hv1_dr] [--seconds 10] [--out dr_result.json] [--pump]\n"
@@ -1497,6 +1558,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--dm-budget") && i + 1 < argc) g_dm_budget = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--local-place") && i + 1 < argc) g_local_place = argv[++i];
         if (!strcmp(argv[i], "--run") && i + 1 < argc) g_run_file = argv[++i];
+        if (!strcmp(argv[i], "--compose") && i + 1 < argc) g_compose_file = argv[++i];
         if (!strcmp(argv[i], "--load-rva") && i + 1 < argc) g_load_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--f-call-rva") && i + 1 < argc) g_fcall_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
@@ -1540,6 +1602,9 @@ int main(int argc, char** argv) {
     }
 
     if (auto_state && !state_va) { state_va = resolve_state_auto(pid); printf("MEASURE state_auto=0x%llX\n", state_va); }
+
+    // v1.2: --compose escreve o wave e volta. Nao toca no alvo (id e' opcional neste modo).
+    if (g_compose_file) return run_compose(g_compose_file, out_json);
 
     // --run: recusa o cliente protegido ANTES de qualquer acesso (ver run_wave)
     if (g_run_file) return run_wave(pid, g_run_file, modname, state_va, g_load_rva, g_fcall_rva, out_json);

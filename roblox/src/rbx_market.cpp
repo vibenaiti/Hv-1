@@ -31,6 +31,7 @@
 namespace rbx {
 
 #define MARKET_SPEC_PREFIX "hv1://marketplace/"
+#define COMMUNITY_SPEC_PREFIX "hv1://community/"
 #define MARKET_MAX_BLOB    (4u * 1024u * 1024u)
 #define MARKET_MAX_NAME    96
 
@@ -83,11 +84,51 @@ static int valid_name(const char* n) {
     return 1;
 }
 
-static void name_to_path(const char* name, char* out, size_t cap) {
+// marketplace fica plano (compativel com o cache do v1.1); community ganha subpasta por autor.
+static void name_to_path(const char* ns, const char* name, char* out, size_t cap) {
     char tmp[256];
     strncpy_s(tmp, sizeof(tmp), name, _TRUNCATE);
     for (char* p = tmp; *p; p++) if (*p == '/') *p = '\\';
-    _snprintf_s(out, cap, _TRUNCATE, "%s\\%s.luau", market_root(), tmp);
+    if (strcmp(ns, "marketplace") == 0) _snprintf_s(out, cap, _TRUNCATE, "%s\\%s.luau", market_root(), tmp);
+    else                                _snprintf_s(out, cap, _TRUNCATE, "%s\\%s\\%s.luau", market_root(), ns, tmp);
+}
+
+// URL por namespace. HV1_MARKETPLACE_URL aponta para o ENDPOINT do marketplace (ex.:
+// http://host/marketplace/); o hub da comunidade e' derivado trocando o ULTIMO segmento por
+// "community/", e HV1_COMMUNITY_URL sobrescreve a derivacao.
+static void origin_for(const char* ns, char* out, size_t cap) {
+    if (!strcmp(ns, "community")) {
+        char env[512] = {0};
+        DWORD n = GetEnvironmentVariableA("HV1_COMMUNITY_URL", env, (DWORD)sizeof(env));
+        if (n > 0 && n < sizeof(env)) { strncpy_s(out, cap, env, _TRUNCATE); return; }
+        const char* o = market_origin();
+        size_t ol = strlen(o);
+        const char* seg = "marketplace/";
+        size_t sl = strlen(seg);
+        if (ol >= sl && !_stricmp(o + ol - sl, seg)) {
+            char prefix[512];
+            size_t keep = ol - sl;
+            if (keep >= sizeof(prefix)) keep = sizeof(prefix) - 1;
+            memcpy(prefix, o, keep);
+            prefix[keep] = 0;
+            _snprintf_s(out, cap, _TRUNCATE, "%scommunity/", prefix);
+        } else {
+            _snprintf_s(out, cap, _TRUNCATE, "%scommunity/", o);
+        }
+        return;
+    }
+    _snprintf_s(out, cap, _TRUNCATE, "%s", market_origin());
+}
+
+static int mkdir_if_missing(const char* path);
+
+// cria a arvore de diretorios de um caminho (o cache da comunidade tem 2 niveis)
+static void mkdir_parents(const char* path) {
+    char tmp[600];
+    strncpy_s(tmp, sizeof(tmp), path, _TRUNCATE);
+    for (char* q = tmp + 3; *q; q++) {          // pula "C:\"
+        if (*q == '\\') { *q = 0; mkdir_if_missing(tmp); *q = '\\'; }
+    }
 }
 
 static int read_file(const char* path, char** out, size_t* outlen) {
@@ -175,6 +216,7 @@ static void sha_of(const char* data, size_t len, char out[65]) {
 
 // ---------------- require ----------------
 static int g_loaded_ref = LUA_NOREF;   // tabela nome -> valor devolvido
+static int l_require_impl(lua_State* L);
 
 // Luau nao tem luaL_ref: lua_ref(L, idx) NAO desempilha (ver rbx_task.cpp:77).
 static void push_loaded(lua_State* L) {
@@ -187,6 +229,16 @@ static void push_loaded(lua_State* L) {
 }
 
 static int l_require(lua_State* L) {
+    // require dispara pcall (http_fetch) por dentro: sem o guarda de profundidade o tempo dele
+    // entraria em DOIS slots e o total do frame sairia maior que o frame (visto: 112%).
+    int outer = prof_hook_enter();
+    unsigned long long t_req = outer ? prof_now() : 0;
+    int r = l_require_impl(L);
+    prof_hook_leave(outer, PROF_SLOT_REQUIRE, t_req);
+    return r;
+}
+
+static int l_require_impl(lua_State* L) {
     const char* spec = luaL_checkstring(L, 1);
     int refresh = 0;
     if (lua_istable(L, 2)) {
@@ -195,21 +247,28 @@ static int l_require(lua_State* L) {
         lua_pop(L, 1);
     }
 
+    // v1.2: dois namespaces. "hv1://marketplace/<nome>" e "hv1://community/<autor>/<wave>".
+    const char* ns = NULL;
+    const char* name = NULL;
     size_t plen = strlen(MARKET_SPEC_PREFIX);
-    if (strncmp(spec, MARKET_SPEC_PREFIX, plen) != 0) {
-        return RBX_ERR(L, "require: esquema nao suportado '%s' (esperado hv1://marketplace/<nome>)", spec);
-    }
-    const char* name = spec + plen;
+    size_t clen = strlen(COMMUNITY_SPEC_PREFIX);
+    if (strncmp(spec, MARKET_SPEC_PREFIX, plen) == 0) { ns = "marketplace"; name = spec + plen; }
+    else if (strncmp(spec, COMMUNITY_SPEC_PREFIX, clen) == 0) { ns = "community"; name = spec + clen; }
+    else return RBX_ERR(L, "require: esquema nao suportado '%s' (esperado hv1://marketplace/<nome> ou hv1://community/<autor>/<wave>)", spec);
     if (!valid_name(name)) return RBX_ERR(L, "MARKET_BAD_SPEC: nome invalido '%s'", name);
+    if (!strcmp(ns, "community") && !strchr(name, '/'))
+        return RBX_ERR(L, "MARKET_BAD_SPEC: community exige <autor>/<wave> (recebido '%s')", name);
+    char key[192];
+    _snprintf_s(key, sizeof(key), _TRUNCATE, "%s/%s", ns, name);
 
     // cache de VM: mesmo valor devolvido, sem re-executar
     if (!refresh) {
         push_loaded(L);
-        lua_getfield(L, -1, name);
+        lua_getfield(L, -1, key);
         if (!lua_isnil(L, -1)) {
             // hit no cache de VM: mesmo valor, zero disco, zero rede. O status tem de dizer isso.
             char path[512];
-            name_to_path(name, path, sizeof(path));
+            name_to_path(ns, name, path, sizeof(path));
             g_last.name[0] = 0; strncpy_s(g_last.name, sizeof(g_last.name), name, _TRUNCATE);
             strncpy_s(g_last.path, sizeof(g_last.path), path, _TRUNCATE);
             strncpy_s(g_last.origin, sizeof(g_last.origin), market_origin(), _TRUNCATE);
@@ -226,7 +285,7 @@ static int l_require(lua_State* L) {
     }
 
     char path[512];
-    name_to_path(name, path, sizeof(path));
+    name_to_path(ns, name, path, sizeof(path));
     char shpath[600];
     _snprintf_s(shpath, sizeof(shpath), _TRUNCATE, "%s.sha256", path);
 
@@ -269,7 +328,9 @@ static int l_require(lua_State* L) {
         // 2) download do hub
         mkdir_if_missing(market_root());
         char url[768];
-        _snprintf_s(url, sizeof(url), _TRUNCATE, "%s%s.luau", market_origin(), name);
+        char base[512];
+        origin_for(ns, base, sizeof(base));
+        _snprintf_s(url, sizeof(url), _TRUNCATE, "%s%s.luau", base, name);
         network = 1;
         if (!http_fetch(L, url, &blob, &blen, &code, err, sizeof(err))) {
             if (blob) { free(blob); blob = NULL; }
@@ -290,7 +351,9 @@ static int l_require(lua_State* L) {
         if (!read_file(shpath, &shb, &shl)) {
             if (network) {
                 char surl[800];
-                _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%s%s.luau.sha256", market_origin(), name);
+                char sbase[512];
+                origin_for(ns, sbase, sizeof(sbase));
+                _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%s%s.luau.sha256", sbase, name);
                 int c2 = 0;
                 char e2[256] = {0};
                 char* remote = NULL;
@@ -326,6 +389,7 @@ static int l_require(lua_State* L) {
     // 4) grava no cache (so' depois de verificar): blob e, se havia sha publicado, o sidecar
     if (network || refresh) {
         mkdir_if_missing(market_root());
+        mkdir_parents(path);
         if (!write_file_atomic(path, blob, blen)) {
             free(blob);
             return RBX_ERR(L, "MARKET_WRITE_FAIL: nao foi possivel gravar %s", path);
@@ -383,10 +447,13 @@ static int l_require(lua_State* L) {
     // guarda COPIAS do valor: [spec, opts?, valor, valor]
     lua_pushvalue(L, -1);
     push_loaded(L);                                  // [spec, opts?, valor, valor, loaded]
-    lua_pushstring(L, name);
+    lua_pushstring(L, key);
     lua_pushvalue(L, -3);                            // valor
-    lua_settable(L, -3);                             // loaded[name] = valor
+    lua_settable(L, -3);                             // loaded[key] = valor
     lua_pop(L, 2);                                   // tira loaded e a copia do nome
+
+    // formato pedido no v1.2: "MARKET_RESOLVED: <ns>/<nome> -> 2.1KB blob"
+    log("MARKET_RESOLVED: %s -> %.1fKB blob", key, (double)blen / 1024.0);
     return 1;                                        // devolve o valor
 }
 
@@ -421,18 +488,22 @@ static int l_clear(lua_State* L) {
     const char* name = NULL;
     int n = 0;
     if (lua_gettop(L) >= 1 && lua_isstring(L, 1)) name = lua_tostring(L, 1);
-    char paths[2][600];
     if (name && valid_name(name)) {
-        char p[512];
-        name_to_path(name, p, sizeof(p));
-        _snprintf_s(paths[0], sizeof(paths[0]), _TRUNCATE, "%s", p);
-        _snprintf_s(paths[1], sizeof(paths[1]), _TRUNCATE, "%s.sha256", p);
-        for (int i = 0; i < 2; i++) if (DeleteFileA(paths[i])) n++;
-        push_loaded(L);
-        lua_pushstring(L, name);
-        lua_pushnil(L);
-        lua_settable(L, -3);
-        lua_pop(L, 1);
+        // limpa as DUAS leituras possiveis do mesmo nome (marketplace e community) e as chaves de VM
+        const char* nss[2] = { "marketplace", "community" };
+        for (int k = 0; k < 2; k++) {
+            char p[512];
+            name_to_path(nss[k], name, p, sizeof(p));
+            if (DeleteFileA(p)) n++;
+            char sh[600];
+            _snprintf_s(sh, sizeof(sh), _TRUNCATE, "%s.sha256", p);
+            if (DeleteFileA(sh)) n++;
+            push_loaded(L);
+            lua_pushfstring(L, "%s/%s", nss[k], name);
+            lua_pushnil(L);
+            lua_settable(L, -3);
+            lua_pop(L, 1);
+        }
     }
     lua_pushinteger(L, n);
     return 1;

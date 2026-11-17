@@ -17,4 +17,6 @@ void register_bit(lua_State* L);
 void register_instance(lua_State* L);
 void register_debugger(lua_State* L);
 void register_market(lua_State* L);
+void register_composer(lua_State* L);
+void register_profiler(lua_State* L);
 }

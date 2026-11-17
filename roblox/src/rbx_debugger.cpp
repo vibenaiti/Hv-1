@@ -238,8 +238,13 @@ int debugger_msgh(lua_State* L) {
 }
 
 // ---------------- hooks de pcall / xpcall ----------------
+// Contador de profundidade em prof_hook_enter/leave (rbx_profiler.cpp): um pcall DENTRO de outro
+// pcall/require contaria o mesmo tempo duas vezes. Medido: sem isto o HV_CPU dava 112% do frame, o
+// que e' fisicamente impossivel e denuncia a contagem dupla.
 // As closures recebem a funcao original como upvalue 1: chamamos a ORIGINAL, nunca a nossa.
 static int dbg_pcall(lua_State* L) {
+    int outer = prof_hook_enter();
+    unsigned long long t0 = outer ? prof_now() : 0;
     int nargs = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));    // original
     lua_insert(L, 1);                         // [orig, f, args...]
@@ -254,10 +259,13 @@ static int dbg_pcall(lua_State* L) {
         dbg_record(L, -1);
         lua_pop(L, 1);
     }
+    prof_hook_leave(outer, PROF_SLOT_PCALL, t0);
     return lua_gettop(L);                     // true, resultados... | false, erro
 }
 
 static int dbg_xpcall(lua_State* L) {
+    int outer = prof_hook_enter();
+    unsigned long long t0 = outer ? prof_now() : 0;
     int nargs = lua_gettop(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
@@ -271,6 +279,7 @@ static int dbg_xpcall(lua_State* L) {
         dbg_record(L, -1);
         lua_pop(L, 1);
     }
+    prof_hook_leave(outer, PROF_SLOT_XPCALL, t0);
     return lua_gettop(L);
 }
 

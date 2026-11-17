@@ -33,9 +33,15 @@ echo "== verify-wave (v1.1: debugger, mirror, hub) =="
 bash roblox/tool/verify-wave.sh > "$WAVE_OUT" 2>&1; WAVE=$?
 grep -E '^TOTAL|SKIP ' "$WAVE_OUT" || tail -3 "$WAVE_OUT"
 
+# v1.2: composer / profiler / community hub
+COMP_OUT=${COMP_OUT:-C:/hv/run_tests_composer.txt}
+echo "== verify-composer (v1.2: composer, profiler, community) =="
+bash roblox/tool/verify-composer.sh > "$COMP_OUT" 2>&1; COMP=$?
+grep -E '^TOTAL' "$COMP_OUT" || tail -3 "$COMP_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION verify-prod=$PROD verify-wave=$WAVE verify-all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION verify-prod=$PROD verify-wave=$WAVE verify-composer=$COMP verify-all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$ALL" -eq 0 ]

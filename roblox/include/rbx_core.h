@@ -102,6 +102,17 @@ bool sha256_hex(const void* data, size_t n, char out[65]);
 int  compile_syntax_error(const char* src, size_t len, int* err_line, int* err_col,
                           char* errmsg, size_t errcap);
 
+// ---- profiler (v1.2): custo de CPU DENTRO de cada hook, com QueryPerformanceCounter ----
+// GetTickCount64 tem passo de 15,6 ms: mediria zero em tudo que este profiler mede.
+enum { PROF_SLOT_PCALL = 0, PROF_SLOT_XPCALL = 1, PROF_SLOT_REQUIRE = 2, PROF_SLOT_TICK = 3, PROF_SLOT_N };
+unsigned long long prof_now();                    // QPC cru (ticks)
+void  prof_add(int slot, unsigned long long ns);  // soma ns no slot
+int   prof_slot(const char* name);                // -1 se nao existe
+unsigned long long prof_ns_since(unsigned long long t0);   // ns entre t0 e agora
+int   prof_hook_enter();                                   // 1 = hook mais externo
+void  prof_hook_leave(int outer, int slot, unsigned long long t0);
+double prof_frame_mark();                         // fecha o frame; devolve frame_ms
+
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);
 int  task_step(double now_s);   // threads retomadas neste passo

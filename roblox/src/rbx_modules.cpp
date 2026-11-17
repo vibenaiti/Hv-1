@@ -78,6 +78,14 @@ static const char* F_DEBUGGER[] = {
     "hv1.debugger.verbose", "hv1.debugger.chunk", "hv1.debugger.source_line",
     "hv1.debugger.maptest", "hv1.debugger.trace", NULL
 };
+static const char* F_COMPOSER[] = {
+    "hv1.composer.from_json", "hv1.composer.load", "hv1.composer.load_file",
+    "hv1.composer.primitives", "hv1.composer.version", NULL
+};
+static const char* F_PROFILER[] = {
+    "hv1.profiler.report", "hv1.profiler.hud", "hv1.profiler.frame",
+    "hv1.profiler.reset", "hv1.profiler.stress", NULL
+};
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -126,6 +134,10 @@ static RbxModule g_modules[] = {
       "pcall/xpcall interceptados (semantica intacta) + linha->fonte do chunk compilado com debugLevel=1; maptest prova a origem da linha" },
     { "marketplace","wave-hub",       F_MARKET,   register_market,   RBX_MOD_FULL,
       "require('hv1://marketplace/<nome>'): cache-first em C:\\hv\\marketplace, sha256 conferido (fail-closed), carga unica" },
+    { "composer",   "wave-ide",       F_COMPOSER, register_composer, RBX_MOD_FULL,
+      "JSON -> Luau autocontido (Core Runtime inlined): teleport/afk/mirror; primitiva desconhecida e' erro nomeado" },
+    { "profiler",   "wave-ide",       F_PROFILER, register_profiler, RBX_MOD_FULL,
+      "custo de CPU por hook (pcall/xpcall/require/heartbeat) com QPC; HV_CPU = cpu_ms por frame" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));
