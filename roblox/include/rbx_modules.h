@@ -19,4 +19,7 @@ void register_debugger(lua_State* L);
 void register_market(lua_State* L);
 void register_composer(lua_State* L);
 void register_profiler(lua_State* L);
+void register_integrity(lua_State* L);
+void register_sandbox(lua_State* L);
+void register_telemetry(lua_State* L);
 }

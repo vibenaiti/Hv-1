@@ -168,6 +168,11 @@ local function svc(n)
     if ok then return v end
     return nil
 end
+-- v1.3: a telemetria conta no PONTO DE EXECUCAO, nao na declaracao do JSON
+local function rec(k)
+    local h = hv1
+    if h and h.telemetry and h.telemetry.record then pcall(h.telemetry.record, k) end
+end
 local function root_of(p)
     local ch = p and p.Character
     local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
@@ -175,6 +180,7 @@ local function root_of(p)
 end
 local RT = {}
 function RT.teleport(p)
+    rec("teleport")
     local hrp = root_of(svc("Players") and svc("Players").LocalPlayer)
     if not hrp then return false end
     local t = p.target
@@ -184,6 +190,7 @@ function RT.teleport(p)
     return ok
 end
 function RT.afk(p)
+    rec("afk")
     local P = svc("Players")
     local lp = P and P.LocalPlayer
     local ch = lp and lp.Character
@@ -201,6 +208,7 @@ function RT.afk(p)
     return ok
 end
 function RT.mirror(p)
+    rec("mirror")
     local P = svc("Players")
     if not P then return nil end
     local me = P.LocalPlayer
@@ -239,9 +247,9 @@ function CORE.start()
     return true
 end
 function CORE.hud()
-    local hv = (hv1 and hv1.profiler and hv1.profiler.hud) and hv1.profiler.hud() or "HV_CPU: n/d"
-    return string.format("%s | teleports=%d afk=%d mirrors=%d err=%d", hv,
-        CORE.state.teleports, CORE.state.afk_ticks, CORE.state.mirror_snapshots, CORE.state.errors)
+    local cpu = (hv1 and hv1.profiler and hv1.profiler.hud) and hv1.profiler.hud() or "HV_CPU: n/d"
+    local tel = (hv1 and hv1.telemetry and hv1.telemetry.hud) and hv1.telemetry.hud() or "TELEMETRY: n/d"
+    return string.format("%s | %s | err=%d", cpu, tel, CORE.state.errors)
 end
 )LUAU";
 

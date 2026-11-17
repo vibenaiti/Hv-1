@@ -8,6 +8,8 @@
 //   mo-rbx-host.exe --run <arquivo> [--attach [pid]]   executa (com ou sem canal HV)
 //   mo-rbx-host.exe --exec "<codigo>"                  executa codigo inline
 //   mo-rbx-host.exe <arquivo>                          atalho de --run
+//   mo-rbx-host.exe --integrity                        veredito do Integrity Verifier (v1.3)
+//   mo-rbx-host.exe --write-baseline [path]            grava o baseline da build (usado pelo build)
 #include "rbx_core.h"
 #include "rbx_modules.h"
 
@@ -168,6 +170,13 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--check"))  { mode = "check";  if (i + 1 < argc) file = argv[++i]; }
         else if (!strcmp(argv[i], "--run"))    { mode = "run";    if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
         else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
+        else if (!strcmp(argv[i], "--integrity")) { mode = "integrity"; }
+        else if (!strcmp(argv[i], "--sandbox-child")) {
+            mode = "sandbox-child";
+            if (i + 2 < argc) { file = argv[++i]; enc = argv[++i]; if (i + 1 < argc && argv[i+1][0] != '-') outpath = argv[++i]; }
+        }
+        else if (!strcmp(argv[i], "--write-baseline")) { mode = "write-baseline"; if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
+        else if (!strcmp(argv[i], "--write-baseline-for")) { mode = "write-baseline-for"; if (i + 1 < argc) file = argv[++i]; }
         else if (!strcmp(argv[i], "--emit-bytecode")) { mode = "emit"; if (i + 1 < argc) file = argv[++i]; }
         else if (!strcmp(argv[i], "--run-bc"))  { mode = "runbc"; if (i + 1 < argc) file = argv[++i]; }
         else if (!strcmp(argv[i], "--enc"))     { if (i + 1 < argc) enc = argv[++i]; }
@@ -179,8 +188,50 @@ int main(int argc, char** argv) {
         else if (argv[i][0] != '-') { if (!mode) { mode = "run"; file = argv[i]; } }
     }
     if (!mode) {
-        printf("HV-2 host\n  --selftest [arquivo]\n  --status\n  --check <arquivo>\n  --run <arquivo> [--attach [pid]]\n  --exec \"<codigo>\"\n  --emit-bytecode <arquivo> [--enc raw|w|o|a] [--out <destino>]\n  --run-bc <arquivo>\n");
+        printf("HV-2 host\n  --selftest [arquivo]\n  --status\n  --check <arquivo>\n  --run <arquivo> [--attach [pid]]\n  --exec \"<codigo>\"\n  --integrity\n  --write-baseline [path]\n  --write-baseline-for <binario>\n  --sandbox-child <src> <out> [budget_ms]\n  --emit-bytecode <arquivo> [--enc raw|w|o|a] [--out <destino>]\n  --run-bc <arquivo>\n");
         return 2;
+    }
+
+    // ---- v1.3: INTEGRITY VERIFIER ------------------------------------------------
+    // Roda antes do canal e do luaL_newstate: binario adulterado nao abre VM, nao le o alvo e nao
+    // executa script. `--selftest` e' isento de proposito (e' o caminho de diagnostico que precisa
+    // funcionar mesmo quando a integridade nao pode ser estabelecida); os dois modos abaixo tambem.
+    if (strcmp(mode, "write-baseline-for") == 0) {
+        if (!file) { printf("BASELINE_FAIL: --write-baseline-for exige o caminho do binario\n"); return 2; }
+        int rc = rbx::integrity_write_baseline_for(file, NULL);
+        char why[512];
+        rbx::integrity_self_ok(why, sizeof(why));
+        printf("%s\n", rc == 0 ? "BASELINE_ENTRY_WRITTEN" : "BASELINE_FAIL");
+        return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(mode, "write-baseline") == 0) {
+        int rc = rbx::integrity_write_baseline(file);
+        char why[512];
+        rbx::integrity_self_ok(why, sizeof(why));
+        printf("%s\n", rc == 0 ? "BASELINE_WRITTEN" : "BASELINE_FAIL");
+        printf("%s\n", why);
+        return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(mode, "integrity") == 0) {
+        char why[512];
+        int ok = rbx::integrity_self_ok(why, sizeof(why));
+        printf("%s\n", why);
+        return ok ? 0 : 9;
+    }
+    if (strcmp(mode, "selftest") != 0) {
+        char why[512];
+        int ok = rbx::integrity_self_ok(why, sizeof(why));
+        if (!ok) {
+            printf("%s\n", why);
+            printf("REFUSED: execucao recusada pelo Integrity Verifier (binario nao confere com o baseline)\n");
+            return 9;
+        }
+        if (strcmp(mode, "sandbox-child") != 0) host_log(why);   // o filho fala por arquivo
+    }
+
+    // v1.3: mode filho do sandbox roda DEPOIS do gate (binario adulterado nao roda wave nenhum)
+    if (strcmp(mode, "sandbox-child") == 0) {
+        return rbx::sandbox_child_main(file, enc, outpath ? atoi(outpath) : 200);
     }
 
     // CANAL PRIMEIRO, registrador depois: mod_instance resolve o global `workspace` (e o

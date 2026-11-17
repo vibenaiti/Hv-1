@@ -1033,6 +1033,20 @@ static void panel_layout(void);
 #include "ui_panel.inc"
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
+    // 0. v1.3: Integrity Verifier. O painel e' tao "o hv-1" quanto o CLI — se ele nao confere com o
+    // baseline da build, nao abre canal, nao le o cliente e nao executa script.
+    {
+        char why[512];
+        if (!rbx::integrity_self_ok(why, sizeof(why))) {
+            char msg[900];
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "%s\n\nExecucao recusada pelo Integrity Verifier:\n"
+                        "o binario do hv-1 nao confere com o baseline da build.", why);
+            MessageBoxA(NULL, msg, "HV-1 v1.3 — SECURITY_VIOLATION", MB_OK | MB_ICONERROR);
+            return 9;
+        }
+    }
+
     // 1. canal: sem HV mapeado nao ha o que fazer, e' falha explicita com instrucao
     if (!mo_open()) {
         MessageBoxA(NULL,

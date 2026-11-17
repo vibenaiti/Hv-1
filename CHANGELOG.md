@@ -48,6 +48,25 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.3 - 2026-11-17 - Integrity Verifier, Wave Sandbox e Wave Telemetry
+- Novo src/rbx_integrity.cpp: SHA256 do proprio binario x baseline da build (JSON-lines, uma entrada
+  por binario: CLI e painel). Gate roda ANTES do canal/luaL_newstate; adulterado recusa com
+  SECURITY_VIOLATION: INTEGRITY_CHECK_FAILED (baseline mismatch). Medido: 1 byte no offset 780800 ->
+  exit 9 e script nao executa; binario sem entrada -> INTEGRITY_NO_BASELINE (fail-closed).
+- Novo src/rbx_sandbox.cpp: wave em lua_State separado, ambiente por lista de permissao (36 globais
+  negados). os.execute/writefile/getfenv -> SANDBOX_VIOLATION nomeada. Teto duro por PROCESSO
+  (run_guarded mata o filho): laco infinito morto em 843 ms com orcamento de 150 ms.
+  Limitacao medida: callbacks->interrupt nao dispara em back-edge de laco nesta build do Luau.
+- Novo src/rbx_telemetry.cpp: uso por primitiva no PONTO DE EXECUCAO. Medido 50/20 ->
+  'TELEMETRY: teleport=50, afk=20, mirror=0'; top-3 e HUD do compositor atualizados.
+- verify-secure.sh (novo, 32 checks) ; run_tests.sh roda as 5 suites ; verify-prod 228 / wave 39 /
+  composer 30 sem regressao.
+- Ace v1.3 = test_wave_resilient_v13.luau (o nome test_wave_resilient.luau e' o Ace da v1.0, pinado
+  pelo verify-prod).
+- Hash: 04454b3677037d4fa0cd711e1ed416aa19e5147c99fbb587f27d81739d25b9cb /
+        b3ab536293c87ab0684a4cb140f62a682f25946cb8eb575ebb7527ba6dacaaae /
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
 ## v1.2 - 2026-11-17 - Wave Composer (JSON->Luau), Performance Profiler e Community Hub
 
 - Novo src/rbx_composer.cpp (nucleo puro, linkado no hv_dr e no host) + rbx_composer_lua.cpp:

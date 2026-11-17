@@ -86,6 +86,16 @@ static const char* F_PROFILER[] = {
     "hv1.profiler.report", "hv1.profiler.hud", "hv1.profiler.frame",
     "hv1.profiler.reset", "hv1.profiler.stress", NULL
 };
+static const char* F_INTEGRITY[] = {
+    "hv1.integrity.status", "hv1.integrity.verify", NULL
+};
+static const char* F_SANDBOX[] = {
+    "hv1.sandbox.run", "hv1.sandbox.load", "hv1.sandbox.status", NULL
+};
+static const char* F_TELEMETRY[] = {
+    "hv1.telemetry.record", "hv1.telemetry.report", "hv1.telemetry.top",
+    "hv1.telemetry.hud", "hv1.telemetry.reset", NULL
+};
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -138,6 +148,12 @@ static RbxModule g_modules[] = {
       "JSON -> Luau autocontido (Core Runtime inlined): teleport/afk/mirror; primitiva desconhecida e' erro nomeado" },
     { "profiler",   "wave-ide",       F_PROFILER, register_profiler, RBX_MOD_FULL,
       "custo de CPU por hook (pcall/xpcall/require/heartbeat) com QPC; HV_CPU = cpu_ms por frame" },
+    { "integrity",  "security",       F_INTEGRITY, register_integrity, RBX_MOD_FULL,
+      "SHA256 do proprio binario x baseline da build; divergencia recusa a execucao (detecta tamper em DISCO, nao patch em memoria)" },
+    { "sandbox",    "security",       F_SANDBOX, register_sandbox, RBX_MOD_FULL,
+      "wave do usuario em lua_State separado, ambiente por lista de permissao; os/io/debug = SANDBOX_VIOLATION nomeada" },
+    { "telemetry",  "insight",        F_TELEMETRY, register_telemetry, RBX_MOD_FULL,
+      "uso por primitiva contado no ponto de execucao; HUD 'TELEMETRY: teleport=N, afk=N, mirror=N'" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

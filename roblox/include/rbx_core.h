@@ -113,6 +113,21 @@ int   prof_hook_enter();                                   // 1 = hook mais exte
 void  prof_hook_leave(int outer, int slot, unsigned long long t0);
 double prof_frame_mark();                         // fecha o frame; devolve frame_ms
 
+// ---- integrity (v1.3): SHA256 do proprio binario x baseline da build ----
+int  integrity_self_ok(char* why, size_t cap);   // 1 = confere; `why` traz o veredito em 1 linha
+int  integrity_write_baseline(const char* path_opt);   // NULL = C:\hv\hv1_baseline.json
+int  integrity_write_baseline_for(const char* target, const char* path_opt);  // registra outro binario do produto
+
+// ---- telemetria (v1.3): uso por primitiva ----
+unsigned long long telemetry_record(const char* kind);
+void  telemetry_reset();
+unsigned long long telemetry_total();
+const char* telemetry_hud(char* out, size_t cap);
+void  push_telemetry_api(lua_State* L);
+
+// ---- sandbox (v1.3) ----
+int   sandbox_child_main(const char* srcfile, const char* outfile, int budget_ms);
+
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);
 int  task_step(double now_s);   // threads retomadas neste passo
