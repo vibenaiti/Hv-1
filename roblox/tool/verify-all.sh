@@ -15,7 +15,8 @@ BU="$(pwd -W 2>/dev/null || pwd)/roblox/build/build-ui.bat"
 HOST="C:/hv/mo-rbx-host.exe"
 UI="C:/hv/mo-rbx-ui.exe"
 DLL="C:/hv/mo-client.dll"
-NOTES="${NOTES:-release-notes-v3.4.2.md}"
+NOTES="${NOTES:-release-notes-v$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json 2>/dev/null || true).md}"
+[ -f "$NOTES" ] || NOTES="release-notes-v3.4.2.md"   # fallback historico
 
 P=0; F=0; S=0
 ck() { # ck <nome> <got> <want>

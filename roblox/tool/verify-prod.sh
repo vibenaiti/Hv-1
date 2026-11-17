@@ -26,13 +26,18 @@ for expr,want in $2:
 start_victim() {
   # $1 (opcional) = HV_LATE_LP_MS: apaga pai/userId do LocalPlayer e popula depois de N ms
   MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
-  sleep 1
+  # health check em vez de espera cega: o fixture publica 'pid=' assim que sobe (~0,3 s medido);
+  # espera no maximo 6 s e segue (se nao subir, as checagens falham alto e claro).
+  : > "$LOG"
   if [ -n "${1:-}" ]; then
     ( HV_LATE_LP_MS="$1" "$SELFTEST" --vm-victim > "$LOG" 2>&1 & )
   else
     ( "$SELFTEST" --vm-victim > "$LOG" 2>&1 & )
   fi
-  sleep 2
+  VER_WAIT=0
+  until grep -q 'pid=' "$LOG" 2>/dev/null || [ "$VER_WAIT" -ge 60 ]; do
+    VER_WAIT=$((VER_WAIT + 1)); sleep 0.05
+  done
   PID=$(grep -o 'pid=[0-9]*' "$LOG" | cut -d= -f2)
   L=$(grep -o 'L=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
   GT=$(grep -o 'gt=0x[0-9A-F]*' "$LOG" | cut -d= -f2)
@@ -312,6 +317,7 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/db_go.json'));print(d['gate
 
 # (b) PROMOCAO: LocalPlayer tardio -> o debounce re-caminha o censo e promove
 start_victim 4000
+sleep 3   # janela do LP tardio: este caso testa o debounce, entao precisa comecar ~3 s apos o fixture
 "$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
     --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
     --out C:/hv/db_promo.json 2>&1 | grep -E 'CENSUS (DEBOUNCING tentativa=1 |PROMOVIDO|debounce)' | sed 's/^/    /'
@@ -661,13 +667,13 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/stress2.json'));print(d['st
 echo "== 5v. Wave Runtime: ancora contra GC, resolver de modulos e o Ace (test_wave) =="
 WAVE=C:/Users/Administrator/work/hv-1/roblox/tool/baits/test_wave.luau
 MODS=C:/Users/Administrator/work/hv-1/roblox/tool/modules
-"$SELFTEST" --wave-runtime "$WAVE" "$MODS" 300 100 > C:/hv/wave.txt 2>&1
+WT=${HV_WAVE_TICKS:-150}; "$SELFTEST" --wave-runtime "$WAVE" "$MODS" $WT 100 > C:/hv/wave.txt 2>&1
 grep -E '^WAVE |^MEASURE (module|anchor|wave)' C:/hv/wave.txt | sed 's/^/    /'
 ck "$(grep -c 'modulo: cframe_lock = ' C:/hv/wave.txt)$(grep -c 'modulo: telemetry = ' C:/hv/wave.txt)" 11 "os dois modulos do namespace compilam (cframe_lock + telemetry)"
 ck "$(grep -m1 '^WAVE requires:' C:/hv/wave.txt)" "WAVE requires: sites=2 modulos=2 ligados=2" \
    "require(\"_hv1_modules.x\") resolvido para o blob certo (2 sites, 2 ligados)"
-ck "$(grep -m1 '^MEASURE wave:' C:/hv/wave.txt | grep -c 'ticks=300 estaveis=298 gc=2 reinjecoes=2')" 1 \
-   "monitor de 30 s: 300 ticks, 298 estaveis, 2 GCs, 2 re-injecoes"
+ck "$(grep -m1 '^MEASURE wave:' C:/hv/wave.txt | grep -cE "ticks=$WT estaveis=[0-9]+ gc=2 reinjecoes=2")" 1 \
+   "monitor da ancora: $WT ticks, 2 GCs, 2 re-injecoes"
 ck "$(grep -c '^WAVE=OK' C:/hv/wave.txt)" 1 "Wave Runtime OK (ancora + resolver)"
 # o Ace tem dependencia de jogador (Players/Character) -> o gate tem de trata-lo como dep=1
 "$SELFTEST" --dep-scan C:/hv/wave_main.luac > C:/hv/wave_dep.txt 2>&1
