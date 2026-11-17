@@ -165,6 +165,8 @@ static void integrity_run(IntegrityResult* r) {
     }
     if (sha256_file(r->self_path, r->self_sha, r->err, sizeof(r->err)) != 0) { r->status = -1; return; }
     const char* selfbase = strrchr(r->self_path, '\\');
+    const char* selfbase2 = strrchr(r->self_path, '/');
+    if (selfbase2 && (!selfbase || selfbase2 > selfbase)) selfbase = selfbase2;
     selfbase = selfbase ? selfbase + 1 : r->self_path;
     char bsha[65], bbuilt[64];
     if (!read_baseline_for(selfbase, r->baseline, bsha, bbuilt)) {
@@ -190,8 +192,13 @@ int integrity_write_baseline_for(const char* target, const char* path_opt) {
     else if (!self_path(self, sizeof(self))) return -1;
     if (sha256_file(self, sha, err, sizeof(err)) != 0) return -2;
 
-    const char* base = strrchr(self, '\\');
-    base = base ? base + 1 : self;
+    // separador pode ser '\\' ou '/': um caminho em '/' (como o gate passa) virava nome de entrada
+    // com o caminho INTEIRO e o binario depois nao achava a propria entrada (medido).
+    const char* bs = strrchr(self, '\\');
+    const char* fs = strrchr(self, '/');
+    const char* base = self;
+    if (bs) base = bs + 1;
+    if (fs && fs + 1 > base) base = fs + 1;
 
     char stamp[32];
     time_t t = time(NULL);

@@ -33,6 +33,9 @@ if errorlevel 1 ( echo BUILD-FAIL & exit /b 1 )
 echo BUILD-OK %OUT%
 
 powershell -NoProfile -Command "(Get-FileHash '%OUT%' -Algorithm SHA256).Hash.ToLower()"
+echo BUILD-OK %OUT%
 rem v1.3: o baseline do Integrity Verifier nasce na BUILD (sidecar JSON), lado a lado com o binario.
+rem A ordem importa: o HASH tem de ser a ULTIMA linha (verify-all le `tail -1` do build).
 "%OUT%" --write-baseline
 if errorlevel 1 ( echo BASELINE-FAIL & exit /b 1 )
+powershell -NoProfile -Command "(Get-FileHash '%OUT%' -Algorithm SHA256).Hash.ToLower()"

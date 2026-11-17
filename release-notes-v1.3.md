@@ -11,7 +11,7 @@ seguem verdes; gate novo `verify-secure.sh` **32 pass / 0 fail / 0 skip**.
   JSON-lines com uma entrada por binário: CLI e painel).
 - Checagem **antes do canal e do `luaL_newstate`**: binário adulterado não abre VM nem executa script.
 - Medido: cópia com 1 byte trocado no offset 780800 → `SECURITY_VIOLATION: INTEGRITY_CHECK_FAILED
-  (baseline mismatch: esperado=04454b36… obtido=a2a4f311…)`, `exit=9`, script não executado.
+  (baseline mismatch: esperado=047d9737… obtido=7f064663…)`, `exit=9`, script não executado.
 - Binário sem entrada no baseline → `INTEGRITY_NO_BASELINE` (fail-closed).
 - `build-host.bat` grava a entrada do host; `build-ui.bat` registra o painel via
   `--write-baseline-for` (o painel não tem CLI).
@@ -22,7 +22,7 @@ seguem verdes; gate novo `verify-secure.sh` **32 pass / 0 fail / 0 skip**.
   (status 2, erro nomeado — não `nil`).
 - **Teto duro por processo**: `hv1.sandbox.run_guarded(src, ms)` roda em
   `mo-rbx-host.exe --sandbox-child` e mata o filho no prazo. Medido: `while true do end` morto em
-  **843 ms** (orçamento 150 ms), host continua vivo e verificando.
+  **875 ms** (orçamento 150 ms), host continua vivo e verificando.
 - Limitação medida e declarada: nesta build do Luau o `callbacks->interrupt` **não dispara** em
   back-edge de laço (200.000 iterações com budget de 1 ms rodam até o fim) — por isso o teto é por
   processo, e `run()` in-process não tem teto.
@@ -44,7 +44,7 @@ seguem verdes; gate novo `verify-secure.sh` **32 pass / 0 fail / 0 skip**.
 | Suíte v1.0 `verify-prod.sh` | **228 pass / 0 fail / 0 skip** |
 | Selftest Luau + encoder | 89 pass / 0 fail |
 | Tamper detectado (1 byte, offset 780800) | mismatch + exit 9 + script não executado |
-| Kill do wave em laço infinito | 843 ms (orçamento 150 ms) |
+| Kill do wave em laço infinito | 875 ms (orçamento 150 ms) |
 | Telemetria 50/20 | `teleport=50, afk=20, mirror=0` (total 70) |
 | Ace v1.3 | 20 PASS / 0 FAIL (blob do cliente 5800 B) |
 
@@ -67,8 +67,8 @@ pede `test_wave_resilient.luau`, mas esse caminho é o Ace da v1.0 e está pinad
 ## Binários
 
 ```
-mo-rbx-host.exe  04454b3677037d4fa0cd711e1ed416aa19e5147c99fbb587f27d81739d25b9cb
-mo-rbx-ui.exe    b3ab536293c87ab0684a4cb140f62a682f25946cb8eb575ebb7527ba6dacaaae
+mo-rbx-host.exe  047d97374f73df642bc3eb74ca4816cfb21a2242e8440afb5002909be47532fe
+mo-rbx-ui.exe    91432c69201da3564a15dd5161063c9108a59715189b12152d8614de692e1767
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 ```
 

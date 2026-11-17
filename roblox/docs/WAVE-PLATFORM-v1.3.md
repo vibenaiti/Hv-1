@@ -13,8 +13,8 @@ streaming, não `argv[0]`) comparado com o baseline gravado na build.
 **Baseline = JSON-lines, uma entrada por binário do produto** (CLI e painel):
 
 ```
-{"binary":"mo-rbx-host.exe","sha256":"04454b36…b9cb","built":"2026-11-17T20:02:23Z"}
-{"binary":"mo-rbx-ui.exe","sha256":"b3ab5362…aaae","built":"2026-11-17T20:02:28Z"}
+{"binary":"mo-rbx-host.exe","sha256":"047d9737…32fe","built":"2026-11-17T20:08:41Z"}
+{"binary":"mo-rbx-ui.exe","sha256":"91432c69…1767","built":"2026-11-17T20:08:46Z"}
 ```
 
 `build-host.bat` grava a própria entrada (`--write-baseline`) e `build-ui.bat` registra o painel via
@@ -25,7 +25,7 @@ streaming, não `argv[0]`) comparado com o baseline gravado na build.
 ```
 $ hv_dr 0 --compose ...          # (o binário bom segue normal)
 $ v13_tamper/mo-rbx-host.exe --exec "print('NAO_DEVERIA_RODAR')"
-SECURITY_VIOLATION: INTEGRITY_CHECK_FAILED (baseline mismatch: esperado=04454b36… obtido=a2a4f311…)
+SECURITY_VIOLATION: INTEGRITY_CHECK_FAILED (baseline mismatch: esperado=047d9737… obtido=7f064663…)
 REFUSED: execucao recusada pelo Integrity Verifier (binario nao confere com o baseline)
 exit=9   e o script NAO executou
 ```
@@ -71,12 +71,12 @@ de 1 ms roda até o fim (medido). Cooperação não existe, então o teto duro �
 
 ```
 $ hv1.sandbox.run_guarded('while true do end', 150)
-killed=true status=3 ms=843
+killed=true status=3 ms=875
 err=SANDBOX_TIMEOUT: o wave excedeu 150 ms e o processo filho foi encerrado
 (depois do kill) hv1.integrity.verify() == true   → o host continua vivo e verificando
 ```
 
-843 ms = 150 ms de orçamento + 700 ms de folga do `WaitForSingleObject` + spawn. `run()` (in-process)
+875 ms = 150 ms de orçamento + 700 ms de folga do `WaitForSingleObject` + spawn. `run()` (in-process)
 **não tem teto** — o nome diz isso, e o gate só cobra teto de `run_guarded`.
 
 ---
@@ -116,7 +116,7 @@ sem mudar a contagem. O gate do v1.3 verifica que o arquivo da v1.0 continua int
 ```
 ACE PASS integrity.ok / integrity.veredito / integrity.sha256_64 / integrity.baseline_bate
 ACE PASS sandbox.hostil_bloqueado / violacao_nomeada / fs_bloqueado / bom_roda / print_capturado
-ACE PASS sandbox.timeout_kill (status=3 killed=true ms=844) / timeout_nomeado / host_sobreviveu
+ACE PASS sandbox.timeout_kill (status=3 killed=true ms=875) / timeout_nomeado / host_sobreviveu
 ACE PASS sandbox.lista_permissao (36 globais negados)
 ACE PASS telemetry.teleport_50 (50) / afk_20 (20) / mirror_0 / hud_contrato / top3
 HUD TELEMETRY: teleport=50, afk=20, mirror=0

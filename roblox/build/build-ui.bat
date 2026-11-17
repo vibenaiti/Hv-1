@@ -23,7 +23,8 @@ set "FILES=%SRC%\rbx_core.cpp %SRC%\rbx_task.cpp %SRC%\rbx_modules.cpp %SRC%\rbx
 "%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /Brepro /MT /EHsc /std:c++17 /W3 /wd4996 /D_CRT_SECURE_NO_WARNINGS %INC% %FILES% @%LUAU_OBJ%\objs.rsp /Fe"%OUT%" /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" winhttp.lib bcrypt.lib user32.lib gdi32.lib wininet.lib advapi32.lib ole32.lib /SUBSYSTEM:WINDOWS /ENTRY:WinMainCRTStartup
 if errorlevel 1 ( echo BUILD-FAIL & exit /b 1 )
 echo BUILD-OK %OUT%
-
+rem v1.3: o painel entra no baseline (quem grava e o host, que tem CLI). So quando OUT e o
+rem binario canonico: build temporario (verify-all usa OUT=<tmp>) nao registra entrada nenhuma.
+if /I "%OUT%"=="%HV_ROOT%\mo-rbx-ui.exe" if exist "%HV_ROOT%\mo-rbx-host.exe" "%HV_ROOT%\mo-rbx-host.exe" --write-baseline-for "%OUT%"
+rem o HASH e a ULTIMA linha (verify-all le `tail -1` do build)
 powershell -NoProfile -Command "(Get-FileHash '%OUT%' -Algorithm SHA256).Hash.ToLower()"
-rem v1.3: o painel tambem entra no baseline (quem grava e' o host, que tem CLI)
-if exist "%HV_ROOT%\mo-rbx-host.exe" "%HV_ROOT%\mo-rbx-host.exe" --write-baseline-for "%OUT%"
