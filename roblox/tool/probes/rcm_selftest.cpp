@@ -52,6 +52,23 @@ static int wave_reinject(void* c) {
     return 1;
 }
 
+// ---- callbacks da Session State Machine (bancada) ----
+struct fsm_ctx_t { unsigned long long place; int* rc; int* ri; };
+static int fsm_recert(void* c) {
+    fsm_ctx_t* x = (fsm_ctx_t*)c;
+    (*(x->rc))++;
+    return 1;                                   // re-certificacao OK no mundo novo
+}
+static int fsm_reinject(void* c) {
+    fsm_ctx_t* x = (fsm_ctx_t*)c;
+    (*(x->ri))++;
+    return 1;                                   // Core Runtime re-injetado
+}
+static int fsm_clear(void* c) {
+    (void)c;
+    return 1;                                   // 1 ancora limpa (a do mundo antigo)
+}
+
 static volatile long long g_calls = 0;
 
 // Fixture de TESTE: os MESMOS 16 bytes do prólogo de luaD_throw, num objeto de dados deste alvo.
@@ -563,6 +580,66 @@ int main(int argc, char** argv) {
                                lb.xref_lea, lb.xref_qword, lb.bytes_scanned, lb.ms);
         lbait_pages_free(&pa); lbait_pages_free(&pb);
         printf("CENSUS=PASS\n");
+        return 0;
+    }
+
+    // --fuzzy-uid <pid> <players_va> <uid> <off_uid> <off_parent> <span> : drift tolerante por CONTEUDO
+    if (!strcmp(argv[1], "--fuzzy-uid")) {
+        if (argc < 8) { printf("uso: --fuzzy-uid <pid> <players_va> <uid> <off_uid> <off_parent> <span>\n"); return 1; }
+        PoFuzzyReport fr; memset(&fr, 0, sizeof(fr));
+        int ok = po_extract_session_uid_fuzzy((DWORD)strtoul(argv[2], NULL, 10), strtoull(argv[3], NULL, 0),
+                                              strtoull(argv[4], NULL, 0), (unsigned)strtoul(argv[5], NULL, 0),
+                                              (unsigned)strtoul(argv[6], NULL, 0), atoi(argv[7]), &fr);
+        printf("FUZZY ok=%d drifted=%d player=0x%llX uid=%llu off_uid=0x%X off_parent=0x%X cand=%d\n",
+               ok, fr.drifted, fr.player_va, fr.uid_memory, fr.off_uid, fr.off_parent, fr.candidates);
+        printf("FUZZY why=\"%s\"\nFUZZY=%s\n", fr.why, ok ? "OK" : "FAIL");
+        return ok ? 0 : 2;
+    }
+
+    // --session-fsm <ticks> [place2] [place3] : mudanca de mundo com recert/reinject/limpeza de ancoras
+    if (!strcmp(argv[1], "--session-fsm")) {
+        int ticks = argc > 2 ? atoi(argv[2]) : 3;
+        unsigned long long p1 = 987654321ULL;
+        unsigned long long p2 = argc > 3 ? strtoull(argv[3], NULL, 0) : 111222333ULL;
+        unsigned long long p3 = argc > 4 ? strtoull(argv[4], NULL, 0) : 0;
+        lx_wave_anchor_register(0xAAA, 0x1111, p1);          // ancora no mundo 1
+        if (p3) lx_wave_anchor_register(0xBBB, 0x2222, p3);  // e outra no mundo 3 (para provar a limpeza por place)
+        PoSessionState st; memset(&st, 0, sizeof(st));
+        int recert_calls = 0, reinject_calls = 0;
+        char why[256];
+        fsm_ctx_t ctx;
+        ctx.place = 0; ctx.rc = &recert_calls; ctx.ri = &reinject_calls;
+        // sequencia: p1 x2, p2 x2, p3 x2 (mudanca de mundo entre elas)
+        unsigned long long seq[8]; int n = 0;
+        for (int i = 0; i < ticks && n < 7; i++) seq[n++] = p1;
+        for (int i = 0; i < ticks && n < 7; i++) seq[n++] = p2;
+        if (p3) for (int i = 0; i < ticks && n < 8; i++) seq[n++] = p3;
+        for (int i = 0; i < n; i++) {
+            int ok = po_session_step(&st, seq[i], fsm_recert, fsm_reinject, fsm_clear, &ctx, why, sizeof(why));
+            printf("FSM tick=%d place=%llu ok=%d %s\n", i, seq[i], ok, why);
+        }
+        printf("FSM resets=%d recerts=%d reinjects=%d ancoras_limpas=%d estado=%d\n",
+               st.resets, st.recerts, st.reinjects, st.anchors_cleared, st.state);
+        int good = (st.resets >= 1 && st.recerts >= 1 && st.reinjects >= 1 && st.anchors_cleared >= 1 && st.state == 3);
+        printf("FSM=%s\n", good ? "OK" : "FAIL");
+        return good ? 0 : 2;
+    }
+
+    // --preproc <blob.luac> : o script precisa do Core Runtime?
+    if (!strcmp(argv[1], "--preproc")) {
+        if (argc < 3) { printf("uso: --preproc <blob.luac>\n"); return 1; }
+        FILE* f = fopen(argv[2], "rb");
+        if (!f) { printf("PREPROC=FAIL sem arquivo\n"); return 2; }
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        unsigned char* b = (unsigned char*)malloc((size_t)(sz > 0 ? sz : 1));
+        int len = (b && sz > 0 && fread(b, 1, (size_t)sz, f) == (size_t)sz) ? (int)sz : 0;
+        fclose(f);
+        PoPreprocReport pr; memset(&pr, 0, sizeof(pr));
+        int inj = po_preproc_script(b, len, &pr);
+        printf("PREPROC blob=%d has_target=%d has_lock=%d has_resolver=%d sites=%d core_injected=%d\n",
+               len, pr.has_target, pr.has_lock, pr.has_resolver, pr.sites, inj);
+        printf("PREPROC=%s\n", inj ? "INJECT" : "NONE");
+        free(b);
         return 0;
     }
 

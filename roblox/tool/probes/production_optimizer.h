@@ -301,6 +301,34 @@ struct PoSessionUid {
 int po_extract_session_uid(DWORD pid, unsigned long long players_va, unsigned long long uid_hint,
                            unsigned int off_uid, unsigned int off_parent, PoSessionUid* out);
 
+
+// ---- DRIFT TOLERANCE (certificacao por CONTEUDO numa janela) ----
+struct PoFuzzyReport {
+    int ok, drifted, span, candidates, matched;
+    unsigned long long player_va, uid_memory, uid_hint, players_va;
+    unsigned int off_uid, off_parent, off_uid_hint, off_parent_hint;
+    char why[224];
+};
+int po_extract_session_uid_fuzzy(DWORD pid, unsigned long long players_va, unsigned long long uid_hint,
+                                 unsigned int off_uid_hint, unsigned int off_parent_hint, int span,
+                                 PoFuzzyReport* out);
+
+// ---- SESSION STATE MACHINE (mudanca de mundo) ----
+struct PoSessionState {
+    int state, stable_ticks, resets, recerts, reinjects, anchors_cleared;
+    unsigned long long place_id, last_place;
+};
+int po_session_step(PoSessionState* st, unsigned long long place_now,
+                    int (*recert)(void*), int (*reinject)(void*), int (*clear_anchors)(void*),
+                    void* ctx, char* why, size_t cap);
+
+// ---- ZERO-CONFIG: o script do usuario ja traz o Core Runtime? ----
+struct PoPreprocReport {
+    int has_target, has_lock, has_resolver, core_injected, sites;
+    char why[200];
+};
+int po_preproc_script(const unsigned char* blob, int len, PoPreprocReport* out);
+
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).

@@ -600,6 +600,14 @@ int lx_wave_anchor_verify(unsigned long long L, unsigned long long place_id, uns
     return 0;
 }
 
+int lx_wave_anchor_reset(unsigned long long place_id) {
+    int n = 0;
+    for (int i = 0; i < LX_ANCHOR_MAX; i++)
+        if (g_anchor[i].used && g_anchor[i].place_id == place_id) { g_anchor[i].used = 0; g_anchor[i].proto = 0; n++; }
+    if (n) printf("MEASURE anchor: %d ancora(s) do place %llu limpas (mudanca de mundo)\n", n, place_id);
+    return n;
+}
+
 int lx_wave_module_scan(const unsigned char* blob, int len, LxModuleBlob* mods, int nmods, int* sites_out) {
     int sites = 0, bound = 0;
     const char* key = "_hv1_modules.";

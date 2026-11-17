@@ -255,7 +255,8 @@ int vmlua_build(VmLuaInfo* info) {
     // ---- hierarquia falsa: DataModel -> Players -> LocalPlayer (controle POSITIVO do censo).
     // O LocalPlayer leva o pai em +0x40 (unico qword da janela igual a Players) e um userId em +0x48.
     unsigned long long dm_va = g_base + OFF_DM, pl_va = g_base + OFF_PLAYERS, lp_va = g_base + OFF_LP;
-    {
+        unsigned long long uid = 4242424242ULL;              // userId da sessao sintetica (usado no drift e no late-LP)
+        {
         fake_msvc_str_at(OFF_STR_DM, "DataModel");
         fake_msvc_str_at(OFF_STR_PL, "Players");
         fake_msvc_str_at(OFF_STR_LP, "JogadorTeste");
@@ -269,10 +270,16 @@ int vmlua_build(VmLuaInfo* info) {
         fake_cd_at(OFF_CD_PL + 0x20, OFF_STR_LP + 0x20);
         unsigned long long cd_player = g_base + OFF_CD_PL + 0x20;
         memcpy(g_page + OFF_LP + 0x18, &cd_player, 8);
-        // pai e userId
-        memcpy(g_page + OFF_LP + 0x40, &pl_va, 8);
-        unsigned long long uid = 4242424242ULL;
-        memcpy(g_page + OFF_LP + 0x48, &uid, 8);
+        // pai e userId — HV_DRIFT=N desloca os dois campos em N bytes (teste de tolerancia a drift:
+        // o certificador por POSICAO falha, o certificador por CONTEUDO com janela tem de achar)
+                {
+                                    const char* dr = getenv("HV_DRIFT");
+                                    int drift = (dr && atoi(dr) > 0) ? atoi(dr) : 0;
+                                    if (drift > 32) drift = 32;
+                                    memcpy(g_page + OFF_LP + 0x40 + drift, &pl_va, 8);
+                                    memcpy(g_page + OFF_LP + 0x48 + drift, &uid, 8);
+                                    if (drift) printf("VM-DRIFT=%d uid_off=0x%X parent_off=0x%X\n", drift, 0x48 + drift, 0x40 + drift);
+                                }
         // placeId falso em DM+0x1A0 (valor distinto do log do cliente, para provar a fonte de memoria)
         unsigned long long fake_place = 987654321ULL;
         memcpy(g_page + OFF_DM + 0x1A0, &fake_place, 8);

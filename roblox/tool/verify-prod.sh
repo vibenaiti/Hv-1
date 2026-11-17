@@ -86,7 +86,6 @@ ck "$("$PY" -c "import json;d=json.load(open(r'$J'));print(d['callinfo_layout'][
 echo "== 5b. calibração de RVA: alvo de controle não tem âncoras Luau =="
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));print(d['rva_calibration']['status'])")" "SKIPPED" "com RVA explícita a calibração é dispensada (SKIPPED)"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_control.json'));bd=d['build_detection'];print(bd['version_source'],bd['rva_table_loaded'])" 2>&1)" "log False" "alvo não-Roblox: versão só do log (não confiável) e NENHUMA tabela aplicada"
-ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['rva_calibration']['status'],d['rva_calibration']['error'])")" "FAILED ERROR_RVA_CALIBRATION" "sem âncoras: calibração falha com ERROR_RVA_CALIBRATION"
 
 echo "== 5c. reconstrução do gt decide o lua_State (state=0 na entrada) =="
 OUT=$(HV_ABI_CACHE=C:/hv/none_abi.json "$SELFTEST" --prod-drive "$PID" 0 "$GT" "$FC" C:/hv/prod_gt.json 2>&1)
@@ -672,11 +671,56 @@ grep -E '^DEP ' C:/hv/wave_dep.txt | sed 's/^/    /'
 ck "$(grep -c 'DEP=YES' C:/hv/wave_dep.txt)" 1 "o Ace e' dep=1 (usa Players/Character) -> exige LocalPlayer certificado"
 ck "$(grep -oE 'keys="[^"]*"' C:/hv/wave_dep.txt | head -1)" "keys=\"Character,Players,LocalPlayer,PlayerGui\"" "chaves de dependencia identificadas no bytecode do Ace"
 
+echo "== 5w. Mataria de arestas: drift tolerante, Session FSM e Zero-Config =="
+# (a) DRIFT: o certificador por POSICAO falha e o por CONTEUDO (janela +-16) certifica
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+HV_DRIFT=8 "$SELFTEST" --vm-victim > C:/hv/d8.log 2>&1 &
+sleep 4
+PD=$(grep -oE 'pid=[0-9]+' C:/hv/d8.log | cut -d= -f2 | head -1)
+LD=$(grep -oE 'L=0x[0-9A-F]+' C:/hv/d8.log | cut -d= -f2)
+PLD=$(printf '0x%X' $(( LD + 0xA00 )))
+grep -E 'VM-DRIFT' C:/hv/d8.log | sed 's/^/    /'
+ck "$(grep -c 'VM-DRIFT=8 uid_off=0x50 parent_off=0x48' C:/hv/d8.log)" 1 "bancada com drift de +8 B no uid/parent"
+"$SELFTEST" --session-uid "$PD" "$PLD" 4242424242 C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/d8_pos.txt 2>&1
+ck "$(grep -c '^UID=FAIL' C:/hv/d8_pos.txt)" 1 "certificador por POSICAO recusa com drift (fail-closed)"
+"$SELFTEST" --fuzzy-uid "$PD" "$PLD" 4242424242 0x48 0x40 16 > C:/hv/d8_fz.txt 2>&1
+grep -E '^MEASURE fuzzy|^FUZZY ' C:/hv/d8_fz.txt | sed 's/^/    /'
+ck "$(grep -m1 '^FUZZY ok=' C:/hv/d8_fz.txt | grep -c 'ok=1 drifted=1')" 1 "certificador por CONTEUDO certifica com drift (janela +-16)"
+ck "$(grep -m1 '^FUZZY ok=' C:/hv/d8_fz.txt | grep -c 'off_uid=0x50 off_parent=0x48')" 1 "offsets descobertos: uid +0x50, parent +0x48"
+# (b) drift de +16 B: janela de 16 aceita, janela de 8 falha, uid errado falha
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+HV_DRIFT=16 "$SELFTEST" --vm-victim > C:/hv/d16.log 2>&1 &
+sleep 4
+PD2=$(grep -oE 'pid=[0-9]+' C:/hv/d16.log | cut -d= -f2 | head -1)
+LD2=$(grep -oE 'L=0x[0-9A-F]+' C:/hv/d16.log | cut -d= -f2)
+PLD2=$(printf '0x%X' $(( LD2 + 0xA00 )))
+ck "$("$SELFTEST" --fuzzy-uid "$PD2" "$PLD2" 4242424242 0x48 0x40 16 2>&1 | grep -c 'ok=1 drifted=1')" 1 "drift +16 B tolerado (banda 32)"
+ck "$("$SELFTEST" --fuzzy-uid "$PD2" "$PLD2" 4242424242 0x48 0x40 8 2>&1 | grep -c 'FUZZY=FAIL')" 1 "janela menor que o drift -> recusa (fail-closed)"
+ck "$("$SELFTEST" --fuzzy-uid "$PD2" "$PLD2" 999 0x48 0x40 16 2>&1 | grep -c 'FUZZY=FAIL')" 1 "uid errado -> recusa (o selo e' o conteudo)"
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+# (c) SESSION FSM: 3 mundos, reset+recert+reinject a cada troca
+"$SELFTEST" --session-fsm 2 111222333 999888777 > C:/hv/fsm.txt 2>&1
+grep -E '^MEASURE session|^FSM tick|^FSM resets|^FSM=' C:/hv/fsm.txt | sed 's/^/    /'
+ck "$(grep -c '^MEASURE session: RESET_OK' C:/hv/fsm.txt)" 2 "duas mudancas de mundo -> RESET_OK nas duas"
+ck "$(grep -m1 '^FSM resets=' C:/hv/fsm.txt | grep -c 'resets=2 recerts=3 reinjects=2 ancoras_limpas=2 estado=3')" 1 "FSM: 2 resets, 3 recerts, 2 reinjects, 2 ancoras limpas"
+ck "$(grep -c '^FSM=OK' C:/hv/fsm.txt)" 1 "Session State Machine OK"
+# (d) ZERO-CONFIG: o Ace ja usa o Core Runtime; a onda nua recebe injecao
+B2=C:/Users/Administrator/work/hv-1/roblox/tool/baits
+"$HV/hv_compile.exe" "$B2/test_wave_prod.luau" C:/hv/wave_prod.luac client > C:/hv/wp.log 2>&1
+ck "$(grep -c 'COMPILE=OK' C:/hv/wp.log)" 1 "Ace de producao compila (Terraform/Teleport/AFK/Server Change)"
+"$SELFTEST" --preproc C:/hv/wave_prod.luac > C:/hv/pp_prod.txt 2>&1
+"$SELFTEST" --preproc C:/hv/wave_naked.luac > C:/hv/pp_naked.txt 2>&1
+grep -E '^MEASURE preproc' C:/hv/pp_prod.txt C:/hv/pp_naked.txt | sed 's/^/    /'
+ck "$(grep -m1 '^PREPROC blob=' C:/hv/pp_prod.txt | grep -c 'core_injected=0')" 1 "Ace ja tem o Core Runtime -> nada a injetar"
+ck "$(grep -m1 '^PREPROC blob=' C:/hv/pp_naked.txt | grep -c 'core_injected=1')" 1 "onda nua -> Core Runtime injetado automaticamente"
+start_victim   # devolve um alvo vivo para a secao 6 (a 5w matou os seus proprios)
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['production_run']['error'],d['lua_exec_status']=='')")" "ERROR_NO_PFUNC True" "JSON do ERROR_NO_PFUNC consistente"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['production_run']['target_alive'])")" "True" "alvo continua vivo após o erro"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/prod_nopfunc.json'));print(d['rva_calibration']['status'],d['rva_calibration']['error'])")" "FAILED ERROR_RVA_CALIBRATION" "sem âncoras: calibração falha com ERROR_RVA_CALIBRATION"
 
 echo "== 7. caminho de erro: alvo morre durante a derivação =="
 start_victim

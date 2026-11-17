@@ -82,6 +82,7 @@ int lx_wave_anchor_verify(unsigned long long L, unsigned long long place_id, uns
 void lx_wave_anchor_set_proto(unsigned long long L, unsigned long long place_id, unsigned long long proto);
 unsigned long long lx_wave_anchor_current(unsigned long long L, unsigned long long place_id);
 int lx_wave_module_scan(const unsigned char* blob, int len, LxModuleBlob* mods, int nmods, int* sites_out);
+int lx_wave_anchor_reset(unsigned long long place_id);   // limpa as ancoras de um mundo (rejoin)
 int lx_wave_monitor(unsigned long long L, unsigned long long place_id, int ticks, int interval_ms,
                     unsigned long long (*probe)(void*), int (*reinject)(void*), void* ctx,
                     int (*gc_event)(void*), LxWaveReport* out);

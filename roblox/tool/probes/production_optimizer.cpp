@@ -1580,7 +1580,122 @@ int po_extract_session_uid(DWORD pid, unsigned long long players_va, unsigned lo
     return out->ok;
 }
 
-int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
+// ================== DRIFT TOLERANCE: certificacao por CONTEUDO com janela ==================
+// O certificador por posicao exata (po_extract_session_uid) exige off_uid/off_parent do mapa. Se a
+// build desloca um campo em +8 bytes, ele falha fechado — e' o que este caminho resolve: procura o par
+// (parent == Players, UserId plausivel) numa JANELA de +-span ao redor dos offsets conhecidos, dentro do
+// MESMO objeto, e exige unicidade. O criterio continua sendo CONTEUDO (o parent aponta para o servico e
+// o uid e' um id de 40 bits), nao a posicao: e' o "fingerprint estrutural" da hierarquia
+// Players -> LocalPlayer -> UserId.
+int po_extract_session_uid_fuzzy(DWORD pid, unsigned long long players_va, unsigned long long uid_hint,
+                                 unsigned int off_uid_hint, unsigned int off_parent_hint, int span,
+                                 PoFuzzyReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->players_va = players_va; out->uid_hint = uid_hint;
+    out->off_uid_hint = off_uid_hint; out->off_parent_hint = off_parent_hint; out->span = span;
+    if (!players_va || !off_parent_hint || span < 0) { snprintf(out->why, sizeof(out->why), "parametros"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError()); return 0; }
+    unsigned char* buf = (unsigned char*)malloc(0x8000);
+    unsigned char* ob = (unsigned char*)malloc(0x2000);
+    unsigned long long got = buf ? po_rd_best(hp, players_va, buf, 0x8000, 0x200) : 0;
+    if (!got || !ob) { snprintf(out->why, sizeof(out->why), "janela do Players ilegivel"); free(buf); free(ob); CloseHandle(hp); return 0; }
+    unsigned long long cands[128]; int nc = 0;
+    for (unsigned long long o = 0; o + 8 <= got && nc < 128; o += 8) {
+        unsigned long long v = 0; memcpy(&v, buf + o, 8);
+        if (v < 0x10000 || v > 0x7FFFFFFFFFFFULL || v == players_va) continue;
+        int dup = 0; for (int i = 0; i < nc; i++) if (cands[i] == v) { dup = 1; break; }
+        if (!dup) cands[nc++] = v;
+    }
+    int hits = 0; unsigned long long best_obj = 0, best_uid = 0; unsigned int bo = 0, bp = 0; int best_dist = 1 << 30;
+    for (int i = 0; i < nc; i++) {
+        unsigned long long win = po_rd_best(hp, cands[i], ob, 0x2000, 0x100);
+        if (!win) continue;
+        // parent: qualquer qword == Players dentro da janela +-span do offset conhecido
+        int par_off = -1, uid_off = -1; unsigned long long uid_val = 0;
+        for (int d = -span; d <= span; d += 8) {
+            long long q = (long long)off_parent_hint + d;
+            if (q < 0 || (unsigned long long)q + 8 > win) continue;
+            unsigned long long v = 0; memcpy(&v, ob + q, 8);
+            if (v == players_va) { par_off = (int)q; break; }
+        }
+        if (par_off < 0) continue;
+        for (int d = -span; d <= span; d += 8) {
+            long long q = (long long)off_uid_hint + d;
+            if (q < 0 || (unsigned long long)q + 8 > win) continue;
+            unsigned long long v = 0; memcpy(&v, ob + q, 8);
+            if (!v || v > 0xFFFFFFFFFFULL) continue;
+            if (uid_hint && v != uid_hint) continue;      // com hint, o uid tem de bater
+            uid_off = (int)q; uid_val = v; break;
+        }
+        if (uid_off < 0) continue;
+        hits++;
+        int dist = abs(uid_off - (int)off_uid_hint) + abs(par_off - (int)off_parent_hint);
+        if (dist < best_dist) { best_dist = dist; best_obj = cands[i]; best_uid = uid_val; bo = (unsigned)uid_off; bp = (unsigned)par_off; }
+    }
+    free(ob); free(buf); CloseHandle(hp);
+    out->candidates = hits; out->matched = hits;
+    if (hits == 1) {
+        out->ok = 1; out->player_va = best_obj; out->uid_memory = best_uid;
+        out->off_uid = bo; out->off_parent = bp;
+        out->drifted = (bo != off_uid_hint || bp != off_parent_hint) ? 1 : 0;
+        snprintf(out->why, sizeof(out->why),
+                 "LocalPlayer 0x%llX por CONTEUDO: uid=+0x%X (hint +0x%X) parent=+0x%X (hint +0x%X) drift=%d banda=%d",
+                 best_obj, bo, off_uid_hint, bp, off_parent_hint, out->drifted, best_dist);
+        printf("MEASURE fuzzy: %s\n", out->why);
+    } else {
+        snprintf(out->why, sizeof(out->why),
+                 "nao certificado por conteudo: %d candidato(s) com (parent,uid) na janela de +-%d B", hits, span);
+        printf("MEASURE fuzzy: %s\n", out->why);
+    }
+    return out->ok;
+}
+
+// ================== SESSION STATE MACHINE (mudanca de mundo) ==================
+// Estados: 0=INIT, 1=WORLD (place conhecido), 2=RESETTING, 3=WORLD_NOVO.
+// Ao ver place diferente: limpa as ancoras do place antigo, re-certifica o LocalPlayer e re-injeta o
+// Core Runtime. O estado do script do usuario (globais) e' preservado quando o recert devolve o mesmo uid.
+int po_session_step(PoSessionState* st, unsigned long long place_now,
+                    int (*recert)(void*), int (*reinject)(void*), int (*clear_anchors)(void*),
+                    void* ctx, char* why, size_t cap) {
+    if (!st->state) { st->state = 1; st->place_id = place_now; st->recerts++; snprintf(why, cap, "INIT place=%llu", place_now); return 1; }
+    if (place_now == st->place_id && st->state == 1) { st->stable_ticks++; snprintf(why, cap, "WORLD place=%llu estavel (%d ticks)", place_now, st->stable_ticks); return 1; }
+    if (place_now != st->place_id) {
+        st->state = 2; st->last_place = st->place_id; st->place_id = place_now; st->resets++;
+        int anchors_old = clear_anchors ? clear_anchors(ctx) : 0;     // 1) limpa ancoras do mundo antigo (callback)
+        int rc = recert ? recert(ctx) : 0;                            // 2) re-certifica o LocalPlayer
+        int ri = reinject ? reinject(ctx) : 0;                        // 3) re-injeta o Core Runtime
+        st->anchors_cleared += anchors_old; st->recerts += rc ? 1 : 0; st->reinjects += ri ? 1 : 0;
+        st->state = (rc && ri) ? 3 : 4;                               // 3=WORLD_NOVO OK, 4=FAIL
+        snprintf(why, cap, "%s place %llu -> %llu (ancoras_limpas=%d recert=%d reinject=%d)",
+                 (rc && ri) ? "RESET_OK" : "RESET_FAIL", st->last_place, place_now, anchors_old, rc, ri);
+        printf("MEASURE session: %s\n", why);
+        return (rc && ri) ? 1 : 0;
+    }
+    snprintf(why, cap, "estado=%d sem mudanca de mundo", st->state);
+    return 1;
+}
+
+// ================== ZERO-CONFIG: pre-processamento do script do usuario ==================
+// O usuario escreve so' a logica. Se o blob NAO tiver o Core Runtime (target/lock/resolver), o loader
+// injeta: marca core_injected=1 e liga os modulos do namespace no mapa, antes de executar.
+int po_preproc_script(const unsigned char* blob, int len, PoPreprocReport* out) {
+    memset(out, 0, sizeof(*out));
+    if (!blob || len <= 0) { snprintf(out->why, sizeof(out->why), "sem blob"); return 0; }
+    for (int i = 0; i + 4 < len; i++) {
+        if (!out->has_target && !memcmp(blob + i, "_hv1_target_pos", 15)) out->has_target = 1;
+        if (!out->has_lock && !memcmp(blob + i, "_hv1_lock", 9)) out->has_lock = 1;
+        // o uso do lock tambem vale pelo NOME DO MODULO (require("_hv1_modules.cframe_lock"))
+        if (!out->has_lock && !memcmp(blob + i, "cframe_lock", 11)) out->has_lock = 1;
+        if (!out->has_resolver && !memcmp(blob + i, "_hv1_modules.", 13)) { out->has_resolver = 1; out->sites++; }
+    }
+    out->core_injected = (!out->has_target || !out->has_lock) ? 1 : 0;
+    snprintf(out->why, sizeof(out->why),
+             "target=%d lock=%d resolver=%d (sites=%d) -> core_injected=%d",
+             out->has_target, out->has_lock, out->has_resolver, out->sites, out->core_injected);
+    printf("MEASURE preproc: %s\n", out->why);
+    return out->core_injected;
+}int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {
                     out->allow = 1;
