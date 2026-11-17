@@ -219,12 +219,29 @@ uint64_t datamodel() {
 }
 
 // ---------------- execucao ----------------
+// Mensagem de erro de compilacao: quando o Parser consegue localizar, sai com linha (1-based) — e' o
+// que o usuario precisa ver ("erro na linha 15"), nao "falha ao compilar".
+static void push_compile_error(lua_State* L, const char* src, size_t len, int* out_line) {
+    char msg[220] = {0};
+    int line = 0, col = 0;
+    char out[360];
+    if (compile_syntax_error(src, len, &line, &col, msg, sizeof(msg)) == 1) {
+        _snprintf_s(out, sizeof(out), _TRUNCATE, "line %d: %s", line, msg);
+        log("SCRIPT_ERROR: line %d: %s", line, msg);
+        if (out_line) *out_line = line;
+    } else {
+        strncpy_s(out, sizeof(out), "falha ao compilar (Luau::compile)", _TRUNCATE);
+        if (out_line) *out_line = 0;
+    }
+    lua_pushstring(L, out);
+}
+
 int check_source(lua_State* L, const char* src, size_t len, const char* chunkname) {
     char* blob = NULL;
     size_t blen = 0;
     int c = compile_source(src, len, &blob, &blen);
     if (c != 0) {
-        lua_pushstring(L, "falha ao compilar (Luau::compile)");
+        push_compile_error(L, src, len, NULL);
         return LUA_ERRSYNTAX;
     }
     int r = luau_load(L, chunkname ? chunkname : "=chunk", blob, blen, 0);
@@ -242,7 +259,7 @@ int exec_source(lua_State* L, const char* src, size_t len, const char* chunkname
     size_t blen = 0;
     int c = compile_source(src, len, &blob, &blen);
     if (c != 0) {
-        lua_pushstring(L, "falha ao compilar (Luau::compile)");
+        push_compile_error(L, src, len, NULL);
         return LUA_ERRSYNTAX;
     }
     int r = luau_load(L, chunkname ? chunkname : "=chunk", blob, blen, 0);

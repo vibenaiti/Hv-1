@@ -16,6 +16,9 @@ Base: v1.0 (228/228 em `verify-prod.sh`) — **sem regressão: 228 pass / 0 fail
   `debugLevel=1` e `0` devolve `with=3 without=0` — a linha existe só quando o bytecode carrega a
   tabela de linhas.
 - API: `hv1.debugger.errors/last/count/clear/verbose/chunk/source_line/maptest/trace`.
+- **Erro de SINTAXE também localizado** (o caso que o briefing pede): `--check`/`--run` passam a usar o
+  Parser do Luau (`compile_syntax_error`) e devolvem `line 15: <mensagem>`. Medido:
+  `SCRIPT_ERROR: line 15: Expected identifier when parsing expression, got '='`.
 - Custo medido do hook: 0,23 ms por `pcall` com erro.
 
 ### 2. Mirror (o "Server-Side" do briefing)
@@ -39,7 +42,7 @@ Base: v1.0 (228/228 em `verify-prod.sh`) — **sem regressão: 228 pass / 0 fail
 
 | Medida | Valor |
 |---|---|
-| Gate v1.1 `verify-wave.sh` | **33 pass / 0 fail / 1 skip** (mirror com jogadores: cliente sem DataModel) |
+| Gate v1.1 `verify-wave.sh` | **39 pass / 0 fail / 1 skip** (mirror com jogadores: cliente sem DataModel) |
 | Suíte v1.0 `verify-prod.sh` | **228 pass / 0 fail / 0 skip** |
 | Selftest Luau + encoder | 89 pass / 0 fail |
 | Módulo do hub (top_waves.luau) | 1209 B, sha256 `5033a9ad...5fc1a` |
@@ -64,8 +67,8 @@ Provas: `C:/hv/v11-wave-gate.log`, `C:/hv/v11-verify-prod.log`, `roblox/docs/WAV
 ## Binários
 
 ```
-mo-rbx-host.exe  40431852c725dffcaebe602c168e507be02bf2ba126c97e91542b0bbb3974685
-mo-rbx-ui.exe    2209c0cdddda1bb3746e4d0ad8bc7dd21411eba3d298aabb92a887da03e5c558
+mo-rbx-host.exe  4da449e7a81dd0161bfa9fc8d32fc0ea4a407ecb3fb0fbcfabaed3cc59f94c30
+mo-rbx-ui.exe    2a4e2252d53d7b7aa3b6f0b184a0b9d6dac2ec9e1da185d77ce2e8bebf71edef
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 ```
 
@@ -94,6 +97,6 @@ roblox/docs/WAVE-IDE-v1.1.md               (novo) laudo + refutação
 ## Upgrade
 
 ```
-bash roblox/tool/verify-wave.sh      # 33 pass / 0 fail / 1 skip (skip = cliente sem DM)
+bash roblox/tool/verify-wave.sh      # 39 pass / 0 fail / 1 skip (skip = cliente sem DM)
 bash roblox/tool/verify-prod.sh      # 228 pass / 0 fail
 ```

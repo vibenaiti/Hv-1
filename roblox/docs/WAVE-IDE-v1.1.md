@@ -54,6 +54,15 @@ formato `attempt to index a nil value (field 'CFrame')` é do Lua 5.1/LuaJIT. O 
 **prefixo** (`SCRIPT_ERROR: line N:`) e mantém a mensagem da VM como ela é — reescrever a mensagem da
 engine seria maquiar o instrumento.
 
+**Erro de sintaxe (o caso literal do briefing):** `--check` e `--run` passam a localizar erro de
+sintaxe pelo Parser do Luau e publicam `line N: <mensagem>`:
+
+```
+$ mo-rbx-host.exe --check C:/hv/v11-syntax15.luau     # linha 15 do arquivo: "local x = = 5"
+[log] SCRIPT_ERROR: line 15: Expected identifier when parsing expression, got '='
+SYNTAX-FAIL: line 15: Expected identifier when parsing expression, got '='
+```
+
 **Limite medido:** se um handler de `xpcall` do usuário reescrever a mensagem (ex.: prefixar `H:`),
 o registro sai `line=0, mapped=0`. A primeira versão aceitava posição no meio da string e lia
 `H:exec:1: boom` como `chunk=H:exec`; a regra agora exige que o chunk candidato não tenha `:` fora do
@@ -155,7 +164,7 @@ host. Com cliente em jogo: 22 checks (19 sem o mirror + 3 do mirror). Com client
 
 | Artefato | Caminho |
 |---|---|
-| Gate v1.1 (33 PASS / 0 FAIL / 1 SKIP) | `C:/hv/v11-wave-gate.log` |
+| Gate v1.1 (39 PASS / 0 FAIL / 1 SKIP) | `C:/hv/v11-wave-gate.log` |
 | Suíte v1.0 (228 checks) | `C:/hv/v11-verify-prod.log` |
 | Selftest Luau + encoder (89/0) | dentro do gate, §2 |
 | Log do servidor do hub | `C:/hv/v11-hub-server.log` |

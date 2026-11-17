@@ -224,8 +224,10 @@ int compile_source_level(const char* src, size_t len, int debug_level, char** bl
 // linha/coluna vem do Parser do Luau (ParseError guarda Location), nao de heuristica de texto. O
 // compile() engole a excecao e devolve so' string, por isso o pre-parse aqui e' necessario.
 //   retorno: 0 = ok | -2 = falha de compilacao sem localizacao | -3 = erro de sintaxe localizado
-int compile_source_client_ex(const char* src, size_t len, char** blob, size_t* bloblen,
-                             int* err_line, int* err_col, char* errmsg, size_t errcap) {
+// Localiza erro de SINTAXE pelo Parser do Luau (o compile() engole a excecao e devolve so' string).
+//   retorno: 0 = sem erro de sintaxe | 1 = erro localizado | -1 = excecao
+int compile_syntax_error(const char* src, size_t len, int* err_line, int* err_col,
+                         char* errmsg, size_t errcap) {
     if (err_line) *err_line = 0;
     if (err_col) *err_col = 0;
     if (errmsg && errcap) errmsg[0] = 0;
@@ -250,16 +252,23 @@ int compile_source_client_ex(const char* src, size_t len, char** blob, size_t* b
                 }
                 errmsg[o] = 0;
             }
-            if (blob) *blob = NULL;
-            if (bloblen) *bloblen = 0;
-            return -3;
+            return 1;
         }
     } catch (const std::exception& e) {
         if (errmsg && errcap) snprintf(errmsg, errcap, "%s", e.what());
-        if (blob) *blob = NULL;
-        if (bloblen) *bloblen = 0;
-        return -2;
+        return -1;
     }
+    return 0;
+}
+
+// Versao que tambem compila (blob do CLIENTE): mesma localizacao, com o blob codificado.
+int compile_source_client_ex(const char* src, size_t len, char** blob, size_t* bloblen,
+                             int* err_line, int* err_col, char* errmsg, size_t errcap) {
+    if (blob) *blob = NULL;
+    if (bloblen) *bloblen = 0;
+    int r = compile_syntax_error(src, len, err_line, err_col, errmsg, errcap);
+    if (r == 1) return -3;
+    if (r < 0) return -2;
     return compile_source_variant(src, len, 1, blob, bloblen, NULL, NULL);
 }
 

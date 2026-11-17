@@ -98,6 +98,9 @@ int  debugger_msgh(lua_State* L);
 int  compile_source_level(const char* src, size_t len, int debug_level, char** blob, size_t* bloblen);
 // sha256 hex (64 chars) de um buffer; usado pelo encoder selftest e pelo marketplace.
 bool sha256_hex(const void* data, size_t n, char out[65]);
+// Localiza erro de sintaxe (Parser do Luau): 0 = sem erro | 1 = localizado | -1 = excecao.
+int  compile_syntax_error(const char* src, size_t len, int* err_line, int* err_col,
+                          char* errmsg, size_t errcap);
 
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);

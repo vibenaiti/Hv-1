@@ -1,8 +1,53 @@
-# CHANGELOG — HV-2 (executor nativo para o cliente Roblox)
-
-Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
-`release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
-
+# CHANGELOG — HV-2 (executor nativo para o cliente Roblox)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vivem em
+
+
+
+
+
+
+
+
+
+`release-notes-vX.Y.Z.md`. Hashes: `mo-rbx-host.exe` / `mo-rbx-ui.exe` / `mo-client.dll`.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 ## v1.1 - 2026-11-17 - Wave IDE: Script Debugger, Mirror e Wave Hub
 - Novo src/rbx_debugger.cpp: pcall/xpcall interceptados sem mudar semantica (multi-retorno n=4,
   objeto de erro preservado) + mapeamento bytecode->linha (chunk compilado com debugLevel=1;
@@ -13,9 +58,9 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 - Premissa REFUTADA por medicao: 'ghost no servidor via ReplicatedFirst' - o servico replica
   servidor->cliente e o executor nao tem canal no servidor. Entregue mirror sobre o estado replicado
   (hub/marketplace/ghost.luau, authoritative=false) + GHOST_NO_DATAMODEL nomeado sem DataModel.
-- verify-wave.sh (novo, 33 checks: 33 pass / 0 fail / 1 skip) ; verify-prod.sh 228 pass / 0 fail.
-- Hash: 40431852c725dffcaebe602c168e507be02bf2ba126c97e91542b0bbb3974685 /
-        2209c0cdddda1bb3746e4d0ad8bc7dd21411eba3d298aabb92a887da03e5c558 /
+- verify-wave.sh (novo, 39 checks: 39 pass / 0 fail / 1 skip) ; verify-prod.sh 228 pass / 0 fail.
+- Hash: 4da449e7a81dd0161bfa9fc8d32fc0ea4a407ecb3fb0fbcfabaed3cc59f94c30 /
+        2a4e2252d53d7b7aa3b6f0b184a0b9d6dac2ec9e1da185d77ce2e8bebf71edef /
         a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 
 ## v3.5.41 — 2026-11-15 — Bait de aquecimento, validacao sintetica offline (blob real) e rede como ambiente
@@ -32,255 +77,2031 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
   doc P1.17 com tabela de risco (TLS pinning NAO medido; factory de instancias do engine).
 - verify-prod.sh: 60 checagens, 0 falhas.
 
-## v3.5.40 — 2026-11-15 — Cache de layout da ABI (94 ms quente), cache de RVA em build real e resolvedor de luau_load
-- production_optimizer: cache do layout da ABI (abi_cache.json) com VALIDACAO POR CLASSE medida no save
-  (1 = ponteiro mapeado, 2 = inteiro pequeno, 3 = igualdade) - comparar valor nunca funciona porque
-  CallS.func e' endereco de pilha por execucao; cache de RVA ganha build_version/base_address/
-  luau_load_rva e regras de prologo+base; resolvedor de luau_load (loadstring -> CClosure -> call rel32).
-- lua_executor: lx_execute_abi_cached (sonda dispensada quando o layout valida na struct viva).
-- production_runner: blocos JSON luau_load_resolution, rva_cache_validation, abi_cache_validation.
-- Medido no alvo de controle: frio abi_ms=78-94 e total=203 ms; quente abi_ms=0 e total=94 ms
-  (< 100 ms pedido), com out='chunk retornou numero 1'.
-- Medido na build 0.746 viva: cache de RVA GERADO numa calibracao real (297 ms, throw=0x26360E0,
-  rawrun=0xC6F0, f_call=0x46D1E60) e REJEITADO na execucao seguinte (anchor=1 perfil=0 prologo=0):
-  a calibracao estrutural NAO e' estavel entre execucoes (0x96D4D0/0x96DD70 vs 0x46D1E60/0xC6F0)
-  porque o .text e' decifrado por pagina sob demanda (23,8-26,2% legivel).
-- luau_load: resolvedor implementado; nao resolve sem gt (cliente em bootstrapping) e recusa quando o
-  global loadstring e' closure Lua (nao CClosure). bytecode_available segue false ate validacao por
-  execucao (exige VM viva com loadstring).
-- verify-prod.sh: 56 checagens, 0 falhas.
-
-## v3.5.39 — 2026-11-15 — Otimizador (cache de RVA/estado), cenarios de producao e telemetria
-- Novos: production_optimizer.{h,cpp} (rva_cache.json + gt_cache.json re-validados por leitura),
-  scenario_handler.{h,cpp} (DM_PRESENT/DM_ABSENT/UNKNOWN_BUILD/UNSTABLE_NETWORK + sonda de rede no log
-  do cliente), telemetry_collector.{h,cpp} (performance/confiabilidade/diagnostico).
-- production_runner: estagios rva_cache, state_cache, network_probe, network_wait; JSON com
-  production_optimizer, scenario_handler e telemetry; exec_aborted.
-- Medido (alvo de controle, mesmo processo): cache de estado -> gt_reconstruction_ms 16 -> 0,
-  polls 1 -> 0, total 188 -> 157 ms (-16,5%) com a mesma saida do chunk; cache de outro processo
-  rejeitado (pid 25184 vs 18048).
-- Medido (fixtures do alvo): cache de RVA validado por AOB+perfil -> calibracao dispensada
-  (calibration_ms=0, f_call_source=rva_cache); cache adulterado rejeitado (anchor=0, perfil=0).
-- Medido: cenario DM_PRESENT / DM_ABSENT / UNKNOWN_BUILD; sonda de rede le o log real (432 linhas,
-  0 erros na janela de 60 s -> estavel; 11 HttpTraceError no total, fora da janela).
-- Pre-compilacao de snippets NAO implementada com motivo no JSON (falta a RVA de luau_load; 0x2691BD0
-  refutado por dump) - digest da fonte publicado, bytecode_available=false.
-- verify-prod.sh: 45 pass, 0 fail (3 SKIP sem cliente vivo).
-
-## v3.5.38 — 2026-11-15 — Veredito do fingerprint decide o pipeline (VM_SEM_ANCORA -> ERROR_NO_ANCORA)
-- state_fingerprinter: veredito ganha acao (abort) e um caso novo medido, VM_COM_ANCORA (estado valido
-  E ancora presente -> segue); ordem OK -> VM_COM_ANCORA -> VM_SEM_ANCORA -> NO_VM -> GT_LAYOUT ->
-  RECONSTRUCTION_ERROR.
-- production_runner: mapeamento veredito -> erro e aborto ANTES de abrir o motor de chamada
-  (VM_SEM_ANCORA -> ERROR_NO_ANCORA, NO_VM -> ERROR_NO_DM, GT_LAYOUT -> ERROR_GT_LAYOUT, senao
-  ERROR_NO_VALID_GT); ancora primaria do fingerprint configuravel (fp_needle).
-- Medido no alvo de controle: normal -> VM_COM_ANCORA abort=0 e SUCCESS com out='chunk retornou
-  numero 1' (187-188 ms); com ancora sem TString -> VM_SEM_ANCORA abort=1, ERROR_NO_ANCORA,
-  exec vazio, alvo vivo, nenhuma linha de lx (motor nem aberto).
-- Corrigido no proprio teste: a checagem do aborto de seguranca usava RVA fixa (0x35E0) do candidato
-  que sempre falha; agora le fault=0x... do log do alvo.
-- verify-prod.sh: 35 pass, 0 fail (3 SKIP sem cliente vivo).
-
-## v3.5.37 — 2026-11-15 — Cliente 0.747 vivo: VM no bootstrapping, tabela casando, aborto de segurança
-- Medido no cliente vivo (Fishstrap version-4ea8e85481e34f46): findstate OK (lua_state=0x27B8A1D40D0,
-  gt=0x27B87E70070, sc_validate lua_state=1 gt=1) -> a VM Lua existe SEM DataModel; a ancora de
-  conteudo nao (977 bytes de "typeof", 8 layouts, 0 TStrings validos em 3,93 GB).
-- Novo veredito de fingerprint VM_SEM_ANCORA (estado valido + sem ancora), ordem
-  OK -> VM_SEM_ANCORA -> NO_VM -> GT_LAYOUT -> RECONSTRUCTION_ERROR.
-- Corrigido: hash do caminho guardava o prefixo "version-" (tabela nunca casava; agora casa:
-  tabela=0, fallback f_call=0x7FF7E2FDD6F0 com perfil CallS re-conferido e AOB de luaD_throw em
-  0x266A470 casando = mesmo binario).
-- Corrigido: atribuicao falsa de build (sem recurso de versao eu usava o nome do log do Roblox e o
-  alvo de controle casava a tabela da 0.747). Agora version_trusted: versao so do modulo, hash so do
-  caminho.
-- Corrigido (seguranca): isolamento da ABI que nao valida a CallS aborta a chamada. Medido:
-  exec_aborted=true, test_output vazio, alvo vivo (antes o executor chamava f_call mesmo assim).
-- .text legivel: 27.897.856 B de 106.306.588 B (26,2%) nesta build; 35,6 MB na 0.746 -> a calibracao
-  estrutural nao fecha e o pipeline usa a tabela (herdada e conferida, nao derivada).
-- verify-prod.sh: 30 pass, 0 fail (3 SKIP: sem cliente vivo no momento do teste).
-
-## v3.5.36 — 2026-11-15 — Resiliência ao bootstrapping: espera do DM, escopo restrito e fingerprint
-- Novos: bootstrap_waiter.{h,cpp} (DM por cadeia do gt com chave game tt=8 + varredura de TObject
-  validada por vtable na imagem; teto e ERROR_BOOTSTRAP_TIMEOUT) e state_fingerprinter.{h,cpp}
-  (needle_hits, contagem por layout, valid_tstrings, segunda âncora; OK/NO_VM/GT_LAYOUT/
-  RECONSTRUCTION_ERROR).
-- gt_reconstructor: escopo RESTRICTED (±4 MB da âncora) com queda para GLOBAL; ms_anchor/ms_nav.
-- production_runner: estágios bootstrap_wait -> gt_reconstruction -> state_fingerprint, erros
-  ERROR_BOOTSTRAP_TIMEOUT/ERROR_NO_DM/ERROR_GT_LAYOUT, JSON com method/tempos/fingerprint.
-- hv_dr: --dm-timeout, --dm-poll, --dm-budget.
-- Medido no controle: bw poll 1 dm=1 via gt_chain_game_tt8 (15 ms), gt RESTRICTED 15 ms
-  (anchor 15 / nav 0), run SUCCESS out='chunk retornou numero 1' 204-219 ms.
-- Medido no cliente vivo em bootstrapping: 6 polls em 60.234 ms -> ERROR_BOOTSTRAP_TIMEOUT; fingerprint
-  NO_VM (hits=965, valid_tstrings=0, 'print' 2018/0); alvo vivo, nada chamado.
-- Refutado: heurística de TObject literal dava falso positivo (93.010 candidatos, 1 aceito,
-  dm=1 num cliente SEM DataModel); com vtable na imagem: 27 casamentos, 0 validados. E escopo
-  restrito não muda o teto de tempo: os 16 ms são da busca da âncora (nav = 0 ms).
-- verify-prod.sh: 32 checagens, 0 falhas.
-
-## v3.5.35 — 2026-11-15 — gt por âncora de conteúdo ("typeof"): cadeia medida; cliente sem DataModel falha fechado
-- Novos: content_anchor_scanner.{h,cpp} (mede o layout do TString em 8 combinações em vez de assumir),
-  gt_reconstructor.{h,cpp} (TString -> TValue de chave -> vetor de nós -> tabela global -> campo do
-  lua_State), modos --gt/--resolve-state/--dump-str/--count-str no state_scanner.
-- production_runner: estágio gt_reconstruction antes de lua_state, ERROR_NO_VALID_GT e JSON com
-  gt_reconstruction + state_scanner; escapes de JSON corrigidos nos campos de texto.
-- Medido no alvo de controle: TString "typeof" (layout data+0x18 len+0x14, medido) -> gt
-  0x1BDBD040000 (node+0x28, lsizenode=2) -> lua_State 0x1BDBD041800 (gt em +0x78) em 16 ms e
-  25.706.496 B varridos; prod-drive com state=0 termina SUCCESS com test_output do snippet.
-- Cliente vivo 0.746: 994 ocorrências dos bytes "typeof", 8 layouts testados, 0 TStrings válidos,
-  3.881.310.976 B varridos -> gt_reconstruction FAILED / ERROR_NO_VALID_GT. Causa no log do próprio
-  cliente: "stepDataModelJob: No DM yet" (sem DataModel; rede bloqueada para o patch).
-- Premissa refutada: varredura estrutural do gt como método principal dá 0 confirmações no cliente
-  vivo (2.901.045 candidatos) e 19 no alvo de controle, onde o reconstrutor acha a tabela em 16 ms.
-- verify-prod.sh: 27 checagens, 0 falhas.
-
-## v3.5.34 — 2026-11-15 — Calibração dinâmica de RVA: âncoras estruturais (0.746 calibrada em 328 ms)
-- Novos: rva_calibrator.{h,cpp} (luaD_throw por AOB de conteúdo; luaD_rawrunprotected por grafo de
-  call com Pfunc constante; f_call como Pfunc único de perfil CallS), build_detector.{h,cpp}
-  (versão/hash da build viva por recurso PE, caminho e log + tabela por build como fallback),
-  modos --calibrate/--scan-offsets no state_scanner.
-- production_runner: estágios build_detect e rva_calibration; resolve_f_call com 4 fontes
-  (explícita -> calibrada -> tabela re-validada -> XREF/pfunc) e ERROR_NO_VALID_RVA; JSON com
-  build_detection e rva_calibration completos.
-- Medido no cliente vivo 0.746.0.55699 (version-f0ea5da9412f4e35): CALIBRATED, 3/3 âncoras,
-  f_call=0x96D4D0, rawrun=0x96DD70, throw=0x26360E0, 313-328 ms; 16203 alvos de call analisados,
-  173 com Pfunc constante, 1 com perfil CallS (sem ambiguidade).
-- Premissa refutada com número: delta rawrun-throw = -30180208 na 0.746 contra -48 na 0.747; a RVA
-  0x268D6F0 da 0.747 tem perfil CallS=0 nesta build e a AOB literal do Pfunc tem 0 ocorrências.
-- Bloqueio seguinte medido: lua_State da 0.746 não é achado (3,36 GB varridos, 619764 candidatos
-  F1 e 0 confirmados; com tolerância de offset 2901045 candidatos, 0 confirmados). Só 33,5% da
-  .text é legível. Pipeline para em ERROR_NO_STATE com target_alive=true, sem chamar nada.
-- verify-prod.sh: 22 checagens, 0 falhas (inclui a calibração no cliente vivo quando ele existe).
-
-## v3.5.33 — 2026-11-15 — ProductionRunner: ABI por sonda + execução numa passada (18/18 no controle)
-- Novos: `production_runner.{h,cpp}` (abrir → validar VM → resolver f_call → isolar ABI → executar
-  → JSON com estado parcial), `state_scanner.cpp` (lua_State sem RVA por build + AOB do Pfunc),
-  `roblox/tool/verify-prod.sh` (18 checagens).
-- `abi_fault_isolator` v2: `afi_isolate()` envenena/restaura um qword por vez na struct **semeada**,
-  atribui offset por janela de RIP ou proveniência, confere o decode contra
-  `ExceptionInformation[1]`, trata SIB e leitura/escrita, e marca `target_dead` preservando o laudo.
-- Medido no controle: isolamento 78 ms (1 sonda, 1 offset), passada completa 172 ms, `L->top`
-  idêntico, alvo vivo; derivação cega (regressão) 3 iterações / fills 0x18→0x28 / 141–172 ms;
-  morte na 1ª sonda → `ERROR_TARGET_DIED` com `partial_state` e 0 offsets inventados.
-- Bug pego pelo teste: proveniência repetia o primeiro offset com o mesmo veneno (fills=5 em 0x18,
-  266 ms); corrigido pulando offset já preenchido.
-- Cliente vivo (pid 22996) **não é a build calibrada** (0.746.0.7461267 / `version-f0ea5da9…`):
-  RVA 0x268D6F0 desta build não classifica como f_call (`score=0`), AOB `48 8B 32 8B 5A 08` = 0
-  ocorrências em 106.306.588 B, varredura estrutural 0 confirmados → `ERROR_NO_STATE` sem chamar nada.
-- Desvios declarados: sem Capstone (hde64 + conferência por `info[1]`), sem `LoadLibrary`
-  (detour em `PeekMessageW`), `nresults` nunca envenenado (entraria como `source: static`).
-
-## v3.5.16 — 2026-11-15 — DR interceptor (VEH in-process): controle PASS, cliente bloqueado por LoadLibraryA
-- Novos: `dr_interceptor.cpp` (DLL+VEH, export `DrHandlerInitAt`), `dr_manager.cpp/.h` (arm/disarm
-  por SetThreadContext), `hv_dr.cpp` (controlador), `drvictim.cpp` (controle), `build-hvdr.bat`,
-  `build-dri2.bat`.
-- Controle: `DR=PASS` — `rcx=0xA1A1A1A1`, `r8=0xC3C3`, `r9=0xD4D4`, `rdx`=buffer com `5A…`, alvo vivo,
-  4/4 DRs desarmados, hit em 0 ms.
-- Premissa refutada: `EXCEPTION_SINGLE_STEP` chega com `NumberParameters=0` — o DR vem de
-  `ContextRecord->Dr6`, não de `ExceptionInformation`.
-- Cliente: `LoadLibraryA` devolve NULL (`hmodule=0x0`) → sem VEH in-process; próximo passo é handler
-  em código cru na página própria.
-
-## v3.5.15 — 2026-11-15 — hv_snoop: JSON válido (shm_name escapado) e `--abs` para VA absoluto
-- `hv_snoop` escrevia `"shm_name": "Global\hv1_snoop"` com barra crua → JSON inválido (`Invalid
-  \escape`), pego pela verificação ad-hoc. Agora escapa como o `hv_b1`.
-- `--abs`: `--sites` passa a aceitar VA absoluto (permite espionar export de DLL de sistema sem
-  rebase pelo módulo do alvo). Medido: `user32!PeekMessageW` = **7.936–11.324 hits/3 s**;
-  `kernel32!GetTickCount64` recusado com 87 (página não protegivível).
-
-## v3.5.14 — 2026-11-15 — snoop: instrumento validado (1796 capturas) e hook inline no cliente refutado por proteção de página
-- `callee_abi.py` v2: corrige leitura em `image_base+rva` (todo `head16` saía vazio) e passa a emitir
-  RVA, VA, hexdump+ASCII dos 16 primeiros bytes, marcas de ABI por padrão de bytes e deref por arg.
-- `hv_snoop.exe` (novo): hook espião pass-through (detour 103 B, trampolim com bytes roubados),
-  captura rcx/rdx/r8/r9/rax/ret em seção compartilhada; self-test em `user32!PeekMessageW` = **1796
-  capturas em 3 s**, alvo vivo, unhook 1/1.
-- Medido nos 6 alvos do cliente (0x2664200/0x2665690/0x26A0350/0x43752B0/0x5FED7F0/0x26A9DB8):
-  `VirtualProtectEx(RWX)` → **87**, `WriteProcessMemory` → **998** — código do cliente não é gravável
-  nem protegivível de fora.
-- `SetThreadContext` OK em **6/6** threads: caminho viável é breakpoint de hardware (`DR0..DR3`).
-
-## v3.5.13 — 2026-11-15 — LIVE-FLASH no cliente: primitiva validada com numero PREVISTO (load segue aberto)
-- `hv_b1 --inject-flash --expect-arith`: alvo de aritmetica conhecida (`0x26904E0` = `lea rax,[rdx+rcx]`)
-  com esperado calculado em runtime; cliente pid 25540 respondeu `0x1BAEA110` == esperado
-  (`PREDICT_EQ`, cenario A, `FLASH=PASS`, exit 0, poll 15 ms, alvo vivo).
-- `callee_abi.py`: censo de ABI dos callees de uma funcao viva (quais de rcx/rdx/r8/r9 sao
-  derreferenciados) — usado para recusar chamada de assinatura desconhecida. Leitura alinhada a
-  pagina: uma faixa que cruza pagina ilegivel voltava VAZIA inteira (medido: 0 B em `--len 0x600`).
-- 16 xrefs a `OpcodeLookupTable` medidas; site de decode troca so' o byte baixo da palavra de 32 bits.
-
-## v3.5.12 — 2026-11-15 — correcao de JSON no flash (`null`, nao `null_0`) achada pela verificacao ad-hoc
-- `hv_b1 --inject-flash` emitia `"eax_value": null_0` no caminho `have==0` (cenario C) — JSON
-  invalido, so' visivel quando o resultado NAO chegava. Corrigido para `null`.
-- Verificacao ad-hoc fora do repo: **21 PASS / 0 FAIL** (build dos 2 artefatos, `py_compile` das 3
-  sondas, `bash -n` do runner, controle positivo/negativo, caminho `have==0`, `--poll-fast` ausente).
-
-## v3.5.11 — 2026-11-15 — P1.2b flash: instrumento calibrado + premissa de RVA refutada por dump (sem recomilar host/ui/dll)
-- `hv_b1 --inject-flash` (detour unico em `user32!PeekMessageW`, 5 argumentos na ordem da ABI x64,
-  EAX publicado em secao compartilhada `Global\hv1_result` via `NtMapViewOfSection`) e `--poll-fast`.
-- Controle `flashvictim.exe`: 4/4 PASS (`eax=0`, `L=0xC0FFEE size=3514 env=0`), negativo `eax=0xFFFFFFFF`.
-- Cliente pid 24856: **cenario C com causa medida** — detour entrou (`entry=0xDEADBEEF`), nao voltou,
-  alvo morreu em 2750 ms; dump do crashpad: `0xC0000005` em RVA `0x2691C19`, `movzx r15d,[rdi]` com
-  `rdi=[rdx+0x38]=0` -> `0x2691BD0` **nao** e' `luau_load` (le o 2o argumento como struct).
-- `.text` em disco com entropia 8,0 (cifrado): analise estatica so' sobre a imagem viva.
-
-## v3.5.10 — 2026-11-15 — B1 fechado no cliente + mecanismo da morte do alvo (sem recomilar host/ui/dll)
-- `hv_b1`: carimbo de entrada `0xDEADBEEF` (data+0x30) antes de qualquer logica, contador de
-  dispatch (data+0x38), carimbo de saida `0xFEEDFACE` (data+0x40), monitor de vida/exit_code de 3 s
-  e modo `--unhook <pid> --target <VA>`.
-- Cliente pid 17856: **B1=PASS** — `wpm 16/16`, patch readback `sim`, `dispatch=3635` em 3 s,
-  `sum=0x3333`, `ret=0x600D`, `magic=0xB1B1B1B1B1`, `alvo_vivo_apos_3000ms=sim`.
-- Morte do alvo: pid 17856 morreu ~30-60 s DEPOIS, com os dois carimbos escritos e `busy=0` ->
-  deteccao externa com latencia, nao falha no dispatch (tabela comparativa nas notas).
-- B2 sem hook: `hv_exec` + `loadstring('return 1+1')` -> `ok=true val=2` (bytecode cru aceito no
-  estado que o executor usa; qual `lua_State` segue nao medido).
-- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
-
-## v3.5.9 — 2026-11-15 — B1: prova de escrita/execucao in-process (probe novo, sem recompilar os 3 binarios)
-- `roblox/tool/probes/hv_b1.cpp` + build em `build-probe.bat`: sonda pagina-a-pagina, WPM/RPM
-  16 B com readback, stub que SOMA operandos (`0x1111+0x2222`, retorno `0x600D`) e retirada de
-  patch com contador de reentrancia.
-- Medido: controle `victim.exe` **B1=PASS** (soma `0x3333`, ret `0x600D`, magic `0xB1B1B1B1B1`);
-  cliente pid 19588 **escrita PASS** (`wpm err=0 16/16`, readback `sim`, 4/4 paginas legiveis) e
-  **execucao FAIL** (magic `0x0`) — o cliente morreu nessa corrida (pid novo `17856`).
-- `hv_status` ficou obsoleto (`pid=19588`); executor nao re-resolve pid.
-- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
-- Evidencia: `roblox/docs/B1-EVIDENCIA-2026-11-15.md`.
-
-## v3.5.8 — 2026-11-15 — P1.2b: canario de escopo de AUX + A/B de encoder (host recompilado)
-- `rbx_compiler.cpp`: `compile_source_variant()` com 4 variantes (raw / W palavra inteira / O so
-  opcode / a so AUX = controle negativo) e censo `inst_words`/`aux_words` por `Luau::getOpLength`.
-- CLI do host: `--emit-bytecode <f> --enc raw|w|o|a --out <dst>` e `--run-bc <f>`.
-- `roblox/tool/canary/canary_aux.luau` + `roblox/tool/gen_canary.py`: 14 checagens; medido 3514 B,
-  286 palavras de instrucao, 21 AUX, W altera 307 bytes (286+21), 0 sem inverso, `decode(W)==raw`;
-  sombra `cru -> CANARY_OK`, `a -> CANARY_DIFF` (AUX corrompido **nao** falha no load), `W cru ->
-  0x80000003`.
-- `roblox/tool/probes/probe_aux_scope.py`: leitura pagina-a-pagina do loader com codigo de erro
-  (medido 1024/1024 B em `luaVM_load` e `loadsafe`, 0 paginas com erro).
-- `verify-all`: novo check do canario; total 17 -> **18**.
-- Refutado: "ret != 0 discrimina escopo" (o `luau_load` nao valida AUX) e "LOADK carrega AUX"
-  (`getOpLength(LOADK) == 1`).
-- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` (hash identico ao binario em uso) /
-  mo-client.dll `a46c86d1…63bb3` (inalterado).
-- Risco aberto: o escopo de AUX **do cliente** segue nao medido; instrumento e predicao prontos
-  (`roblox/docs/TASKSPEC-003-P1.2b.md`, §B1/B2). `compile_source_client()` sem chamador.
-
-## v3.5.7 — 2026-11-15 — P1.2a: lei de encoding materializada no caminho de compilacao
-- `rbx_bytecode_enc.h` (gerado por `gen_bytecode_enc.py`): tabelas `kOpLookup`/`kOpDecode` (sha256
-  do par `7ff2d7f1…c4b70`) + `RBX_ENC_WORD`.
-- `rbx_compiler.cpp`: `RbxEncoder : Luau::BytecodeEncoder` e `compile_source_client()` (blob
-  codificado) separado de `compile_source()` (blob cru da nossa VM); `__declspec(noinline)` na lei.
-- `--selftest`: 88 pass / 0 fail (83 Luau + 5 encoder: lei 256/256, round-trip com AUX, tamanho,
-  identidade materializada, mutacao k=1).
-- Build: host `e76e1fae…b7ab` / ui `07295a7e…18af` / mo-client.dll `a46c86d1…6bb3`.
-- Risco aberto: assimetria AUX (o teste decodifica todas as palavras; se o decoder do cliente tocar
-  so' posicoes de instrucao, AUX corrompe) — MUST-MEASURE em P1.2b.
-
-## v3.5.6 — recover_client so' lanca o cliente com `--launch` explicito (sem compilacao)
-## v3.5.5 — recover_client.py + RECOVER-CLIENT.md versionados, guarda de 1 instancia (sem compilacao)
-## v3.5.4 — gate do verify-all reentrante (temp por pid), lock de .obj/.exe vira SKIP (sem compilacao)
-## v3.5.3 — verify-all distingue precondicao de ambiente (SKIP) de regressao (FAIL) (sem compilacao)
-## v3.5.2 — findstate elege a lua_State pelas globais do engine, nao so' pelo threadCount (sem compilacao)
-## v3.5.1 — correcao: lei de encoding derivada e provada (`D[L[(op*227)&0xFF]]==op`, 227 unico k)
-## v3.5.0 — P1.1: lua_State do cliente por leitura, 5/5 testes independentes
-
-Todas as versoes v3.5.2..v3.5.6 tem binarios identicos aos da v3.5.1
-(`8877ea20…c210` / `f2d36fa4…0a94` / `a46c86d1…6bb3`).
+## v3.5.40 — 2026-11-15 — Cache de layout da ABI (94 ms quente), cache de RVA em build real e resolvedor de luau_load
+
+- production_optimizer: cache do layout da ABI (abi_cache.json) com VALIDACAO POR CLASSE medida no save
+
+  (1 = ponteiro mapeado, 2 = inteiro pequeno, 3 = igualdade) - comparar valor nunca funciona porque
+
+  CallS.func e' endereco de pilha por execucao; cache de RVA ganha build_version/base_address/
+
+  luau_load_rva e regras de prologo+base; resolvedor de luau_load (loadstring -> CClosure -> call rel32).
+
+- lua_executor: lx_execute_abi_cached (sonda dispensada quando o layout valida na struct viva).
+
+- production_runner: blocos JSON luau_load_resolution, rva_cache_validation, abi_cache_validation.
+
+- Medido no alvo de controle: frio abi_ms=78-94 e total=203 ms; quente abi_ms=0 e total=94 ms
+
+  (< 100 ms pedido), com out='chunk retornou numero 1'.
+
+- Medido na build 0.746 viva: cache de RVA GERADO numa calibracao real (297 ms, throw=0x26360E0,
+
+  rawrun=0xC6F0, f_call=0x46D1E60) e REJEITADO na execucao seguinte (anchor=1 perfil=0 prologo=0):
+
+  a calibracao estrutural NAO e' estavel entre execucoes (0x96D4D0/0x96DD70 vs 0x46D1E60/0xC6F0)
+
+  porque o .text e' decifrado por pagina sob demanda (23,8-26,2% legivel).
+
+- luau_load: resolvedor implementado; nao resolve sem gt (cliente em bootstrapping) e recusa quando o
+
+  global loadstring e' closure Lua (nao CClosure). bytecode_available segue false ate validacao por
+
+  execucao (exige VM viva com loadstring).
+
+- verify-prod.sh: 56 checagens, 0 falhas.
+
+
+
+## v3.5.39 — 2026-11-15 — Otimizador (cache de RVA/estado), cenarios de producao e telemetria
+
+
+
+- Novos: production_optimizer.{h,cpp} (rva_cache.json + gt_cache.json re-validados por leitura),
+
+
+
+  scenario_handler.{h,cpp} (DM_PRESENT/DM_ABSENT/UNKNOWN_BUILD/UNSTABLE_NETWORK + sonda de rede no log
+
+
+
+  do cliente), telemetry_collector.{h,cpp} (performance/confiabilidade/diagnostico).
+
+
+
+- production_runner: estagios rva_cache, state_cache, network_probe, network_wait; JSON com
+
+
+
+  production_optimizer, scenario_handler e telemetry; exec_aborted.
+
+
+
+- Medido (alvo de controle, mesmo processo): cache de estado -> gt_reconstruction_ms 16 -> 0,
+
+
+
+  polls 1 -> 0, total 188 -> 157 ms (-16,5%) com a mesma saida do chunk; cache de outro processo
+
+
+
+  rejeitado (pid 25184 vs 18048).
+
+
+
+- Medido (fixtures do alvo): cache de RVA validado por AOB+perfil -> calibracao dispensada
+
+
+
+  (calibration_ms=0, f_call_source=rva_cache); cache adulterado rejeitado (anchor=0, perfil=0).
+
+
+
+- Medido: cenario DM_PRESENT / DM_ABSENT / UNKNOWN_BUILD; sonda de rede le o log real (432 linhas,
+
+
+
+  0 erros na janela de 60 s -> estavel; 11 HttpTraceError no total, fora da janela).
+
+
+
+- Pre-compilacao de snippets NAO implementada com motivo no JSON (falta a RVA de luau_load; 0x2691BD0
+
+
+
+  refutado por dump) - digest da fonte publicado, bytecode_available=false.
+
+
+
+- verify-prod.sh: 45 pass, 0 fail (3 SKIP sem cliente vivo).
+
+
+
+
+
+
+
+## v3.5.38 — 2026-11-15 — Veredito do fingerprint decide o pipeline (VM_SEM_ANCORA -> ERROR_NO_ANCORA)
+
+
+
+
+- state_fingerprinter: veredito ganha acao (abort) e um caso novo medido, VM_COM_ANCORA (estado valido
+
+
+
+
+  E ancora presente -> segue); ordem OK -> VM_COM_ANCORA -> VM_SEM_ANCORA -> NO_VM -> GT_LAYOUT ->
+
+
+
+
+  RECONSTRUCTION_ERROR.
+
+
+
+
+- production_runner: mapeamento veredito -> erro e aborto ANTES de abrir o motor de chamada
+
+
+
+
+  (VM_SEM_ANCORA -> ERROR_NO_ANCORA, NO_VM -> ERROR_NO_DM, GT_LAYOUT -> ERROR_GT_LAYOUT, senao
+
+
+
+
+  ERROR_NO_VALID_GT); ancora primaria do fingerprint configuravel (fp_needle).
+
+
+
+
+- Medido no alvo de controle: normal -> VM_COM_ANCORA abort=0 e SUCCESS com out='chunk retornou
+
+
+
+
+  numero 1' (187-188 ms); com ancora sem TString -> VM_SEM_ANCORA abort=1, ERROR_NO_ANCORA,
+
+
+
+
+  exec vazio, alvo vivo, nenhuma linha de lx (motor nem aberto).
+
+
+
+
+- Corrigido no proprio teste: a checagem do aborto de seguranca usava RVA fixa (0x35E0) do candidato
+
+
+
+
+  que sempre falha; agora le fault=0x... do log do alvo.
+
+
+
+
+- verify-prod.sh: 35 pass, 0 fail (3 SKIP sem cliente vivo).
+
+
+
+
+
+
+
+
+
+## v3.5.37 — 2026-11-15 — Cliente 0.747 vivo: VM no bootstrapping, tabela casando, aborto de segurança
+
+
+
+
+
+- Medido no cliente vivo (Fishstrap version-4ea8e85481e34f46): findstate OK (lua_state=0x27B8A1D40D0,
+
+
+
+
+
+  gt=0x27B87E70070, sc_validate lua_state=1 gt=1) -> a VM Lua existe SEM DataModel; a ancora de
+
+
+
+
+
+  conteudo nao (977 bytes de "typeof", 8 layouts, 0 TStrings validos em 3,93 GB).
+
+
+
+
+
+- Novo veredito de fingerprint VM_SEM_ANCORA (estado valido + sem ancora), ordem
+
+
+
+
+
+  OK -> VM_SEM_ANCORA -> NO_VM -> GT_LAYOUT -> RECONSTRUCTION_ERROR.
+
+
+
+
+
+- Corrigido: hash do caminho guardava o prefixo "version-" (tabela nunca casava; agora casa:
+
+
+
+
+
+  tabela=0, fallback f_call=0x7FF7E2FDD6F0 com perfil CallS re-conferido e AOB de luaD_throw em
+
+
+
+
+
+  0x266A470 casando = mesmo binario).
+
+
+
+
+
+- Corrigido: atribuicao falsa de build (sem recurso de versao eu usava o nome do log do Roblox e o
+
+
+
+
+
+  alvo de controle casava a tabela da 0.747). Agora version_trusted: versao so do modulo, hash so do
+
+
+
+
+
+  caminho.
+
+
+
+
+
+- Corrigido (seguranca): isolamento da ABI que nao valida a CallS aborta a chamada. Medido:
+
+
+
+
+
+  exec_aborted=true, test_output vazio, alvo vivo (antes o executor chamava f_call mesmo assim).
+
+
+
+
+
+- .text legivel: 27.897.856 B de 106.306.588 B (26,2%) nesta build; 35,6 MB na 0.746 -> a calibracao
+
+
+
+
+
+  estrutural nao fecha e o pipeline usa a tabela (herdada e conferida, nao derivada).
+
+
+
+
+
+- verify-prod.sh: 30 pass, 0 fail (3 SKIP: sem cliente vivo no momento do teste).
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.36 — 2026-11-15 — Resiliência ao bootstrapping: espera do DM, escopo restrito e fingerprint
+
+
+
+
+
+
+- Novos: bootstrap_waiter.{h,cpp} (DM por cadeia do gt com chave game tt=8 + varredura de TObject
+
+
+
+
+
+
+  validada por vtable na imagem; teto e ERROR_BOOTSTRAP_TIMEOUT) e state_fingerprinter.{h,cpp}
+
+
+
+
+
+
+  (needle_hits, contagem por layout, valid_tstrings, segunda âncora; OK/NO_VM/GT_LAYOUT/
+
+
+
+
+
+
+  RECONSTRUCTION_ERROR).
+
+
+
+
+
+
+- gt_reconstructor: escopo RESTRICTED (±4 MB da âncora) com queda para GLOBAL; ms_anchor/ms_nav.
+
+
+
+
+
+
+- production_runner: estágios bootstrap_wait -> gt_reconstruction -> state_fingerprint, erros
+
+
+
+
+
+
+  ERROR_BOOTSTRAP_TIMEOUT/ERROR_NO_DM/ERROR_GT_LAYOUT, JSON com method/tempos/fingerprint.
+
+
+
+
+
+
+- hv_dr: --dm-timeout, --dm-poll, --dm-budget.
+
+
+
+
+
+
+- Medido no controle: bw poll 1 dm=1 via gt_chain_game_tt8 (15 ms), gt RESTRICTED 15 ms
+
+
+
+
+
+
+  (anchor 15 / nav 0), run SUCCESS out='chunk retornou numero 1' 204-219 ms.
+
+
+
+
+
+
+- Medido no cliente vivo em bootstrapping: 6 polls em 60.234 ms -> ERROR_BOOTSTRAP_TIMEOUT; fingerprint
+
+
+
+
+
+
+  NO_VM (hits=965, valid_tstrings=0, 'print' 2018/0); alvo vivo, nada chamado.
+
+
+
+
+
+
+- Refutado: heurística de TObject literal dava falso positivo (93.010 candidatos, 1 aceito,
+
+
+
+
+
+
+  dm=1 num cliente SEM DataModel); com vtable na imagem: 27 casamentos, 0 validados. E escopo
+
+
+
+
+
+
+  restrito não muda o teto de tempo: os 16 ms são da busca da âncora (nav = 0 ms).
+
+
+
+
+
+
+- verify-prod.sh: 32 checagens, 0 falhas.
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.35 — 2026-11-15 — gt por âncora de conteúdo ("typeof"): cadeia medida; cliente sem DataModel falha fechado
+
+
+
+
+
+
+
+- Novos: content_anchor_scanner.{h,cpp} (mede o layout do TString em 8 combinações em vez de assumir),
+
+
+
+
+
+
+
+  gt_reconstructor.{h,cpp} (TString -> TValue de chave -> vetor de nós -> tabela global -> campo do
+
+
+
+
+
+
+
+  lua_State), modos --gt/--resolve-state/--dump-str/--count-str no state_scanner.
+
+
+
+
+
+
+
+- production_runner: estágio gt_reconstruction antes de lua_state, ERROR_NO_VALID_GT e JSON com
+
+
+
+
+
+
+
+  gt_reconstruction + state_scanner; escapes de JSON corrigidos nos campos de texto.
+
+
+
+
+
+
+
+- Medido no alvo de controle: TString "typeof" (layout data+0x18 len+0x14, medido) -> gt
+
+
+
+
+
+
+
+  0x1BDBD040000 (node+0x28, lsizenode=2) -> lua_State 0x1BDBD041800 (gt em +0x78) em 16 ms e
+
+
+
+
+
+
+
+  25.706.496 B varridos; prod-drive com state=0 termina SUCCESS com test_output do snippet.
+
+
+
+
+
+
+
+- Cliente vivo 0.746: 994 ocorrências dos bytes "typeof", 8 layouts testados, 0 TStrings válidos,
+
+
+
+
+
+
+
+  3.881.310.976 B varridos -> gt_reconstruction FAILED / ERROR_NO_VALID_GT. Causa no log do próprio
+
+
+
+
+
+
+
+  cliente: "stepDataModelJob: No DM yet" (sem DataModel; rede bloqueada para o patch).
+
+
+
+
+
+
+
+- Premissa refutada: varredura estrutural do gt como método principal dá 0 confirmações no cliente
+
+
+
+
+
+
+
+  vivo (2.901.045 candidatos) e 19 no alvo de controle, onde o reconstrutor acha a tabela em 16 ms.
+
+
+
+
+
+
+
+- verify-prod.sh: 27 checagens, 0 falhas.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.34 — 2026-11-15 — Calibração dinâmica de RVA: âncoras estruturais (0.746 calibrada em 328 ms)
+
+
+
+
+
+
+
+
+- Novos: rva_calibrator.{h,cpp} (luaD_throw por AOB de conteúdo; luaD_rawrunprotected por grafo de
+
+
+
+
+
+
+
+
+  call com Pfunc constante; f_call como Pfunc único de perfil CallS), build_detector.{h,cpp}
+
+
+
+
+
+
+
+
+  (versão/hash da build viva por recurso PE, caminho e log + tabela por build como fallback),
+
+
+
+
+
+
+
+
+  modos --calibrate/--scan-offsets no state_scanner.
+
+
+
+
+
+
+
+
+- production_runner: estágios build_detect e rva_calibration; resolve_f_call com 4 fontes
+
+
+
+
+
+
+
+
+  (explícita -> calibrada -> tabela re-validada -> XREF/pfunc) e ERROR_NO_VALID_RVA; JSON com
+
+
+
+
+
+
+
+
+  build_detection e rva_calibration completos.
+
+
+
+
+
+
+
+
+- Medido no cliente vivo 0.746.0.55699 (version-f0ea5da9412f4e35): CALIBRATED, 3/3 âncoras,
+
+
+
+
+
+
+
+
+  f_call=0x96D4D0, rawrun=0x96DD70, throw=0x26360E0, 313-328 ms; 16203 alvos de call analisados,
+
+
+
+
+
+
+
+
+  173 com Pfunc constante, 1 com perfil CallS (sem ambiguidade).
+
+
+
+
+
+
+
+
+- Premissa refutada com número: delta rawrun-throw = -30180208 na 0.746 contra -48 na 0.747; a RVA
+
+
+
+
+
+
+
+
+  0x268D6F0 da 0.747 tem perfil CallS=0 nesta build e a AOB literal do Pfunc tem 0 ocorrências.
+
+
+
+
+
+
+
+
+- Bloqueio seguinte medido: lua_State da 0.746 não é achado (3,36 GB varridos, 619764 candidatos
+
+
+
+
+
+
+
+
+  F1 e 0 confirmados; com tolerância de offset 2901045 candidatos, 0 confirmados). Só 33,5% da
+
+
+
+
+
+
+
+
+  .text é legível. Pipeline para em ERROR_NO_STATE com target_alive=true, sem chamar nada.
+
+
+
+
+
+
+
+
+- verify-prod.sh: 22 checagens, 0 falhas (inclui a calibração no cliente vivo quando ele existe).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.33 — 2026-11-15 — ProductionRunner: ABI por sonda + execução numa passada (18/18 no controle)
+
+
+
+
+
+
+
+
+
+- Novos: `production_runner.{h,cpp}` (abrir → validar VM → resolver f_call → isolar ABI → executar
+
+
+
+
+
+
+
+
+
+  → JSON com estado parcial), `state_scanner.cpp` (lua_State sem RVA por build + AOB do Pfunc),
+
+
+
+
+
+
+
+
+
+  `roblox/tool/verify-prod.sh` (18 checagens).
+
+
+
+
+
+
+
+
+
+- `abi_fault_isolator` v2: `afi_isolate()` envenena/restaura um qword por vez na struct **semeada**,
+
+
+
+
+
+
+
+
+
+  atribui offset por janela de RIP ou proveniência, confere o decode contra
+
+
+
+
+
+
+
+
+
+  `ExceptionInformation[1]`, trata SIB e leitura/escrita, e marca `target_dead` preservando o laudo.
+
+
+
+
+
+
+
+
+
+- Medido no controle: isolamento 78 ms (1 sonda, 1 offset), passada completa 172 ms, `L->top`
+
+
+
+
+
+
+
+
+
+  idêntico, alvo vivo; derivação cega (regressão) 3 iterações / fills 0x18→0x28 / 141–172 ms;
+
+
+
+
+
+
+
+
+
+  morte na 1ª sonda → `ERROR_TARGET_DIED` com `partial_state` e 0 offsets inventados.
+
+
+
+
+
+
+
+
+
+- Bug pego pelo teste: proveniência repetia o primeiro offset com o mesmo veneno (fills=5 em 0x18,
+
+
+
+
+
+
+
+
+
+  266 ms); corrigido pulando offset já preenchido.
+
+
+
+
+
+
+
+
+
+- Cliente vivo (pid 22996) **não é a build calibrada** (0.746.0.7461267 / `version-f0ea5da9…`):
+
+
+
+
+
+
+
+
+
+  RVA 0x268D6F0 desta build não classifica como f_call (`score=0`), AOB `48 8B 32 8B 5A 08` = 0
+
+
+
+
+
+
+
+
+
+  ocorrências em 106.306.588 B, varredura estrutural 0 confirmados → `ERROR_NO_STATE` sem chamar nada.
+
+
+
+
+
+
+
+
+
+- Desvios declarados: sem Capstone (hde64 + conferência por `info[1]`), sem `LoadLibrary`
+
+
+
+
+
+
+
+
+
+  (detour em `PeekMessageW`), `nresults` nunca envenenado (entraria como `source: static`).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.16 — 2026-11-15 — DR interceptor (VEH in-process): controle PASS, cliente bloqueado por LoadLibraryA
+
+
+
+
+
+
+
+
+
+- Novos: `dr_interceptor.cpp` (DLL+VEH, export `DrHandlerInitAt`), `dr_manager.cpp/.h` (arm/disarm
+
+
+
+
+
+
+
+
+
+  por SetThreadContext), `hv_dr.cpp` (controlador), `drvictim.cpp` (controle), `build-hvdr.bat`,
+
+
+
+
+
+
+
+
+
+  `build-dri2.bat`.
+
+
+
+
+
+
+
+
+
+- Controle: `DR=PASS` — `rcx=0xA1A1A1A1`, `r8=0xC3C3`, `r9=0xD4D4`, `rdx`=buffer com `5A…`, alvo vivo,
+
+
+
+
+
+
+
+
+
+  4/4 DRs desarmados, hit em 0 ms.
+
+
+
+
+
+
+
+
+
+- Premissa refutada: `EXCEPTION_SINGLE_STEP` chega com `NumberParameters=0` — o DR vem de
+
+
+
+
+
+
+
+
+
+  `ContextRecord->Dr6`, não de `ExceptionInformation`.
+
+
+
+
+
+
+
+
+
+- Cliente: `LoadLibraryA` devolve NULL (`hmodule=0x0`) → sem VEH in-process; próximo passo é handler
+
+
+
+
+
+
+
+
+
+  em código cru na página própria.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.15 — 2026-11-15 — hv_snoop: JSON válido (shm_name escapado) e `--abs` para VA absoluto
+
+
+
+
+
+
+
+
+
+- `hv_snoop` escrevia `"shm_name": "Global\hv1_snoop"` com barra crua → JSON inválido (`Invalid
+
+
+
+
+
+
+
+
+
+  \escape`), pego pela verificação ad-hoc. Agora escapa como o `hv_b1`.
+
+
+
+
+
+
+
+
+
+- `--abs`: `--sites` passa a aceitar VA absoluto (permite espionar export de DLL de sistema sem
+
+
+
+
+
+
+
+
+
+  rebase pelo módulo do alvo). Medido: `user32!PeekMessageW` = **7.936–11.324 hits/3 s**;
+
+
+
+
+
+
+
+
+
+  `kernel32!GetTickCount64` recusado com 87 (página não protegivível).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.14 — 2026-11-15 — snoop: instrumento validado (1796 capturas) e hook inline no cliente refutado por proteção de página
+
+
+
+
+
+
+
+
+
+- `callee_abi.py` v2: corrige leitura em `image_base+rva` (todo `head16` saía vazio) e passa a emitir
+
+
+
+
+
+
+
+
+
+  RVA, VA, hexdump+ASCII dos 16 primeiros bytes, marcas de ABI por padrão de bytes e deref por arg.
+
+
+
+
+
+
+
+
+
+- `hv_snoop.exe` (novo): hook espião pass-through (detour 103 B, trampolim com bytes roubados),
+
+
+
+
+
+
+
+
+
+  captura rcx/rdx/r8/r9/rax/ret em seção compartilhada; self-test em `user32!PeekMessageW` = **1796
+
+
+
+
+
+
+
+
+
+  capturas em 3 s**, alvo vivo, unhook 1/1.
+
+
+
+
+
+
+
+
+
+- Medido nos 6 alvos do cliente (0x2664200/0x2665690/0x26A0350/0x43752B0/0x5FED7F0/0x26A9DB8):
+
+
+
+
+
+
+
+
+
+  `VirtualProtectEx(RWX)` → **87**, `WriteProcessMemory` → **998** — código do cliente não é gravável
+
+
+
+
+
+
+
+
+
+  nem protegivível de fora.
+
+
+
+
+
+
+
+
+
+- `SetThreadContext` OK em **6/6** threads: caminho viável é breakpoint de hardware (`DR0..DR3`).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.13 — 2026-11-15 — LIVE-FLASH no cliente: primitiva validada com numero PREVISTO (load segue aberto)
+
+
+
+
+
+
+
+
+
+- `hv_b1 --inject-flash --expect-arith`: alvo de aritmetica conhecida (`0x26904E0` = `lea rax,[rdx+rcx]`)
+
+
+
+
+
+
+
+
+
+  com esperado calculado em runtime; cliente pid 25540 respondeu `0x1BAEA110` == esperado
+
+
+
+
+
+
+
+
+
+  (`PREDICT_EQ`, cenario A, `FLASH=PASS`, exit 0, poll 15 ms, alvo vivo).
+
+
+
+
+
+
+
+
+
+- `callee_abi.py`: censo de ABI dos callees de uma funcao viva (quais de rcx/rdx/r8/r9 sao
+
+
+
+
+
+
+
+
+
+  derreferenciados) — usado para recusar chamada de assinatura desconhecida. Leitura alinhada a
+
+
+
+
+
+
+
+
+
+  pagina: uma faixa que cruza pagina ilegivel voltava VAZIA inteira (medido: 0 B em `--len 0x600`).
+
+
+
+
+
+
+
+
+
+- 16 xrefs a `OpcodeLookupTable` medidas; site de decode troca so' o byte baixo da palavra de 32 bits.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.12 — 2026-11-15 — correcao de JSON no flash (`null`, nao `null_0`) achada pela verificacao ad-hoc
+
+
+
+
+
+
+
+
+
+- `hv_b1 --inject-flash` emitia `"eax_value": null_0` no caminho `have==0` (cenario C) — JSON
+
+
+
+
+
+
+
+
+
+  invalido, so' visivel quando o resultado NAO chegava. Corrigido para `null`.
+
+
+
+
+
+
+
+
+
+- Verificacao ad-hoc fora do repo: **21 PASS / 0 FAIL** (build dos 2 artefatos, `py_compile` das 3
+
+
+
+
+
+
+
+
+
+  sondas, `bash -n` do runner, controle positivo/negativo, caminho `have==0`, `--poll-fast` ausente).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.11 — 2026-11-15 — P1.2b flash: instrumento calibrado + premissa de RVA refutada por dump (sem recomilar host/ui/dll)
+
+
+
+
+
+
+
+
+
+- `hv_b1 --inject-flash` (detour unico em `user32!PeekMessageW`, 5 argumentos na ordem da ABI x64,
+
+
+
+
+
+
+
+
+
+  EAX publicado em secao compartilhada `Global\hv1_result` via `NtMapViewOfSection`) e `--poll-fast`.
+
+
+
+
+
+
+
+
+
+- Controle `flashvictim.exe`: 4/4 PASS (`eax=0`, `L=0xC0FFEE size=3514 env=0`), negativo `eax=0xFFFFFFFF`.
+
+
+
+
+
+
+
+
+
+- Cliente pid 24856: **cenario C com causa medida** — detour entrou (`entry=0xDEADBEEF`), nao voltou,
+
+
+
+
+
+
+
+
+
+  alvo morreu em 2750 ms; dump do crashpad: `0xC0000005` em RVA `0x2691C19`, `movzx r15d,[rdi]` com
+
+
+
+
+
+
+
+
+
+  `rdi=[rdx+0x38]=0` -> `0x2691BD0` **nao** e' `luau_load` (le o 2o argumento como struct).
+
+
+
+
+
+
+
+
+
+- `.text` em disco com entropia 8,0 (cifrado): analise estatica so' sobre a imagem viva.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.10 — 2026-11-15 — B1 fechado no cliente + mecanismo da morte do alvo (sem recomilar host/ui/dll)
+
+
+
+
+
+
+
+
+
+- `hv_b1`: carimbo de entrada `0xDEADBEEF` (data+0x30) antes de qualquer logica, contador de
+
+
+
+
+
+
+
+
+
+  dispatch (data+0x38), carimbo de saida `0xFEEDFACE` (data+0x40), monitor de vida/exit_code de 3 s
+
+
+
+
+
+
+
+
+
+  e modo `--unhook <pid> --target <VA>`.
+
+
+
+
+
+
+
+
+
+- Cliente pid 17856: **B1=PASS** — `wpm 16/16`, patch readback `sim`, `dispatch=3635` em 3 s,
+
+
+
+
+
+
+
+
+
+  `sum=0x3333`, `ret=0x600D`, `magic=0xB1B1B1B1B1`, `alvo_vivo_apos_3000ms=sim`.
+
+
+
+
+
+
+
+
+
+- Morte do alvo: pid 17856 morreu ~30-60 s DEPOIS, com os dois carimbos escritos e `busy=0` ->
+
+
+
+
+
+
+
+
+
+  deteccao externa com latencia, nao falha no dispatch (tabela comparativa nas notas).
+
+
+
+
+
+
+
+
+
+- B2 sem hook: `hv_exec` + `loadstring('return 1+1')` -> `ok=true val=2` (bytecode cru aceito no
+
+
+
+
+
+
+
+
+
+  estado que o executor usa; qual `lua_State` segue nao medido).
+
+
+
+
+
+
+
+
+
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.9 — 2026-11-15 — B1: prova de escrita/execucao in-process (probe novo, sem recompilar os 3 binarios)
+
+
+
+
+
+
+
+
+
+- `roblox/tool/probes/hv_b1.cpp` + build em `build-probe.bat`: sonda pagina-a-pagina, WPM/RPM
+
+
+
+
+
+
+
+
+
+  16 B com readback, stub que SOMA operandos (`0x1111+0x2222`, retorno `0x600D`) e retirada de
+
+
+
+
+
+
+
+
+
+  patch com contador de reentrancia.
+
+
+
+
+
+
+
+
+
+- Medido: controle `victim.exe` **B1=PASS** (soma `0x3333`, ret `0x600D`, magic `0xB1B1B1B1B1`);
+
+
+
+
+
+
+
+
+
+  cliente pid 19588 **escrita PASS** (`wpm err=0 16/16`, readback `sim`, 4/4 paginas legiveis) e
+
+
+
+
+
+
+
+
+
+  **execucao FAIL** (magic `0x0`) — o cliente morreu nessa corrida (pid novo `17856`).
+
+
+
+
+
+
+
+
+
+- `hv_status` ficou obsoleto (`pid=19588`); executor nao re-resolve pid.
+
+
+
+
+
+
+
+
+
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` / dll `a46c86d1…63bb3` (inalterados).
+
+
+
+
+
+
+
+
+
+- Evidencia: `roblox/docs/B1-EVIDENCIA-2026-11-15.md`.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.8 — 2026-11-15 — P1.2b: canario de escopo de AUX + A/B de encoder (host recompilado)
+
+
+
+
+
+
+
+
+
+- `rbx_compiler.cpp`: `compile_source_variant()` com 4 variantes (raw / W palavra inteira / O so
+
+
+
+
+
+
+
+
+
+  opcode / a so AUX = controle negativo) e censo `inst_words`/`aux_words` por `Luau::getOpLength`.
+
+
+
+
+
+
+
+
+
+- CLI do host: `--emit-bytecode <f> --enc raw|w|o|a --out <dst>` e `--run-bc <f>`.
+
+
+
+
+
+
+
+
+
+- `roblox/tool/canary/canary_aux.luau` + `roblox/tool/gen_canary.py`: 14 checagens; medido 3514 B,
+
+
+
+
+
+
+
+
+
+  286 palavras de instrucao, 21 AUX, W altera 307 bytes (286+21), 0 sem inverso, `decode(W)==raw`;
+
+
+
+
+
+
+
+
+
+  sombra `cru -> CANARY_OK`, `a -> CANARY_DIFF` (AUX corrompido **nao** falha no load), `W cru ->
+
+
+
+
+
+
+
+
+
+  0x80000003`.
+
+
+
+
+
+
+
+
+
+- `roblox/tool/probes/probe_aux_scope.py`: leitura pagina-a-pagina do loader com codigo de erro
+
+
+
+
+
+
+
+
+
+  (medido 1024/1024 B em `luaVM_load` e `loadsafe`, 0 paginas com erro).
+
+
+
+
+
+
+
+
+
+- `verify-all`: novo check do canario; total 17 -> **18**.
+
+
+
+
+
+
+
+
+
+- Refutado: "ret != 0 discrimina escopo" (o `luau_load` nao valida AUX) e "LOADK carrega AUX"
+
+
+
+
+
+
+
+
+
+  (`getOpLength(LOADK) == 1`).
+
+
+
+
+
+
+
+
+
+- Build: host `6c1f33e8…43486f` / ui `07295a7e…c18af` (hash identico ao binario em uso) /
+
+
+
+
+
+
+
+
+
+  mo-client.dll `a46c86d1…63bb3` (inalterado).
+
+
+
+
+
+
+
+
+
+- Risco aberto: o escopo de AUX **do cliente** segue nao medido; instrumento e predicao prontos
+
+
+
+
+
+
+
+
+
+  (`roblox/docs/TASKSPEC-003-P1.2b.md`, §B1/B2). `compile_source_client()` sem chamador.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.7 — 2026-11-15 — P1.2a: lei de encoding materializada no caminho de compilacao
+
+
+
+
+
+
+
+
+
+- `rbx_bytecode_enc.h` (gerado por `gen_bytecode_enc.py`): tabelas `kOpLookup`/`kOpDecode` (sha256
+
+
+
+
+
+
+
+
+
+  do par `7ff2d7f1…c4b70`) + `RBX_ENC_WORD`.
+
+
+
+
+
+
+
+
+
+- `rbx_compiler.cpp`: `RbxEncoder : Luau::BytecodeEncoder` e `compile_source_client()` (blob
+
+
+
+
+
+
+
+
+
+  codificado) separado de `compile_source()` (blob cru da nossa VM); `__declspec(noinline)` na lei.
+
+
+
+
+
+
+
+
+
+- `--selftest`: 88 pass / 0 fail (83 Luau + 5 encoder: lei 256/256, round-trip com AUX, tamanho,
+
+
+
+
+
+
+
+
+
+  identidade materializada, mutacao k=1).
+
+
+
+
+
+
+
+
+
+- Build: host `e76e1fae…b7ab` / ui `07295a7e…18af` / mo-client.dll `a46c86d1…6bb3`.
+
+
+
+
+
+
+
+
+
+- Risco aberto: assimetria AUX (o teste decodifica todas as palavras; se o decoder do cliente tocar
+
+
+
+
+
+
+
+
+
+  so' posicoes de instrucao, AUX corrompe) — MUST-MEASURE em P1.2b.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## v3.5.6 — recover_client so' lanca o cliente com `--launch` explicito (sem compilacao)
+
+
+
+
+
+
+
+
+
+## v3.5.5 — recover_client.py + RECOVER-CLIENT.md versionados, guarda de 1 instancia (sem compilacao)
+
+
+
+
+
+
+
+
+
+## v3.5.4 — gate do verify-all reentrante (temp por pid), lock de .obj/.exe vira SKIP (sem compilacao)
+
+
+
+
+
+
+
+
+
+## v3.5.3 — verify-all distingue precondicao de ambiente (SKIP) de regressao (FAIL) (sem compilacao)
+
+
+
+
+
+
+
+
+
+## v3.5.2 — findstate elege a lua_State pelas globais do engine, nao so' pelo threadCount (sem compilacao)
+
+
+
+
+
+
+
+
+
+## v3.5.1 — correcao: lei de encoding derivada e provada (`D[L[(op*227)&0xFF]]==op`, 227 unico k)
+
+
+
+
+
+
+
+
+
+## v3.5.0 — P1.1: lua_State do cliente por leitura, 5/5 testes independentes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Todas as versoes v3.5.2..v3.5.6 tem binarios identicos aos da v3.5.1
+
+
+
+
+
+
+
+
+
+(`8877ea20…c210` / `f2d36fa4…0a94` / `a46c86d1…6bb3`).
+
+
+
+
+
+
+
+
+

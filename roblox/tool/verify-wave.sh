@@ -52,6 +52,14 @@ done
 
 # ------------------------------------------------------------------ 4. stage do hub + servidor
 echo "== 4. hub local (HTTP de verdade) =="
+# porta limpa ANTES de subir o hub: um servidor deixado por outra execucao (ou por um teste manual)
+# faria o check "hub derrubado" falhar com o arquivo de OUTRA sessao servido.
+for k in 1 2 3 4 5; do
+  OLD=$(netstat -ano 2>/dev/null | grep "127.0.0.1:$PORT " | grep -i LISTENING | awk '{print $5}' | head -1)
+  [ -z "${OLD:-}" ] && break
+  MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /PID "$OLD" >/dev/null 2>&1
+done
+
 rm -rf "$STAGE"; mkdir -p "$STAGE/marketplace" "$STAGE/evil/marketplace"
 cp roblox/tool/hub/marketplace/*.luau "$STAGE/marketplace/"
 cp roblox/tool/hub/marketplace/*.sha256 "$STAGE/marketplace/"
@@ -101,6 +109,21 @@ echo "$OUT" | grep -q "with=3 without=0" ; ck "linha vem do BYTECODE (debugLevel
 
 OUT=$("$HOST" --exec "xpcall(function() error('boom') end, function(e) return 'H:'..tostring(e) end) print('line='..tostring(hv1.debugger.last().line))" 2>&1)
 echo "$OUT" | grep -q "line=0" ; ck "mensagem reescrita por handler: line=0 (fail-closed)" $? 0
+
+# erro de SINTAXE tambem tem de sair localizado (o briefing pede "erro de sintaxe na linha 15")
+PROBE2="$HV/v11-syntax15.luau"
+{
+  for i in $(seq 1 14); do echo "local _${i} = ${i}"; done
+  echo 'local x = = 5'
+  echo 'return x'
+} > "$PROBE2"
+ck "probe de sintaxe tem o erro na linha 15" "$(sed -n '15p' "$PROBE2")" 'local x = = 5'
+OUT=$("$HOST" --check "$PROBE2" 2>&1)
+echo "$OUT" | grep -q "SCRIPT_ERROR: line 15: " ; ck "sintaxe: SCRIPT_ERROR com linha no log" $? 0
+echo "$OUT" | grep -q "SYNTAX-FAIL: line 15: " ;  ck "sintaxe: SYNTAX-FAIL com linha" $? 0
+OUT=$("$HOST" --run "$PROBE2" 2>&1)
+echo "$OUT" | grep -q "FAIL: line 15: " ;          ck "sintaxe em --run: FAIL localizado" $? 0
+echo "    $("$HOST" --check "$PROBE2" 2>&1 | grep SCRIPT_ERROR | head -1)"
 
 # ------------------------------------------------------------------ 6. marketplace
 echo "== 6. Wave Hub / Virtual Module System =="
