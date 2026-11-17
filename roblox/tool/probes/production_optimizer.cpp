@@ -1560,7 +1560,7 @@ int po_extract_session_uid(DWORD pid, unsigned long long players_va, unsigned lo
             unsigned long long par = 0, u = 0;
             if (off_parent + 8 <= win && off_uid + 8 <= win) {
                 memcpy(&par, ob + off_parent, 8); memcpy(&u, ob + off_uid, 8);
-                if (par == players_va) { n_par++; if (u && u < 0xFFFFFFFFULL) { n_uid++; found = cands[i]; uid_mem = u; } }
+                if (par == players_va) { n_par++; if (u && u < 0xFFFFFFFFFULL) { n_uid++; found = cands[i]; uid_mem = u; } }
             }
         }
     }
