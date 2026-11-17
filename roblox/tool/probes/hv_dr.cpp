@@ -462,6 +462,8 @@ static int g_place_id_set = 0;
 static unsigned long long g_dm_va = 0;                       // --dm-va: DM_FUNCIONAL medido (memoria)
 static unsigned int g_dm_place_off = 0x368;                  // offset medido no cliente 0.746
 static unsigned int g_dm_children_off = 0x280;               // idem (vetor de filhos)
+static unsigned long long g_uid = 0;                         // --uid: selo da identidade local
+static unsigned long long g_players_va = 0;                  // --players-va (opcional: se --dm-va veio, usa o servico medido)
 // relogio de microssegundos: GetTickCount64 tem passo de 15,6 ms e um censo custa <1 ms — medir o
 // censo com ele devolve 0 e o campo "census_ms" viraria decoracao.
 static unsigned long long qpc_us(void) {
@@ -496,6 +498,33 @@ static int target_is_fixture(DWORD pid) {
 // Roda hv_compile.exe (mesmo diretorio deste binario) e exige o blob resultante: primeiro byte 0x0D
 // (versao do cliente) e tamanho >= 8 B. Nao confia no exit code: confere o ARTEFATO. Captura o stdout
 // em arquivo para poder reportar erro de SINTAXE com linha/coluna (o compilador as imprime).
+// JSON de recusa: um unico ponto de escrita (format string longa duplicada foi o que desalinhou a
+// lista de argumentos e zerou o arquivo — medido: pl_deny.json/pl_ok.json com 0 byte).
+static void write_refused_json(const char* path, const char* extra, const char* err,
+                               const char* census_status, const char* gate_status, int attempts,
+                               unsigned long long ms, unsigned long long us, unsigned long long debounce,
+                               int minctx, unsigned long long place, unsigned long long timeout,
+                               const char* dep_override, const char* dep_keys,
+                               unsigned long long dep_us, const char* modname, DWORD pid,
+                               const char* pextra) {
+    if (!path) return;
+    FILE* jf = fopen(path, "wb");
+    if (!jf) return;
+    fprintf(jf, "{\n%s  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n  \"error\": \"%s\",\n"
+                "  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
+                "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n"
+                "  \"debounce_ms\": %llu,\n  \"census_promoted\": false,\n  \"min_context\": %d,\n"
+                "  \"place_id\": %llu,\n  \"applied_timeout_ms\": %llu,\n"
+                "  \"dependency_override\": \"%s\",\n  \"dependency_keys\": \"%s\",\n"
+                "  \"dep_scan_us\": %llu,\n  \"module\": \"%s\",\n  \"pid\": %lu,\n",
+            extra, err, census_status, gate_status, attempts, ms, us, debounce, minctx, place, timeout,
+            dep_override, dep_keys, dep_us, modname ? modname : "?", (unsigned long)pid);
+    if (pextra && pextra[0]) { fputs(pextra, jf); fputs(",\n", jf); }
+    fputs("  \"note\": \"nenhuma chamada feita ao alvo (identidade/debounce sem prova)\"\n}\n", jf);
+    fclose(jf);
+}
+
+
 static int run_compile(const char* src, char* blob_out, size_t cap, char* why, size_t why_cap,
                        int* err_line, int* err_col) {
     if (err_line) *err_line = 0;
@@ -804,33 +833,54 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
         }
         printf("CENSUS min_context=%d dm=0x%llX workspace=0x%llX replicated=0x%llX\n",
                po_census_min_context(&crep), crep.dm, crep.workspace, crep.replicated);
+        // ---- FAIL-CLOSED do LocalPlayer: script com dependencia de jogador (dep!=0) exige que o
+        // LocalPlayer seja CERTIFICADO pelo registro de instancias (UserId == selo E Parent == Players).
+        // Sem isso nenhuma chamada e' feita ao alvo: DENY_NO_PLAYER, exit 4, mesmo com o gate aberto.
+        PoPlayerReport pr; memset(&pr, 0, sizeof(pr));
+        int player_req = (dep_eff != 0) ? 1 : 0;
+        char pextra[384]; pextra[0] = 0;
+        if (player_req) {
+            unsigned long long pv = g_players_va ? g_players_va : (dm_func ? dmrep.service : 0);
+            dm_find_local_player(pid, pv, g_uid, 0x4000, &pr);
+            printf("RUN player_req=1 players=0x%llX uid=%llu certified=%d lista[+0x%X]=%d off_uid=0x%X "
+                   "off_parent=0x%X tentativas=%d vetores=%d nome=\"%s\"\n",
+                   pv, g_uid, pr.certified, pr.off_playerlist, pr.playerlist_size, pr.off_uid,
+                   pr.off_parent, pr.attempts, pr.vectors_seen, pr.name);
+            snprintf(pextra, sizeof(pextra),
+                 "  \"player_required\": %s,\n  \"player_certified\": %s,\n"
+                 "  \"playerlist_off\": \"0x%X\",\n  \"playerlist_size\": %d,\n"
+                 "  \"player_off_uid\": \"0x%X\",\n  \"player_off_parent\": \"0x%X\",\n"
+                 "  \"player_search_attempts\": %d,\n  \"player_vectors_seen\": %d,\n"
+                 "  \"player_va\": \"0x%llX\",\n  \"player_name\": \"%s\",\n  \"player_uid\": %llu\n",
+                 player_req ? "true" : "false", pr.certified ? "true" : "false", pr.off_playerlist,
+                 pr.playerlist_size, pr.off_uid, pr.off_parent, pr.attempts, pr.vectors_seen, pr.player_va,
+                 pr.name, pr.uid);
+            if (!pr.certified) {
+                snprintf(gate.status, sizeof(gate.status), "DENY_NO_PLAYER");
+                gate.allow = 0;
+                printf("RUN=REFUSED DENY_NO_PLAYER (dep=%d uid=%llu sem certificacao pelo registro de "
+                       "instancias: %s)\n", dep_eff, g_uid, pr.why);
+                write_refused_json(out_json, extra, "ERROR_NO_PLAYER", crep.status, gate.status, crep.attempts,
+                                   crep.validation_ms, crep.validation_us, crep.debounce_ms,
+                                   po_census_min_context(&crep), place_id, applied_timeout,
+                                   dep_override ? "true" : "false", dep_keys, dep.us, modname, pid, pextra);
+                return 4;
+            }
+        }
         // A isencao do alvo de CONTROLE vale so' para "sem contexto nenhum" (censo sem GO e sem vm_status).
     // Um debounce que terminou em DENY_TIMEOUT/DENY_TARGET_DIED e' veredito DEFINITIVO: nao pode ser
     // ignorado por ser a bancada — era exatamente o buraco que deixava o chunk rodar com gate fechado
     // (medido: status=SUCCESS com gate=DENY_TIMEOUT).
     if (!gate.allow && !(fixture && !debounced)) {
             const char* err = !strcmp(gate.status, "DENY_TIMEOUT") ? "ERROR_CENSUS_TIMEOUT"
-                            : !strcmp(gate.status, "DENY_TARGET_DIED") ? "ERROR_TARGET_DIED"
-                            : "ERROR_CENSUS_GATE";
+                                        : !strcmp(gate.status, "DENY_TARGET_DIED") ? "ERROR_TARGET_DIED"
+                                        : !strcmp(gate.status, "DENY_NO_PLAYER") ? "ERROR_NO_PLAYER"
+                                        : "ERROR_CENSUS_GATE";
             printf("RUN=REFUSED %s (%s)\n", gate.status, err);
-            if (out_json) {
-                FILE* jf = fopen(out_json, "wb");
-                if (jf) {
-                    fprintf(jf, "{\n%s  \"mode\": \"run\",\n  \"status\": \"REFUSED\",\n"
-                                                    "  \"error\": \"%s\",\n  \"census_status\": \"%s\",\n  \"gate_status\": \"%s\",\n"
-                                "  \"census_attempts\": %d,\n  \"census_ms\": %llu,\n  \"census_us\": %llu,\n  \"debounce_ms\": %llu,\n"
-                                                                "  \"census_promoted\": false,\n  \"min_context\": %d,\n"
-                                                                                                "  \"place_id\": %llu,\n  \"applied_timeout_ms\": %llu,\n"
-                                                                                                "  \"dependency_override\": %s,\n  \"dependency_keys\": \"%s\",\n"
-                                                                                                "  \"dep_scan_us\": %llu,\n"
-                                                                                                "  \"module\": \"%s\",\n  \"pid\": %lu,\n"
-                                "  \"note\": \"nenhuma chamada feita ao alvo (debounce sem prova de identidade)\"\n}\n",
-                            extra, err, crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us,
-                                                        crep.debounce_ms, po_census_min_context(&crep), place_id, applied_timeout,
-                                                        dep_override ? "true" : "false", dep_keys, dep.us, modname, pid);
-                    fclose(jf);
-                }
-            }
+            write_refused_json(out_json, extra, err, crep.status, gate.status, crep.attempts,
+                               crep.validation_ms, crep.validation_us, crep.debounce_ms,
+                               po_census_min_context(&crep), place_id, applied_timeout,
+                               dep_override ? "true" : "false", dep_keys, dep.us, modname, pid, pextra);
             return 4;
         }
     // bloco extra do JSON: place_id/concat/parse localizados (uma string = uma conversao, sem risco de
@@ -866,7 +916,7 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                         "  \"gt_intact\": %d,\n  \"target_alive\": %s,\n  \"ms\": %llu,\n"
                         "  \"load_error\": \"%s\",\n"
                         "  \"note\": \"expect<0: criterio = chunk produziu resultado; erro de RUNTIME nao "
-                        "tem pcall (o projeto nao tem luaD_pcall separado)\"\n}\n",
+                        "tem pcall (o projeto nao tem luaD_pcall separado)\"\n",
                     extra,
                     lv.ok ? "SUCCESS" : "FAILED", src, blob, modname ? modname : "?", pid,
                                         crep.status, gate.status, crep.attempts, crep.validation_ms, crep.validation_us, crep.debounce_ms,
@@ -877,6 +927,8 @@ static int run_wave(DWORD pid, const char* src, const char* modname, unsigned lo
                                         eng.base + load_rva, eng.base + fcall_rva, lv.load_rax, lv.func_tt, lv.ret_tt, lv.ret_num,
                     lv.top_before, lv.top_after, lv.stack_restored ? "true" : "false", lv.slots_restored,
                     lv.window_bytes, lv.gt_intact, alive ? "true" : "false", lv.ms, lv.err_msg);
+            if (pextra[0]) { fputs(",\n", jf); fputs(pextra, jf); }
+            fputs("\n}\n", jf);
             fclose(jf);
         }
     }
@@ -1318,12 +1370,16 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--load-rva") && i + 1 < argc) g_load_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--f-call-rva") && i + 1 < argc) g_fcall_rva = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--user-id") && i + 1 < argc) g_expect_user_id = strtoull(argv[++i], NULL, 0);
+        // o selo da identidade e' o MESMO em qualquer das duas flags (--uid e' o alias curto)
+        if (!g_uid) g_uid = g_expect_user_id;
                 if (!strcmp(argv[i], "--vm-status") && i + 1 < argc) g_vm_status = argv[++i];
                 if (!strcmp(argv[i], "--debounce-ms") && i + 1 < argc) g_debounce_ms = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--place-id") && i + 1 < argc) { g_place_id = strtoull(argv[++i], NULL, 0); g_place_id_set = 1; }
         if (!strcmp(argv[i], "--dm-va") && i + 1 < argc) g_dm_va = strtoull(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--dm-place-off") && i + 1 < argc) g_dm_place_off = (unsigned)strtoul(argv[++i], NULL, 0);
         if (!strcmp(argv[i], "--dm-children-off") && i + 1 < argc) g_dm_children_off = (unsigned)strtoul(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--uid") && i + 1 < argc) g_uid = strtoull(argv[++i], NULL, 0);
+        if (!strcmp(argv[i], "--players-va") && i + 1 < argc) g_players_va = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--debounce-interval") && i + 1 < argc) g_debounce_interval = strtoull(argv[++i], NULL, 0);
                 if (!strcmp(argv[i], "--no-player-dep")) g_no_player_dep = 1;
         if (!strcmp(argv[i], "--cand-rva") && i + 1 < argc) {

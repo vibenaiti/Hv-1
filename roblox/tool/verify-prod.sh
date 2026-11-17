@@ -384,13 +384,25 @@ ck "$("$SELFTEST" --dep-scan C:/hv/s_dep_txt.luac 2>&1 | grep -c 'DEP=NO')" 1 "s
 # (d) override: --no-player-dep + bytecode dependente -> WARNING e modo estrito
 #     (victim novo: a identidade tem de estar pronta, senao o regime estrito nem chega a GO)
 start_victim
+# a identidade agora tem de ser CERTIFICADA pelo registro de instancias (UserId + Parent) alem do censo
+DMFX=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
 OUT=$("$HVDR" "$PID" --run "$BAITDIR/wave_player.luau" --module rcm_selftest.exe --state "$L" \
       --load-rva "$LD5" --f-call-rva "$FC" --user-id 4242424242 --vm-status VM_COM_ANCORA \
+      --dm-va "$DMFX" --dm-place-off 0x1A0 --dm-children-off 0x70 --place-id 987654321 \
       --no-player-dep --out C:/hv/dep_override.json 2>&1)
 echo "$OUT" | grep -E 'WARNING|RUN dep|CENSUS (status|debounce)' | sed 's/^/    /'
 ck "$(echo "$OUT" | grep -c 'WARNING: Player dependency detected in bytecode; overriding --no-player-dep')" 1 "override avisado no stdout"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/dep_override.json'));print(d['dependency_override'],d['dependency_keys'],d['gate_status'])" 2>&1)" \
    "True Players,LocalPlayer,Character,PlayerGui ALLOW_GO" "JSON: override=true, chaves e regime estrito (ALLOW_GO)"
+# ... e SEM prova de identidade (sem --dm-va/--uid) o dep=1 tem de ser RECUSADO com motivo nomeado
+start_victim
+"$HVDR" "$PID" --run "$BAITDIR/wave_player.luau" --module rcm_selftest.exe --state "$L" \
+    --load-rva "$LD5" --f-call-rva "$FC" --vm-status VM_COM_ANCORA \
+    --no-player-dep --out C:/hv/dep_nocert.json > C:/hv/dep_nocert.log 2>&1
+ck "$?" 4 "dep=1 sem prova de identidade: exit 4"
+ck "$(grep -m1 -c 'DENY_NO_PLAYER' C:/hv/dep_nocert.log)" 1 "motivo nomeado: DENY_NO_PLAYER"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/dep_nocert.json'));print(d['error'],d['player_required'],d['player_certified'])" 2>&1)" \
+   "ERROR_NO_PLAYER True False" "JSON: ERROR_NO_PLAYER com player_required/certified"
 # ... e com o script sem dependencia o fallback continua valendo (flag preservada)
 start_victim 60000
 "$HVDR" "$PID" --run "$BAITDIR/wave_test.luau" --module rcm_selftest.exe --state "$L" \
@@ -465,7 +477,7 @@ DMV=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&
 ck "$([ -n "$DMV" ] && echo 1 || echo 0)" 1 "DM da fixture resolvido pelo censo (dm=$DMV)"
 "$SELFTEST" --dm-functional "$PID" "$DMV" 987654321 0x1A0 0x70 Players > C:/hv/dmf_fix.txt 2>&1
 grep -E '^DMFUNC ' C:/hv/dmf_fix.txt | sed 's/^/    /'
-ck "$(grep -c 'filhos=3 servico=Players idx=0 functional=1' C:/hv/dmf_fix.txt)" 1 "DM_FUNCIONAL: selo + vetor (3 filhos) + filho Players = YES"
+ck "$(grep -m1 '^DMFUNC dm=' C:/hv/dmf_fix.txt | grep -c 'filhos=3 servico=Players')$(grep -m1 '^DMFUNC dm=' C:/hv/dmf_fix.txt | grep -c 'functional=1')" 11 "DM_FUNCIONAL: selo + vetor (3 filhos) + filho Players = YES"
 ck "$("$SELFTEST" --dm-functional "$PID" "$DMV" 4242 0x1A0 0x70 Players 2>&1 | grep -m1 '^DMFUNC why' | grep -c 'selo=0')" 1 "place esperado errado -> selo=0 (refuta)"
 ck "$("$SELFTEST" --dm-functional "$PID" "$DMV" 987654321 0x1A0 0x70 NaoExiste 2>&1 | grep -m1 '^DMFUNC why' | grep -c 'nao achei o filho')" 1 "servico inexistente -> refuta por conteudo"
 # timeout EXCLUSIVAMENTE pela memoria (dm_funcional), sem depender do log
@@ -487,20 +499,58 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
     timeout 200 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
     DERR=$?
     grep -E 'cadeia:' C:/hv/derive.log | sed 's/^/    /'
+    LOFF=$(grep -oE 'off_placeId=0x[0-9A-Fa-f]+' C:/hv/derive.log | head -1 | cut -d= -f2); LOFF=${LOFF:-0x368}
+    echo "    offset do placeId desta build: $LOFF"
     LIVE_DM=$("$PY" -c "import json;d=json.load(open(r'C:/hv/derive.json'));print(d.get('sc',''))" 2>&1)
     ck "$DERR" 0 "derivacao da cadeia no cliente vivo terminou (exit 0)"
     ck "$([ -n "$LIVE_DM" ] && echo 1 || echo 0)" 1 "endereco do DM derivado por execucao ($LIVE_DM)"
     if [ -n "$LIVE_DM" ]; then
-      OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" 0x368 0x280 Players 2>&1)
+      OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
       echo "$OUT" | grep -E '^DMFUNC dm=' | sed 's/^/    /'
       ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + 748 filhos + Players)"
-      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'off_place=0x368')" 1 "cliente vivo: offset do placeId medido = +0x368"
+      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c "off_place=$LOFF")" 1 "cliente vivo: offset do placeId medido (desta build)"
+      "${SELFTEST}" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1           | grep -oE 'servico_va=0x[0-9A-F]+' | head -1 | cut -d= -f2 > C:/hv/live_svc.txt
+      echo "$LIVE_DM" > C:/hv/live_dm.txt
+      echo "$PLACE" > C:/hv/live_place.txt
+      echo "$UIDS" > C:/hv/live_uid.txt
     fi
   else
     sk "log do cliente sem placeid/userid: derivacao no cliente nao rodou"
   fi
 else
   sk "sem cliente vivo: derivacao da cadeia no cliente nao roda"
+fi
+
+echo "== 5s. LocalPlayer pelo REGISTRO DE INSTANCIAS (varredura do PlayerList/campos) =="
+start_victim
+DMF=$("$SELFTEST" --census "$PID" rcm_selftest.exe "$L" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+SVCF=$("$SELFTEST" --dm-functional "$PID" "$DMF" 987654321 0x1A0 0x70 Players 2>&1 | grep -oE 'servico_va=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+"$SELFTEST" --find-player "$PID" "$SVCF" 4242424242 > C:/hv/pl_fix.txt 2>&1
+grep -E '^PLAYER ' C:/hv/pl_fix.txt | sed 's/^/    /'
+ck "$(grep -m1 '^PLAYER certified' C:/hv/pl_fix.txt | grep -c 'certified=1')" 1 "fixture: LocalPlayer CERTIFICADO (UserId + Parent)"
+ck "$(grep -m1 '^PLAYER certified' C:/hv/pl_fix.txt | grep -c 'off_uid=0x48 off_parent=0x40')" 1 "fixture: offsets medidos (uid +0x48, parent +0x40)"
+ck "$(grep -m1 '^PLAYER why' C:/hv/pl_fix.txt | grep -c 'campos=24')" 1 "fixture: varredura por campos (24 campos do servico)"
+ck "$("$SELFTEST" --find-player "$PID" "$SVCF" 999 2>&1 | grep -m1 '^PLAYER why' | grep -c 'NAO CERTIFICADO')" 1 "fixture: uid errado -> NAO CERTIFICADO (o selo e' o UserId)"
+# fail-closed: script dep=1 com uid errado NAO roda (mesmo na bancada) e o JSON sai com os campos
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L"     --load-rva "$LD5" --f-call-rva "$FC" --dm-va "$DMF" --dm-place-off 0x1A0 --dm-children-off 0x70     --uid 999 --place-id 987654321 --out C:/hv/pl_deny2.json > C:/hv/pl_deny2.log 2>&1
+ck "$?" 4 "dep=1 + uid errado -> RUN=REFUSED (exit 4)"
+ck "$(grep -c 'DENY_NO_PLAYER' C:/hv/pl_deny2.log)" 1 "gate DENY_NO_PLAYER impresso"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/pl_deny2.json'));print(d['error'],d['player_required'],d['player_certified'])" 2>&1)"    "ERROR_NO_PLAYER True False" "JSON de recusa valido com player_required/player_certified"
+# positivo: uid correto -> roda e o JSON registra a certificacao
+"$HVDR" "$PID" --run "$BAITDIR/dep_player.luau" --module rcm_selftest.exe --state "$L"     --load-rva "$LD5" --f-call-rva "$FC" --dm-va "$DMF" --dm-place-off 0x1A0 --dm-children-off 0x70     --uid 4242424242 --place-id 987654321 --out C:/hv/pl_ok2.json > C:/hv/pl_ok2.log 2>&1
+ck "$(grep -c 'RUN status=SUCCESS' C:/hv/pl_ok2.log)" 1 "dep=1 + uid correto -> chunk executado (valor=42)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/pl_ok2.json'));print(d['player_certified'],d['player_off_uid'],d['player_off_parent'],d['ret_num'])" 2>&1)"    "True 0x48 0x40 42" "JSON de sucesso: player_certified + offsets + retorno 42"
+# cliente vivo: certifica o LocalPlayer do jogo ABERTO (derivacao + varredura no pid real)
+if [ -f C:/hv/live_dm.txt ] && tasklist | grep -qi 'RobloxPlayerBeta'; then
+  RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
+  LDM=$(cat C:/hv/live_dm.txt); LSVC=$(cat C:/hv/live_svc.txt); LUID=$(cat C:/hv/live_uid.txt)
+  echo "    cliente pid=$RPID dm=$LDM players=$LSVC uid=$LUID"
+  "$SELFTEST" --find-player "$RPID" "$LSVC" "$LUID" 0x8000 > C:/hv/pl_live.txt 2>&1
+  grep -E '^PLAYER ' C:/hv/pl_live.txt | sed 's/^/    /'
+  ck "$(grep -m1 '^PLAYER certified' C:/hv/pl_live.txt | grep -c 'certified=1')" 1 "cliente vivo: LocalPlayer CERTIFICADO (UserId + Parent + nome)"
+  ck "$(grep -m1 '^PLAYER why' C:/hv/pl_live.txt | grep -c 'com_uid=1')" 1 "cliente vivo: exatamente 1 objeto com o UserId na janela do servico"
+else
+  sk "sem cliente em jogo: certificacao do LocalPlayer no cliente nao rodou"
 fi
 
 echo "== 6. caminho de erro: f_call não resolvido =="

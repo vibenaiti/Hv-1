@@ -1130,6 +1130,116 @@ int dm_is_functional(DWORD pid, unsigned long long dm, unsigned long long place_
     return out->functional;
 }
 
+// Leitura com recuo: o tamanho pedido pode atravessar o fim de uma região (na fixture a pagina e'
+// de 0x4000) — pedir 0x4000 a partir do objeto falhava SEMPRE. Tenta o tamanho cheio e recua.
+static unsigned long long po_rd_best(HANDLE hp, unsigned long long va, unsigned char* buf,
+                                     unsigned long long want, unsigned long long floor_min) {
+    for (unsigned long long n = want; n >= floor_min; n /= 2)
+        if (po_rd(hp, va, buf, (size_t)n)) return n;
+    return 0;
+}
+
+// ---- LocalPlayer pelo Registro de Instancias: varredura do PlayerList dentro do servico ----
+// Sem "chute" de offset: o alvo e' o OBJETO que casa o selo do UserId e o back-pointer do Parent.
+int dm_find_local_player(DWORD pid, unsigned long long players_va, unsigned long long uid,
+                         unsigned long long window, PoPlayerReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->players_va = players_va; out->uid = uid;
+    if (!players_va || !window) { snprintf(out->why, sizeof(out->why), "sem Players/window"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError()); return 0; }
+    unsigned char* buf = (unsigned char*)malloc((size_t)window);
+    if (!buf) { snprintf(out->why, sizeof(out->why), "sem memoria local"); CloseHandle(hp); return 0; }
+    unsigned long long got = po_rd_best(hp, players_va, buf, window, 0x200);
+    if (!got) { snprintf(out->why, sizeof(out->why), "janela do Players ilegivel (0x%llX)", players_va);
+                free(buf); CloseHandle(hp); return 0; }
+    window = got;
+    // ---- candidatos: TODO campo da janela do servico que aponte para um objeto (nao so' vetores).
+    // Medido no cliente 0.747: o LocalPlayer esta em CAMPO DIRETO (+0x118) e NAO em vetor — a varredura
+    // so' por elementos de vetor dava 9856 tentativas e 0 candidatos.
+    unsigned int* coff = (unsigned int*)malloc(sizeof(unsigned int) * 4096);
+    unsigned long long* cval = (unsigned long long*)malloc(sizeof(unsigned long long) * 4096);
+    if (!coff || !cval) { free(coff); free(cval); free(buf); CloseHandle(hp); return 0; }
+    int nc = 0;
+    for (unsigned long long o = 0; o + 8 <= window; o += 8) {
+        unsigned long long v = 0; memcpy(&v, buf + o, 8);
+        if (v < 0x10000 || v > 0x7FFFFFFFFFFFULL || v == players_va) continue;
+        int dup = 0;
+        for (int k = 0; k < nc; k++) if (cval[k] == v) { dup = 1; break; }
+        if (dup) continue;
+        cval[nc] = v; coff[nc] = (unsigned int)o; nc++;
+        if (nc >= 4096) break;
+    }
+    out->vectors_seen = nc;
+    unsigned long long want = window < 0x2000 ? window : 0x2000;
+    unsigned char* kb = (unsigned char*)malloc((size_t)want);
+    if (!kb) { free(coff); free(cval); free(buf); CloseHandle(hp); return 0; }
+    unsigned int campo_do_jogador = 0;
+    for (int k = 0; k < nc; k++) {
+        unsigned long long kid = cval[k];
+        out->attempts++;
+        unsigned long long win = po_rd_best(hp, kid, kb, want, 0x100);
+        if (!win) continue;
+        unsigned int off_uid = 0, off_par = 0;
+        for (unsigned long long q = 0; q + 8 <= win; q += 8) {
+            unsigned long long v = 0; memcpy(&v, kb + q, 8);
+            if (!off_uid && uid && v == uid) off_uid = (unsigned int)q;
+            if (!off_par && v == players_va) off_par = (unsigned int)q;
+            if (off_uid && off_par) break;
+        }
+        if (off_uid && !out->uid_only) { out->uid_only = 1; out->uid_va_probe = kid; out->uid_off_probe = off_uid; }
+        if (off_par) out->parent_only++;
+        if (off_uid && off_par && !out->certified) {
+            char nm[48] = {0};
+            if (win >= 0x70) {
+                unsigned long long sp = 0;
+                memcpy(&sp, kb + 0x68, 8);
+                if (sp >= 0x10000) {
+                    unsigned long long len = 0;
+                    if (po_rd(hp, sp + 0x10, &len, 8) && len && len < 40) {
+                        if (len < 16) (void)po_rd(hp, sp, nm, (size_t)len);
+                        else if (po_rd(hp, sp, &sp, 8) && sp >= 0x10000) (void)po_rd(hp, sp, nm, (size_t)len);
+                    }
+                }
+            }
+            out->certified = 1; out->player_va = kid; out->off_uid = off_uid; out->off_parent = off_par;
+            campo_do_jogador = coff[k];
+            snprintf(out->name, sizeof(out->name), "%s", nm);
+        }
+    }
+    // ---- atribuicao do campo: se o campo cai dentro do array de um vetor da janela, publica o vetor;
+    // senao o proprio campo e' o endereco do LocalPlayer no servico (medido: +0x118 no cliente 0.750).
+    out->off_playerlist = campo_do_jogador;
+    out->playerlist_size = 0;
+    if (out->certified) {
+        unsigned long long alvo = players_va + campo_do_jogador;
+        for (unsigned long long o = 0; o + 16 <= window; o += 8) {
+            unsigned long long st = 0, en = 0;
+            memcpy(&st, buf + o, 8); memcpy(&en, buf + o + 8, 8);
+            if (st < 0x10000 || en <= st || (en - st) % 8 || (en - st) > 8ULL * 4096) continue;
+            if (alvo >= st && alvo < en) {
+                out->off_playerlist = (unsigned int)o;
+                out->playerlist_size = (int)((en - st) / 8);
+                out->off_player_field = campo_do_jogador;   // o slot dentro do vetor
+                break;
+            }
+        }
+    }
+    out->candidates = out->certified ? 1 : 0;
+    snprintf(out->why, sizeof(out->why),
+             "Players 0x%llX campos=%d tentativas=%d com_uid=%d com_parent=%d 1o_uid=0x%llX@+0x%X "
+             "campo_do_jogador=+0x%X vetor=+0x%X/%d%s%s", players_va, nc, out->attempts, out->uid_only,
+             out->parent_only, out->uid_va_probe, out->uid_off_probe, campo_do_jogador,
+             out->off_playerlist, out->playerlist_size,
+             out->certified ? " -> CERTIFICADO" : " -> NAO CERTIFICADO",
+             out->certified ? "" : " (nenhum objeto com UserId E Parent)");
+    printf("MEASURE player: %s certified=%d player=0x%llX campo=+0x%X off_uid=0x%X off_parent=0x%X "
+           "vetor=+0x%X/%d nome=\"%s\"\n", out->why, out->certified, out->player_va, campo_do_jogador,
+           out->off_uid, out->off_parent, out->off_playerlist, out->playerlist_size, out->name);
+    free(kb); free(coff); free(cval); free(buf); CloseHandle(hp);
+    return out->certified;
+}
+
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {

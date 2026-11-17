@@ -244,6 +244,23 @@ struct PoDmReport {
 int dm_is_functional(DWORD pid, unsigned long long dm, unsigned long long place_expected,
                      unsigned int off_place, unsigned int off_children,
                      const char* service_name, PoDmReport* out);
+
+// ---- LocalPlayer por REGISTRO DE INSTANCIAS (varredura do PlayerList), nunca por offset fixo ----
+// Algoritmo: no objeto do servico (Players) procura vetores {start,end} plausiveis; para cada elemento
+// do vetor, varre a janela do objeto procurando o qword do UserId (o SELO) e o qword do ponteiro de
+// volta para o Players (o Parent). Certifica quando o MESMO objeto casa os dois. Nome/classe sao
+// publicados como informacao, nao como criterio: o teste de classe ja' se refutou nesta build.
+struct PoPlayerReport {
+    int certified;
+    unsigned long long players_va, player_va, uid;
+    unsigned int off_playerlist, off_parent, off_uid, off_player_field;
+    int playerlist_size, candidates, attempts, vectors_seen, uid_only, parent_only;
+    unsigned long long uid_va_probe; unsigned int uid_off_probe;
+    char name[48];
+    char why[224];
+};
+int dm_find_local_player(DWORD pid, unsigned long long players_va, unsigned long long uid,
+                         unsigned long long window, PoPlayerReport* out);
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).

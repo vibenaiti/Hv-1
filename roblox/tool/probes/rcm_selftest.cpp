@@ -543,6 +543,21 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --find-player <pid> <players_va> <uid> [window] : LocalPlayer pelo registro de instancias
+    if (!strcmp(argv[1], "--find-player")) {
+        if (argc < 5) { printf("uso: --find-player <pid> <players_va> <uid> [window]\n"); return 1; }
+        PoPlayerReport pr; memset(&pr, 0, sizeof(pr));
+        int ok = dm_find_local_player((DWORD)strtoul(argv[2], NULL, 10), strtoull(argv[3], NULL, 0),
+                                      strtoull(argv[4], NULL, 0), argc > 5 ? strtoull(argv[5], NULL, 0) : 0x4000, &pr);
+        printf("PLAYER certified=%d player=0x%llX uid=%llu off_list=0x%X list_size=%d off_uid=0x%X "
+               "off_parent=0x%X tentativas=%d vetores=%d nome=\"%s\"\n",
+               ok, pr.player_va, pr.uid, pr.off_playerlist, pr.playerlist_size, pr.off_uid, pr.off_parent,
+               pr.attempts, pr.vectors_seen, pr.name);
+        printf("PLAYER why=\"%s\"\n", pr.why);
+        printf("PLAYER=%s\n", ok ? "YES" : "NO");
+        return ok ? 0 : 2;
+    }
+
     // --dm-functional <pid> <dm_va> <place_esperado> [off_place] [off_children] [servico]
     if (!strcmp(argv[1], "--dm-functional")) {
         if (argc < 5) { printf("uso: --dm-functional <pid> <dm_va> <place> [off_place] [off_children] [servico]\n"); return 1; }
@@ -555,9 +570,9 @@ int main(int argc, char** argv) {
         PoDmReport rep; memset(&rep, 0, sizeof(rep));
         int ok = dm_is_functional(vpid, dm, place, op, oc, svc, &rep);
         printf("DMFUNC dm=0x%llX place=%llu esperado=%llu off_place=0x%X off_children=0x%X filhos=%d "
-               "servico=%s idx=%d functional=%d\n",
+               "servico=%s servico_va=0x%llX idx=%d functional=%d\n",
                rep.dm, rep.place_id, rep.place_expected, rep.off_place, rep.off_children, rep.n_children,
-               rep.name_ok ? rep.service_name : "-", rep.service_index, ok);
+               rep.name_ok ? rep.service_name : "-", rep.service, rep.service_index, ok);
         printf("DMFUNC why=\"%s\"\n", rep.why);
         printf("DMFUNC=%s\n", ok ? "YES" : "NO");
         return ok ? 0 : 2;
