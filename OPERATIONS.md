@@ -145,3 +145,86 @@ real de 2026-11-17 é **4960247074 = 0x1_27A_75D22** — maior que 2^32. Medido 
 `UID=OK`, e com `--uid 999` → `mismatch=1` + `WARNING_UID_MISMATCH` (memória vence). Se um dia aparecer
 `player_certified=false` com `player_vectors_seen=1`, confira primeiro se o objeto do jogador já está
 populado (durante o join, com RSS ~2,1 GB, o uid ainda é 0; com o jogo carregado, ~3,0 GB, ele aparece).
+
+---
+
+## 9. Signature Drift (auto-healing de offsets)
+
+O hv-1 **compara o mapa com o cliente vivo por conteúdo** antes de confiar nos offsets: procura o
+placeId/nº de filhos no DM e o par (UserId, Parent) no LocalPlayer dentro de uma janela de **±64 B** do
+offset do mapa. Se algo mudou, o relatório traz o delta exato e o loader grava um **overlay local**
+(`C:/hv/signature_overlay.json`) — o `build_signatures.json` de origem **não é alterado**.
+
+Medido no cliente 0.748.0.10422:
+
+```
+# mapa em sincronia
+MEASURE drift: sem drift (campos=3 com drift=0 falharam=0 | d_place=0 d_children=0 d_uid=0 d_parent=0 max=0)
+DRIFT=NODRIFT
+
+# mapa com +8 B artificial em placeId/uid/parent
+MEASURE drift: WARNING_SIGNATURE_DRIFT campos=3 com drift=2 falharam=0 | d_place=-8 d_children=0 d_uid=-8 d_parent=-8 max=8
+MEASURE drift: overlay salvo em C:/hv/signature_overlay.json (deltas place=-8 children=0 uid=-8 parent=-8)
+MEASURE drift: overlay aplicado para 0.748.0.10422 (place=0x388 uid=0xB8)
+DRIFT overlay off_place=0x388 off_uid=0xB8 -> recert=1
+DRIFT=CALIBRATED
+```
+
+Como ler: `d_* = -8` significa que o campo real está **8 bytes antes** do que o mapa diz. `-999` = o
+campo não foi encontrado na janela (o detector **não inventa** delta: reporta falha e não mexe naquele
+campo). `drift=2` = dois campos divergiram (place e uid/parent).
+
+O que fazer quando aparecer `WARNING_SIGNATURE_DRIFT`:
+1. o overlay já foi aplicado e a certificação refeita — se o JSON de saída mostrar
+   `player_certified=true`, **nada a fazer**;
+2. se `DRIFT=FAIL`, meça com `--fuzzy-uid <pid> <players_va> <uid> <off_uid> <off_parent> 64` e atualize o
+   mapa com `--update-signatures`;
+3. nunca edite o mapa "no olho": o detector só grava delta de campo **achado por conteúdo**.
+
+## 10. Manual Acceptance Test (Jitter)
+
+O jitter de frame do cliente **não** é medido pelo loader (isso exigiria escrever no processo do jogo, e o
+hv-1 recusa `--run` contra o cliente). Ele é um teste de aceite **manual**, com o FPS que o próprio script
+mostra:
+
+1. Abra o Roblox num lugar vazio (Baseplate) e deixe carregar por completo.
+2. Registre o **FPS baseline** — o HUD do wave (`FPS: -- | drift: --`) mostra o valor em tempo real; espere
+   estabilizar (ex.: 120 FPS).
+3. Rode `hv_dr <pid> --run roblox/tool/baits/test_wave_resilient.luau ...` (na bancada autorizada; veja a
+   guarda `ERROR_PROTECTED_TARGET` na seção 2).
+4. Aperte **Stress: 100 teleports/1s** e observe o HUD.
+5. Critério de aceite: o FPS mínimo (`min` no HUD) **não cai abaixo de 90% do baseline** (120 → 108).
+6. O HUD também mostra `drift:` (o `_hv1_drift_status` publicado pelo loader) e `corr:` (correções do
+   servidor contadas pelo CFrame Lock).
+
+Snippet que já está no Ace (`test_wave_resilient.luau`):
+
+```lua
+local frames, fps_t0 = 0, os.clock()
+local fps, fps_min = 0, 1e9
+local function atualizar_hud()
+    hud.Text = string.format("FPS: %d (min %d) | drift: %s | corr: %d",
+        fps, (fps_min == 1e9 and fps or fps_min),
+        tostring(_G._hv1_drift_status or "sem-drift"), lock.server_correction_count)
+end
+-- no laço principal:
+frames = frames + 1
+local dt = os.clock() - fps_t0
+if dt >= 1.0 then
+    fps = math.floor(frames / dt)
+    if fps < fps_min then fps_min = fps end
+    frames, fps_t0 = 0, os.clock()
+    atualizar_hud()
+end
+```
+
+Referência medida do lado que **pode** ser medido (escrita alinhada a página, 10 KB na bancada):
+
+```
+page-aligned:  chunks=3 head=0    misaligned=0 line_cross=0 faults=3  (1 fault por página nova)
++100 B (head): chunks=3 head=3996 misaligned=0 line_cross=2 faults=0  (borda parcial = 2, o resto alinhado)
+```
+
+Interpretação: `faults=3` para 10 KB = exatamente as 3 páginas tocadas (mínimo possível); `line_cross=0`
+quando o bloco começa em fronteira de página significa que nenhum chunk começa/termina no meio de uma cache
+line de 64 B (sem false sharing nas bordas).

@@ -1816,6 +1816,155 @@ int po_sig_chain(DWORD pid, const char* module, unsigned long long last_known, P
     CloseHandle(hp);
     return 0;
 }
+// ================== SIGNATURE DRIFT DETECTOR (auto-healing para builds futuras) ==================
+// Compara os offsets do MAPA com o que o cliente vivo realmente tem, POR CONTEUDO: procura o valor
+// esperado numa janela de +-span ao redor do offset do mapa. delta != 0 -> WARNING_SIGNATURE_DRIFT com o
+// delta exato, overlay local (arquivo em C:/hv, NAO no JSON de origem) e re-certificacao com os novos
+// offsets. Nada e' "ajustado no chute": so' entra no overlay o campo cujo valor foi ACHADO na janela.
+static long long po_find_qword_near(HANDLE hp, unsigned long long base, unsigned int off,
+                                    unsigned long long want, int span) {
+    if (!base || !want) return LLONG_MIN;
+    for (int d = 0; d <= span; d += 8) {
+        for (int s = 0; s < 2; s++) {
+            long long q = (long long)off + (s ? -(long long)d : (long long)d);
+            if (q < 0) continue;
+            unsigned long long v = 0;
+            if (po_safe_read(hp, base + (unsigned long long)q, (unsigned char*)&v, 8) && v == want)
+                return (long long)q - (long long)off;
+        }
+    }
+    return LLONG_MIN;
+}
+
+int po_detect_signature_drift(DWORD pid, unsigned long long dm_va, unsigned long long place_id,
+                              unsigned long long players_va, unsigned long long uid,
+                              const PoBuildSig* sig, PoDriftReport* out) {
+    memset(out, 0, sizeof(*out));
+    if (!sig) { snprintf(out->why, sizeof(out->why), "sem entrada de mapa"); return 0; }
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { snprintf(out->why, sizeof(out->why), "OpenProcess err=%lu", GetLastError()); return 0; }
+    const int span = 64;                       // janela do drift: +-64 B (8 qwords para cada lado)
+    out->d_place = out->d_children = out->d_uid = out->d_parent = LLONG_MIN;
+
+    if (dm_va && sig->has_place_id && place_id) {
+        out->d_place = po_find_qword_near(hp, dm_va, (unsigned)sig->off_place_id, place_id, span);
+        out->fields_checked++;
+        if (out->d_place == LLONG_MIN) out->fields_failed++;
+        else if (out->d_place) out->fields_drifted++;
+    }
+    if (dm_va && sig->has_children) {
+        // vetor plausivel no offset? senao procura um par {start,end} plausivel na janela
+        unsigned long long st = 0, en = 0;
+        int ok = po_safe_read(hp, dm_va + sig->off_children, (unsigned char*)&st, 8) &&
+                 po_safe_read(hp, dm_va + sig->off_children + 8, (unsigned char*)&en, 8) &&
+                 st >= 0x10000 && en > st && ((en - st) % 8) == 0 && (en - st) <= 8ULL * 8192;
+        out->fields_checked++;
+        if (ok) out->d_children = 0;
+        else {
+            out->d_children = LLONG_MIN;
+            for (int d = 0; d <= span && out->d_children == LLONG_MIN; d += 8) {
+                for (int s = 0; s < 2; s++) {
+                    long long q = (long long)sig->off_children + (s ? -(long long)d : (long long)d);
+                    if (q < 0) continue;
+                    if (po_safe_read(hp, dm_va + (unsigned long long)q, (unsigned char*)&st, 8) &&
+                        po_safe_read(hp, dm_va + (unsigned long long)q + 8, (unsigned char*)&en, 8) &&
+                        st >= 0x10000 && en > st && ((en - st) % 8) == 0 && (en - st) <= 8ULL * 8192) {
+                        out->d_children = q - (long long)sig->off_children;
+                        out->fields_drifted++;
+                        break;
+                    }
+                }
+            }
+            if (out->d_children == LLONG_MIN) out->fields_failed++;
+        }
+    }
+    if (players_va && uid && sig->has_uid) {
+        // o LocalPlayer certifica por conteudo: procura o par (uid, parent) na janela e mede o delta
+        // MEDE o drift: o extrator FUZZY procura (uid, parent) na janela e devolve os offsets REAIS; o delta
+        // sai da diferenca para os do mapa. (Usar o extrator exato aqui so' diria "falhou", nao "quanto".)
+        PoFuzzyReport fr; memset(&fr, 0, sizeof(fr));
+        if (po_extract_session_uid_fuzzy(pid, players_va, uid, (unsigned)sig->off_uid,
+                                         (unsigned)sig->off_parent, span, &fr) && fr.ok) {
+            out->fields_checked++;
+            out->d_uid = (long long)fr.off_uid - (long long)sig->off_uid;
+            out->d_parent = (long long)fr.off_parent - (long long)sig->off_parent;
+            if (out->d_uid || out->d_parent) out->fields_drifted++;
+        } else {
+            out->fields_checked++;
+            out->fields_failed++;
+        }
+    }
+    out->max_delta = 0;
+    long long* ds[4] = {&out->d_place, &out->d_children, &out->d_uid, &out->d_parent};
+    for (int i = 0; i < 4; i++) if (*ds[i] != LLONG_MIN) {
+        long long a = (*ds[i] < 0) ? -*ds[i] : *ds[i];
+        if (a > out->max_delta) out->max_delta = a;
+    }
+    out->detected = (out->max_delta > 0) ? 1 : 0;
+    snprintf(out->why, sizeof(out->why),
+             "campos=%d com drift=%d falharam=%d | d_place=%lld d_children=%lld d_uid=%lld d_parent=%lld max=%lld",
+             out->fields_checked, out->fields_drifted, out->fields_failed,
+             (out->d_place == LLONG_MIN ? -999 : out->d_place), (out->d_children == LLONG_MIN ? -999 : out->d_children),
+             (out->d_uid == LLONG_MIN ? -999 : out->d_uid), (out->d_parent == LLONG_MIN ? -999 : out->d_parent),
+             out->max_delta);
+    if (out->detected) printf("MEASURE drift: WARNING_SIGNATURE_DRIFT %s\n", out->why);
+    else printf("MEASURE drift: sem drift (%s)\n", out->why);
+    CloseHandle(hp);
+    return out->detected;
+}
+
+// Overlay local: offsets corrigidos por build, em arquivo proprio (C:/hv/signature_overlay.json).
+// O JSON de ORIGEM nao e' tocado — e' isso que mantem o mapa auditavel.
+int po_overlay_save(const char* path, const char* build_id, const PoDriftReport* d, const PoBuildSig* base) {
+    if (!path || !build_id || !d || !base) return 0;
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    long long p = (d->d_place == LLONG_MIN || !base->has_place_id) ? 0 : d->d_place;
+    long long c = (d->d_children == LLONG_MIN || !base->has_children) ? 0 : d->d_children;
+    long long u = (d->d_uid == LLONG_MIN || !base->has_uid) ? 0 : d->d_uid;
+    long long pa = (d->d_parent == LLONG_MIN || !base->has_parent) ? 0 : d->d_parent;
+    fprintf(f, "{\n  \"_comment\": \"overlay LOCAL de offsets (micro-calibracao). O mapa de origem nao e' alterado.\",\n");
+    fprintf(f, "  \"build_id\": \"%s\",\n  \"off_place_id\": %llu,\n  \"off_children\": %llu,\n  \"off_uid\": %llu,\n  \"off_parent\": %llu,\n",
+            build_id,
+            base->has_place_id ? (unsigned long long)((long long)base->off_place_id + p) : 0ULL,
+            base->has_children ? (unsigned long long)((long long)base->off_children + c) : 0ULL,
+            base->has_uid ? (unsigned long long)((long long)base->off_uid + u) : 0ULL,
+            base->has_parent ? (unsigned long long)((long long)base->off_parent + pa) : 0ULL);
+    fprintf(f, "  \"delta\": { \"place\": %lld, \"children\": %lld, \"uid\": %lld, \"parent\": %lld, \"max\": %lld }\n}\n",
+            p, c, u, pa, d->max_delta);
+    fclose(f);
+    printf("MEASURE drift: overlay salvo em %s (deltas place=%lld children=%lld uid=%lld parent=%lld)\n",
+           path, p, c, u, pa);
+    return 1;
+}
+
+int po_overlay_load(const char* path, const char* build_id, PoBuildSig* out) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 65536) { fclose(f); return 0; }
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return 0; }
+    size_t got = fread(buf, 1, (size_t)sz, f); buf[got] = 0; fclose(f);
+    char bid[40] = {0};
+    int ok = 0;
+    if (strstr(buf, "\"build_id\"") && po_json_str(buf, "build_id", bid, sizeof(bid)) && !strcmp(bid, build_id)) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->build_id, sizeof(out->build_id), "%s", bid);
+        out->has_place_id = po_json_ull(buf, "off_place_id", &out->off_place_id);
+        out->has_children = po_json_ull(buf, "off_children", &out->off_children);
+        out->has_uid      = po_json_ull(buf, "off_uid", &out->off_uid);
+        out->has_parent   = po_json_ull(buf, "off_parent", &out->off_parent);
+        out->has_hash = po_json_str(buf, "hash", out->hash, sizeof(out->hash)) && out->hash[0];
+        po_json_str(buf, "measured", out->measured, sizeof(out->measured));
+        snprintf(out->measured, sizeof(out->measured), "overlay local (micro-calibracao)");
+        ok = (out->has_place_id || out->has_uid);
+        if (ok) printf("MEASURE drift: overlay aplicado para %s (place=0x%llX uid=0x%llX)\n",
+                       bid, out->off_place_id, out->off_uid);
+    }
+    free(buf);
+    return ok;
+}
 int po_census_gate(const PoCensusReport* rep, const char* vm_status, PoCensusGate* out) {
                 memset(out, 0, sizeof(*out));
                 if (rep && rep->go) {

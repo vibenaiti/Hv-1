@@ -599,6 +599,63 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    // --drift <pid> <dm_va> <place> <players_va> <uid> <mapa> <overlay> : detector de drift + overlay local
+    if (!strcmp(argv[1], "--drift")) {
+        if (argc < 9) { printf("uso: --drift <pid> <dm_va> <place> <players_va> <uid> <mapa> <overlay> [modulo]\n"); return 1; }
+                DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+                PoBuildSig list[16]; int n = po_load_build_signatures(argv[7], list, 16);
+                const char* dmod = argc > 9 ? argv[9] : "RobloxPlayerBeta.exe";   // bancada: rcm_selftest.exe
+                BdReport bd; memset(&bd, 0, sizeof(bd)); bd_detect(vpid, dmod, &bd);
+        const PoBuildSig* sig = po_build_sig_find(list, n, bd.version);
+        if (!sig) { printf("DRIFT=FAIL build %s fora do mapa\n", bd.version); return 2; }
+        PoDriftReport dr; memset(&dr, 0, sizeof(dr));
+        int det = po_detect_signature_drift(vpid, strtoull(argv[3], NULL, 0), strtoull(argv[4], NULL, 0),
+                                            strtoull(argv[5], NULL, 0), strtoull(argv[6], NULL, 0), sig, &dr);
+        printf("DRIFT detectado=%d %s\n", det, dr.why);
+        if (det) {
+            po_overlay_save(argv[8], bd.version, &dr, sig);
+            PoBuildSig ov; memset(&ov, 0, sizeof(ov));
+            if (po_overlay_load(argv[8], bd.version, &ov)) {
+                // re-certificacao com os offsets do OVERLAY (nao os do mapa)
+                PoFuzzyReport fr; memset(&fr, 0, sizeof(fr));
+                int ok = po_extract_session_uid_fuzzy(vpid, strtoull(argv[5], NULL, 0), strtoull(argv[6], NULL, 0),
+                                                      (unsigned)ov.off_uid, (unsigned)ov.off_parent, 16, &fr);
+                printf("DRIFT overlay off_place=0x%llX off_uid=0x%llX -> recert=%d\n",
+                       ov.off_place_id, ov.off_uid, ok);
+                printf("DRIFT=%s\n", ok ? "CALIBRATED" : "FAIL");
+                return ok ? 0 : 2;
+            }
+            printf("DRIFT=FAIL overlay nao carregou\n"); return 2;
+        }
+        printf("DRIFT=NODRIFT\n");
+        return 0;
+    }
+
+    // --aligned-write <pid> <va> <len> <gap_us> : escrita em chunks alinhados a pagina + page faults
+    if (!strcmp(argv[1], "--aligned-write")) {
+        if (argc < 6) { printf("uso: --aligned-write <pid> <va> <len> <gap_us>\n"); return 1; }
+        DWORD vpid = (DWORD)strtoul(argv[2], NULL, 10);
+        unsigned long long va = strtoull(argv[3], NULL, 0);
+        size_t len = (size_t)strtoul(argv[4], NULL, 0);
+        int gap = atoi(argv[5]);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, vpid);
+        if (!hp) { printf("ALIGNED=FAIL OpenProcess err=%lu\n", GetLastError()); return 2; }
+        unsigned char* buf = (unsigned char*)malloc(len);
+        if (!buf) { CloseHandle(hp); printf("ALIGNED=FAIL sem memoria\n"); return 2; }
+        for (size_t i = 0; i < len; i++) buf[i] = (unsigned char)(i * 17 + 3);
+        PoAlignedReport ar; memset(&ar, 0, sizeof(ar));
+        int ok = po_write_page_aligned(hp, vpid, va, buf, len, gap, &ar);
+        unsigned char* rb = (unsigned char*)malloc(len);
+        int same = 0;
+        if (rb) { SmFault f; if (sm_read(hp, va, rb, len, &f)) same = (memcmp(rb, buf, len) == 0); free(rb); }
+        printf("ALIGNED ok=%d chunks=%d head=%d tail=%d misaligned=%d line_cross=%d faults=%llu readback=%d\n",
+               ok, ar.chunks, ar.head_bytes, ar.tail_bytes, ar.page_misaligned, ar.line_crossing,
+               (unsigned long long)ar.faults_delta, same);
+        printf("ALIGNED=%s\n", (ok && same && ar.page_misaligned == 0) ? "OK" : "FAIL");
+        free(buf); CloseHandle(hp);
+        return (ok && same && ar.page_misaligned == 0) ? 0 : 2;
+    }
+
     // --burst-write <pid> <va> <len> <chunk> <gap_us> : escrita fatiada com orcamento (controle de rajada)
     if (!strcmp(argv[1], "--burst-write")) {
         if (argc < 7) { printf("uso: --burst-write <pid> <va> <len> <chunk> <gap_us>\n"); return 1; }

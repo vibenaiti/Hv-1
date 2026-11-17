@@ -337,6 +337,18 @@ struct PoSigChain {
 };
 int po_sig_chain(DWORD pid, const char* module, unsigned long long last_known, PoSigChain* out);
 
+// ---- SIGNATURE DRIFT DETECTOR (auto-healing) ----
+struct PoDriftReport {
+    int detected, fields_checked, fields_drifted, fields_failed;
+    long long d_place, d_children, d_uid, d_parent, max_delta;
+    char why[256];
+};
+int po_detect_signature_drift(DWORD pid, unsigned long long dm_va, unsigned long long place_id,
+                              unsigned long long players_va, unsigned long long uid,
+                              const PoBuildSig* sig, PoDriftReport* out);
+int po_overlay_save(const char* path, const char* build_id, const PoDriftReport* d, const PoBuildSig* base);
+int po_overlay_load(const char* path, const char* build_id, PoBuildSig* out);
+
 // cache do OFFSET (nunca do valor): a chave e' o modulo, e o offset so' entra depois de MEDIDO com
 // referencia. Sem esse cache, cada processo novo precisaria de um hint e a divergencia memoria-vs-log
 // ficaria indetectavel (medido: 2a execucao sem hint caia no log).

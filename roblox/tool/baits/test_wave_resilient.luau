@@ -27,6 +27,25 @@ local function botao(nome, texto, y)
     return b
 end
 
+-- Telemetria v1.0: FPS em tempo real + status do Signature Drift do loader
+local hud = Instance.new("TextLabel")
+hud.Name = "hud"
+hud.Size = UDim2.new(0, 300, 0, 24)
+hud.Position = UDim2.new(0, 24, 0, 174)
+hud.BackgroundTransparency = 1
+hud.TextColor3 = Color3.fromRGB(120, 255, 160)
+hud.TextXAlignment = Enum.TextXAlignment.Left
+hud.Text = "FPS: -- | drift: --"
+hud.Parent = gui
+
+local frames, fps_t0 = 0, os.clock()
+local fps, fps_min = 0, 1e9
+local function atualizar_hud()
+    hud.Text = string.format("FPS: %d (min %d) | drift: %s | corr: %d",
+        fps, (fps_min == 1e9 and fps or fps_min),
+        tostring(_G._hv1_drift_status or "sem-drift"), lock.server_correction_count)
+end
+
 local bLock   = botao("lock", "CFrame Lock: ON", 24)
 local bStress = botao("stress", "Stress: 100 teleports/1s", 74)
 local bJump   = botao("jump", "Server Jump", 124)
@@ -59,8 +78,9 @@ bStress.MouseButton1Click:Connect(function()
     end
     local dt = os.clock() - t0
     _G._hv1_target_pos = BASE
-    telemetry.log(string.format("stress aplicados=%d em %.2fs (%.0f/s) correcoes=%d",
-        aplicados, dt, aplicados / (dt > 0 and dt or 1), lock.server_correction_count))
+    telemetry.log(string.format("stress aplicados=%d em %.2fs (%.0f/s) fps_min=%d correcoes=%d drift=%s",
+        aplicados, dt, aplicados / (dt > 0 and dt or 1), fps_min, lock.server_correction_count,
+        tostring(_G._hv1_drift_status or "sem-drift")))
 end)
 
 -- Server Jump: exercita a Session State Machine (place/server novo -> reset -> re-cert -> re-inject)
@@ -74,6 +94,16 @@ bJump.MouseButton1Click:Connect(function()
 end)
 
 while _G._hv1_wave_alive do
+    frames = frames + 1
+    local dt = os.clock() - fps_t0
+    if dt >= 1.0 then
+        fps = math.floor(frames / dt)
+        if fps < fps_min then fps_min = fps end
+        frames, fps_t0 = 0, os.clock()
+        atualizar_hud()
+        telemetry.log(string.format("fps=%d min=%d drift=%s", fps, fps_min,
+            tostring(_G._hv1_drift_status or "sem-drift")))
+    end
     telemetry.log("tick")
     task.wait(1)
 end

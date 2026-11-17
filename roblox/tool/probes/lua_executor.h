@@ -120,6 +120,15 @@ struct PoBurstReport {
 int po_burst_free_write(HANDLE hp, unsigned long long va, const unsigned char* src, size_t len,
                         int chunk, int gap_us, PoBurstReport* out);
 
+// Escrita de bloco grande em chunks alinhados a pagina (4 KB) com contagem de page faults do alvo.
+struct PoAlignedReport {
+    int ok, chunks, head_bytes, tail_bytes, line_crossing, page_misaligned;
+    unsigned long long len, faults_before, faults_after, faults_delta;
+    char why[220];
+};
+int po_write_page_aligned(HANDLE hp, DWORD pid, unsigned long long va, const unsigned char* src, size_t len,
+                          int gap_us, PoAlignedReport* out);
+
 struct LvReport {
     int attempted, ok;
     unsigned long long load_va, shim_va, scratch_va;

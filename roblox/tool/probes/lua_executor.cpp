@@ -5,6 +5,7 @@
 // erro (é o preço de não ter pcall): o chunk é inofensivo de propósito, e qualquer AV continua
 // coberta pela guarda do RcEngine.
 #include "lua_executor.h"
+#include <psapi.h>   // GetProcessMemoryInfo (PageFaultCount do alvo)
 #include "state_calibrator.h"
 #include "tobject_mapper.h"
 #include "abi_fault_isolator.h"
@@ -787,6 +788,67 @@ int po_burst_free_write(HANDLE hp, unsigned long long va, const unsigned char* s
              out->bursts, (unsigned long long)out->bytes_written, (unsigned long long)out->max_burst,
              out->max_burst_us, gap_us, out->total_us);
     printf("MEASURE burst: %s\n", out->why);
+    return 1;
+}
+// ================== PAGE-ALIGNED WRITING (higiene do host) ==================
+// Escrita de bloco grande em chunks de 4 KB cujas fronteiras absolutas caem em pagina (a primeira
+// escrita cobre so' o "head" ate' o proximo limite de pagina; a ultima e' o "tail"). Evita sequencias
+// de escrita cruzando paginas (page fault storm) e reporta:
+//   - chunks alinhados / head / tail (bytes),
+//   - quantos chunks atravessam uma cache line de 64 B (risco de false sharing),
+//   - PageFaultCount do ALVO antes/depois (GetProcessMemoryInfo).
+int po_write_page_aligned(HANDLE hp, DWORD pid, unsigned long long va, const unsigned char* src, size_t len,
+                          int gap_us, PoAlignedReport* out) {
+    memset(out, 0, sizeof(*out));
+    out->len = len;
+    if (!hp || !src || !len) { snprintf(out->why, sizeof(out->why), "parametros"); return 0; }
+    PROCESS_MEMORY_COUNTERS_EX pmc; memset(&pmc, 0, sizeof(pmc));
+    HANDLE tp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (tp) { GetProcessMemoryInfo(tp, (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)); }
+    out->faults_before = pmc.PageFaultCount;
+    size_t off = 0;
+    unsigned long long cur = va;
+    while (off < len) {
+        unsigned long long page_left = 0x1000 - (cur & 0xFFF);
+        size_t n = (size_t)((len - off) < page_left ? (len - off) : page_left);
+        // todo chunk comeca numa fronteira de pagina, exceto o head (primeiro pedaco da escrita)
+        int is_head = (off == 0 && (cur & 0xFFF));
+        SmFault f;
+        if (!sm_write(hp, cur, src + off, n, &f)) {
+            snprintf(out->why, sizeof(out->why), "chunk %d falhou: %s", out->chunks, f.why);
+            printf("MEASURE aligned: %s\n", out->why);
+            if (tp) CloseHandle(tp);
+            return 0;
+        }
+        out->chunks++;
+        if (is_head) out->head_bytes = (int)n;
+        // false sharing = chunk que COMECA ou TERMINA fora de uma linha de 64 B (borda parcial).
+        // Todo chunk de 4 KB "atravessa" 64 linhas por definicao — contar isso nao diria nada.
+        if ((cur & 63) || (n & 63)) out->line_crossing++;
+        if (!is_head && (cur & 0xFFF)) out->page_misaligned++;
+        off += n; cur += n;
+        if (off < len && gap_us > 0) {
+            if (gap_us >= 1000) Sleep((DWORD)(gap_us / 1000));
+            else { LARGE_INTEGER q0, q1, fr; QueryPerformanceFrequency(&fr); QueryPerformanceCounter(&q0);
+                   do { QueryPerformanceCounter(&q1); } while (((q1.QuadPart - q0.QuadPart) * 1000000LL / fr.QuadPart) < gap_us); }
+        }
+    }
+    out->tail_bytes = (int)(len - out->head_bytes - (unsigned long long)(out->chunks > 2 ? (out->chunks - 2) * 0x1000 : 0));
+    if (out->tail_bytes < 0) out->tail_bytes = 0;
+    if (tp) {
+        PROCESS_MEMORY_COUNTERS_EX pmc2; memset(&pmc2, 0, sizeof(pmc2));
+        GetProcessMemoryInfo(tp, (PROCESS_MEMORY_COUNTERS*)&pmc2, sizeof(pmc2));
+        out->faults_after = pmc2.PageFaultCount;
+        CloseHandle(tp);
+    }
+    out->faults_delta = (out->faults_after >= out->faults_before) ? (out->faults_after - out->faults_before) : 0;
+    out->ok = 1;
+    snprintf(out->why, sizeof(out->why),
+             "chunks=%d (head=%d B, tail=%d B) page_misaligned=%d line_crossing=%d faults=%llu (antes=%llu depois=%llu)",
+             out->chunks, out->head_bytes, out->tail_bytes, out->page_misaligned, out->line_crossing,
+             (unsigned long long)out->faults_delta, (unsigned long long)out->faults_before,
+             (unsigned long long)out->faults_after);
+    printf("MEASURE aligned: %s\n", out->why);
     return 1;
 }
 int lx_wave_anchor_reset(unsigned long long place_id) {

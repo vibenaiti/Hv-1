@@ -777,6 +777,50 @@ grep -E '^PREPROC blob' C:/hv/pp_res.txt | sed 's/^/    /'
 ck "$(grep -m1 '^PREPROC blob' C:/hv/pp_res.txt | grep -c 'core_injected=0')" 1 "o Ace de resistencia ja usa o Core Runtime"
 start_victim
 
+echo "== 5y. v1.0: Signature Drift Detector (auto-healing) + escrita alinhada a pagina =="
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+"$SELFTEST" --vm-victim > C:/hv/pv5y.log 2>&1 &
+sleep 4
+YPID=$(grep -oE 'pid=[0-9]+' C:/hv/pv5y.log | cut -d= -f2 | head -1)
+YL=$(grep -oE 'L=0x[0-9A-F]+' C:/hv/pv5y.log | cut -d= -f2)
+YSC=$(grep -oE 'scratch=0x[0-9A-F]+' C:/hv/pv5y.log | cut -d= -f2)
+YDM=$("$SELFTEST" --census "$YPID" rcm_selftest.exe "$YL" 4242424242 987654321 2>&1 | grep -oE 'dm=0x[0-9A-F]+' | head -1 | cut -d= -f2)
+YSVC=$("$SELFTEST" --dm-functional "$YPID" "$YDM" 987654321 0x1A0 0x70 Players 2>&1 | grep -oE 'servico_va=0x[0-9A-F]+' | cut -d= -f2)
+echo "    alvo=$YPID dm=$YDM players=$YSVC scratch=$YSC"
+# (a) drift: mapa de bancada com +8 B em placeId/uid/parent -> detector mede -8 e grava overlay
+"$PY" -c "
+import json,io
+d=json.load(open(r'C:/hv/sig_fix.json'))
+for b in d['builds']:
+    b['off_place_id']=416+8; b['off_uid']=72+8; b['off_parent']=64+8
+io.open(r'C:/hv/sig_fix_drift.json','w',encoding='utf-8').write(json.dumps(d,indent=2))" 2>&1 | sed 's/^/    /'
+rm -f C:/hv/overlay_fix.json
+"$SELFTEST" --drift "$YPID" "$YDM" 987654321 "$YSVC" 4242424242 C:/hv/sig_fix_drift.json C:/hv/overlay_fix.json rcm_selftest.exe > C:/hv/drift_fix.txt 2>&1
+grep -E 'MEASURE drift|^DRIFT' C:/hv/drift_fix.txt | sed 's/^/    /'
+ck "$(grep -c 'WARNING_SIGNATURE_DRIFT' C:/hv/drift_fix.txt)" 1 "drift +8 detectado com WARNING_SIGNATURE_DRIFT"
+ck "$(grep -m1 '^DRIFT detectado=' C:/hv/drift_fix.txt | grep -c 'd_place=-8')" 1 "delta medido do placeId: -8"
+ck "$(grep -m1 '^DRIFT detectado=' C:/hv/drift_fix.txt | grep -c 'd_uid=-8 d_parent=-8')" 1 "delta medido do LocalPlayer: uid/parent -8"
+ck "$(grep -c '^DRIFT=CALIBRATED' C:/hv/drift_fix.txt)" 1 "overlay aplicado e certificacao refeita (CALIBRATED)"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/overlay_fix.json'));print(d['off_place_id'],d['off_uid'],d['off_parent'],d['delta']['max'])" 2>&1)"    "416 72 64 8" "overlay local tem os offsets corrigidos (0x1A0/0x48/0x40) e o delta max"
+ck "$("$PY" -c "import json;d=json.load(open(r'C:/Users/Administrator/work/hv-1/build_signatures.json'));print(all(b.get('off_place_id')==904 for b in d['builds'] if b['build_id']=='0.748.0.10422'))" 2>&1)"    "True" "o mapa de ORIGEM nao foi tocado (0.748 continua com 0x388)"
+# (b) escrita alinhada a pagina: 10 KB -> 3 chunks, 0 misaligned, faults = paginas novas
+"$SELFTEST" --aligned-write "$YPID" "$YSC" 10240 0 > C:/hv/al1.txt 2>&1
+YSC2=$(printf '0x%X' $(( YSC + 100 )))
+"$SELFTEST" --aligned-write "$YPID" "$YSC2" 10240 0 > C:/hv/al2.txt 2>&1
+grep -E '^ALIGNED ok' C:/hv/al1.txt C:/hv/al2.txt | sed 's/^/    /'
+ck "$(grep -m1 '^ALIGNED ok' C:/hv/al1.txt | grep -c 'chunks=3 head=0')" 1 "10 KB page-aligned -> 3 chunks com head=0"
+ck "$(grep -m1 '^ALIGNED ok' C:/hv/al1.txt | grep -c 'misaligned=0 line_cross=0')" 1 "0 chunk fora de pagina e 0 borda de cache line"
+ck "$(grep -m1 '^ALIGNED ok' C:/hv/al1.txt | grep -cE 'faults=[1-4] ')" 1 "page_fault_count minimo (<=4 para 10 KB = 3 paginas)"
+ck "$(grep -m1 '^ALIGNED ok' C:/hv/al2.txt | grep -c 'head=3996')" 1 "inicio desalinhado -> head de 3996 B ate' a pagina"
+ck "$(grep -c 'readback=1' C:/hv/al1.txt)$(grep -c 'readback=1' C:/hv/al2.txt)" 11 "readback identico nos dois casos"
+MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
+# (c) Ace v1.0 com HUD de FPS/drift
+B4=C:/Users/Administrator/work/hv-1/roblox/tool/baits
+"$HV/hv_compile.exe" "$B4/test_wave_resilient.luau" C:/hv/wave_res_v1.luac client > C:/hv/wr_v1.log 2>&1
+ck "$(grep -c 'COMPILE=OK' C:/hv/wr_v1.log)" 1 "Ace v1.0 compila (HUD FPS + drift_status)"
+grep -oE 'blob=[0-9]+ B' C:/hv/wr_v1.log | sed 's/^/    /'
+start_victim
+
 echo "== 6. caminho de erro: f_call não resolvido =="
 OUT=$("$SELFTEST" --prod-drive "$PID" "$L" "$GT" 0 C:/hv/prod_nopfunc.json 2>&1)
 ck "$(echo "$OUT" | grep -c 'error=ERROR_NO_PFUNC')" 1 "prod sem RVA -> ERROR_NO_PFUNC"
