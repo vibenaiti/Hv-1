@@ -718,6 +718,14 @@ static int l_install(lua_State* L) {
     mkdir_parents(dest);
     if (!write_file_atomic(dest, blob, blen)) { free(blob); return RBX_ERR(L, "MARKETPLACE_WRITE_FAIL: %s", dest); }
     free(blob);
+    // O SIDECAR e' obrigatorio: a leitura do cache e' fail-closed (blob sem .sha256 = cache nao
+    // confiavel -> vai para a rede). Sem gravar aqui, um wave INSTALADO nao podia ser required
+    // offline e o usuario via MARKET_FETCH_FAIL num wave que ele proprio instalou (medido).
+    {
+        char shdest[700];
+        _snprintf_s(shdest, sizeof(shdest), _TRUNCATE, "%s.sha256", dest);
+        write_file_atomic(shdest, sha, strlen(sha));
+    }
     log("MARKETPLACE_INSTALL: %s@%s -> %s", name, ver, dest);
     lua_newtable(L);
     lua_pushstring(L, "name");    lua_pushstring(L, name);  lua_settable(L, -3);

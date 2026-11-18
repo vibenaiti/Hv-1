@@ -167,6 +167,21 @@ print('install='..i.bytes..' sha='..string.sub(i.sha256,1,8)..' path='..i.path)
 " 2>&1)
 echo "$OUT" | grep -q "MARKETPLACE_INSTALL: pub_wave@1.1"; ck "outra conta baixa do hub" $? 0
 ck "blob instalado em disco" "$([ -s "$HV/marketplace/pub_wave@1.1.luau" ] && echo sim)" sim
+# INSTALADO tem de ser legivel OFFLINE: o install grava blob + sidecar, e o require do cache nao vai
+# a rede. Sem o sidecar, um wave instalado caia em MARKET_FETCH_FAIL com o hub fora (medido).
+ck "install grava sidecar .sha256" "$([ -s "$HV/marketplace/pub_wave@1.1.luau.sha256" ] && echo sim)" sim
+# origin MORTO (porta sem listener): se o cache nao bastasse, isto falharia na hora — e sem derrubar
+# o hub que as checagens seguintes ainda usam
+OUT=$(HV1_MARKETPLACE_URL="http://127.0.0.1:9/marketplace/" RBX_HTTP_TIMEOUT_MS=400 "$HOST" --exec "
+local ok, m = pcall(require, 'hv1://marketplace/pub_wave@1.1')
+local s = hv1.marketplace.status()
+print('ok='..tostring(ok)..' nome='..tostring(m and m.name))
+print(string.format('net=%s cache=%s bytes=%d', tostring(s.network), tostring(s.from_cache), s.bytes))
+" 2>&1)
+echo "$OUT" | grep -q "ok=true nome=pub_wave"; ck "require versionado OFFLINE (hub fora) resolve do cache" $? 0
+echo "$OUT" | grep -q "net=false cache=true"; ck "resolve sem tocar a rede" $? 0
+echo "    $(echo "$OUT" | grep 'net=')"
+
 # versao errada nao existe -> erro nomeado
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HOST" --exec "local ok, e = pcall(hv1.marketplace.install, 'pub_wave', '9.9') print('ok='..tostring(ok)..' e='..tostring(e))" 2>&1)
 echo "$OUT" | grep -q "MARKETPLACE_DOWNLOAD_FAIL"; ck "versao inexistente -> erro nomeado" $? 0

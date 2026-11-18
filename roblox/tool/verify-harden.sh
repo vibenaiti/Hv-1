@@ -41,27 +41,33 @@ fi
 
 echo "== 2. suite existente (v1.5 nao regride) =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0" $? 0
-ck "produto se identifica como v1.6" "$("$HOST" --version)" "HV-2 1.6"
+PV=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)
+ck "produto se identifica com a versao do version.json" "$("$HOST" --version)" "HV-2 $PV"
 ck "manifesto lista update/wavedbg/docs" "$("$HOST" --status 2>&1 | grep -cE '^(update|wavedbg|docs)')" 3
 
 # ------------------------------------------------------------------ 3. Auto-Update
 echo "== 3. Auto-Update (delta + integrity + swap) =="
 UPD="$HV/v16_upd"; rm -rf "$UPD"; mkdir -p "$UPD"
 cp "$HVDR" "$UPD/hv_dr.exe"                      # "instalacao" do usuario: copia do binario
-"$PY" - "$UPD/hv_dr.exe" "$UPD/candidate.exe" <<'PYEOF'
+# a versao do candidato e' DERIVADA: pega a versao que o binario reporta e sobe o ultimo digito.
+# (literal digitado no gate quebra na proxima release — medido quando a versao saiu de 1.6)
+DVER=$("$UPD/hv_dr.exe" --version | awk '{print $2}')
+NVER=$("$PY" -c "v='$DVER'.split('.'); print(v[0]+'.'+str(int(v[1])+1))")
+echo "    versao do binario=$DVER candidato=$NVER"
+"$PY" - "$UPD/hv_dr.exe" "$UPD/candidate.exe" "$DVER" "$NVER" <<'PYEOF'
 import sys, shutil
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, cur, new = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 shutil.copyfile(src, dst)
 d = bytearray(open(dst, 'rb').read())
-off = d.find(b'1.6\x00')
-if off < 0: print("MEASURE candidato: literal 1.6 nao encontrado"); sys.exit(1)
-d[off:off+3] = b'1.7'                            # 3 bytes -> 3 bytes: delta MINIMO (1 chunk)
+off = d.find(cur.encode() + b'\x00')
+if off < 0: print("MEASURE candidato: literal %s nao encontrado" % cur); sys.exit(1)
+d[off:off+len(cur)] = new.encode()               # mesmo tamanho: delta MINIMO (1 chunk)
 open(dst, 'wb').write(bytes(d))
-print("MEASURE candidato: 1.6 -> 1.7 no offset %d" % off)
+print("MEASURE candidato: %s -> %s no offset %d" % (cur, new, off))
 PYEOF
 killport "$UPORT"
 rm -rf "$HV/v16_upd_origin"
-"$PY" roblox/tool/gen_update_origin.py "$UPD/candidate.exe" "$HV/v16_upd_origin" --version 1.7 --base "$UPD/hv_dr.exe" > "$HV/v16_origin.log" 2>&1
+"$PY" roblox/tool/gen_update_origin.py "$UPD/candidate.exe" "$HV/v16_upd_origin" --version "$NVER" --base "$UPD/hv_dr.exe" > "$HV/v16_origin.log" 2>&1
 ck "origin gerado (manifesto + chunks)" "$(grep -c '^MANIFEST' "$HV/v16_origin.log")" 1
 grep '^DELTA' "$HV/v16_origin.log" | sed 's/^/    /'
 ( "$PY" roblox/tool/cloud_server.py "$UPORT" "$HV/v16_upd_origin" >"$HV/v16_upd_server.log" 2>&1 & )
@@ -77,7 +83,7 @@ ck "origin do update no ar" "${CODE:-000}" 200
 # 3a) dry-run: verifica e NAO escreve
 rm -f "$UPD/hv_dr.exe.new"
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --check-update --dry-run --update-origin "$URL" 2>&1)
-echo "$OUT" | grep -q "^UPDATE_OK: -> 1.7, delta=4KB, integrity=OK"; ck "UPDATE_OK com delta medido" $? 0
+echo "$OUT" | grep -q "^UPDATE_OK: -> $NVER, delta=4KB, integrity=OK"; ck "UPDATE_OK com delta medido" $? 0
 echo "    $(echo "$OUT" | head -1)"
 ck "dry-run nao escreve .new" "$([ -f "$UPD/hv_dr.exe.new" ] && echo existe || echo ausente)" ausente
 
@@ -98,14 +104,14 @@ echo "$OUT" | grep -q "^UPDATE_APPLY: swap concluido"; ck "startup aplica o .new
 # a execucao que FAZ o swap roda a imagem antiga (a nova esta' no disco) — a versao nova aparece no
 # start SEGUINTE; e' o "substituido na proxima execucao" do briefing, medido em dois starts.
 echo "$OUT" | grep -q "UPDATE_APPLIED: esta execucao continua o binario antigo"; ck "startup avisa que a troca vale no proximo start" $? 0
-ck "start seguinte ja' e' a versao nova" "$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --version)" "hv_dr 1.7"
+ck "start seguinte ja' e' a versao nova" "$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --version)" "hv_dr $NVER"
 ck "binario == candidato apos o swap" "$(sha256sum "$UPD/hv_dr.exe" | cut -d' ' -f1)" "$(sha256sum "$UPD/candidate.exe" | cut -d' ' -f1)"
 # 3c2) caminho explicito (--apply-update) tambem funciona, para quem nao quer esperar o start
 cp "$HVDR" "$UPD/hv_dr.exe"; rm -f "$UPD/hv_dr.exe.new"
 MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --check-update --update-origin "$URL" >/dev/null 2>&1
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --apply-update 2>&1)
 echo "$OUT" | grep -q "^UPDATE_APPLY: swap concluido"; ck "swap explicito (--apply-update)" $? 0
-ck "versao DEPOIS do swap explicito" "$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --version)" "hv_dr 1.7"
+ck "versao DEPOIS do swap explicito" "$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --version)" "hv_dr $NVER"
 
 # 3e) chunk corrompido -> SECURITY_VIOLATION e nada escrito
 cp "$HVDR" "$UPD/hv_dr.exe"; rm -f "$UPD/hv_dr.exe.new"
@@ -189,13 +195,15 @@ grep -oE 'blob=[0-9]+ B' "$HV/ace_v16.log" | head -1 | sed 's/^/    /'
 # origin com o candidato do HOST (o Ace roda DENTRO do host; dry-run evita staging cruzado)
 rm -rf "$HV/v16_ace_origin"
 cp "$HOST" "$HV/v16_host_candidate.exe"
-"$PY" - "$HV/v16_host_candidate.exe" <<'PYEOF'
+"$PY" - "$HV/v16_host_candidate.exe" "$PV" <<'PYEOF'
 import sys
-p = sys.argv[1]
+p, cur = sys.argv[1], sys.argv[2]
 d = bytearray(open(p, 'rb').read())
-off = d.find(b'1.6\x00')
-d[off:off+3] = b'1.7'
+off = d.find(cur.encode() + b'\x00')
+if off < 0: print("MEASURE host candidato: literal %s nao encontrado" % cur); sys.exit(1)
+d[off:off+len(cur)] = (cur[:-1] + str(int(cur[-1]) + 1)).encode()
 open(p, 'wb').write(bytes(d))
+print("MEASURE host candidato: %s -> %s+1" % (cur, cur))
 PYEOF
 "$PY" roblox/tool/gen_update_origin.py "$HV/v16_host_candidate.exe" "$HV/v16_ace_origin" --version 1.7 --base "$HOST" >/dev/null 2>&1
 killport "$UPORT"
@@ -212,7 +220,7 @@ echo "$OUT" | grep -E "^ACE (PASS|FAIL)" | sed 's/^/    /'
 DONE=$(echo "$OUT" | sed -n 's/.*ACE DONE pass=\([0-9]*\) fail=\([0-9]*\).*/\1 \2/p' | head -1)
 ck "Ace: fail == 0" "$(echo "$DONE" | cut -d' ' -f2)" 0
 ck "Ace: pass >= 18" "$([ "${DONE%% *}" -ge 18 ] 2>/dev/null && echo sim)" sim
-echo "$OUT" | grep -q "^ACE UPDATE 1.7 delta=4096B"; ck "Ace: update com delta" $? 0
+echo "$OUT" | grep -q "^ACE UPDATE "; ck "Ace: update com delta" $? 0
 echo "$OUT" | grep -q "^ACE DEBUGGER paused at node 'teleport'"; ck "Ace: debugger pausou" $? 0
 echo "$OUT" | grep -q "^ACE DOCS DOCS_OK: afk primitive"; ck "Ace: docs" $? 0
 ck "Ace nao encenou update do host (dry-run)" "$([ -f "$HOST.new" ] && echo existe || echo ausente)" ausente

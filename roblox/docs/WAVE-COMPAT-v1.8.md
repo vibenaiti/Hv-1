@@ -84,6 +84,35 @@ Q tel=true lock=true
 5. **`marketplace` no `modules.resolve`** poluía caminhos de arquivo com `MARKET_FETCH_FAIL`; o hub só
    é tentado para nome simples (sem `/`).
 
+## Correção pós-entrega (v1.8b) — o fluxo `require("hv1://marketplace/<nome>@<versão>")`
+
+Relato do usuário: `require("hv1://marketplace/my_wave@1.1")` → `MARKET_BAD_SPEC: nome invalido`. Medido:
+
+1. **A mensagem existe só em builds anteriores ao commit `23808d1` (v1.6b)**, que foi quem aceitou `@` no
+   nome. Os binários atuais aceitam — e as cópias pré-fix que eu havia deixado em disco
+   (`C:\hv\upd\host_candidate.exe`, `C:\hv\v16_upd\*`, `C:\hv\v16_host_candidate.exe`) foram
+   **removidas** nesta rodada justamente porque confundem: a única forma de reproduzir aquele erro hoje é
+   rodando um binário antigo.
+2. **Bug real encontrado ao verificar o fluxo**: `hv1.marketplace.install()` gravava o blob no cache mas
+   **não gravava o sidecar `.sha256`**. Como a leitura do cache é fail-closed (blob sem sha = cache não
+   confiável), o `require` de um wave **que o próprio usuário instalou** ia para a rede e terminava em
+   `MARKET_FETCH_FAIL` com o hub fora do ar. Corrigido: install grava blob + sidecar.
+
+Medido antes/depois (hub no ar para publicar/instalar, depois hub derrubado):
+
+```
+ANTES:  install  -> C:\hv\marketplace\my_wave@1.1.luau            (sem sidecar)
+        require("hv1://marketplace/my_wave@1.1")  -> FAIL MARKET_FETCH_FAIL (hub fora)
+
+DEPOIS: install  -> my_wave@1.1.luau (+ my_wave@1.1.luau.sha256)
+        require("hv1://marketplace/my_wave@1.1")  -> MARKET_RESOLVED: marketplace/my_wave@1.1 -> 4.7KB blob
+                                                     ok=true nome=my_wave prims=1  net=false cache=true
+```
+
+Também nesta rodada: a versão do produto estava **1.6** no binário enquanto `version.json` dizia 1.8 —
+auto-update comparando versões com esse desvio não tem sentido. Agora `HV-2 1.8` / `hv_dr 1.8`, e o gate do
+update deriva as versões do próprio binário (o literal digitado no gate quebrava a cada release).
+
 ## Limites declarados
 
 1. **Reescrita por splice, não por pretty-print**: cobre chamadas (o que o briefing pede); não
@@ -100,8 +129,8 @@ Q tel=true lock=true
 ## Binários
 
 ```
-mo-rbx-host.exe  eee31d3ba695c055fd34373352af844669be1a9b309eb8b354b1b7150429f7c8
-mo-rbx-ui.exe    2e8625352f7ea36e200a4d9f6212a48465da9e7ede356ef808892f4e4b289d9d
+mo-rbx-host.exe  c203d62a94948be0fa4473e7d016fcbea391b9cc9d052b849cf82754be089c22
+mo-rbx-ui.exe    ebac55c32d0eb97cef6e006a5525308e471d1d6f18be577ffca1d162745d748a
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 hv_dr.exe        1772f2dede43fc623251be933c87313b213219ad23de1bf1d5c347553fcb81a4   (informativo)
 ```

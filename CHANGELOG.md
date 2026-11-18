@@ -48,20 +48,42 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
-## v1.8 - 2026-11-17 - Wave Adapter Universal (pre-processador AST, interceptor, modo parcial)
-- Novo src/rbx_adapter.cpp: o Parser do Luau localiza as chamadas e o rewriter troca por SPLICE de
-  offset - loadstring->hv1.load (devolve chunk), require->hv1.modules.resolve, game:GetService->
-  hv1.services_at (cache). Nao casa API em comentario/literal; sintaxe quebrada = fail-closed.
-- Interceptor: injeta feature por CONTEUDO do script (.CFrame -> CFrame Lock; Instance.new/ScreenGui
-  -> Telemetry HUD). Script neutro nao recebe nada. HUD sem heap de instancias fica 'ativo em console'.
-- Partial mode: hv1.run(script, {cframe_lock=false, telemetry=true}) - flag vence a deteccao.
-- Bugs proprios corrigidos: elsebody NULL -> segfault no analyze; hv1.modules ausente no preludio;
-  loadstring->hv1.run quebrava semantica (tabela chamada); marketplace poluindo caminho de arquivo.
+## v1.8 - 2026-11-17 - Wave Adapter Universal (pre-processador AST, interceptor, modo parcial)
+
+- Novo src/rbx_adapter.cpp: o Parser do Luau localiza as chamadas e o rewriter troca por SPLICE de
+
+  offset - loadstring->hv1.load (devolve chunk), require->hv1.modules.resolve, game:GetService->
+
+  hv1.services_at (cache). Nao casa API em comentario/literal; sintaxe quebrada = fail-closed.
+
+- Interceptor: injeta feature por CONTEUDO do script (.CFrame -> CFrame Lock; Instance.new/ScreenGui
+
+  -> Telemetry HUD). Script neutro nao recebe nada. HUD sem heap de instancias fica 'ativo em console'.
+
+- Partial mode: hv1.run(script, {cframe_lock=false, telemetry=true}) - flag vence a deteccao.
+
+- Bugs proprios corrigidos: elsebody NULL -> segfault no analyze; hv1.modules ausente no preludio;
+
+  loadstring->hv1.run quebrava semantica (tabela chamada); marketplace poluindo caminho de arquivo.
+
 - verify-compat.sh (novo, 23 checks) ; run_tests.sh roda as 9 suites ; 228/39/30/35/38/46/43 sem regressao.
-- Hash: eee31d3ba695c055fd34373352af844669be1a9b309eb8b354b1b7150429f7c8 /
-        2e8625352f7ea36e200a4d9f6212a48465da9e7ede356ef808892f4e4b289d9d /
-        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-
+
+- v1.8b (pos-entrega): install() passa a gravar o sidecar .sha256 (sem ele, o require de um wave
+
+  INSTALADO ia para a rede e dava MARKET_FETCH_FAIL com o hub fora); versao do produto 1.6 -> 1.8
+
+  (batia com version.json) e o gate do update deriva as versoes do binario em vez de digitar literais.
+
+  Copias de teste pre-fix removidas de C:\hv (upd/, v16_upd/, v16_host_candidate.exe).
+
+- Hash: c203d62a94948be0fa4473e7d016fcbea391b9cc9d052b849cf82754be089c22 /
+
+        ebac55c32d0eb97cef6e006a5525308e471d1d6f18be577ffca1d162745d748a /
+
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+
+
 ## v1.7 - 2026-11-17 - Marketplace global, Analytics na URL e Editor com clique de execucao
 
 - Marketplace: publish(name,version) SEM fonte passa a usar a ultima fonte composta na sessao e
