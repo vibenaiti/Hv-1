@@ -742,7 +742,8 @@ static int bridge_tick_impl(lua_State* S) {
                     int still = 0;
                     for (int j = 0; j < ncur; j++) if (cur[j] == g_seen[i]) { still = 1; break; }
                     if (still) { i++; continue; }
-                    bridge_fire_keyed(S, "PlayerRemoving", players2, g_seen[i], 1);
+                    // v1.19: a chave do Event Bus e' a VA de PLAYERS (a do jogador que saiu deixa de valer)
+                    bridge_fire_keyed(S, "PlayerRemoving", players, g_seen[i], 1);
                     log("PLAYER_REMOVED: ref=0x%llX (diff da lista de Players)", (unsigned long long)g_seen[i]);
                     for (int k = i; k < g_nseen - 1; k++) g_seen[k] = g_seen[k + 1];
                     g_nseen--;

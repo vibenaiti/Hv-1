@@ -26,7 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include "injector_apc_poke.h"   // v1.17: poke por SetThreadContext
+#include "injector_apc_poke_v119.h"   // v1.19: stack 4KB + Vulkan/D3D12/entry + ghost poke por syscall
 
 typedef LONG NTSTATUS;
 typedef NTSTATUS(NTAPI* pNtQueueApcThread)(HANDLE, PVOID, PVOID, PVOID, PVOID);
@@ -96,6 +96,21 @@ static int all_tids(DWORD pid, DWORD* out, int max) {
     }
     CloseHandle(ts);
     return n;
+}
+
+// v1.19: caminho do modulo no alvo (para ler o PE header do exe e achar o entry point)
+static int module_path_in(DWORD pid, const char* dll, char* out, size_t outsz) {
+    HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (ms == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32 me; me.dwSize = sizeof(me);
+    int ok = 0;
+    if (Module32First(ms, &me)) {
+        do {
+            if (!_stricmp(me.szModule, dll)) { strncpy_s(out, outsz, me.szExePath, _TRUNCATE); ok = 1; break; }
+        } while (Module32Next(ms, &me));
+    }
+    CloseHandle(ms);
+    return ok;
 }
 
 int main(int argc, char** argv) {
@@ -184,40 +199,60 @@ int main(int argc, char** argv) {
             // esta comprovadamente numa espera da ntdll. Sem isso, NAO se mexe no contexto
             // (foi o que matou o cliente no v1.17).
             unsigned long long exe_b = module_base_in(pid, "RobloxPlayerBeta.exe");
-            unsigned long long exe_e = exe_b ? exe_b + 0x4000000ULL : 0;
-            unsigned long long k32_b = module_base_in(pid, "KERNEL32.DLL");
-            unsigned long long k32_e = k32_b ? k32_b + 0x200000ULL : 0;
-            unsigned long long dx_b = module_base_in(pid, "d3d11.dll");
-            if (!dx_b) dx_b = module_base_in(pid, "d3d12.dll");
-            unsigned long long dx_e = dx_b ? dx_b + 0x400000ULL : 0;
-            printf("POKE modulos: exe=0x%llX k32=0x%llX d3d=0x%llX\n", exe_b, k32_b, dx_b);
-            static DWORD tids2[256];
-            int nt2 = all_tids(pid, tids2, 256);
-            int best_score = -1, best_wait = 0;
-            DWORD best_tid = 0;
-            unsigned long long best_rip = 0;
-            char best_sigs[128] = "";
-            int sem_leitura = 0;
-            for (int i = 0; i < nt2; i++) {
-                unsigned long long rip = 0; char sigs[128] = "";
-                int sc = thread_score(hp, tids2[i], ntbase_t, exe_b, exe_e, k32_b, k32_e, dx_b, dx_e, &rip, sigs, sizeof(sigs));
-                if (sc < 0) continue;
-                if (strstr(sigs, "sem-leitura-de-pilha")) sem_leitura++;
-                int is_wait = rip_in_wait(rip, ntbase_t, NULL);
-                if (sc > 0 && (best_score < 0 || sc > best_score)) {
-                    best_score = sc; best_tid = tids2[i]; best_rip = rip; best_wait = is_wait;
-                    strncpy_s(best_sigs, sizeof(best_sigs), sigs, _TRUNCATE);
-                }
-            }
-            printf("POKE scan: threads=%d sem_leitura_de_pilha=%d\n", nt2, sem_leitura);
+                        unsigned long long exe_e = exe_b ? exe_b + 0x4000000ULL : 0;
+                        unsigned long long k32_b = module_base_in(pid, "KERNEL32.DLL");
+                        unsigned long long k32_e = k32_b ? k32_b + 0x200000ULL : 0;
+                        unsigned long long d11_b = module_base_in(pid, "d3d11.dll");
+                        unsigned long long d11_e = d11_b ? d11_b + 0x400000ULL : 0;
+                        unsigned long long d12_b = module_base_in(pid, "d3d12.dll");
+                        unsigned long long d12_e = d12_b ? d12_b + 0x400000ULL : 0;
+                        unsigned long long vk_b  = module_base_in(pid, "vulkan-1.dll");
+                        unsigned long long vk_e  = vk_b ? vk_b + 0x2000000ULL : 0;
+                        char exe_path[MAX_PATH] = {0};
+                        unsigned long long entry = 0;
+                        if (module_path_in(pid, "RobloxPlayerBeta.exe", exe_path, sizeof(exe_path)))
+                            entry = pe_entry_va(exe_path, exe_b);
+                        printf("POKE modulos: exe=0x%llX entry=0x%llX k32=0x%llX d3d11=0x%llX d3d12=0x%llX vulkan=0x%llX\n",
+                               exe_b, entry, k32_b, d11_b, d12_b, vk_b);
+                        ScoreCtx sc_ctx; memset(&sc_ctx, 0, sizeof(sc_ctx));
+                        sc_ctx.nt_base = ntbase_t;
+                        sc_ctx.exe_base = exe_b; sc_ctx.exe_end = exe_e; sc_ctx.exe_entry = entry;
+                        sc_ctx.k32_base = k32_b; sc_ctx.k32_end = k32_e;
+                        sc_ctx.d3d11_base = d11_b; sc_ctx.d3d11_end = d11_e;
+                        sc_ctx.d3d12_base = d12_b; sc_ctx.d3d12_end = d12_e;
+                        sc_ctx.vk_base = vk_b; sc_ctx.vk_end = vk_e;
+                        static DWORD tids2[256];
+                        int nt2 = all_tids(pid, tids2, 256);
+                        int best_score = -1, best_wait = 0;
+                        DWORD best_tid = 0;
+                        unsigned long long best_rip = 0;
+                        char best_sigs[160] = "";
+                        int sem_leitura = 0;
+                        for (int i = 0; i < nt2; i++) {
+                            unsigned long long rip = 0; char sigs[160] = "";
+                            int sc = thread_score(hp, tids2[i], &sc_ctx, &rip, sigs, sizeof(sigs));
+                            if (sc < 0) continue;
+                            if (strstr(sigs, "sem-leitura-de-pilha")) sem_leitura++;
+                            int is_wait = rip_in_wait(rip, ntbase_t, NULL);
+                            if (sc > 0 && (best_score < 0 || sc > best_score)) {
+                                best_score = sc; best_tid = tids2[i]; best_rip = rip; best_wait = is_wait;
+                                strncpy_s(best_sigs, sizeof(best_sigs), sigs, _TRUNCATE);
+                            }
+                        }
+                        printf("POKE scan: threads=%d sem_leitura_de_pilha=%d janela=4096B\n", nt2, sem_leitura);
             if (best_tid) printf("POKE_CANDIDATE: tid=%lu rip=0x%llX stack_signatures=[%s] score=%d wait=%d\n",
                                  best_tid, best_rip, best_sigs, best_score, best_wait);
             else printf("POKE_CANDIDATE: nenhuma thread com score > 0\n");
             if (best_tid && best_wait) {
-                poke_thread(hp, best_tid, ta_t);
-                if (module_present(pid, "hv1_native.dll")) printf("POKE_OK: modulo carregado apos o poke seguro\n");
-                else printf("POKE: modulo ainda ausente apos o poke seguro\n");
-            } else {
+                            SysStubs sy;
+                            int sy_ok = sys_stubs_init(&sy);
+                            printf("GHOST: stubs ok=%d (ssn setctx=0x%lX getctx=0x%lX)\n", sy_ok, sy.ssn_setctx, sy.ssn_getctx);
+                            int ghost_ok = sy_ok ? ghost_poke(hp, best_tid, ta_t, &sy) : 0;
+                            if (module_present(pid, "hv1_native.dll"))
+                                printf("POKE_OK: modulo carregado%s\n", ghost_ok ? " (ghost poke: contexto NAO sanitizado)" : "");
+                            else
+                                printf("POKE: modulo ainda ausente (ghost_ok=%d)\n", ghost_ok);
+                        } else {
                 printf("POKE: NAO pokeado (best_score=%d wait=%d) - fallback sugerido: processo suspenso/hollowing, que exige FECHAR o Roblox\n", best_score, best_wait);
             }
         } else {

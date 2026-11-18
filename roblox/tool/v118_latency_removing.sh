@@ -23,6 +23,12 @@ local pa, pr = P.PlayerAdded, P.PlayerRemoving
 if pa and pa.Connect then pa:Connect(function() add = add + 1 end) end
 if pr and pr.Connect then pr:Connect(function() rem = rem + 1 end) end
 for i = 1, 140 do B.pump(50) end
+-- v1.19: amostra DETERMINISTICA de latencia (evento real pelo dispatcher, sem depender do alvo)
+local probe_n = 0
+local ph = B.sig_connect('LatProbe', 0x1, function() probe_n = probe_n + 1 end)
+B.fire('LatProbe')
+local sp = hv1.signal.stats()
+print(string.format('V118 PROBE samples=%d invocado=%d', sp.latency_samples, probe_n))
 local st = hv1.signal.stats()
 print(string.format("V118 add=%d rem=%d", add, rem))
 print(string.format("V118 LAT max_ms=%.3f avg_ms=%.3f samples=%d", st.latency_max_ms, st.latency_avg_ms, st.latency_samples))

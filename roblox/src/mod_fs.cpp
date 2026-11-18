@@ -92,9 +92,28 @@ static int l_fs_move(lua_State* L) {
     char pfrom[MAX_PATH], pto[MAX_PATH];
     if (!safe_path(from, pfrom, sizeof(pfrom))) return RBX_ERR(L, "fs_move: origem invalida: %s", from);
     if (!safe_path(to,   pto,   sizeof(pto)))   return RBX_ERR(L, "fs_move: destino invalido: %s", to);
+
+    // v1.19: ATOMICIDADE TOTAL — (a) fsync do arquivo temporario, (b) lock exclusivo com
+    // LOCKFILE_FAIL_IMMEDIATELY (se outro processo segura o arquivo, falha com erro CLARO em vez de
+    // gravar por cima), (c) rename atomico, (d) fsync do destino.
+    HANDLE h = CreateFileA(pfrom, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return RBX_ERR(L, "fs_move: origem nao abre (err=%lu) %s", GetLastError(), from);
+    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        if (e == ERROR_LOCK_VIOLATION) return RBX_ERR(L, "fs_move: arquivo TRAVADO por outro processo (%s) — save_settings recusado", from);
+        return RBX_ERR(L, "fs_move: lock falhou (err=%lu) %s", e, from);
+    }
+    FlushFileBuffers(h);                                   // (a) dados do .tmp no disco antes do rename
+    UnlockFile(h, 0, 0, 1, 0);
+    CloseHandle(h);
+
     if (!MoveFileExA(pfrom, pto, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         return RBX_ERR(L, "fs_move falhou (err=%lu) %s -> %s", GetLastError(), from, to);
     }
+    HANDLE hd = CreateFileA(pto, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (hd != INVALID_HANDLE_VALUE) { FlushFileBuffers(hd); CloseHandle(hd); }   // (d) metadados do destino
     lua_pushboolean(L, 1);
     return 1;
 }
