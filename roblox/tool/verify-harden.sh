@@ -90,7 +90,7 @@ ck "dry-run nao escreve .new" "$([ -f "$UPD/hv_dr.exe.new" ] && echo existe || e
 # 3b) check real: monta + verifica + grava .new
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$UPD/hv_dr.exe" --check-update --update-origin "$URL" 2>&1)
 echo "$OUT" | grep -q "integrity=OK"; ck "check com integrity=OK" $? 0
-echo "$OUT" | grep -q "chunks=1/129"; ck "delta = 1 chunk de 129" $? 0
+echo "$OUT" | grep -qE "chunks=1/[0-9]+"; ck "delta = 1 chunk (o manifesto tem N chunks = tamanho do binario)" $? 0
 ck ".new preparado" "$([ -s "$UPD/hv_dr.exe.new" ] && echo sim)" sim
 ck "sha do .new == candidato" "$(sha256sum "$UPD/hv_dr.exe.new" | cut -d' ' -f1)" "$(sha256sum "$UPD/candidate.exe" | cut -d' ' -f1)"
 # o binario INSTALADO ainda e' o antigo (o .new esta' parado ao lado) — comparado por HASH, porque

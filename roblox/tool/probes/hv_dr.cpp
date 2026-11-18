@@ -1695,6 +1695,133 @@ static int run_analytics(const char* events, int serve_port) {
     return 0;
 }
 
+// ---- v1.12: INJECTOR NATIVO (Remote Thread) -----------------------------------------------------
+// Passos do pedido, na ordem: OpenProcess(PROCESS_ALL_ACCESS) -> VirtualAllocEx ->
+// WriteProcessMemory(caminho da DLL) -> CreateRemoteThread(LoadLibraryA) -> WaitForSingleObject ->
+// Toolhelp32Snapshot para CONFIRMAR que o modulo entrou (o mesmo que `tasklist /m` mostra).
+// Fail-closed: alvo que recusa (o protetor do RobloxPlayerBeta) sai com o erro EXATO do sistema —
+// nenhuma troca de rota por conta propria.
+static int file_read_all(const char* path, char** out, size_t* outlen) {
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD sz = GetFileSize(f, NULL);
+    if (sz == INVALID_FILE_SIZE || sz > 4u * 1024u * 1024u) { CloseHandle(f); return 0; }
+    char* b = (char*)malloc(sz + 1);
+    if (!b) { CloseHandle(f); return 0; }
+    DWORD rd = 0;
+    BOOL ok = ReadFile(f, b, sz, &rd, NULL);
+    CloseHandle(f);
+    if (!ok) { free(b); return 0; }
+    b[rd] = 0;
+    *out = b; *outlen = rd;
+    return 1;
+}
+static void file_write_all(const char* path, const char* data, size_t len) {
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0;
+    WriteFile(f, data, (DWORD)len, &wr, NULL);
+    CloseHandle(f);
+}
+
+static int module_base_of(unsigned long pid, const char* want, unsigned long long* base_out) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, (DWORD)pid);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32 me;
+    memset(&me, 0, sizeof(me));
+    me.dwSize = sizeof(me);
+    int found = 0;
+    if (Module32First(snap, &me)) {
+        do { if (_stricmp(me.szModule, want) == 0) { found = 1; break; } } while (Module32Next(snap, &me));
+    }
+    if (found && base_out) *base_out = (unsigned long long)(uintptr_t)me.modBaseAddr;
+    CloseHandle(snap);
+    return found;
+}
+
+// Drop box: deixa <dir>/drop.luau + drop.ready; a VM DENTRO do alvo executa no proximo frame e escreve
+// <dir>/drop.out. E' o caminho de rodar script "de dentro" (o que o pedido chama de DevConsole).
+static int native_drop(const char* dir, const char* script, int wait_ms) {
+    char* code = NULL;
+    size_t len = 0;
+    if (!file_read_all(script, &code, &len)) { printf("NATIVE_RUN_FAIL: nao li %s\n", script); return 2; }
+    CreateDirectoryA(dir, NULL);
+    char p[MAX_PATH], ready[MAX_PATH], out[MAX_PATH];
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s/drop.luau", dir);
+    _snprintf_s(ready, sizeof(ready), _TRUNCATE, "%s/drop.ready", dir);
+    _snprintf_s(out, sizeof(out), _TRUNCATE, "%s/drop.out", dir);
+    DeleteFileA(out);
+    file_write_all(p, code, len);
+    free(code);
+    file_write_all(ready, "1", 1);
+    for (int i = 0; i < (wait_ms / 50) + 1; i++) {
+        if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) {
+            char* o = NULL;
+            size_t ol = 0;
+            if (file_read_all(out, &o, &ol)) {
+                printf("NATIVE_RUN_OK: %s (%u B)\n", out, (unsigned)ol);
+                fwrite(o, 1, ol, stdout);
+                fflush(stdout);
+                free(o);
+                return 0;
+            }
+        }
+        Sleep(50);
+    }
+    printf("NATIVE_RUN_TIMEOUT: %s nao apareceu em %d ms\n", out, wait_ms);
+    return 3;
+}
+
+static int run_inject(unsigned long pid, const char* dll, const char* dir, const char* run_script) {
+    unsigned long long pre = 0;
+    int pre_loaded = module_base_of(pid, "hv1_native.dll", &pre);
+
+    HANDLE h = OpenProcess(PROCESS_ALL_ACCESS, FALSE, (DWORD)pid);
+    if (!h) {
+        printf("INJECT_FAIL: OpenProcess(PROCESS_ALL_ACCESS) pid=%lu err=%lu\n", pid, GetLastError());
+        return 1;
+    }
+    void* ll = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    if (!ll) { printf("INJECT_FAIL: LoadLibraryA nao resolvido\n"); CloseHandle(h); return 2; }
+    size_t need = strlen(dll) + 1;
+    void* remote = VirtualAllocEx(h, NULL, need, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) { printf("INJECT_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); CloseHandle(h); return 3; }
+    SIZE_T wr = 0;
+    if (!WriteProcessMemory(h, remote, dll, need, &wr) || wr != need) {
+        printf("INJECT_FAIL: WriteProcessMemory err=%lu (%llu/%llu B)\n", GetLastError(),
+               (unsigned long long)wr, (unsigned long long)need);
+        CloseHandle(h);
+        return 4;
+    }
+    HANDLE th = CreateRemoteThread(h, NULL, 0, (LPTHREAD_START_ROUTINE)ll, remote, 0, NULL);
+    if (!th) {
+        printf("INJECT_FAIL: CreateRemoteThread err=%lu (alloc=0x%llX)\n", GetLastError(),
+               (unsigned long long)(uintptr_t)remote);
+        CloseHandle(h);
+        return 5;
+    }
+    DWORD w = WaitForSingleObject(th, 15000);
+    DWORD exitcode = 0;
+    GetExitCodeThread(th, &exitcode);
+    DWORD tid = GetThreadId(th);
+    CloseHandle(th);
+    VirtualFreeEx(h, remote, 0, MEM_RELEASE);
+    CloseHandle(h);
+
+    unsigned long long base = 0;
+    int loaded = module_base_of(pid, "hv1_native.dll", &base);
+    if (loaded) {
+        printf("INJECT_OK: module=hv1_native.dll, remote_base=0x%llX, thread_id=%lu, loaded=true "
+               "(wait=%lu thread_exit=0x%08lX alloc=0x%llX pre_loaded=%d)\n",
+               base, (unsigned long)tid, w, (unsigned long)exitcode, (unsigned long long)(uintptr_t)remote, pre_loaded);
+    } else {
+        printf("INJECT_FAIL: modulo NAO carregado no alvo (thread wait=%lu exit=0x%08lX) — protetor "
+               "interceptou a criacao/execucao da thread remota\n", w, (unsigned long)exitcode);
+    }
+    if (run_script) return native_drop(dir, run_script, 20000);
+    return loaded ? 0 : 6;
+}
+
 int main(int argc, char** argv) {
     // v1.6: o binario do usuario aplica o update pendente ANTES de qualquer coisa — a troca nao pode
     // acontecer com a imagem mapeada, entao ela acontece no primeiro start depois do download.
@@ -1730,6 +1857,10 @@ int main(int argc, char** argv) {
         int check_update = 0, apply_update = 0, show_version = 0, dry_run = 0, once = 0;
         const char* docs_kind_arg = NULL;
         const char* up_origin = NULL;
+        unsigned long inject_pid = 0;
+        const char* inject_dll = "C:/hv/hv1_native.dll";
+        const char* inject_dir = "C:/hv/native";
+        const char* inject_run = NULL;
         for (int k = 1; k < argc; k++) {
             if (!strcmp(argv[k], "--seconds") && k + 1 < argc) seconds = atoi(argv[k + 1]);
             else if (!strcmp(argv[k], "--demo")) demo = 1;
@@ -1747,8 +1878,13 @@ int main(int argc, char** argv) {
             else if (!strcmp(argv[k], "--events") && k + 1 < argc) events = argv[k + 1];
             else if (!strcmp(argv[k], "--serve") && k + 1 < argc) serve = atoi(argv[k + 1]);
             else if (!strcmp(argv[k], "--compose") && k + 1 < argc) compose = argv[k + 1];
+            else if (!strcmp(argv[k], "--inject") && k + 1 < argc) inject_pid = strtoul(argv[k + 1], NULL, 10);
+            else if (!strcmp(argv[k], "--inject-dll") && k + 1 < argc) inject_dll = argv[k + 1];
+            else if (!strcmp(argv[k], "--inject-dir") && k + 1 < argc) inject_dir = argv[k + 1];
+            else if (!strcmp(argv[k], "--run") && k + 1 < argc) inject_run = argv[k + 1];
         }
         for (int k = 1; k < argc; k++) {
+            if (inject_pid) return run_inject(inject_pid, inject_dll, inject_dir, inject_run);
             if (!strcmp(argv[k], "--compose") && compose) return run_compose(compose, out);
             if (!strcmp(argv[k], "--editor"))    return run_editor(out);
             if (!strcmp(argv[k], "--panel"))     return run_panel(seconds, demo, script, out);

@@ -25,6 +25,7 @@ static char          g_err[256] = {0};
 static LogFn         g_log = NULL;
 static CRITICAL_SECTION g_vm_lock;
 static bool          g_lock_init = false;
+static uint64_t      g_local_base = 0;   // v1.12: image base do modo NATIVO (in-process)
 
 const char* last_error() { return g_err; }
 
@@ -55,9 +56,21 @@ void log(const char* fmt, ...) {
     else       fprintf(stderr, "%s\n", line);
 }
 
-bool     attached() { return (g_kind == CHAN_HV || g_kind == CHAN_UM) && g_h != INVALID_HANDLE_VALUE && g_base != 0; }
-uint32_t pid()      { return g_pid; }
-uint64_t base()     { return g_base; }
+bool     attached() { return ((g_kind == CHAN_HV || g_kind == CHAN_UM) && g_h != INVALID_HANDLE_VALUE && g_base != 0) || g_local_base != 0; }
+uint32_t pid()      { return g_pid ? g_pid : GetCurrentProcessId(); }
+uint64_t base()     { return g_base ? g_base : g_local_base; }
+
+// ---- v1.12: modo NATIVO (in-process): sem canal, ponteiro direto ----
+static bool local_readable(uint64_t va, uint32_t n) {
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((LPCVOID)(uintptr_t)va, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    uint64_t end = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return (va + n) <= end;
+}
+void     set_local_base(uint64_t image_base) { g_local_base = image_base; }
+uint64_t local_base() { return g_local_base; }
 
 // ---------------- canal ----------------
 bool chan_open(ChanKind kind, uint32_t pid) {
@@ -125,7 +138,13 @@ void chan_close() {
 }
 
 bool mem_read(uint64_t va, void* out, uint32_t n) {
-    if (g_h == INVALID_HANDLE_VALUE || g_kind == CHAN_NULL) return false;
+    if (g_kind == CHAN_NULL || g_h == INVALID_HANDLE_VALUE) {      // modo NATIVO: leitura direta
+        if (!g_local_base) return false;
+        if (!out || !n || n > 0x1000) return false;
+        if (!local_readable(va, n)) return false;
+        memcpy(out, (const void*)(uintptr_t)va, n);
+        return true;
+    }
     if (!out || n == 0 || n > 0x1000) return false;
     if (g_kind == CHAN_UM) {
         SIZE_T got = 0;
@@ -152,7 +171,13 @@ bool mem_read(uint64_t va, void* out, uint32_t n) {
 }
 
 bool mem_write(uint64_t va, const void* in, uint32_t n) {
-    if (g_h == INVALID_HANDLE_VALUE || g_kind == CHAN_NULL) return false;
+    if (g_kind == CHAN_NULL || g_h == INVALID_HANDLE_VALUE) {      // modo NATIVO: escrita direta
+        if (!g_local_base) return false;
+        if (!in || !n || n > 0x1000) return false;
+        if (!local_readable(va, n)) return false;
+        memcpy((void*)(uintptr_t)va, in, n);
+        return true;
+    }
     if (!in || n == 0 || n > 0x1000) return false;
     if (g_kind == CHAN_UM) {
         SIZE_T put = 0;
@@ -212,8 +237,9 @@ bool read_classname(uint64_t inst, char* out, int maxn) {
 }
 
 uint64_t datamodel() {
-    if (!g_base) return 0;
-    uint64_t fdm = r64(g_base + OFF_FDM_PTR);
+    uint64_t b = base();               // v1.12: canal OR image base do modo NATIVO
+    if (!b) return 0;
+    uint64_t fdm = r64(b + OFF_FDM_PTR);
     if (!is_ptr(fdm)) return 0;
     return r64(fdm + OFF_FDM_REALDM);
 }

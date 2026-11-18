@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.11"   // release do produto (v1.11 = "Wave Platform")
-#define RBX_CLI_VERSION      "1.11"
+#define RBX_EXECUTOR_VERSION "1.12"   // release do produto (v1.12 = "Native Injection")
+#define RBX_CLI_VERSION      "1.12"

@@ -17,8 +17,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 #include "rbx_offsets.h"
+
+static char g_dir[MAX_PATH] = "C:\\hv\\native";
 
 // ---------------- std::string do MSVC (leiaute usado por read_str/read_msvc_str) ----------------
 // +0x00 ptr (ou SSO) | +0x10 len | +0x18 cap
@@ -90,8 +93,37 @@ static void show_pos(const char* tag) {
     fflush(stdout);
 }
 
+// ---- v1.12: "RenderLoop" do hospedeiro de bancada ---------------------------------------------
+// Este e' o tick que o modulo nativo hooka (MinHook): o pump da Ponte passa a rodar DENTRO do loop
+// do alvo, no mesmo processo. O endereco e' publicado em <dir>\tick.addr para o DLL encontrar a
+// funcao sem depender de tabela de export do executavel.
+static volatile long g_render_frames = 0;
+static volatile unsigned int g_render_acc = 0;
+// __declspec(noinline): MEDIDO — sem isso o MSVC inlina esta funcao no laco e o endereco que o
+// modulo nativo hooka deixa de ser o que o laco chama (ticks=0 no DLL com o hook "armado").
+__declspec(noinline) unsigned int __stdcall HvRenderTick(unsigned int frame) {
+    g_render_frames++;
+    g_render_acc = g_render_acc + frame;
+    return frame + 1;
+}
+static int g_pos_changed = 0;
+static void publish_tick_addr(const char* dir) {
+    CreateDirectoryA(dir, NULL);
+    char p[MAX_PATH];
+    _snprintf_s(p, sizeof(p), _TRUNCATE, "%s/tick.addr", dir);
+    FILE* f = NULL;
+    if (fopen_s(&f, p, "wb") == 0 && f) {
+        fprintf(f, "tick=0x%llX\nbase=0x%llX\n", (unsigned long long)(uintptr_t)&HvRenderTick,
+                (unsigned long long)(uintptr_t)GetModuleHandleA(NULL));
+        fclose(f);
+    }
+    printf("TARGET RENDERLOOP addr=0x%llX dir=%s\n", (unsigned long long)(uintptr_t)&HvRenderTick, dir);
+    fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     int late_ms = (argc > 1) ? atoi(argv[1]) : 0;
+    if (argc > 2 && argv[2][0]) strncpy_s(g_dir, sizeof(g_dir), argv[2], _TRUNCATE);
     unsigned long long base = (unsigned long long)GetModuleHandleA(NULL);
 
     // ---- instancias ----
@@ -163,11 +195,22 @@ int main(int argc, char** argv) {
         fflush(stdout);
     }
 
-    // ---- vigia: relata a posicao a cada 250 ms (prova independente do que a Ponte escreveu) ----
-    for (int i = 0; i < 120; i++) {
-        Sleep(250);
-        show_pos("TARGET NOW");
+    // ---- v1.12: publica o endereco do tick e entra no "RenderLoop" ----
+    // O gate injeta o modulo enquanto este laco roda. O laco tem ~60 fps (16 ms), que e' o
+    // "1 frame" do criterio de latencia do CFrame Lock.
+    publish_tick_addr(g_dir);
+    for (int i = 0; i < 4000; i++) {
+        HvRenderTick((unsigned int)i);
+        if ((i % 16) == 0) {                       // ~4 Hz: relata a posicao DEPOIS que ela mudou
+            if (!g_pos_changed && g_pos &&
+                (fabs(g_pos[0] - 12.0f) > 0.01f || fabs(g_pos[1] - 3.0f) > 0.01f || fabs(g_pos[2] + 7.0f) > 0.01f))
+                g_pos_changed = 1;
+            if (g_pos_changed) show_pos("TARGET NOW");
+        }
         if (GetAsyncKeyState(VK_F10) & 1) break;
+        Sleep(16);
     }
+    printf("TARGET RENDERLOOP frames=%ld\n", g_render_frames);
+    fflush(stdout);
     return 0;
 }

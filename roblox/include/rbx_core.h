@@ -43,6 +43,14 @@ uint32_t pid();
 uint64_t base();
 const char* last_error();
 
+// ---- v1.12: modo NATIVO (in-process) ----
+// Quando o Core Runtime roda DENTRO do processo alvo (hv1_native.dll), nao existe canal: a leitura e'
+// ponteiro direto. set_local_base() liga esse modo — mem_read/mem_write passam a ler/escrever NESTE
+// processo e `attached()` fica verdadeiro, o que faz as rotas "vivas" da Ponte (DataModel, service,
+// CFrame) funcionarem sem canal nenhum.
+void     set_local_base(uint64_t image_base);
+uint64_t local_base();
+
 // ---- memoria (fail-closed: leitura que falha retorna false, nunca zero falso) ----
 bool     mem_read(uint64_t va, void* out, uint32_t n);
 bool     mem_write(uint64_t va, const void* in, uint32_t n);

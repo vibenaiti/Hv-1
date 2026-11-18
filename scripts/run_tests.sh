@@ -92,9 +92,15 @@ echo "== verify-platform (v1.11: cloud, analytics, marketplace) =="
 bash roblox/tool/verify-platform.sh $NB > "$PLATFORM_OUT" 2>&1; PLATFORM=$?
 grep -E '^TOTAL' "$PLATFORM_OUT" || tail -3 "$PLATFORM_OUT"
 
+# v1.12: injecao nativa (injector + modulo in-process + tick hook)
+NATIVE_OUT=${NATIVE_OUT:-C:/hv/run_tests_native.txt}
+echo "== verify-native (v1.12: injector, modulo nativo, tick hook) =="
+bash roblox/tool/verify-native.sh > "$NATIVE_OUT" 2>&1; NATIVE=$?
+grep -E '^TOTAL' "$NATIVE_OUT" || tail -3 "$NATIVE_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh $NB > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM native=$NATIVE all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$NATIVE" -eq 0 ] && [ "$ALL" -eq 0 ]
