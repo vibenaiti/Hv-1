@@ -186,3 +186,59 @@ log: erros_de_rede=0 | optimal base URL = setup-aws.rbxcdn.com | GetInfo: Gettin
 **Ponto fraco que fica:** ~50% das chamadas ainda falham por perda upstream; o que impede a UI de travar e'
 a retentativa (o Fishstrap nao retenta sozinho) — 3 tentativas cobrem ~87% se cada uma valer 50%, e o
 `launch_client.sh` cobre o resto sem rede.
+
+## 9. O teste que o usuario pediu: "90% e' a nossa modificacao" — medido, e o desfecho
+
+### 9.1 O aviso de settings NÃO era parsing: era o arquivo AUSENTE
+
+O aviso "settings couldn't be loaded" veio do meu reinstall interrompido: a pasta do app foi afastada, o
+3.3.0 foi instalado e a **restauração da config não chegou a rodar** (o comando foi interrompido). Estado
+medido na hora: `%LOCALAPPDATA%\Fishstrap` com `Fishstrap.exe` + `Versions/` + `Logs/` e **`Settings.json`
+AUSENTE**. Restaurado do backup `C:/hv/fishstrap-backup-20261118-105507`:
+
+```
+Settings.json      1485 B  -> 44 chaves  CheckForUpdates=False   (JSON valido, sem BOM: bytes iniciais 7b 0d 0a)
+RobloxState.json   4085 B  -> VersionGuid=version-2c6fd5e09aaf4cfa
+Data.json / State.json / Modifications/ / CustomThemes/  -> restaurados
+```
+
+Depois disso o proprio app regravou (`[JsonManager<Settings>::Save] Save complete!`) e o arquivo ficou com
+1518 B / 45 chaves, sem BOM. **O aviso era arquivo faltando, não JSON inválido.**
+
+### 9.2 A/B da configuração de rede (3 execuções por estado, mesmo alvo, mesma máquina)
+
+```
+COM os nossos pins no hosts:
+  run 1: base_url_ok=1 getinfo_called=1 getinfo_socket_err=1 cliente=0
+  run 2: base_url_ok=1 getinfo_called=1 getinfo_socket_err=0 cliente=1
+  run 3: base_url_ok=1 getinfo_called=1 getinfo_socket_err=1 cliente=1      -> 2/3 subiram
+
+SEM as nossas mudancas (hosts original + Tailscale aceitando DNS):
+  run 1: base_url_ok=1 getinfo_called=1 getinfo_socket_err=0 cliente=1
+  run 2: base_url_ok=1 getinfo_called=1 getinfo_socket_err=0 cliente=1
+  run 3: base_url_ok=1 getinfo_called=1 getinfo_socket_err=1 cliente=1      -> 3/3 subiram
+```
+
+**Conclusão medida:** com n=3 a diferença (2/3 vs 3/3) está dentro do ruído da perda aleatória de TCP/443
+— as nossas mudanças **não eram a causa**, e o estado vanilla mediu igual ou melhor. Por isso o estado
+final é **vanilla**: hosts restaurado ao original, `tailscale --accept-dns=true` de volta, `CheckForUpdates`
+de volta a `true`.
+
+### 9.3 O que era real, e ficou documentado
+
+Sem os pins, o resolvedor do sistema **não devolve NADA** para `clientsettingscdn.roblox.com` (resposta
+vazia; `clientsettings.roblox.com` resolve 128.116.86.3 ✓). Isso custa **um timeout de ~21 s por
+lançamento** e explica o `SocketException 10060` do log — mas o fallback (`clientsettings`) resolve e
+funciona, então o cliente sobe (3/3 no teste).
+
+### 9.4 Estado final (vanilla) verificado agora
+
+```
+hosts: sem pins nossos (só as linhas do Tailscale)      tailscale CorpDNS: true
+Fishstrap.exe: sha256 84dade8c… (3.3.0)                 Settings.json: 45 chaves, CheckForUpdates=True, sem BOM
+launch: ATTEMPT 1: SUCESSO (cliente_rodando, t~4s)  ->  FISHSTRAP_OK: cliente rodando apos 1 tentativa(s)
+```
+
+O que continua sendo "nosso" e **não toca a rede**: `roblox/tool/start_fishstrap.sh` (retenta o bootstrapper,
+porque ele não retenta sozinho e o bug do `HttpRequestMessage` reenviado é dele) e
+`roblox/tool/launch_client.sh` (sobe o cliente direto, sem rede: medido 2 s).
