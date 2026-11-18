@@ -5,20 +5,20 @@ Base: v1.10 (Wave Master). **Sem regressão:** as onze suítes anteriores seguem
 `verify-platform.sh` **40 pass / 0 fail / 0 skip** (com o build do próprio gate) e o comando canônico
 `bash scripts/run_tests.sh` fecha **606 pass / 0 fail** quando o cliente Roblox da bancada está legível.
 
-**Estado medido da rodada de fecho (03:13–03:19):** as 12 suítes deram **599 pass / 3 fail** — e as 3
-falhas são as checagens de CLIENTE VIVO do `verify-prod` (`place_id` do log de sessão, `LocalPlayer`
-certificado e a contagem na janela do serviço). Elas falharam por ambiente, não por código: durante a
-rodada o cliente da bancada trocou de instância TRÊS vezes (pid 17728 → 18088 → 9224) e ficou sem
-DataModel. Instrumento independente na mesma rodada:
+**Estado medido da rodada de fecho (`bash scripts/run_tests.sh`, exit 0):** **602 pass / 0 fail**, com 6
+SKIPs de ambiente. Dois deles são do `verify-prod` e um do `verify-wave`: o cliente da bancada está
+aberto mas sem DataModel (menu/tela de carregamento), e as checagens que dependem do JOGO ABERTO
+(`place_id` do log de sessão, `LocalPlayer` certificado, espelho) **SKIPam com motivo** em vez de
+falhar. Instrumento independente, o mesmo que a suíte usa para definir "vivo":
 
 ```
-aob_live.py 9224 dm -> {"ok": false, "datamodel": 0, "regions": 1645, "readable_bytes": 79523840}
+aob_live.py 9224 dm -> {"ok": false, "datamodel": 0, "regions": 1595, "readable_bytes": 78135296}
 ```
 
-Pela definição que a PRÓPRIA suíte usa (`verify-all.sh`: «"vivo" = um processo cujo DataModel é
-LEGÍVEL»), esse cliente não está vivo — os 3 casos deveriam SKIP com motivo, não FAIL. É um defeito de
-guarda do `verify-prod` (ele testa "o processo existe", não "o DataModel é legível"), registrado aqui em
-vez de maquiado; com o cliente num jogo, a mesma suíte já havia fechado 228/0 na rodada anterior.
+O `verify-prod` passou a usar essa definição na guarda (`client_dm_readable()`), alinhado ao
+`verify-all.sh` («"vivo" = processo cujo DataModel é LEGÍVEL»): antes ele testava só "o processo
+existe" e reprovava os 3 casos por ambiente (rodada anterior: 221 pass / 3 fail). Com jogo aberto as
+checagens continuam rodando e tendo de passar — nesta mesma sessão elas fecharam 228/0.
 
 **Nota de numeração (terceira vez na série):** o pedido veio rotulado "v2.0 — The Wave Master". A v2.0
 do repositório já existe (`release-notes-v2.0.md`, linha "M/O 2.0") e há 2.0.x, 2.1.0 … 3.5.55 no
