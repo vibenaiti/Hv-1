@@ -1,9 +1,9 @@
 # HV-1 v1.12 — "Native Injection" (injector Remote Thread, hv1_native.dll, tick hook, VM in-process)
 
 Data: 2026-11-18
-Base: v1.11 (Wave Platform). Gate novo `verify-native.sh` **28 pass / 0 fail / 1 skip** e o comando
-canônico `bash scripts/run_tests.sh` fecha **636 pass / 0 fail** (13 suítes; o skip é de ambiente: o
-RobloxPlayerBeta não está vivo nesta bancada).
+Base: v1.11 (Wave Platform). Gate novo `verify-native.sh` **34 pass / 0 fail / 0 skip** (com o build do
+próprio gate) e o comando canônico `bash scripts/run_tests.sh --no-build` fecha **602 pass / 0 fail /
+6 skip** nas 13 suítes (os 6 skips são de ambiente: cliente Roblox fora de jogo/DataModel ilegível).
 
 ## Premissas medidas ANTES de implementar
 
@@ -24,8 +24,13 @@ RobloxPlayerBeta não está vivo nesta bancada).
        layout de offsets (rbx_offsets.h).
 
 "a suíte deve permanecer 602 checks"
-    -> Correto: 602 era o número medido no v1.11. Com o gate novo (28 com build) o canônico fecha 636.
+    -> Correto: 602 era o número medido no v1.11. Com o gate novo (34 com build) o canônico soma 636.
 ```
+
+**Nota de numeração (quarta vez na série):** o pedido veio rotulado "v2.0 — Native Injection". A v2.0 do
+repositório já existe (`release-notes-v2.0.md`, linha "M/O 2.0") e o `version.json` resolve o arquivo de
+notas pelo número, então usar "2.0" faria o `verify-all` conferir hashes no release errado. Esta
+entrega é a **v1.12**.
 
 ## 1. `hv_dr --inject <pid> [--run script.luau]` (o injector)
 
@@ -91,8 +96,8 @@ laço de 60 fps do alvo — ou seja, o CFrame Lock é processado no tick do hosp
 ## 5. O cliente Roblox continua bloqueado (não contornado)
 
 Ver `roblox/docs/NATIVE.md` §5. O gate assere o caminho fail-closed do produto
-(`ERROR_PROTECTED_TARGET`, `opened_handle=false`) quando há cliente vivo, e SKIPa com motivo quando não
-há — nesta bancada não há, então o skip é declarado no total.
+(`ERROR_PROTECTED_TARGET`, `opened_handle=false`) quando há cliente vivo — nesta rodada havia, e as duas
+checagens PASSARAM; quando não há, o gate SKIPa com motivo.
 
 ## Hashes desta release (build reproduzível, /Brepro)
 
