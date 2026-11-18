@@ -121,10 +121,10 @@ O FPS no `TextLabel` é a taxa **real** do runtime (ticks do pump / duração), 
 ## Hashes desta release (build reproduzível, /Brepro)
 
 ```
-mo-rbx-host.exe  ffcba77d46f5eb1642d809a24b7568a2b672a16208e5f750832f6d1bc26f7e6e
-mo-rbx-ui.exe    87e10580d554d1fc382dd42866d760d30627fdc60acb34839d3e85a68fa2d723
+mo-rbx-host.exe  bb3f4184f71143e04c90e3ee5eb3cebb3a715efc8fbcc81c2a9111967176eabb
+mo-rbx-ui.exe    dffe9677bce3620f5068fb9975069ca12e65db8a3cbed4da19e894f9d9c7d85b
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
-hv1_native.dll   9705439ef9804cb434a75e87697e3ccc007d095c5d57286f366526a2856db646
+hv1_native.dll   91079eb9469245212f08507dd4756ce528665d646e4f25bad06f1669d1d61856
 ```
 
 ## Pontos fracos auto-declarados
