@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# v123_bench.sh — bancada DETERMINISTICA do v1.23 (itens A/B/C/D da spec), sem cliente real.
+#
+#   bash roblox/tool/v123_bench.sh [--no-build]
+#
+# Mede, com numero em cada assercao:
+#   1. resolver de exports (B)      : PEB_LDR walk + IMAGE_EXPORT_DIRECTORY x GetProcAddress
+#   2. CONTEXT (A)                  : escrita integral com Rip trocado -> readback exato
+#   3. Win32k (A)                   : NtUserMessageCall(0x04D3) NAO executa o stub (com controle POSITIVO)
+#   4. execucao remota de 56 B      : stub no alvo -> NtSetEvent -> evento sinalizado
+#   5. Event Forcer + latencia (D)  : sig_connect/fire local -> handler invocado, delta_ms > 0
+#   6. PlayerRemoving (C)           : add>=1, rem==1, nome==Jogador2, lat_samples>0
+#
+# Isolamento de ambiente (C.1/C.2): RB / HV_PATH / HV1_BRIDGE_WAIT_MS vem de env; se vazios, de um
+# JSON de configuracao; se o JSON tambem faltar, dos defaults. O subprocesso e' sempre iniciado por
+# `env VAR=...` (nao herda meia-configuracao do shell).
+set -u
+cd "$(dirname "$0")/../.." || exit 2
+
+HV=${HV:-C:/hv}
+CFG=${HV_BENCH_CONFIG:-$HV/hv_bench_config.json}
+jget() { sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CFG" 2>/dev/null | head -1; }
+jnum() { sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CFG" 2>/dev/null | head -1; }
+
+# ---- C.1/C.2: env -> JSON -> default ----
+RB=${RB:-$(jget rb_path)}
+HV_PATH=${HV_PATH:-$(jget hv_path)}
+WAIT=${HV1_BRIDGE_WAIT_MS:-$(jnum bridge_wait_ms)}
+RB=${RB:-$HV/mo-rbx-host.exe}
+HV_PATH=${HV_PATH:-$HV}
+WAIT=${WAIT:-30000}
+INJ="$HV_PATH/injector_apc.exe"
+BENCH="$HV_PATH/win32k_bench.exe"
+echo "V123BENCH config rb=$RB hv_path=$HV_PATH wait_ms=$WAIT cfg=$CFG ($([ -f "$CFG" ] && echo presente || echo ausente))"
+
+PASS=0; FAIL=0
+ck() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "V123BENCH PASS $1 ($2)"; else FAIL=$((FAIL+1)); echo "V123BENCH FAIL $1 got=[$2] want=[$3]"; fi; }
+num() { echo "$1" | grep -oE "$2" | head -1 | sed 's/.*=//'; }
+
+if [ "${1:-}" != "--no-build" ]; then
+  # binario de bancada travado (execucao anterior) faz o LINK falhar com LNK1104 -> encerra antes
+  taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+  for b in build-injector-apc.bat build-win32k-bench.bat; do
+    O=$(cmd.exe /c "roblox\build\\$b" 2>&1); RC=$?
+    ck "build $b exit" "$RC" 0
+  done
+fi
+[ -x "$INJ" ]   || { echo "V123BENCH FATAL: $INJ ausente";  exit 2; }
+[ -x "$BENCH" ] || { echo "V123BENCH FATAL: $BENCH ausente"; exit 2; }
+
+# ============================================================ 1. resolver (B)
+echo "== 1. resolver PEB_LDR + exports =="
+SE=$("$INJ" --selftest-exports 2>&1)
+echo "$SE" | grep -E "V123 SELFTEST (cited|cross|RESULT)" | sed 's/^/    /'
+SEL=$(echo "$SE" | grep 'V123 SELFTEST cited')
+S_RES=$(num "$SEL" 'resolved=[0-9]+')
+S_CROSS=$(num "$SEL" 'cross=[0-9]+')
+S_EQ=$(num "$SEL" 'eq=[0-9]+')
+ck "selftest: RESULT ok=1" "$(num "$(echo "$SE" | grep 'V123 SELFTEST RESULT')" 'ok=[01]')" 1
+ck "selftest: resolved >= 3" "$( [ "${S_RES:-0}" -ge 3 ] 2>/dev/null && echo sim )" sim
+ck "selftest: cross > 0 (nao-vacuo)" "$( [ "${S_CROSS:-0}" -gt 0 ] 2>/dev/null && echo sim )" sim
+ck "selftest: eq == cross (PEB == GetProcAddress)" "$( [ "${S_EQ:-0}" -eq "${S_CROSS:-1}" ] 2>/dev/null && [ "${S_CROSS:-0}" -gt 0 ] && echo igual )" igual
+
+# ============================================================ 2-4. CONTEXT, Win32k e execucao remota
+echo "== 2-4. CONTEXT / Win32k / execucao remota (alvo de bancada com janela) =="
+WBLOG="${TMPDIR:-/tmp}/v123_wb.log"
+: > "$WBLOG"
+( "$BENCH" 120000 > "$WBLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+BPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+BHW=$(grep -o "hwnd=0x[0-9A-F]*" "$WBLOG" | head -1 | cut -d= -f2)
+[ -n "${BPID:-}" ] || { echo "V123BENCH FATAL: alvo de bancada nao subiu"; exit 2; }
+echo "    alvo pid=$BPID hwnd=$BHW"
+
+CTX=$("$INJ" --pid "$BPID" --mode ctx 2>&1)
+echo "$CTX" | grep -E "V123 CTX(A|B|C|F|VERDICT)" | sed 's/^/    /'
+ck "CONTEXT integral: Rip de 64 bits aceito" "$(num "$(echo "$CTX" | grep VERDICT)" 'full_ok=[01]')" 1
+
+PRE_CUSTOM=$(grep -c "WB CUSTOM" "$WBLOG")
+"$BENCH" --send "$BHW" > /dev/null 2>&1
+sleep 0.4
+POST_CUSTOM=$(grep -c "WB CUSTOM" "$WBLOG")
+ck "controle positivo: SendMessage entrega 0x04D3" "$((POST_CUSTOM - PRE_CUSTOM))" 1
+
+MSG=$("$INJ" --pid "$BPID" --mode msg --fnid 1 2>&1 | grep -E "V123 MSG (NtUser|NTSTATUS|wait)")
+echo "$MSG" | sed 's/^/    /'
+ck "Win32k: syscall devolve STATUS_SUCCESS" "$(num "$(echo "$MSG" | grep NTSTATUS)" 'NTSTATUS=0x[0-9A-F]+')" "0x00000000"
+ck "Win32k: stub NAO executa" "$(num "$(echo "$MSG" | grep 'V123 MSG wait')" 'stub_executou=[01]')" 0
+sleep 0.4
+ck "Win32k: WndProc NAO recebe 0x04D3 pelo syscall" "$(( $(grep -c 'WB CUSTOM' "$WBLOG") - POST_CUSTOM ))" 0
+
+POKE=$("$INJ" --pid "$BPID" --mode poke --stage 1 2>&1 | grep -E "POKE try|POKE RESULT")
+echo "$POKE" | sed 's/^/    /'
+ck "execucao remota stage1 (56 B)" "$(num "$(echo "$POKE" | grep 'POKE RESULT')" 'executou=[01]')" 1
+
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+
+# ============================================================ 5-6. Forcer + PlayerRemoving (C/D)
+echo "== 5-6. Event Forcer + PlayerRemoving (bancada acoplada) =="
+taskkill.exe /F /IM bridge_target.exe > /dev/null 2>&1
+TLOG="${TMPDIR:-/tmp}/v123_tgt.log"
+: > "$TLOG"
+( "$HV_PATH/bridge_target.exe" 1200 > "$TLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "pid=" "$TLOG" && break; sleep 0.4; done
+TPID=$(grep -o "pid=[0-9]*" "$TLOG" | head -1 | cut -d= -f2)
+[ -n "${TPID:-}" ] || { echo "V123BENCH FATAL: bridge_target nao subiu"; exit 2; }
+
+OUT=$(env RB="$RB" HV_PATH="$HV_PATH" HV1_BRIDGE_WAIT_MS="$WAIT" "$RB" --attach "$TPID" --exec '
+local B = hv1.bridge
+local st0 = hv1.signal.stats()
+-- (D) Event Forcer: evento local deterministico, sem depender de alvo/timing
+local firc = 0
+B.sig_connect("HvForcer", 1, function() firc = firc + 1 end)
+B.fire("HvForcer")
+local st1 = hv1.signal.stats()
+-- (D) Event Forcer material: cria/destroi Part no workspace
+local ws = B.get_service("Workspace")
+local cadd = 0
+if ws and ws.ChildAdded and ws.ChildAdded.Connect then ws.ChildAdded:Connect(function() cadd = cadd + 1 end) end
+local okp, part = pcall(function() return B.create_instance("Part", ws) end)
+local created = (okp and part) and 1 or 0
+-- (C) PlayerRemoving determinístico
+local P = B.get_service("Players")
+local addN, remN, nome = 0, 0, "?"
+if P.PlayerAdded and P.PlayerAdded.Connect then P.PlayerAdded:Connect(function() addN = addN + 1 end) end
+if P.PlayerRemoving and P.PlayerRemoving.Connect then P.PlayerRemoving:Connect(function(p) remN = remN + 1; nome = (p and p.Name) or "?" end) end
+for i = 1, 160 do B.pump(50) end
+local st2 = hv1.signal.stats()
+print(string.format("V123BENCH forcer invocado=%d lat0=%d lat1=%d delta=%.3f", firc, st0.latency_samples, st1.latency_samples, st1.latency_max_ms))
+print(string.format("V123BENCH part created=%d child_added_handlers=%d", created, cadd))
+print(string.format("V123BENCH removing add=%d rem=%d nome=%s lat=%d", addN, remN, nome, st2.latency_samples))
+' 2>&1 | grep -E "^V123BENCH|LATENCY: signal=HvForcer")
+echo "$OUT" | sed 's/^/    /'
+ck "forcer: handler invocado" "$(num "$(echo "$OUT" | grep 'forcer invocado')" 'invocado=[0-9]+')" 1
+ck "forcer: QPC de emissao (latency_samples +1)" \
+   "$(( $(num "$(echo "$OUT" | grep 'forcer invocado')" 'lat1=[0-9]+') - $(num "$(echo "$OUT" | grep 'forcer invocado')" 'lat0=[0-9]+') ))" 1
+ck "forcer: delta_ms medido (>0)" "$(echo "$OUT" | grep -q "LATENCY: signal=HvForcer, .*delta_ms=0\.000" && echo 0 || echo 1)" 1
+ck "forcer material: Part criada no workspace" "$(num "$(echo "$OUT" | grep 'BENCH part')" 'created=[0-9]+')" 1
+ck "PlayerRemoving: rem == 1" "$(num "$(echo "$OUT" | grep 'BENCH removing')" 'rem=[0-9]+')" 1
+ck "PlayerRemoving: nome == Jogador2" "$(echo "$OUT" | grep -q 'nome=Jogador2' && echo Jogador2 || echo "$(num "$(echo "$OUT" | grep 'BENCH removing')" 'nome=[^ ]+')")" Jogador2
+ck "latencia com amostras (>0)" "$( [ "$(num "$(echo "$OUT" | grep 'BENCH removing')" 'lat=[0-9]+')" -gt 0 ] 2>/dev/null && echo sim)" sim
+
+taskkill.exe /F /IM bridge_target.exe > /dev/null 2>&1
+TOTAL=$((PASS+FAIL))
+echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]

@@ -573,11 +573,15 @@ static int seen_child_add(uint64_t parent, uint64_t child) {
     return 1;
 }
 
-static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg);
+// v1.23 (D.3): o delta e' medido a partir do instante de EMISSAO do evento (QPC capturado no ponto em
+// que o evento nasce: fim da varredura no alvo, ou a propria chamada de fire no caminho local).
+// Antes: lat_ms usava g_scan_t0_us, que e' 0.0 no caminho local (delta=0 sempre) e FICAVA VELHO
+// quando um scan antigo tinha rodado (delta inflado).
+static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg, double t_emit_us);
 static int bridge_fire(lua_State* S, const char* sig, uint64_t arg_inst, int has_arg) {
-    return bridge_fire_keyed(S, sig, 0, arg_inst, has_arg);
+    return bridge_fire_keyed(S, sig, 0, arg_inst, has_arg, qpc_us());
 }
-static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg) {
+static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg, double t_emit_us) {
     if (!S || !sig) return 0;
     int invoked = 0;
     for (int i = 0; i < g_nev; i++) {
@@ -616,7 +620,9 @@ static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uin
     }
     // v1.18: latencia = do inicio da varredura (quando o evento foi DETECTADO no alvo) ate' a chamada do
     // handler Lua. E' o numero do pedido: LATENCY: signal=... delta_ms=...
-    double lat_ms = (g_scan_t0_us > 0.0) ? (qpc_us() - g_scan_t0_us) / 1000.0 : 0.0;
+    double t_emit = (t_emit_us > 0.0) ? t_emit_us : g_scan_t0_us;
+    double lat_ms = (t_emit > 0.0) ? (qpc_us() - t_emit) / 1000.0 : 0.0;
+    if (lat_ms < 0.0) lat_ms = 0.0;
     if (invoked) {
         g_lat_sum_ms += lat_ms; g_lat_n++;
         if (lat_ms > g_lat_max_ms) g_lat_max_ms = lat_ms;
@@ -704,9 +710,9 @@ static int bridge_tick_impl(lua_State* S) {
                         if (g_nseen < 64) g_seen[g_nseen++] = c;
                         // v1.16: disparo CHAVEADO pela VA de Players (o proxy de sinal registra com a VA;
                         // handlers genericos do hv1.bridge.on tem va=0 e continuam recebendo tudo).
-                        bridge_fire_keyed(S, "PlayerAdded", players, c, 1);
+                        bridge_fire_keyed(S, "PlayerAdded", players, c, 1, g_scan_t0_us);
                         seen_child_add(players, c);                      // ChildAdded de Players tambem
-                        bridge_fire_keyed(S, "ChildAdded", players, c, 1);
+                        bridge_fire_keyed(S, "ChildAdded", players, c, 1, g_scan_t0_us);
                         acts++;
                         // CharacterAdded: o Character do Player e' um filho novo deste Player
                         uint64_t carr = r64(c + OFF_INST_CHILDREN);
@@ -721,7 +727,7 @@ static int bridge_tick_impl(lua_State* S) {
                                     char chc[64] = {0};
                                     if (!classname_of(ch, chc, sizeof(chc)) || _stricmp(chc, "Model")) continue;
                                     if (!seen_child_add(c, ch)) continue;
-                                    bridge_fire_keyed(S, "CharacterAdded", c, ch, 1);
+                                    bridge_fire_keyed(S, "CharacterAdded", c, ch, 1, g_scan_t0_us);
                                     acts++;
                                 }
                             }
@@ -756,7 +762,7 @@ static int bridge_tick_impl(lua_State* S) {
                     for (int j = 0; j < ncur; j++) if (cur[j] == g_seen[i]) { still = 1; break; }
                     if (still) { i++; continue; }
                     // v1.19: a chave do Event Bus e' a VA de PLAYERS (a do jogador que saiu deixa de valer)
-                    bridge_fire_keyed(S, "PlayerRemoving", players, g_seen[i], 1);
+                    bridge_fire_keyed(S, "PlayerRemoving", players, g_seen[i], 1, g_scan_t0_us);
                     log("PLAYER_REMOVED: ref=0x%llX (diff da lista de Players)", (unsigned long long)g_seen[i]);
                     for (int k = i; k < g_nseen - 1; k++) g_seen[k] = g_seen[k + 1];
                     g_nseen--;
@@ -777,7 +783,7 @@ static int bridge_tick_impl(lua_State* S) {
                     uint64_t ch = r64(ps + q * 8);
                     if (!is_ptr(ch)) continue;
                     if (!seen_child_add(s->remote_ref, ch)) continue;
-                    bridge_fire_keyed(S, "ChildAdded", s->remote_ref, ch, 1);
+                    bridge_fire_keyed(S, "ChildAdded", s->remote_ref, ch, 1, g_scan_t0_us);
                     acts++;
                 }
             }

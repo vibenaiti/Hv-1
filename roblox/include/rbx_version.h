@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.21"   // release do produto (v1.21 = "SMC na .text + PlayerRemoving fechado")
-#define RBX_CLI_VERSION      "1.21"
+#define RBX_EXECUTOR_VERSION "1.23"   // release do produto (v1.23 = "CONTEXT integral + resolver de exports + bancada v123")
+#define RBX_CLI_VERSION      "1.23"

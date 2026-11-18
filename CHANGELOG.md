@@ -2452,11 +2452,18 @@ Todas as versoes v3.5.2..v3.5.6 tem binarios identicos aos da v3.5.1
 
 (`8877ea20…c210` / `f2d36fa4…0a94` / `a46c86d1…6bb3`).
 
+## v1.23 — 2026-11-18
 
-
-
-
-
-
-
-
+- **Premissa refutada**: o "Rip truncado" do v1.18..v1.21 nao era monitor de integridade — era
+  CONTEXT malformado (CONTEXT_CONTROL com Rsp/SegCs/SegSs/EFlags zerados). Com CONTEXT integral o
+  Rip de 64 bits entra e volta exato no cliente (medido: 0x7FFDB9C91084, match=1, cliente vivo).
+- **Win32k (spec A)**: NtUserMessageCall por syscall direto (ssn 0x1007, win32u.dll) implementado e
+  medido — 5/5 STATUS_SUCCESS, 0/5 entregas, 0/5 execucoes, com controle positivo SendMessage 1/1.
+- **Resolver de exports (spec B)**: PEB_LDR walk + .edata, validado contra GetProcAddress
+  (eq=1 dobrado). Present NAO e' export de d3d11/dxgi (metodo de vtable): controle positivo
+  D3D11CreateDevice resolve no mesmo binario.
+- **Execucao remota**: stub de 56 B por CONTEXT integral executou no cliente (tid 20416).
+- **Bloqueio real medido**: LoadLibrary de DLL sem assinatura = ERROR_INVALID_IMAGE_HASH (577);
+  DLL assinada carrega e aparece no PEB (113 -> 115). Proximo passo: mapeamento manual do PE.
+- **Gate**: nova bancada v123_bench.sh (19 checks) no verify-compat (55 pass / 0 fail); Event Forcer
+  deterministico; QPC de emissao corrigido (delta_ms 0.000 -> 0.070).

@@ -177,5 +177,11 @@ echo "$V118" | grep -qE "LATENCY: signal=[A-Za-z]+, src=0x[0-9A-F]+, delta_ms=[0
 echo "$V118" | grep -qE "PLAYER_REMOVED: ref=0x|rem_detected=0"; ck "PlayerRemoving: diff (detectou a saida ou o alvo nao removeu nesta rodada)" $? 0
 
 
+echo
+echo "== v1.23: resolver de exports (B), CONTEXT integral (A), Win32k (A), forcer/PlayerRemoving (C/D) =="
+V123=$(bash roblox/tool/v123_bench.sh "${1:-}" 2>&1); V123RC=$?
+echo "$V123" | grep -E "V123BENCH (FAIL|RESULT)" | sed 's/^/    /'
+ck "v123 bench completo (checks=19 fail=0)" "$V123RC" 0
+
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]
