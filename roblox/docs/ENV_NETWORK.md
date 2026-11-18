@@ -142,3 +142,47 @@ log: erros_de_rede=0 | Got https://setup-ak.rbxcdn.com as the optimal base URL
 
 **Reverter**: a pasta antiga está em `%LOCALAPPDATA%\Fishstrap.old-20261118-105507` e a config em
 `C:/hv/fishstrap-backup-20261118-105507`.
+
+## 8. Segunda queixa: `clientsettings.roblox.com:443` (o host de FALLBACK) tambem expirando
+
+Erro relatado (mesma cadeia, agora no fallback):
+
+```
+System.Net.Http.HttpRequestException: A connection attempt failed because the connected party did not
+properly respond after a period of time ... (clientsettings.roblox.com:443)
+  ---> System.Net.Sockets.SocketException: ...
+```
+
+Medido: **nao e' o host, e' a perda aleatoria de TCP/443**. Rodando 4 tentativas por IP com
+`curl --resolve` (imune a DNS/hosts), o MESMO IP muda de taxa entre minutos:
+
+```
+clientsettingscdn.roblox.com:  108.138.14.89 -> 3/4 (depois 1/4) | 108.138.14.49 -> 1/4 (depois 2/4)
+                               108.138.14.25 -> 0/4 | 23.202.25.127 -> 0/4
+clientsettings.roblox.com:     128.116.45.3 (DoH atual) -> 1/4 (depois 2/4) | 128.116.86.3 -> 0/4
+setup.rbxcdn.com:              92.123.8.205 -> 1/3 | 92.123.8.196 -> 3/3 (numa janela) / 1/3 (noutra)
+```
+
+Correcao aplicada: o bloco do hosts agora tem **varios candidatos por host, do melhor medido para o pior**
+(o Windows tenta em ordem, entao mais linhas = mais chance por chamada):
+
+```
+108.138.14.89 / 108.138.14.49 / 23.202.25.127   clientsettingscdn.roblox.com
+128.116.45.3 / 128.116.86.3                     clientsettings.roblox.com
+92.123.8.205 / 92.123.8.196                     setup.rbxcdn.com
+```
+
+Veredito com a URL real (4 tentativas, ja' com os pinos novos):
+`clientsettingscdn -> 200 200 000 000`, `clientsettings -> 000 000 000 200`, `setup.rbxcdn -> 000 000 000 403`.
+
+E a verificacao de launch (retentativa do `start_fishstrap.sh`):
+
+```
+ATTEMPT 1: SUCESSO (cliente_rodando, t~6s)
+FISHSTRAP_OK: cliente rodando apos 1 tentativa(s)
+log: erros_de_rede=0 | optimal base URL = setup-aws.rbxcdn.com | GetInfo: Getting deploy info
+```
+
+**Ponto fraco que fica:** ~50% das chamadas ainda falham por perda upstream; o que impede a UI de travar e'
+a retentativa (o Fishstrap nao retenta sozinho) — 3 tentativas cobrem ~87% se cada uma valer 50%, e o
+`launch_client.sh` cobre o resto sem rede.
