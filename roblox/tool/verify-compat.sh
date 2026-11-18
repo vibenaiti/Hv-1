@@ -129,5 +129,17 @@ echo "$OUT" | grep -q "^ACE PARTIAL lock=false telemetry=true"; ck "Ace: modo pa
 echo "$OUT" | grep -q "ACE DONE"; ck "Ace: rodou ate' o fim" $? 0
 
 echo
+echo "== v1.15: polyfill syn.* + rotacao 12 floats =="
+OUT=$("$HOST" --exec "$(cat roblox/tool/baits/syn_compat_check.luau)" 2>&1)
+echo "$OUT" | grep -E "^(SYN|ROT|UI_)" | sed "s/^/    /"
+echo "$OUT" | grep -q "SYN fns=true"; ck "syn.* com as 4 funcoes no ambiente" $? 0
+echo "$OUT" | grep -q "SYN destroy=false vivo=true"; ck "syn.protect_gui recusa Destroy (vivo=true)" $? 0
+echo "$OUT" | grep -q "SYN_PROTECTED: gui preserved"; ck "log SYN_PROTECTED: gui preserved" $? 0
+echo "$OUT" | grep -q "ROT ok=true forma12=true"; ck "rotacao 90y + forma de 12 args" $? 0
+echo "$OUT" | grep -q "UI_CREATE: class=ScreenGui"; ck "diagnostico UI_CREATE emitido" $? 0
+echo "$OUT" | grep -q "UI_PARENT_CHECK: player_gui_found="; ck "diagnostico UI_PARENT_CHECK emitido" $? 0
+echo "$OUT" | grep -q "SYN_POLYFILL"; ck "log SYN_POLYFILL do registrador" $? 0
+echo "$OUT" | grep -qE "ROT roundtrip right.z=-1\.000000"; ck "rotacao ida e volta (right.z=-1)" $? 0
+
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]

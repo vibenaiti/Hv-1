@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.14"   // release do produto (v1.14 = "UI Idempotente")
-#define RBX_CLI_VERSION      "1.14"
+#define RBX_EXECUTOR_VERSION "1.15"   // release do produto (v1.15 = "Compat de API + Rotacao")
+#define RBX_CLI_VERSION      "1.15"

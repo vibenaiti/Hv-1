@@ -76,7 +76,7 @@ DONE=$(echo "$OUT" | grep -o 'SMOKE DONE pass=[0-9]* fail=[0-9]*' | head -1)
 ck "smoke acoplado: fail == 0" "$(echo "$DONE" | sed -n 's/.*fail=\([0-9]*\).*/\1/p')" 0
 echo "$OUT" | grep -q "SMOKE PASS camera.tarefa_rodou"; ck "task.spawn moveu a Camera (LocalScript virtual)" $? 0
 echo "$OUT" | grep -q "SMOKE PASS camera.readback_confirmou"; ck "readback confirmou o CFrame da Camera" $? 0
-echo "$OUT" | grep -qE "CFRAME_BRIDGE: target=0.0,100.0,0.0 \(assign em Camera/camera\), remote_ref=0x[0-9A-F]+, write_ok=true, readback=ok"; ck "log CFRAME_BRIDGE mode=camera write_ok+readback" $? 0
+echo "$OUT" | grep -qE "CFRAME_BRIDGE: target=0.0,100.0,0.0.*\(assign em Camera/camera\), remote_ref=0x[0-9A-F]+, write_ok=true, readback=ok"; ck "log CFRAME_BRIDGE mode=camera write_ok+readback" $? 0
 echo "    $(echo "$OUT" | grep -oE 'CFRAME_BRIDGE: target=0.0,100.0,0.0[^)]*' | head -1)"
 
 echo "== 5. round trip do valor (escreve .CFrame e le de volta) =="
