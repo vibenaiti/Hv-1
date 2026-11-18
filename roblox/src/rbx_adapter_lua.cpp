@@ -339,8 +339,24 @@ static const char* kPreludeJson =
     "        local payload = J.encode(cfg)\n"
     "        local f = path or DEF\n"
     "        if type(writefile) ~= \"function\" then error(\"save_settings: writefile indisponivel\", 0) end\n"
+    "        -- v1.17: ESCRITA ATOMICA (write-through): grava no .tmp, fecha, e RENOMEIA por cima. Se o processo\n"
+    "        -- morrer no meio, o settings.json antigo continua intacto (nunca fica parcial).\n"
+    "        local tmp = f .. \".tmp\"\n"
+    "        writefile(tmp, payload)\n"
+    "        local mv = hv1 and hv1.fs_move\n"
+    "        if type(mv) == \"function\" then\n"
+    "            local ok, err = pcall(mv, tmp, f)\n"
+    "            if not ok then\n"
+    "                -- sem rename: cai para o caminho direto, mas DECLARA no retorno que nao foi atomico\n"
+    "                writefile(f, payload)\n"
+    "                if type(delfile) == \"function\" then pcall(delfile, tmp) end\n"
+    "                return #payload, f, \"nao-atomico: \" .. tostring(err)\n"
+    "            end\n"
+    "            return #payload, f, \"atomico\"\n"
+    "        end\n"
     "        writefile(f, payload)\n"
-    "        return #payload, f\n"
+    "        if type(delfile) == \"function\" then pcall(delfile, tmp) end\n"
+    "        return #payload, f, \"nao-atomico: fs_move ausente\"\n"
     "    end\n"
     "    function hv1.load_settings(path)\n"
     "        local env = getgenv and getgenv() or _G\n"
@@ -356,6 +372,7 @@ static const char* kPreludeJson =
     "    end\n"
     "end\n";
 extern "C" const char* rbx_json_prelude() { return kPreludeJson; }
+
 
 
 

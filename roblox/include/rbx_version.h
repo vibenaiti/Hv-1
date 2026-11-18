@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.16"   // release do produto (v1.16 = "APC + sinais + settings + algebra")
-#define RBX_CLI_VERSION      "1.16"
+#define RBX_EXECUTOR_VERSION "1.17"   // release do produto (v1.17 = "Poke + latencia de sinais + save atomico")
+#define RBX_CLI_VERSION      "1.17"

@@ -90,6 +90,28 @@ static int g_proxies = 0, g_proxy_gc = 0;
 static int g_dedup_hits = 0, g_dedup_merged = 0, g_reaped = 0, g_adopted = 0;
 static int g_syn_protected = 0, g_syn_index = 0, g_syn_refused = 0;   // v1.15
 static int g_sig_connects = 0, g_sig_disconnects = 0;                 // v1.16
+// v1.17: varredura do Event Bus com intervalo configuravel + deduplicacao de rajada
+static int    g_sig_interval_ms = 16;      // padrao 16 ms (~60 FPS); hv1.signal.set_interval(ms)
+static double g_sig_last_scan_us = 0;
+static int    g_sig_dedup = 0;
+static double qpc_us();      // v1.17 (definida mais abaixo; a deduplicacao do Event Bus usa o mesmo relogio)
+struct BrDedup { char sig[32]; uint64_t va; double t_us; };
+static BrDedup g_dedup[32];
+static int     g_ndedup = 0;
+// true = a rajada deve ser IGNORADA (mesmo sinal+VA disparado ha' menos de 10 ms)
+static int dedup_block(const char* sig, uint64_t va) {
+    double now = qpc_us();
+    for (int i = 0; i < g_ndedup; i++) {
+        if (!_stricmp(g_dedup[i].sig, sig) && g_dedup[i].va == va) {
+            if (now - g_dedup[i].t_us < 10000.0) { g_sig_dedup++; return 1; }
+            g_dedup[i].t_us = now;
+            return 0;
+        }
+    }
+    if (g_ndedup < 32) { strncpy_s(g_dedup[g_ndedup].sig, sizeof(g_dedup[0].sig), sig, _TRUNCATE);
+                         g_dedup[g_ndedup].va = va; g_dedup[g_ndedup].t_us = now; g_ndedup++; }
+    return 0;
+}
 
 // ---- v1.14: idempotencia de UI por lua_State ----
 // Assinatura = (dono, ClassName, Name). O dono e' o lua_State que criou: dois scripts em estados
@@ -559,6 +581,8 @@ static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uin
         // v1.16: registro POR VIRTUAL ADDRESS da origem (pedido: "usando a VA como chave"). va==0 no
         // handler = qualquer origem (o hv1.bridge.on de sempre).
         if (g_ev[i].va && src_va && g_ev[i].va != src_va) continue;
+        // v1.17: deduplicacao de rajada — o engine pode disparar o mesmo sinal varias vezes por frame
+        if (dedup_block(sig, src_va)) continue;
         push_ref_value(S, g_ev[i].ref);
         if (!lua_isfunction(S, -1)) { lua_pop(S, 1); continue; }
         int nargs = 0;
@@ -630,7 +654,8 @@ static int bridge_tick_impl(lua_State* S) {
             }
         }
     }
-    if (S && attached()) {                        // varredura de filhos: PlayerAdded / ChildAdded / CharacterAdded
+    if (S && attached() && (qpc_us() - g_sig_last_scan_us) >= (double)g_sig_interval_ms * 1000.0) {
+        g_sig_last_scan_us = qpc_us();            // v1.17: intervalo configuravel (padrao 16 ms)
         uint64_t dm = datamodel();
         if (is_ptr(dm)) {
             uint64_t players = find_child(dm, "Players");
@@ -824,6 +849,24 @@ extern "C" int rbx_bridge_signal_proxy(lua_State* S, unsigned long long va, cons
     const char* sn = signal_name_for(cls, key);
     if (!sn) return 0;
     push_signal_proxy(S, sn, (uint64_t)va);
+    return 1;
+}
+
+// hv1.signal.set_interval(ms) -> ms anterior (v1.17). 0/negativo volta ao padrao 16 ms.
+static int l_br_set_interval(lua_State* S) {
+    int ms = (int)luaL_optinteger(S, 1, 16);
+    int old = g_sig_interval_ms;
+    g_sig_interval_ms = (ms <= 0) ? 16 : (ms > 1000 ? 1000 : ms);
+    log("SIGNAL_INTERVAL: varredura do Event Bus de %d ms -> %d ms", old, g_sig_interval_ms);
+    lua_pushinteger(S, old);
+    return 1;
+}
+static int l_br_sig_stats(lua_State* S) {
+    lua_newtable(S);
+    lua_pushstring(S, "interval_ms"); lua_pushinteger(S, g_sig_interval_ms); lua_settable(S, -3);
+    lua_pushstring(S, "dedup_skipped"); lua_pushinteger(S, g_sig_dedup); lua_settable(S, -3);
+    lua_pushstring(S, "connects"); lua_pushinteger(S, g_sig_connects); lua_settable(S, -3);
+    lua_pushstring(S, "disconnects"); lua_pushinteger(S, g_sig_disconnects); lua_settable(S, -3);
     return 1;
 }
 
@@ -1513,6 +1556,13 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "playergui",       l_br_playergui);
     RBX_REG(S, "sig_connect",     l_br_sig_connect);
     lua_setfield(S, -2, "bridge");
+    // v1.17: hv1.signal.set_interval(ms) / hv1.signal.stats() — o DONO do dispatcher e' a Ponte, entao a
+    // configuracao mora aqui (mesmo motivo do factory/slots: um dono so' para o mesmo estado).
+    lua_newtable(S);
+    RBX_REG(S, "set_interval", l_br_set_interval);
+    RBX_REG(S, "stats",        l_br_sig_stats);
+    RBX_REG(S, "connect",      l_br_sig_connect);
+    lua_setfield(S, -2, "signal");
     lua_pop(S, 1);
 }
 

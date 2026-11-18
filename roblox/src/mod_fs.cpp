@@ -83,6 +83,22 @@ static int write_impl(lua_State* L, bool append) {
 static int l_writefile(lua_State* L)  { return write_impl(L, false); }
 static int l_appendfile(lua_State* L) { return write_impl(L, true); }
 
+// v1.17: rename/move DENTRO do sandbox — e' o passo que torna o save_settings ATOMICO (o pedido: escrever
+// em .tmp, fechar, e so' entao renomear com substituicao). MoveFileEx com MOVEFILE_REPLACE_EXISTING e'
+// atomico no mesmo volume.
+static int l_fs_move(lua_State* L) {
+    const char* from = luaL_checkstring(L, 1);
+    const char* to   = luaL_checkstring(L, 2);
+    char pfrom[MAX_PATH], pto[MAX_PATH];
+    if (!safe_path(from, pfrom, sizeof(pfrom))) return RBX_ERR(L, "fs_move: origem invalida: %s", from);
+    if (!safe_path(to,   pto,   sizeof(pto)))   return RBX_ERR(L, "fs_move: destino invalido: %s", to);
+    if (!MoveFileExA(pfrom, pto, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return RBX_ERR(L, "fs_move falhou (err=%lu) %s -> %s", GetLastError(), from, to);
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int l_isfile(lua_State* L) {
     char path[MAX_PATH];
     if (!safe_path(luaL_checkstring(L, 1), path, sizeof(path))) { lua_pushboolean(L, 0); return 1; }
@@ -196,6 +212,12 @@ void register_fs(lua_State* L) {
     RBX_REG(L, "makefolder", l_makefolder);
     RBX_REG(L, "delfile",    l_delfile);
     RBX_REG(L, "delfolder",  l_delfolder);
+    // hv1.fs_move(origem, destino) — rename atomico dentro do sandbox (v1.17)
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_pushcfunction(L, l_fs_move);
+    lua_setfield(L, -2, "fs_move");
+    lua_pop(L, 1);
     RBX_REG(L, "listfiles",  l_listfiles);
     RBX_REG(L, "loadfile",   l_loadfile);
     RBX_REG(L, "dofile",     l_dofile);

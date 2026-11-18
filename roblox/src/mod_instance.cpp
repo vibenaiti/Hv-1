@@ -1143,19 +1143,32 @@ static void cf_cross3(const float a[3], const float b[3], float out[3]) {
 static void cf_dot3(const float a[3], const float b[3], float* out) { *out = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
 static void cf_vec3(const float p[3], const float q[3], float out[3]) { out[0]=p[0]-q[0]; out[1]=p[1]-q[1]; out[2]=p[2]-q[2]; }
 // CFrame.lookAt(pos, alvo [, up]) — alinha -Z (LookVector) com (alvo - pos)
+// v1.17: base ORTONORMAL por Gram-Schmidt e politica para o caso DEGENERADO (visao paralela ao up): o
+// up de referencia e' trocado por outro eixo (Y -> Z -> X) em vez de cair num "right fixo" arbitrario.
 static int cf_lookat(lua_State* S) {
     V3* pos = tov3(S, 1);
     V3* tgt = tov3(S, 2);
     float up[3] = {0, 1, 0};
     if (ud_is(S, 3, "RBX.Vector3")) { V3* u = tov3(S, 3); up[0] = u->x; up[1] = u->y; up[2] = u->z; }
-    float f[3] = { tgt->x - pos->x, tgt->y - pos->y, tgt->z - pos->z };
-    cf_norm3(f);
-    if (fabsf(f[0]) < 1e-9f && fabsf(f[1]) < 1e-9f && fabsf(f[2]) < 1e-9f) { lua_pushnil(S); return 1; }
-    float back[3]; back[0] = -f[0]; back[1] = -f[1]; back[2] = -f[2];
-    float right[3]; cf_cross3(up, back, right);
-    if (fabsf(right[0]) < 1e-6f && fabsf(right[1]) < 1e-6f && fabsf(right[2]) < 1e-6f) { right[0] = 1; right[1] = 0; right[2] = 0; }
+    cf_norm3(up);
+    float back[3] = { pos->x - tgt->x, pos->y - tgt->y, pos->z - tgt->z };   // -Look
+    cf_norm3(back);
+    if (fabsf(back[0]) < 1e-12f && fabsf(back[1]) < 1e-12f && fabsf(back[2]) < 1e-12f) { lua_pushnil(S); return 1; }
+    float right[3];
+    cf_cross3(up, back, right);
+    float rn = sqrtf(right[0]*right[0] + right[1]*right[1] + right[2]*right[2]);
+    if (rn < 1e-6f) {                                  // DEGENERADO: visao paralela ao up de referencia
+        // escolhe o eixo alternativo: se o up informado e' (quase) Y, usa Z; senao usa Y
+        float alt[3] = {0, 0, 1};
+        if (fabsf(up[1]) < 0.9f) { alt[0] = 0; alt[1] = 1; alt[2] = 0; }
+        if (fabsf(up[2]) > 0.9f)  { alt[0] = 1; alt[1] = 0; alt[2] = 0; }
+        cf_cross3(alt, back, right);
+        rn = sqrtf(right[0]*right[0] + right[1]*right[1] + right[2]*right[2]);
+        if (rn < 1e-6f) { right[0] = 1; right[1] = 0; right[2] = 0; rn = 1; }
+    }
     cf_norm3(right);
-    float upo[3]; cf_cross3(back, right, upo);
+    float upo[3]; cf_cross3(back, right, upo);         // Gram-Schmidt: up' = back x right (ortonormal)
+    cf_norm3(upo);
     float cf[12] = { right[0], upo[0], back[0],
                      right[1], upo[1], back[1],
                      right[2], upo[2], back[2],

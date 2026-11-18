@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "injector_apc_poke.h"   // v1.17: poke por SetThreadContext
 
 typedef LONG NTSTATUS;
 typedef NTSTATUS(NTAPI* pNtQueueApcThread)(HANDLE, PVOID, PVOID, PVOID, PVOID);
@@ -168,6 +169,22 @@ int main(int argc, char** argv) {
             CloseHandle(h2);
         }
         printf("APC broadcast: %d threads com APC enfileirado, %d recusadas\n", ok, fail);
+    }
+
+    // 4d) POKE: forca a thread principal a processar a fila de APC (SetThreadContext -> NtTestAlert)
+    {
+        unsigned long long ntbase_t = module_base_in(pid, "ntdll.dll");
+        HMODULE nt_our = GetModuleHandleA("ntdll.dll");
+        FARPROC ta_our = nt_our ? GetProcAddress(nt_our, "NtTestAlert") : NULL;
+        if (ntbase_t && ta_our) {
+            unsigned long long rva = (unsigned long long)(uintptr_t)ta_our - (unsigned long long)(uintptr_t)nt_our;
+            unsigned long long ta_t = ntbase_t + rva;
+            printf("POKE ntdll alvo=0x%llX NtTestAlert=0x%llX (rva=0x%llX)\n", ntbase_t, ta_t, rva);
+            poke_thread(hp, tid, ta_t);
+            if (module_present(pid, "hv1_native.dll")) printf("POKE_OK: modulo carregado apos o poke\n");
+        } else {
+            printf("POKE: ntdll/NtTestAlert nao resolvidos (base=0x%llX) - poke nao tentado\n", ntbase_t);
+        }
     }
 
     // 5) triggering: empurrao + janela longa (o APC roda quando a thread ficar alertable)

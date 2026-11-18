@@ -152,9 +152,23 @@ echo "$V16OUT" | grep -qF "V16 roundtrip speed=1.50 esp=true nested.a=1"; ck "lo
 echo "$V16OUT" | grep -qF "V16 merge novo=1 speed=1.5"; ck "load_settings: deep merge preserva o resto" $? 0
 echo "$V16OUT" | grep -qF "V16 recusa_funcao=true recusa_metatable=true"; ck "json recusa funcao e metatable" $? 0
 echo "$V16OUT" | grep -qF "V16 decode_plano=true"; ck "json decodifica plano (sem metatable)" $? 0
-echo "$V16OUT" | grep -qF "V16 lookAt look=(1.000000,0.000000,0.000000)"; ck "CFrame.lookAt alinha o LookVector" $? 0
+echo "$V16OUT" | grep -qE "V16 lookAt look=\(1\.000000,-?0\.000000,-?0\.000000\)"; ck "CFrame.lookAt alinha o LookVector" $? 0
 echo "$V16OUT" | grep -qF "V16 tospace world=(1.000,10.000,0.000) objeto=(0.000000,0.000000,-1.000000)"; ck "ToWorldSpace/ToObjectSpace sao inversos" $? 0
 echo "$V16OUT" | grep -qF "V16 inverse_identidade p=(0.000000,0.000000,0.000000)"; ck "inverse * cf = identidade" $? 0
+
+echo "== v1.17: save atomico (crash no meio) + intervalo do dispatcher =="
+ATOMOUT=$(bash roblox/tool/atomic_save_test.sh "$PWD" 2>&1)
+echo "$ATOMOUT" | sed "s/^/    /"
+echo "$ATOMOUT" | grep -qF "PASS atomico: original intacto apos crash no meio"; ck "crash no meio: original intacto" $? 0
+echo "$ATOMOUT" | grep -qF "PASS tmp residual presente"; ck "tmp residual prova a interrupcao" $? 0
+echo "$ATOMOUT" | grep -qF "PASS rename concluiu (conteudo novo)"; ck "rename conclui no save bom" $? 0
+echo "$ATOMOUT" | grep -qF "PASS sem .tmp residual apos o save bom"; ck "sem tmp residual apos o save bom" $? 0
+INT=$("$HOST" --run roblox/tool/baits/v117_interval_check.luau 2>&1)
+echo "$INT" | grep -E "^V117INT" | sed "s/^/    /"
+echo "$INT" | grep -qF "V117INT default=16 antigo=16 novo=8"; ck "hv1.signal.set_interval aplica (16 -> 8)" $? 0
+echo "$INT" | grep -qF "V117INT reset_antigo=8 reset_novo=16"; ck "set_interval(0) volta ao padrao 16" $? 0
+DEG=$("$HOST" --run roblox/tool/baits/v117_degenerate_check.luau 2>&1)
+echo "$DEG" | grep -qF "V117DEG up_nil=false ortogonal=true unitarios=true"; ck "lookAt degenerado: base ortonormal com up alternativo" $? 0
 
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]

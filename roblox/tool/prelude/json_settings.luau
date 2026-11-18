@@ -179,8 +179,24 @@ do
         local payload = J.encode(cfg)
         local f = path or DEF
         if type(writefile) ~= "function" then error("save_settings: writefile indisponivel", 0) end
+        -- v1.17: ESCRITA ATOMICA (write-through): grava no .tmp, fecha, e RENOMEIA por cima. Se o processo
+        -- morrer no meio, o settings.json antigo continua intacto (nunca fica parcial).
+        local tmp = f .. ".tmp"
+        writefile(tmp, payload)
+        local mv = hv1 and hv1.fs_move
+        if type(mv) == "function" then
+            local ok, err = pcall(mv, tmp, f)
+            if not ok then
+                -- sem rename: cai para o caminho direto, mas DECLARA no retorno que nao foi atomico
+                writefile(f, payload)
+                if type(delfile) == "function" then pcall(delfile, tmp) end
+                return #payload, f, "nao-atomico: " .. tostring(err)
+            end
+            return #payload, f, "atomico"
+        end
         writefile(f, payload)
-        return #payload, f
+        if type(delfile) == "function" then pcall(delfile, tmp) end
+        return #payload, f, "nao-atomico: fs_move ausente"
     end
     function hv1.load_settings(path)
         local env = getgenv and getgenv() or _G

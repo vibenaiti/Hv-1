@@ -1,3 +1,7 @@
+echo "== v1.17: lookAt degenerado (visao paralela ao up) =="
+DEG=$("$HOST" --run roblox/tool/baits/v117_degenerate_check.luau 2>&1)
+echo "$DEG" | grep -qF "V117DEG look=(-0,1,-0)"; ck "lookAt degenerado devolve look (0,1,0)" $? 0
+
 #!/usr/bin/env bash
 # verify-smoke.sh — gate do hv-1 v1.13 ("Execução Mínima": UI + Estado de ponta a ponta).
 #
