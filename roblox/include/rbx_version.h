@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.23"   // release do produto (v1.23 = "CONTEXT integral + resolver de exports + bancada v123")
-#define RBX_CLI_VERSION      "1.23"
+#define RBX_EXECUTOR_VERSION "1.24"   // release do produto (v1.24 = "manual PE mapping + censo de hooks + BYOVD medido")
+#define RBX_CLI_VERSION      "1.24"

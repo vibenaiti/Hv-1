@@ -20,6 +20,7 @@
 #include "injector_apc_poke_v119.h"
 #include "injector_apc_smem_v120.h"
 #include "injector_apc_v123.h"
+#include "injector_apc_v124.h"
 
 // ------------------------------------------------------------------ processo / threads
 static DWORD find_pid(const char* exe) {
@@ -143,6 +144,27 @@ static int selftest_exports(void) {
     return ok ? 0 : 1;
 }
 
+// ------------------------------------------------------------------ selftest do heuristico por VTABLE
+// Carrega d3d11/dxgi NO NOSSO processo, le as secoes pelo PEB e valida as faixas. Nao depende do
+// cliente: prova que a leitura de .text/.rdata por secao (base da heuristica B) esta' correta.
+static int selftest_vt(void) {
+    HANDLE hp = GetCurrentProcess();
+    LoadLibraryA("d3d11.dll");
+    LoadLibraryA("dxgi.dll");
+    static V123Mod mods[192];
+    int n = v123_peb_modules(hp, mods, 192);
+    V124Vt vt;
+    int ok = v124_vt_init(hp, mods, n, &vt);
+    int sane = 0;
+    if (vt.d3d11_base && vt.d3d11_text_lo > vt.d3d11_base && vt.d3d11_text_hi > vt.d3d11_text_lo &&
+        vt.d3d11_rdata_hi > vt.d3d11_rdata_lo) sane = 1;
+    printf("V124 SELFTEST_VT modules=%d ok=%d d3d11_base=0x%llX text=[0x%llX,0x%llX) rdata=[0x%llX,0x%llX) dxgi_base=0x%llX\n",
+           n, ok, vt.d3d11_base, vt.d3d11_text_lo, vt.d3d11_text_hi, vt.d3d11_rdata_lo, vt.d3d11_rdata_hi,
+           vt.dxgi_base);
+    printf("V124 SELFTEST_VT RESULT ok=%d sane=%d\n", ok, sane);
+    return sane ? 0 : 1;
+}
+
 // ------------------------------------------------------------------ scan (read-only no alvo)
 static int scan_target(DWORD pid) {
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
@@ -194,6 +216,7 @@ static int scan_target(DWORD pid) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);   // sem buffer: crash no meio nao engole o log
     const char* exe = "RobloxPlayerBeta.exe";
     const char* dll = "C:\\hv\\hv1_native.dll";
     const char* mode = "apc";
@@ -201,6 +224,7 @@ int main(int argc, char** argv) {
     unsigned long fnid = 1;
     int stage = 1;
     int arm_b = 0;
+    unsigned long long force_base = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dll") && i + 1 < argc) dll = argv[++i];
@@ -209,9 +233,12 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--fnid") && i + 1 < argc) fnid = (unsigned long)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stage") && i + 1 < argc) stage = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--arm-b")) arm_b = 1;
+        else if (!strcmp(argv[i], "--base") && i + 1 < argc) force_base = _strtoui64(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--selftest-exports")) mode = "selftest-exports";
+        else if (!strcmp(argv[i], "--selftest-vt")) mode = "selftest-vt";
     }
     if (!strcmp(mode, "selftest-exports")) return selftest_exports();
+    if (!strcmp(mode, "selftest-vt")) return selftest_vt();
 
     if (!pid) pid = find_pid(exe);
     if (!pid) { printf("APC_FAIL: processo %s nao encontrado\n", exe); return 2; }
@@ -443,6 +470,206 @@ int main(int argc, char** argv) {
         CloseHandle(ht);
         CloseHandle(hp);
         return alive ? 0 : 20;
+    }
+
+// ================================================================ MODO map (v1.24: manual PE mapping)
+    // Fluxo: PEB do alvo -> NtAllocateVirtualMemory -> escreve headers/secoes -> relocs -> IAT
+    // resolvida no alvo -> protecoes por secao -> DllMain executado por stub (Rip redirecionado com
+    // CONTEXT integral) -> Event de prova.
+    if (!strcmp(mode, "map")) {
+        V124Sys vs;
+        if (!v124_sys_init(&vs)) { printf("V124 MAP_FAIL: syscalls nao resolvidas\n"); CloseHandle(hp); return 16; }
+        V124Map m;
+        if (!v124_map(hp, dll, mods, nmods, &vs, &m, force_base)) {
+            printf("V124 MAP_FAIL: %s\n", m.err);
+            DWORD ec0 = 0;
+            printf("V124 MAP alive_after_fail=%d exit=0x%lX\n", v123_alive(pid, &ec0), ec0);
+            CloseHandle(hp);
+            return 17;
+        }
+        int ok_ev = 0; const char* evfrom = "?";
+        unsigned long ssn_setev2 = ssn_of("NtSetEvent", &ok_ev, &evfrom);
+        HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE ev2r = NULL;
+        if (!ev2 || !DuplicateHandle(GetCurrentProcess(), ev2, hp, &ev2r, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            printf("V124 MAP_FAIL: event/dup err=%lu\n", GetLastError());
+            CloseHandle(hp);
+            return 18;
+        }
+        unsigned long long ntbase2 = module_base_in(pid, "ntdll.dll");
+        static V123Cand cand[8];
+        int nc = v123_wait_candidates(pid, ntbase2, cand, 8);
+        printf("V124 MAP cands=%d\n", nc);
+        int ran = 0;
+        for (int i = 0; i < nc && i < 4; i++) {
+            unsigned long long stub = 0; int ssz = 0;
+            if (!v124_dllmain_stub(hp, m.entry, m.base, (unsigned long long)(uintptr_t)ev2r,
+                                   ssn_setev2, cand[i].rip, &stub, &ssz)) break;
+            unsigned long long orig = 0;
+            if (!v123_poke_full(hp, cand[i].tid, &sy, stub, &orig)) { continue; }
+            PostThreadMessageA(cand[i].tid, WM_NULL, 0, 0);
+            DWORD w = WaitForSingleObject(ev2, 1500);
+            printf("V124 MAP try=%d tid=%lu fn=%s wait=%lu dllmain_retornou=%d\n",
+                   i, cand[i].tid, cand[i].fn ? cand[i].fn : "?", w, w == WAIT_OBJECT_0 ? 1 : 0);
+            if (w == WAIT_OBJECT_0) { ran = 1; break; }
+            v123_restore_rip(hp, cand[i].tid, &sy, orig);
+        }
+        // prova independente: o DllMain da imagem mapeada cria/sinaliza Global\hv124_map_<pid>
+        char nm[96];
+        _snprintf_s(nm, sizeof(nm), _TRUNCATE, "Global\\hv124_map_%lu", pid);
+        HANDLE named = OpenEventA(SYNCHRONIZE, FALSE, nm);
+        int named_ok = 0;
+        if (named) { named_ok = (WaitForSingleObject(named, 0) == WAIT_OBJECT_0) ? 1 : 0; CloseHandle(named); }
+        DWORD ec = 0; int alive = v123_alive(pid, &ec);
+        printf("V124 RESULT dllmain_retornou=%d evento_nomeado=%s sinalizado=%d base=0x%llX entry=0x%llX "
+               "secoes=%d relocs=%d imports=%d alive_after=%d exit=0x%lX\n",
+               ran, nm, named_ok, m.base, m.entry, m.sections, m.relocs,
+               m.imports_by_name + m.imports_by_ord, alive, ec);
+        CloseHandle(ev2);
+        CloseHandle(hp);
+        return (ran && named_ok && alive) ? 0 : 19;
+    }
+
+// ================================================================ MODO unhook (v1.24)
+    // Medido: no cliente, ntdll!NtCreateSection comeca com E9 (jmp rel32) em vez do stub
+    // 4C 8B D1 B8 4A 00 00 00... -> existe INLINE HOOK de user-mode no caminho de criacao de secao
+    // de imagem. Isso explica o ERROR_INVALID_IMAGE_HASH (577) sem nenhum componente de kernel.
+    // Aqui: salva os bytes atuais do alvo, restaura o prologo ORIGINAL (lido da nossa ntdll, mesma
+    // versao), e verifica por releitura. `--restore` devolve os bytes do hook (desfaz).
+    if (!strcmp(mode, "unhook")) {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        unsigned char* own = nt ? (unsigned char*)GetProcAddress(nt, "NtCreateSection") : NULL;
+        if (!own) { printf("V124 UNHOOK_FAIL: export local ausente\n"); CloseHandle(hp); return 20; }
+        unsigned long long rva = (unsigned long long)(uintptr_t)own - (unsigned long long)(uintptr_t)nt;
+        unsigned long long tbase = module_base_in(pid, "ntdll.dll");
+        unsigned long long tva = tbase + rva;
+        const int N = 32;
+        unsigned char orig[32], cur[32];
+        memcpy(orig, own, N);
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(hp, (LPCVOID)(uintptr_t)tva, cur, N, &got) || got != N) {
+            printf("V124 UNHOOK_FAIL: leitura do alvo falhou (got=%llu)\n", (unsigned long long)got);
+            CloseHandle(hp); return 21;
+        }
+        printf("V124 UNHOOK ntdll!NtCreateSection base=0x%llX rva=0x%llX va=0x%llX\n", tbase, rva, tva);
+        printf("V124 UNHOOK antes_alvo:");
+        for (int i = 0; i < N; i++) printf(" %02X", cur[i]);
+        printf("\nV124 UNHOOK original :");
+        for (int i = 0; i < N; i++) printf(" %02X", orig[i]);
+        printf("\nhook_presente=%d (primeiro_byte=0x%02X)\n", (memcmp(cur, orig, N) != 0) ? 1 : 0, cur[0]);
+
+        const char* dump = "C:\\hv\\ntcreate_hook.bin";
+        if (!strcmp(mode, "unhook") && (memcmp(cur, orig, N) != 0)) {
+            FILE* f = fopen(dump, "wb");
+            if (f) { fwrite(cur, 1, N, f); fclose(f); printf("V124 UNHOOK bytes do hook salvos em %s\n", dump); }
+        }
+
+        // desfaz o jmp calculando o destino (para o log de telemetria)
+        if (cur[0] == 0xE9) {
+            int rel = 0; memcpy(&rel, cur + 1, 4);
+            unsigned long long dst = tva + 5 + (long long)rel;
+            printf("V124 UNHOOK jmp_destino=0x%llX (dentro de modulo? ver lista abaixo)\n", dst);
+            for (int i = 0; i < nmods; i++) {
+                if (dst >= mods[i].base && dst < mods[i].base + mods[i].size)
+                    printf("V124 UNHOOK jmp_destino_modulo=%s +0x%llX\n", mods[i].name, dst - mods[i].base);
+            }
+        }
+
+        int restore = 0;
+        for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--restore")) restore = 1;
+        unsigned char want[32];
+        memcpy(want, orig, N);
+        if (restore) {
+            FILE* f = fopen(dump, "rb");
+            if (!f) { printf("V124 UNHOOK_FAIL: %s ausente para --restore\n", dump); CloseHandle(hp); return 22; }
+            fread(want, 1, N, f);
+            fclose(f);
+            printf("V124 UNHOOK restaurando os bytes do HOOK a partir de %s\n", dump);
+        }
+
+        // protege a pagina (syscall direta) e escreve
+        int pok = 0; const char* pfrom = "?";
+        unsigned long ssn_prot = ssn_of("NtProtectVirtualMemory", &pok, &pfrom);
+        typedef LONG(NTAPI* pProt)(HANDLE, PVOID*, PSIZE_T, unsigned long, unsigned long*);
+        pProt prot = pok ? (pProt)make_sys_stub(ssn_prot) : NULL;
+        printf("V124 UNHOOK NtProtectVirtualMemory ssn=0x%lX ok=%d (de %s)\n", ssn_prot, pok, pfrom);
+        if (!prot) { CloseHandle(hp); return 23; }
+        void* pv = (void*)(uintptr_t)(tva & ~0xFFFULL);
+        SIZE_T psz = 0x1000;
+        unsigned long oldp = 0;
+        LONG sp = prot(hp, &pv, &psz, PAGE_EXECUTE_READWRITE, &oldp);
+        printf("V124 UNHOOK prot NTSTATUS=0x%08lX old=0x%lX\n", (unsigned long)sp, oldp);
+        if (sp < 0) { CloseHandle(hp); return 24; }
+        SIZE_T wr = 0;
+        int wok = WriteProcessMemory(hp, (void*)(uintptr_t)tva, want, N, &wr) ? 1 : 0;
+        unsigned long post = 0;
+        prot(hp, &pv, &psz, oldp ? oldp : PAGE_EXECUTE_READ, &post);
+        unsigned char after[32];
+        SIZE_T g2 = 0;
+        ReadProcessMemory(hp, (LPCVOID)(uintptr_t)tva, after, N, &g2);
+        printf("V124 UNHOOK write_ok=%d escrito=%llu depois:", wok, (unsigned long long)wr);
+        for (int i = 0; i < N; i++) printf(" %02X", after[i]);
+        printf("\nV124 UNHOOK igual_ao_original=%d igual_ao_hook=%d alive_after=%d\n",
+               memcmp(after, orig, N) == 0 ? 1 : 0, memcmp(after, cur, N) == 0 ? 1 : 0,
+               v123_alive(pid, NULL));
+        CloseHandle(hp);
+        return (wok && memcmp(after, want, N) == 0) ? 0 : 25;
+    }
+
+// ================================================================ MODO wpatch (v1.24)
+    // Escreve bytes num VA arbitrario do alvo (com NtProtectVirtualMemory por syscall), verifica por
+    // releitura e mostra antes/depois. Serve para neutralizar o DESTINO de um hook inline quando a
+    // pagina de origem e' SEC_NO_CHANGE (medido: ntdll!NtCreateSection = MAPPED/XR, WPM err=998,
+    // NtProtectVirtualMemory = 0xC0000045) — o trampoline do protetor e' PRIVATE/RWX e aceita escrita.
+    if (!strcmp(mode, "wpatch")) {
+        unsigned long long va = 0;
+        const char* hexs = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--va") && i + 1 < argc) va = _strtoui64(argv[++i], NULL, 0);
+            else if (!strcmp(argv[i], "--hex") && i + 1 < argc) hexs = argv[++i];
+        }
+        if (!va || !hexs) { printf("V124 WPATCH_FAIL: use --va 0x.. --hex 4C8B..\n"); CloseHandle(hp); return 26; }
+        unsigned char patch[64]; int plen = 0;
+        for (const char* p = hexs; p[0] && p[1] && plen < (int)sizeof(patch); p += 2) {
+            auto nib = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                return -1;
+            };
+            int hi = nib(p[0]), lo = nib(p[1]);
+            if (hi < 0 || lo < 0) break;
+            patch[plen++] = (unsigned char)((hi << 4) | lo);
+        }
+        unsigned char before[64], after[64];
+        SIZE_T g = 0;
+        if (!ReadProcessMemory(hp, (LPCVOID)(uintptr_t)va, before, plen, &g) || (int)g != plen) {
+            printf("V124 WPATCH_FAIL: leitura inicial falhou (got=%llu)\n", (unsigned long long)g);
+            CloseHandle(hp); return 27;
+        }
+        printf("V124 WPATCH va=0x%llX len=%d antes:", va, plen);
+        for (int i = 0; i < plen; i++) printf(" %02X", before[i]);
+        printf("\n");
+        int pok = 0; const char* pfrom = "?";
+        unsigned long ssn_prot = ssn_of("NtProtectVirtualMemory", &pok, &pfrom);
+        typedef LONG(NTAPI* pProt2)(HANDLE, PVOID*, PSIZE_T, unsigned long, unsigned long*);
+        pProt2 prot = pok ? (pProt2)make_sys_stub(ssn_prot) : NULL;
+        void* pv = (void*)(uintptr_t)(va & ~0xFFFULL);
+        SIZE_T psz = 0x1000;
+        unsigned long oldp = 0;
+        LONG sp = prot ? prot(hp, &pv, &psz, PAGE_EXECUTE_READWRITE, &oldp) : -1;
+        printf("V124 WPATCH protect NTSTATUS=0x%08lX old=0x%lX\n", (unsigned long)sp, oldp);
+        int wok = 0; SIZE_T wr = 0;
+        if (sp >= 0) wok = WriteProcessMemory(hp, (void*)(uintptr_t)va, patch, plen, &wr) ? 1 : 0;
+        if (sp >= 0) { unsigned long post = 0; prot(hp, &pv, &psz, oldp ? oldp : PAGE_EXECUTE_READ, &post); }
+        SIZE_T g2 = 0;
+        ReadProcessMemory(hp, (LPCVOID)(uintptr_t)va, after, plen, &g2);
+        printf("V124 WPATCH write_ok=%d escrito=%llu depois:", wok, (unsigned long long)wr);
+        for (int i = 0; i < plen; i++) printf(" %02X", after[i]);
+        int same = (memcmp(after, patch, plen) == 0) ? 1 : 0;
+        printf("\nV124 WPATCH aplicado=%d alive_after=%d\n", same, v123_alive(pid, NULL));
+        CloseHandle(hp);
+        return same ? 0 : 28;
     }
 
     // ================================================================ MODO msg (Win32k)

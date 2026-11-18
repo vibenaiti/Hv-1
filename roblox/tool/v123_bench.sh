@@ -152,6 +152,27 @@ ck "PlayerRemoving: nome == Jogador2" "$(echo "$OUT" | grep -q 'nome=Jogador2' &
 ck "latencia com amostras (>0)" "$( [ "$(num "$(echo "$OUT" | grep 'BENCH removing')" 'lat=[0-9]+')" -gt 0 ] 2>/dev/null && echo sim)" sim
 
 taskkill.exe /F /IM bridge_target.exe > /dev/null 2>&1
+# ============================================================ 7. v1.24: manual PE mapping
+echo "== 7. v1.24: manual PE mapping (DLL sem assinatura, sem loader) =="
+[ "${1:-}" = "--no-build" ] || { O=$(cmd.exe /c "roblox\build\build-maptest.bat" 2>&1); ck "build maptest.dll" "$?" 0; }
+[ -f "$HV_PATH/maptest.dll" ] || { echo "V123BENCH FATAL: maptest.dll ausente"; exit 2; }
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+: > "$WBLOG"
+( "$BENCH" 120000 > "$WBLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+MPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+MAP1=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/maptest.dll" 2>&1 | grep -E "V124 (MAP dll|RESULT)")
+echo "$MAP1" | sed 's/^/    /'
+ck "map: DllMain executou" "$(num "$(echo "$MAP1" | grep RESULT)" 'dllmain_retornou=[01]')" 1
+ck "map: evento criado pela DLL mapeada" "$(num "$(echo "$MAP1" | grep RESULT)" 'sinalizado=[01]')" 1
+ck "map: IAT resolvida pelo PEB do alvo" "$(num "$(echo "$MAP1" | grep 'MAP dll')" 'imports=[0-9]+')" 3
+
+MAP2=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/maptest.dll" --base 0x20000000000 2>&1 | grep -E "V124 (RELOC|MAP dll|RESULT)")
+echo "$MAP2" | sed 's/^/    /'
+ck "map: relocations aplicadas (delta != 0)" "$( [ "$(num "$(echo "$MAP2" | grep RELOC)" 'patches=[0-9]+')" -ge 1 ] 2>/dev/null && echo sim )" sim
+ck "map: DllMain via ponteiro realocado" "$(num "$(echo "$MAP2" | grep RESULT)" 'sinalizado=[01]')" 1
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]
