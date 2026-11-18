@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.19"   // release do produto (v1.19 = "Syscall ghost poke + stack 4KB + fsync/lock")
-#define RBX_CLI_VERSION      "1.19"
+#define RBX_EXECUTOR_VERSION "1.20"   // release do produto (v1.20 = "Stub em secao mapeada + FS_LOCKED")
+#define RBX_CLI_VERSION      "1.20"

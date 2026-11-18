@@ -26,7 +26,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include "injector_apc_poke_v119.h"   // v1.19: stack 4KB + Vulkan/D3D12/entry + ghost poke por syscall
+#include "injector_apc_poke_v119.h"
+#include "injector_apc_smem_v120.h"   // v1.20: stub em secao (NtMapViewOfSection)   // v1.19: stack 4KB + Vulkan/D3D12/entry + ghost poke por syscall
 
 typedef LONG NTSTATUS;
 typedef NTSTATUS(NTAPI* pNtQueueApcThread)(HANDLE, PVOID, PVOID, PVOID, PVOID);
@@ -247,7 +248,23 @@ int main(int argc, char** argv) {
                             SysStubs sy;
                             int sy_ok = sys_stubs_init(&sy);
                             printf("GHOST: stubs ok=%d (ssn setctx=0x%lX getctx=0x%lX)\n", sy_ok, sy.ssn_setctx, sy.ssn_getctx);
-                            int ghost_ok = sy_ok ? ghost_poke(hp, best_tid, ta_t, &sy) : 0;
+                            int ghost_ok = 0;
+                if (sy_ok) {
+                    SmemStub sm; unsigned long long smbase = 0;
+                    if (smem_prepare(&sm, hp, &sy, 0x13B00000000ULL, ta_t, best_rip, &smbase)) {
+                        ghost_ok = ghost_poke_smem(hp, best_tid, smbase, &sy);
+                        Sleep(400);
+                        if (module_present(pid, "hv1_native.dll"))
+                            printf("SMEM_OK: modulo carregado com stub em SECAO (ghost_ok=%d)", ghost_ok);
+                        else
+                            printf("SMEM: modulo ainda ausente (ghost_ok=%d) - fallback VirtualAllocEx", ghost_ok);
+                        smem_release(&sm);
+                    }
+                    if (!module_present(pid, "hv1_native.dll")) {
+                        ghost_ok = ghost_poke(hp, best_tid, ta_t, &sy);
+                        Sleep(300);
+                    }
+                }
                             if (module_present(pid, "hv1_native.dll"))
                                 printf("POKE_OK: modulo carregado%s\n", ghost_ok ? " (ghost poke: contexto NAO sanitizado)" : "");
                             else

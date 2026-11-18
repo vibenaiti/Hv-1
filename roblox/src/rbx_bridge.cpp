@@ -601,6 +601,19 @@ static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uin
         }
     }
     g_events++;
+    // v1.20: DEBUG_DISPATCH — mostra a chave usada no DISPARO e todas as chaves registradas para o sinal.
+    // Era isso que faltava para provar a hipotese do pedido (connect com VA diferente do diff).
+    {
+        char regs[160] = "";
+        char tmp[40];
+        for (int i = 0; i < g_nev && i < 8; i++) {
+            if (g_ev[i].dead || _stricmp(g_ev[i].sig, sig)) continue;
+            _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "0x%llX ", (unsigned long long)g_ev[i].va);
+            strncat_s(regs, sizeof(regs), tmp, _TRUNCATE);
+        }
+        log("DEBUG_DISPATCH: signal=%s key=0x%llX registrados=[%s] handlers=%d", sig,
+            (unsigned long long)src_va, regs, invoked);
+    }
     // v1.18: latencia = do inicio da varredura (quando o evento foi DETECTADO no alvo) ate' a chamada do
     // handler Lua. E' o numero do pedido: LATENCY: signal=... delta_ms=...
     double lat_ms = (g_scan_t0_us > 0.0) ? (qpc_us() - g_scan_t0_us) / 1000.0 : 0.0;

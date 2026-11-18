@@ -182,7 +182,10 @@ do
         -- v1.17: ESCRITA ATOMICA (write-through): grava no .tmp, fecha, e RENOMEIA por cima. Se o processo
         -- morrer no meio, o settings.json antigo continua intacto (nunca fica parcial).
         local tmp = f .. ".tmp"
-        writefile(tmp, payload)
+        local wrote, werr = pcall(writefile, tmp, payload)
+        if not wrote then
+            error("FS_LOCKED: file in use (" .. tostring(werr) .. ")", 0)
+        end
         local mv = hv1 and hv1.fs_move
         if type(mv) == "function" then
             local ok, err = pcall(mv, tmp, f)
