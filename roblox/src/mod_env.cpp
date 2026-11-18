@@ -13,6 +13,7 @@
 
 // v1.15: preludio do syn.* (dono: rbx_adapter_lua.cpp) — declarado aqui em escopo de arquivo.
 extern "C" const char* rbx_syn_prelude();
+extern "C" const char* rbx_json_prelude();
 #include "lualib.h"
 
 namespace rbx {
@@ -145,6 +146,7 @@ void register_env(lua_State* L) {
     // continua dono e o usuario pode sobrescrever depois.
     {
         const char* syn_src = rbx_syn_prelude();
+        const char* json_src = rbx_json_prelude();
         if (syn_src) {
             // padrao do projeto: texto -> bytecode (rbx::compile_source) -> luau_load -> pcall
             char* blob = NULL; size_t blen = 0;
@@ -162,6 +164,21 @@ void register_env(lua_State* L) {
                 lua_pop(L, 1);
                 rbx::log("SYN_POLYFILL: syn.* registrado no ambiente (protect_gui/addgui/connect/protect_index), tabela=%s",
                          ok ? "ok" : "AUSENTE");
+                if (json_src) {
+                    char* jb = NULL; size_t jl = 0;
+                    int jrc = rbx::compile_source(json_src, strlen(json_src), &jb, &jl);
+                    if (jrc == 0) jrc = luau_load(L, "=json_settings", jb, jl, 0);
+                    if (jb) free(jb);
+                    if (jrc == 0) jrc = lua_pcall(L, 0, 0, 0);
+                    if (jrc != 0) { const char* je = lua_tostring(L, -1); rbx::log("[gap] preludio json/settings falhou: %s", je ? je : "?"); lua_pop(L, 1); }
+                    else {
+                        lua_getglobal(L, "hv1"); lua_getfield(L, -1, "json");
+                        lua_getfield(L, -1, "encode"); int jok = lua_isfunction(L, -1) ? 1 : 0;
+                        lua_pop(L, 3);
+                        rbx::log("JSON_POLYFILL: hv1.json encode/decode %s, save/load_settings %s",
+                                 jok ? "ok" : "AUSENTE", jok ? "ok" : "AUSENTE");
+                    }
+                }
             }
         }
     }

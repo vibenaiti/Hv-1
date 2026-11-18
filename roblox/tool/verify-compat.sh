@@ -141,5 +141,20 @@ echo "$OUT" | grep -q "UI_PARENT_CHECK: player_gui_found="; ck "diagnostico UI_P
 echo "$OUT" | grep -q "SYN_POLYFILL"; ck "log SYN_POLYFILL do registrador" $? 0
 echo "$OUT" | grep -qE "ROT roundtrip right.z=-1\.000000"; ck "rotacao ida e volta (right.z=-1)" $? 0
 
+echo "== v1.16: syn.connect real (dispatcher por VA) + save_settings + algebra de CFrame =="
+V16OUT=$("$HOST" --run roblox/tool/baits/v116_compat_check.luau 2>&1)
+echo "$V16OUT" | grep -E "^V16" | sed "s/^/    /"
+echo "$V16OUT" | grep -qF "V16 sig_proxy=true tipo=RBXScriptSignal"; ck "proxy de sinal devolvido (RBXScriptSignal)" $? 0
+echo "$V16OUT" | grep -qF "V16 sig_handle=true disconnect=function"; ck "Connect devolve handle com Disconnect" $? 0
+echo "$V16OUT" | grep -qF "V16 sig_connects=2"; ck "dispatcher registrou (sig_connects>=2)" $? 0
+echo "$V16OUT" | grep -qF "V16 saved_bytes="; ck "save_settings gravou no sandbox" $? 0
+echo "$V16OUT" | grep -qF "V16 roundtrip speed=1.50 esp=true nested.a=1"; ck "load_settings: ida e volta" $? 0
+echo "$V16OUT" | grep -qF "V16 merge novo=1 speed=1.5"; ck "load_settings: deep merge preserva o resto" $? 0
+echo "$V16OUT" | grep -qF "V16 recusa_funcao=true recusa_metatable=true"; ck "json recusa funcao e metatable" $? 0
+echo "$V16OUT" | grep -qF "V16 decode_plano=true"; ck "json decodifica plano (sem metatable)" $? 0
+echo "$V16OUT" | grep -qF "V16 lookAt look=(1.000000,0.000000,0.000000)"; ck "CFrame.lookAt alinha o LookVector" $? 0
+echo "$V16OUT" | grep -qF "V16 tospace world=(1.000,10.000,0.000) objeto=(0.000000,0.000000,-1.000000)"; ck "ToWorldSpace/ToObjectSpace sao inversos" $? 0
+echo "$V16OUT" | grep -qF "V16 inverse_identidade p=(0.000000,0.000000,0.000000)"; ck "inverse * cf = identidade" $? 0
+
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]

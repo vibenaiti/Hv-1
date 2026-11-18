@@ -89,6 +89,7 @@ static int g_slot_used = 0, g_high_water = 0, g_recycled = 0;
 static int g_proxies = 0, g_proxy_gc = 0;
 static int g_dedup_hits = 0, g_dedup_merged = 0, g_reaped = 0, g_adopted = 0;
 static int g_syn_protected = 0, g_syn_index = 0, g_syn_refused = 0;   // v1.15
+static int g_sig_connects = 0, g_sig_disconnects = 0;                 // v1.16
 
 // ---- v1.14: idempotencia de UI por lua_State ----
 // Assinatura = (dono, ClassName, Name). O dono e' o lua_State que criou: dois scripts em estados
@@ -530,17 +531,34 @@ static int find_hrp(uint64_t* ref, int* live) {
 }
 
 // ---------------- Event Bus ----------------
-struct BrEv { char sig[32]; int ref; int dead; };
+struct BrEv { char sig[32]; int ref; int dead; uint64_t va; int once; };   // v1.16: va = chave de origem
 static BrEv     g_ev[BR_MAX_EV];
 static int      g_nev = 0;
 static uint64_t g_seen[64];
 static int      g_nseen = 0;
 
+// v1.16: rastro de filhos ja' vistos, por PAI (VA) — base do ChildAdded/CharacterAdded chaveados.
+struct BrSeen { uint64_t parent; uint64_t child; };
+static BrSeen g_cseen[256];
+static int    g_ncseen = 0;
+static int seen_child_add(uint64_t parent, uint64_t child) {
+    for (int i = 0; i < g_ncseen; i++) if (g_cseen[i].parent == parent && g_cseen[i].child == child) return 0;
+    if (g_ncseen < 256) { g_cseen[g_ncseen].parent = parent; g_cseen[g_ncseen].child = child; g_ncseen++; }
+    return 1;
+}
+
+static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg);
 static int bridge_fire(lua_State* S, const char* sig, uint64_t arg_inst, int has_arg) {
+    return bridge_fire_keyed(S, sig, 0, arg_inst, has_arg);
+}
+static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uint64_t arg_inst, int has_arg) {
     if (!S || !sig) return 0;
     int invoked = 0;
     for (int i = 0; i < g_nev; i++) {
         if (g_ev[i].dead || _stricmp(g_ev[i].sig, sig)) continue;
+        // v1.16: registro POR VIRTUAL ADDRESS da origem (pedido: "usando a VA como chave"). va==0 no
+        // handler = qualquer origem (o hv1.bridge.on de sempre).
+        if (g_ev[i].va && src_va && g_ev[i].va != src_va) continue;
         push_ref_value(S, g_ev[i].ref);
         if (!lua_isfunction(S, -1)) { lua_pop(S, 1); continue; }
         int nargs = 0;
@@ -551,11 +569,12 @@ static int bridge_fire(lua_State* S, const char* sig, uint64_t arg_inst, int has
             lua_pop(S, 1);
         } else {
             invoked++;
+            if (g_ev[i].once) g_ev[i].dead = 1;
         }
     }
     g_events++;
-    log("EVENT_BRIDGED: signal=%s, payload=%s, handler_invoked=%s",
-        sig, has_arg ? "instance" : "none", invoked ? "true" : "false");
+    log("EVENT_BRIDGED: signal=%s, src=0x%llX, payload=%s, handler_invoked=%s",
+        sig, (unsigned long long)src_va, has_arg ? "instance" : "none", invoked ? "true" : "false");
     return invoked;
 }
 
@@ -611,7 +630,7 @@ static int bridge_tick_impl(lua_State* S) {
             }
         }
     }
-    if (S && attached()) {                        // filho novo em Players = PlayerAdded
+    if (S && attached()) {                        // varredura de filhos: PlayerAdded / ChildAdded / CharacterAdded
         uint64_t dm = datamodel();
         if (is_ptr(dm)) {
             uint64_t players = find_child(dm, "Players");
@@ -631,9 +650,49 @@ static int bridge_tick_impl(lua_State* S) {
                         for (int k = 0; k < g_nseen; k++) if (g_seen[k] == c) { seen = 1; break; }
                         if (seen) continue;
                         if (g_nseen < 64) g_seen[g_nseen++] = c;
-                        bridge_fire(S, "PlayerAdded", c, 1);
+                        // v1.16: disparo CHAVEADO pela VA de Players (o proxy de sinal registra com a VA;
+                        // handlers genericos do hv1.bridge.on tem va=0 e continuam recebendo tudo).
+                        bridge_fire_keyed(S, "PlayerAdded", players, c, 1);
+                        seen_child_add(players, c);                      // ChildAdded de Players tambem
+                        bridge_fire_keyed(S, "ChildAdded", players, c, 1);
                         acts++;
+                        // CharacterAdded: o Character do Player e' um filho novo deste Player
+                        uint64_t carr = r64(c + OFF_INST_CHILDREN);
+                        if (is_ptr(carr)) {
+                            uint64_t cs = 0, ce = 0;
+                            mem_read(carr, &cs, 8); mem_read(carr + 8, &ce, 8);
+                            if (is_ptr(cs) && is_ptr(ce) && ce > cs) {
+                                uint64_t cn2 = (ce - cs) / 8; if (cn2 > 32) cn2 = 32;
+                                for (uint64_t q = 0; q < cn2; q++) {
+                                    uint64_t ch = r64(cs + q * 8);
+                                    if (!is_ptr(ch)) continue;
+                                    char chc[64] = {0};
+                                    if (!classname_of(ch, chc, sizeof(chc)) || _stricmp(chc, "Model")) continue;
+                                    if (!seen_child_add(c, ch)) continue;
+                                    bridge_fire_keyed(S, "CharacterAdded", c, ch, 1);
+                                    acts++;
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            // ChildAdded em qualquer instancia VIVA com pai conhecido (varredura por slot)
+            for (int i = 0; i < g_nslot; i++) {
+                BrSlot* s = &g_slot[i];
+                if (s->magic != BR_MAGIC || !is_ptr(s->parent_ref) || s->live) continue;
+                uint64_t parr = r64(s->remote_ref + OFF_INST_CHILDREN);
+                if (!is_ptr(parr)) continue;
+                uint64_t ps = 0, pe = 0;
+                mem_read(parr, &ps, 8); mem_read(parr + 8, &pe, 8);
+                if (!is_ptr(ps) || !is_ptr(pe) || pe <= ps) continue;
+                uint64_t pn = (pe - ps) / 8; if (pn > 32) pn = 32;
+                for (uint64_t q = 0; q < pn; q++) {
+                    uint64_t ch = r64(ps + q * 8);
+                    if (!is_ptr(ch)) continue;
+                    if (!seen_child_add(s->remote_ref, ch)) continue;
+                    bridge_fire_keyed(S, "ChildAdded", s->remote_ref, ch, 1);
+                    acts++;
                 }
             }
         }
@@ -674,8 +733,97 @@ static int l_br_on(lua_State* S) {
     lua_pop(S, 1);
     strncpy_s(g_ev[g_nev].sig, sizeof(g_ev[0].sig), sig, _TRUNCATE);
     g_ev[g_nev].ref = ref; g_ev[g_nev].dead = 0;
+    g_ev[g_nev].va = 0; g_ev[g_nev].once = 0;
     g_nev++;
     lua_pushboolean(S, 1);
+    return 1;
+}
+
+// ---------------- v1.16: Signal Dispatcher (VA como chave) ----------------
+// hv1.bridge.sig_connect(nome, va, fn [, once]) -> handle {Disconnect}
+// O pedido: `syn.connect(game.Players.PlayerAdded, fn)` deve registrar a funcao Lua no dispatcher da
+// Ponte com a VA do objeto como chave, e o tick chama os handlers quando o sinal dispara no alvo.
+static int g_sig_note[1] = {0};
+static int l_br_sig_disconnect(lua_State* S);
+static int sig_subscribe(lua_State* S, const char* sig, uint64_t va, int fnidx, int once) {
+    if (g_nev >= BR_MAX_EV) return RBX_ERR(S, "sig_connect: limite de %d handlers", BR_MAX_EV);
+    lua_pushvalue(S, fnidx);
+    int ref = lua_ref(S, -1);
+    lua_pop(S, 1);
+    strncpy_s(g_ev[g_nev].sig, sizeof(g_ev[0].sig), sig, _TRUNCATE);
+    g_ev[g_nev].ref = ref; g_ev[g_nev].dead = 0; g_ev[g_nev].va = va; g_ev[g_nev].once = once;
+    int id = g_nev;
+    g_nev++;
+    g_sig_connects++;
+    log("SIGNAL_CONNECT: signal=%s, va=0x%llX, once=%d, handlers=%d (dispatcher da Ponte)",
+        sig, (unsigned long long)va, once, g_nev);
+    lua_newtable(S);
+    lua_pushinteger(S, id); lua_setfield(S, -2, "id");
+    lua_pushinteger(S, id);                       // upvalue do Disconnect (lua_pushcclosurek exige o valor na pilha)
+    lua_pushcclosurek(S, l_br_sig_disconnect, "Disconnect", 1, NULL);
+    lua_setfield(S, -2, "Disconnect");
+    lua_pushvalue(S, -1); lua_setfield(S, -2, "disconnect");
+    return 1;
+}
+static int l_br_sig_connect(lua_State* S) {
+    api_tick();
+    const char* sig = luaL_checkstring(S, 1);
+    uint64_t va = (uint64_t)luaL_optnumber(S, 2, 0);
+    luaL_checktype(S, 3, LUA_TFUNCTION);
+    return sig_subscribe(S, sig, va, 3, lua_toboolean(S, 4) ? 1 : 0);
+}
+static int l_br_sig_disconnect(lua_State* S) {
+    int id = (int)lua_tointeger(S, lua_upvalueindex(1));
+    if (id >= 0 && id < g_nev) { g_ev[id].dead = 1; g_sig_disconnects++; }
+    lua_pushboolean(S, 1);
+    return 1;
+}
+// metodo do proxy de sinal: `sig:Connect(fn)` / `sig:Once(fn)` — a chave (nome, VA) vem do proprio proxy
+static int sig_proxy_connect(lua_State* S) {
+    const char* name = NULL;
+    uint64_t va = 0;
+    if (lua_istable(S, 1)) {
+        lua_getfield(S, 1, "__signal"); name = lua_tostring(S, -1); lua_pop(S, 1);
+        lua_getfield(S, 1, "__va");     va = (uint64_t)lua_tonumber(S, -1); lua_pop(S, 1);
+    }
+    if (!name) return RBX_ERR(S, "Connect: proxy de sinal invalido");
+    if (lua_type(S, 2) != LUA_TFUNCTION) return RBX_ERR(S, "Connect espera funcao");
+    return sig_subscribe(S, name, va, 2, 0);
+}
+static int sig_proxy_wait(lua_State* S) {
+    (void)S;
+    return RBX_ERR(S, "RBXScriptSignal:Wait nao implementado (a Ponte nao bloqueia o tick; use Connect)");
+}
+// devolve um PROXY DE SINAL para as chaves conhecidas (Players.PlayerAdded, Player.CharacterAdded, ...)
+static int push_signal_proxy(lua_State* S, const char* name, uint64_t va) {
+    lua_newtable(S);
+    lua_pushstring(S, name); lua_setfield(S, -2, "__signal");
+    lua_pushnumber(S, (double)va); lua_setfield(S, -2, "__va");
+    lua_pushstring(S, "RBXScriptSignal"); lua_setfield(S, -2, "__type");
+    lua_pushcclosurek(S, sig_proxy_connect, "Connect", 0, NULL);
+    lua_setfield(S, -2, "Connect");
+    lua_pushcclosurek(S, sig_proxy_connect, "Once", 0, NULL);
+    lua_setfield(S, -2, "Once");
+    lua_pushcclosurek(S, sig_proxy_wait, "Wait", 0, NULL);
+    lua_setfield(S, -2, "Wait");
+    return 1;
+}
+// nome canonico do sinal para (classe, chave) — so' o que o tick SABE detectar no alvo
+static const char* signal_name_for(const char* cls, const char* k) {
+    if (!_stricmp(cls, "Players") && !_stricmp(k, "PlayerAdded"))     return "PlayerAdded";
+    if (!_stricmp(cls, "Players") && !_stricmp(k, "PlayerRemoving"))  return "PlayerRemoving";
+    if (!_stricmp(cls, "Player")  && !_stricmp(k, "CharacterAdded"))  return "CharacterAdded";
+    if (!_stricmp(k, "ChildAdded"))      return "ChildAdded";
+    if (!_stricmp(k, "ChildRemoved"))    return "ChildRemoved";
+    if (!_stricmp(k, "AncestryChanged")) return "AncestryChanged";
+    return NULL;
+}
+
+// ponte para o metamodelo do mod_instance: `game.Players.PlayerAdded` tambem devolve o proxy de sinal
+extern "C" int rbx_bridge_signal_proxy(lua_State* S, unsigned long long va, const char* cls, const char* key) {
+    const char* sn = signal_name_for(cls, key);
+    if (!sn) return 0;
+    push_signal_proxy(S, sn, (uint64_t)va);
     return 1;
 }
 
@@ -741,6 +889,8 @@ static int l_br_stats(lua_State* S) {
     lua_pushstring(S, "syn_protected");  lua_pushinteger(S, g_syn_protected); lua_settable(S, -3);
     lua_pushstring(S, "syn_protected_index"); lua_pushinteger(S, g_syn_index); lua_settable(S, -3);
     lua_pushstring(S, "syn_refused");    lua_pushinteger(S, g_syn_refused);  lua_settable(S, -3);
+    lua_pushstring(S, "sig_connects");   lua_pushinteger(S, g_sig_connects);    lua_settable(S, -3);
+    lua_pushstring(S, "sig_disconnects"); lua_pushinteger(S, g_sig_disconnects); lua_settable(S, -3);
     lua_pushstring(S, "activity_rate"); lua_pushnumber(S, bridge_activity_rate()); lua_settable(S, -3);
     lua_pushstring(S, "services");      lua_pushinteger(S, g_services);     lua_settable(S, -3);
     lua_pushstring(S, "cache_hits");    lua_pushinteger(S, g_cache_hits);   lua_settable(S, -3);
@@ -800,6 +950,15 @@ static int br_index(lua_State* S) {
         return 1;
     }
     if (!strcmp(k, "FindFirstChild")) { lua_pushcfunction(S, br_findfirstchild); return 1; }
+    // v1.16: chaves que SAO sinais -> proxy RBXScriptSignal com Connect/Once/Wait (o Connect registra no
+    // dispatcher da Ponte com a VA como chave)
+    {
+        const char* sn = signal_name_for(s->cls, k);
+        if (sn) {
+            log("SIGNAL_PROXY: class=%s key=%s -> %s va=0x%llX", s->cls, k, sn, (unsigned long long)s->remote_ref);
+            return push_signal_proxy(S, sn, s->remote_ref);
+        }
+    }
     if (!strcmp(k, "GetChildren"))    { lua_pushcfunction(S, br_getchildren); return 1; }
     if (!strcmp(k, "IsA"))            { lua_pushcfunction(S, br_isa); return 1; }
     if (!strcmp(k, "Destroy"))        { lua_pushcfunction(S, br_destroy); return 1; }
@@ -1352,6 +1511,7 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "protect_index",   l_br_protect_index);
     RBX_REG(S, "adopt",           l_br_adopt);
     RBX_REG(S, "playergui",       l_br_playergui);
+    RBX_REG(S, "sig_connect",     l_br_sig_connect);
     lua_setfield(S, -2, "bridge");
     lua_pop(S, 1);
 }

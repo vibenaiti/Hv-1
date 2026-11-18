@@ -35,6 +35,7 @@ static int cf_from_ud(lua_State* S, int i, float cf[12]);   // v1.15
 static void cf_ident12(float cf[12]);                       // v1.15
 // v1.15: a Ponte (rbx_bridge.cpp) precisa dos 12 floats do CFrame; o tipo e' deste modulo.
 extern "C" int rbx_cf_from_ud(lua_State* S, int i, float cf[12]) { return cf_from_ud(S, i, cf); }
+extern "C" int rbx_bridge_signal_proxy(lua_State* S, unsigned long long va, const char* cls, const char* key);
 static int cam_wtvp(lua_State* S);
 static int inst_getmodelcframe(lua_State* S);
 static int bc_push(lua_State* S, uint32_t n);
@@ -803,6 +804,9 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WORKSPACE)); }
     }
     if (!strcmp(k, "Visible")) { uint8_t v = 0; mem_read(r->va + OFF_GUI_VISIBLE, &v, 1); lua_pushboolean(S, v); return 1; }
+    // v1.16: chaves que SAO sinal (game.Players.PlayerAdded, Player.CharacterAdded, inst.ChildAdded...)
+    // devolvem o proxy de sinal da Ponte — o mesmo objeto que o syn.connect entrega ao script.
+    if (rbx_bridge_signal_proxy(S, r->va, cls, k)) return 1;
     if (!strcmp(k, "CFrame")) {                       // v1.15: BasePart — 9 floats de rotacao + 3 de posicao
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
         if (is_ptr(prim)) {
@@ -1124,6 +1128,78 @@ static int cf_angles(lua_State* S) {
     for (int i = 0; i < 9; i++) cf[i] = r[i];
     return cf_push12(S, cf);
 }
+// ---- v1.16: algebra de CFrame (aimbot/camera lock) ----
+// Rotation.isso tudo opera sobre a MESMA representacao do primitivo: m[0..8] row-major (colunas = Right,
+// Up, Back=-Look) e m[9..11] posicao. Nada aqui guarda estado alem do proprio userdata.
+static void cf_norm3(float v[3]) {
+    float n = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    if (n > 1e-20f) { v[0] /= n; v[1] /= n; v[2] /= n; }
+}
+static void cf_cross3(const float a[3], const float b[3], float out[3]) {
+    out[0] = a[1]*b[2] - a[2]*b[1];
+    out[1] = a[2]*b[0] - a[0]*b[2];
+    out[2] = a[0]*b[1] - a[1]*b[0];
+}
+static void cf_dot3(const float a[3], const float b[3], float* out) { *out = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+static void cf_vec3(const float p[3], const float q[3], float out[3]) { out[0]=p[0]-q[0]; out[1]=p[1]-q[1]; out[2]=p[2]-q[2]; }
+// CFrame.lookAt(pos, alvo [, up]) — alinha -Z (LookVector) com (alvo - pos)
+static int cf_lookat(lua_State* S) {
+    V3* pos = tov3(S, 1);
+    V3* tgt = tov3(S, 2);
+    float up[3] = {0, 1, 0};
+    if (ud_is(S, 3, "RBX.Vector3")) { V3* u = tov3(S, 3); up[0] = u->x; up[1] = u->y; up[2] = u->z; }
+    float f[3] = { tgt->x - pos->x, tgt->y - pos->y, tgt->z - pos->z };
+    cf_norm3(f);
+    if (fabsf(f[0]) < 1e-9f && fabsf(f[1]) < 1e-9f && fabsf(f[2]) < 1e-9f) { lua_pushnil(S); return 1; }
+    float back[3]; back[0] = -f[0]; back[1] = -f[1]; back[2] = -f[2];
+    float right[3]; cf_cross3(up, back, right);
+    if (fabsf(right[0]) < 1e-6f && fabsf(right[1]) < 1e-6f && fabsf(right[2]) < 1e-6f) { right[0] = 1; right[1] = 0; right[2] = 0; }
+    cf_norm3(right);
+    float upo[3]; cf_cross3(back, right, upo);
+    float cf[12] = { right[0], upo[0], back[0],
+                     right[1], upo[1], back[1],
+                     right[2], upo[2], back[2],
+                     pos->x, pos->y, pos->z };
+    return cf_push12(S, cf);
+}
+// cf:ToWorldSpace(v) = pos + R*v   |   cf:ToObjectSpace(v) = R^T*(v - pos)
+static int cf_toworld(lua_State* S) {
+    float cf[12];
+    if (!cf_from_ud(S, 1, cf) || !ud_is(S, 2, "RBX.Vector3")) { lua_pushnil(S); return 1; }
+    V3* v = tov3(S, 2);
+    float p[3] = { cf[9] + cf[0]*v->x + cf[1]*v->y + cf[2]*v->z,
+                   cf[10] + cf[3]*v->x + cf[4]*v->y + cf[5]*v->z,
+                   cf[11] + cf[6]*v->x + cf[7]*v->y + cf[8]*v->z };
+    V3* o = (V3*)lua_newuserdata(S, sizeof(V3)); o->x = p[0]; o->y = p[1]; o->z = p[2];
+    luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    return 1;
+}
+static int cf_toobject(lua_State* S) {
+    float cf[12];
+    if (!cf_from_ud(S, 1, cf) || !ud_is(S, 2, "RBX.Vector3")) { lua_pushnil(S); return 1; }
+    V3* v = tov3(S, 2);
+    float d[3] = { v->x - cf[9], v->y - cf[10], v->z - cf[11] };
+    float p[3] = { cf[0]*d[0] + cf[3]*d[1] + cf[6]*d[2],      // R^T (linhas = colunas da original)
+                   cf[1]*d[0] + cf[4]*d[1] + cf[7]*d[2],
+                   cf[2]*d[0] + cf[5]*d[1] + cf[8]*d[2] };
+    V3* o = (V3*)lua_newuserdata(S, sizeof(V3)); o->x = p[0]; o->y = p[1]; o->z = p[2];
+    luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
+    return 1;
+}
+// CFrame.inverse(cf) / cf:Inverse(): rotacao transposta + posicao ajustada
+static int cf_inverse(lua_State* S) {
+    float cf[12];
+    int arg = ud_is(S, 1, "RBX.CFrame") ? 1 : 2;                // chamada como metodo (self na 1) ou funcao
+    if (!cf_from_ud(S, arg, cf)) { lua_pushnil(S); return 1; }
+    if (arg == 2 && !ud_is(S, 1, "RBX.CFrame")) { lua_pushnil(S); return 1; }
+    float out[12] = { cf[0], cf[3], cf[6],
+                      cf[1], cf[4], cf[7],
+                      cf[2], cf[5], cf[8], 0, 0, 0 };
+    out[9]  = -(cf[0]*cf[9] + cf[3]*cf[10] + cf[6]*cf[11]);
+    out[10] = -(cf[1]*cf[9] + cf[4]*cf[10] + cf[7]*cf[11]);
+    out[11] = -(cf[2]*cf[9] + cf[5]*cf[10] + cf[8]*cf[11]);
+    return cf_push12(S, out);
+}
 // a * b (CFrame * CFrame): posicao = a.p + a.R * b.p ; rotacao = a.R * b.R
 static int cf_mul(lua_State* S) {
     float a[12], b[12];
@@ -1160,7 +1236,10 @@ static int cf_index(lua_State* S) {
         const float* src = !strcmp(k,"RightVector") ? right : (!strcmp(k,"UpVector") ? up : look);
         V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = src[0]; v->y = src[1]; v->z = src[2];
         luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-    } else lua_pushnil(S);
+    } else if (!strcmp(k,"ToWorldSpace")) { lua_pushcfunction(S, cf_toworld); }      // v1.16
+    else if (!strcmp(k,"ToObjectSpace"))  { lua_pushcfunction(S, cf_toobject); }     // v1.16
+    else if (!strcmp(k,"Inverse"))        { lua_pushcfunction(S, cf_inverse); }      // v1.16
+    else lua_pushnil(S);
     return 1;
 }
 static int cf_tostring(lua_State* S) {
@@ -1376,6 +1455,9 @@ void register_instance(lua_State* S) {
     lua_pushcfunction(S, cf_angles); lua_setfield(S, -2, "Angles");            // v1.15
     lua_pushcfunction(S, cf_angles); lua_setfield(S, -2, "fromEulerAnglesXYZ");// alias do engine
     lua_pushcfunction(S, cf_angles); lua_setfield(S, -2, "fromEulerAnglesYXZ");
+    lua_pushcfunction(S, cf_lookat);  lua_setfield(S, -2, "lookAt");           // v1.16
+    lua_pushcfunction(S, cf_inverse); lua_setfield(S, -2, "inverse");          // v1.16
+    lua_pushcfunction(S, cf_inverse); lua_setfield(S, -2, "Inverse");
     lua_setglobal(S, "CFrame");
     luaL_newmetatable(S, "RBX.Signal");
     lua_newtable(S);
