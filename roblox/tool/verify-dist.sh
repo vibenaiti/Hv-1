@@ -102,7 +102,7 @@ OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --cloud-sync --waves "$A" --origin "$ORIGI
 echo "$OUT" | grep -q "CLOUD_SYNC: 2 waves uploaded, 0 wave downloaded"; ck "A envia 2 waves" $? 0
 echo "    $(echo "$OUT" | head -1)"
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --cloud-sync --waves "$A" --origin "$ORIGIN" 2>&1)
-echo "$OUT" | grep -q "CLOUD_SYNC: 0 waves uploaded, 0 wave downloaded (unchanged=2"; ck "2a passada: delta 0 (nada reenviado)" $? 0
+echo "$OUT" | grep -q "CLOUD_SYNC: 0 waves uploaded, 0 wave downloaded, integrity=OK (unchanged=2"; ck "2a passada: delta 0 (nada reenviado)" $? 0
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --cloud-sync --waves "$B" --origin "$ORIGIN" 2>&1)
 echo "$OUT" | grep -q "CLOUD_SYNC: 0 waves uploaded, 2 wave downloaded"; ck "maquina B baixa as 2" $? 0
 ck "B tem os mesmos arquivos" "$(ls "$B"/*.luau 2>/dev/null | wc -l | tr -d ' ')" 2
