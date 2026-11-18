@@ -195,20 +195,22 @@ int main(int argc, char** argv) {
     show_pos("TARGET BEFORE");
     fflush(stdout);
 
-    // ---- 2o jogador (Event Bus vivo) ----
-    if (late_ms > 0) {
-        Sleep((DWORD)late_ms);
-        grow_children(plsvc, p2);
-        printf("TARGET PLAYER_ADDED name=Jogador2 ref=0x%llX\n", (unsigned long long)p2);
-        fflush(stdout);
-    }
-
-    // ---- v1.12: publica o endereco do tick e entra no "RenderLoop" ----
-    // O gate injeta o modulo enquanto este laco roda. O laco tem ~60 fps (16 ms), que e' o
-    // "1 frame" do criterio de latencia do CFrame Lock.
+    // ---- v1.12/v1.13: publica o endereco do tick e entra no "RenderLoop" ----
+    // O laco roda DESDE O INICIO (60 fps); o 2o jogador entra quando o tempo pedido em late_ms passa.
+    // Antes o alvo dormia late_ms ANTES de entrar no laco: o ace escrevia cedo, mas o alvo so' comecava
+    // a relatar a posicao 8 s depois — corrida medida no gate do v1.9 (NOW/PLAYER_ADDED ausentes).
     publish_tick_addr(g_dir);
+    printf("TARGET NOW READY\n");
+    fflush(stdout);
+    int late_added = (late_ms <= 0);
     for (int i = 0; i < 4000; i++) {
         HvRenderTick((unsigned int)i);
+        if (!late_added && (long long)i * 16 >= (long long)late_ms) {
+            grow_children(plsvc, p2);
+            printf("TARGET PLAYER_ADDED name=Jogador2 ref=0x%llX\n", (unsigned long long)p2);
+            fflush(stdout);
+            late_added = 1;
+        }
         if ((i % 16) == 0) {                       // ~4 Hz: relata a posicao DEPOIS que ela mudou
             if (!g_pos_changed && g_pos &&
                 (fabs(g_pos[0] - 12.0f) > 0.01f || fabs(g_pos[1] - 3.0f) > 0.01f || fabs(g_pos[2] + 7.0f) > 0.01f))

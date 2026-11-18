@@ -545,8 +545,13 @@ static int l_br_pump(lua_State* S) {
     int acts;
     unsigned long long t0 = GetTickCount64();
     for (;;) {
-        task_step((double)GetTickCount64() / 1000.0);  // avanca o scheduler (task.*) E os tick hooks
-        acts += waves_tick_step();          // v2.0: o pump tambem move os waves do orquestrador
+        // ORDEM: tick explicito da Ponte (da' o contador de acoes) -> task_step (scheduler task.* e
+        // instance_pump) -> waves. O tick da Ponte roda 2x por iteracao (aqui e dentro do task_step,
+        // via g_tick_hook2); e' idempotente: o lock so' escreve em desvio e a varredura de PlayerAdded
+        // marca quem ja' foi visto.
+        acts = bridge_tick_impl(S);
+        task_step((double)GetTickCount64() / 1000.0);
+        acts += waves_tick_step();
         if (acts > 0) break;
         if ((int)(GetTickCount64() - t0) >= wait) break;
         Sleep(20);
@@ -870,7 +875,8 @@ static int l_br_pump_adaptive(lua_State* S) {
         int active = (rate > 10.0) ? 1 : 0;
         if (last_active >= 0 && active != last_active) transitions++;
         last_active = active;
-        task_step(now / 1000.0);                   // scheduler (task.*) + tick hooks da Ponte
+        bridge_tick_impl(S);                       // tick explicito da Ponte (lock + event bus)
+        task_step(now / 1000.0);                   // scheduler (task.*) + instance_pump
         waves_tick_step();                         // v2.0: os waves andam DENTRO do pump
         if (ticks > 0) {
             if (active) { sum_act  += period; n_act++;  }

@@ -36,7 +36,7 @@ echo "== 2. regressao dos gates anteriores =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0" $? 0
 "$HOST" --status 2>&1 | grep -q "^waves";  ck "manifesto lista o waves" $? 0
 ck "waves declara 13 funcoes" "$("$HOST" --status 2>&1 | grep -c '^waves.*13 funcs')" 1
-ck "bridge declara 15 funcoes" "$("$HOST" --status 2>&1 | grep -c '^bridge.*15 funcs')" 1
+ck "bridge declara 17 funcoes" "$("$HOST" --status 2>&1 | grep -c '^bridge.*17 funcs')" 1
 ck "manifesto do adapter intacto" "$("$HOST" --status 2>&1 | grep -c '^adapter')" 1
 FP=$("$HOST" --exec '
 local ok, err = pcall(function() return Instance.new("ScreenGui") end)
