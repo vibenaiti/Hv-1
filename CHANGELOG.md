@@ -48,6 +48,40 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.9 - 2026-11-18 - Ponte de Execucao In-Process (factory, service router, cframe bridge, event bus)
+
+- Novo src/rbx_bridge.cpp (+ include/rbx_bridge.h): as quatro arestas do pedido. Factory com slot no
+
+  heap do hospedeiro (remote_ref real, created == slots asserido), Service Router com cache no DataModel
+
+  do alvo, CFrame Bridge com 12 floats + readback float a float, Event Bus com handler Luau.
+
+- Instance.new NAO foi sequestrado por padrao: a porta de falha do v1.8 e' contrato asserido pelo gate
+
+  antigo. O sequestro e' opt-in em hv1.bridge.install_factory(); as duas coisas coexistem.
+
+- MEDIDO: o pedido falava em 16 floats de CFrame; o primitivo do engine guarda 12 (9 rot em OFF_PRIM_ROT
+
+  + 3 pos em OFF_PRIM_POS). Escrever 16 sobrescreve o campo vizinho -> corrigido e asserido no gate.
+
+- MEDIDO: "458 checks" nao era o baseline. Antes de mexer: 502 (prod 228 + wave 39 + composer 30 +
+
+  secure 35 + dist 38 + integ 49 + harden 43 + compat 25 + all 15). Com o gate novo (33): 535.
+
+- MEDIDO (refutacao de premissa): injecao de codigo no RobloxPlayerBeta segue bloqueada (LoadLibrary,
+
+  shellcode sRDI e syscall direta devolvem todos 0xC000071C; PE-sieve acusa 416.455 bytes divergentes).
+
+  Por isso o lado cliente da Ponte e' provado sobre um ALVO DE BANCADA com a mesma tabela de offsets
+
+  (tool/probes/bridge_target.cpp): canal UM real, outro processo, prova independente no log do alvo.
+
+- rbx_task.cpp: add_tick_hook (2o slot). Com um slot so', registrar a Ponte apagava o instance_pump.
+
+- Novos: roblox/tool/baits/test_wave_inprocess.luau (Ace, 24 checagens), roblox/tool/verify-bridge.sh
+
+  (33 pass / 0 fail), roblox/docs/BRIDGE.md. run_tests.sh passa a rodar o gate novo.
+
 ## v1.8 - 2026-11-17 - Wave Adapter Universal (pre-processador AST, interceptor, modo parcial)
 
 - Novo src/rbx_adapter.cpp: o Parser do Luau localiza as chamadas e o rewriter troca por SPLICE de
@@ -66,13 +100,17 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
   loadstring->hv1.run quebrava semantica (tabela chamada); marketplace poluindo caminho de arquivo.
 
-- verify-compat.sh (novo, 23 checks) ; run_tests.sh roda as 9 suites ; 228/39/30/35/38/46/43 sem regressao.
+- verify-compat.sh (novo, 23 checks) ; run_tests.sh roda as 9 suites ; 228/39/30/35/38/46/43 sem regressao.
 
-- v1.8b (pos-entrega): install() passa a gravar o sidecar .sha256 (sem ele, o require de um wave
 
-  INSTALADO ia para a rede e dava MARKET_FETCH_FAIL com o hub fora); versao do produto 1.6 -> 1.8
+- v1.8b (pos-entrega): install() passa a gravar o sidecar .sha256 (sem ele, o require de um wave
 
-  (batia com version.json) e o gate do update deriva as versoes do binario em vez de digitar literais.
+
+  INSTALADO ia para a rede e dava MARKET_FETCH_FAIL com o hub fora); versao do produto 1.6 -> 1.8
+
+
+  (batia com version.json) e o gate do update deriva as versoes do binario em vez de digitar literais.
+
 
   Copias de teste pre-fix removidas de C:\hv (upd/, v16_upd/, v16_host_candidate.exe).
 

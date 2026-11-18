@@ -132,7 +132,12 @@ static int l_step_test(lua_State* L) {
 }
 
 static void (*g_tick_hook)(void) = NULL;
+static void (*g_tick_hook2)(void) = NULL;   // v1.9: 2o hook (bridge_pump). Um slot so' fazia o
+                                            // segundo registro APAGAR o primeiro (o instance_pump
+                                            // morria quando a Ponte subia, e os sinais do cliente
+                                            // emudeceram sem nenhum erro visivel).
 void set_tick_hook(void (*fn)(void)) { g_tick_hook = fn; }
+void add_tick_hook(void (*fn)(void)) { g_tick_hook2 = fn; }
 
 void push_ref_value(lua_State* L, int ref) { push_ref(L, ref); }
 
@@ -142,6 +147,7 @@ int task_step(double now_s) {
         g_tick_hook();
         prof_add(PROF_SLOT_TICK, prof_ns_since(t_tick));
     }
+    if (g_tick_hook2) g_tick_hook2();
     if (!g_main) return 0;
     lua_State* L = g_main;
     int resumed = 0;

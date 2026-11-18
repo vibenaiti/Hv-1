@@ -114,6 +114,12 @@ static const char* F_ADAPTER[] = {
     "hv1.run", "hv1.adapter.analyze", "hv1.modules.resolve", "hv1.services",
     NULL
 };
+static const char* F_BRIDGE[] = {
+    "hv1.bridge.create_instance", "hv1.bridge.install_factory", "hv1.bridge.get_service",
+    "hv1.bridge.set_cframe", "hv1.bridge.get_cframe", "hv1.bridge.set_target",
+    "hv1.bridge.bind_target", "hv1.bridge.lock", "hv1.bridge.pump",
+    "hv1.bridge.on", "hv1.bridge.fire", "hv1.bridge.stats", NULL
+};
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -184,8 +190,12 @@ static RbxModule g_modules[] = {
       "pre-processador por AST (loadstring/require/GetService), interceptor de Core Runtime e modo parcial por flags" },
     { "update",     "self-healing",   F_UPDATE,  register_update, RBX_MOD_PARTIAL,
       "delta por chunk + sha do todo antes do swap; o swap acontece no proximo start (imagem mapeada)" },
-    { "docs",       "insight",        F_DOCS,    register_docs, RBX_MOD_FULL,
+    { "docs",       "insight",        F_DOCS,    register_docs,    RBX_MOD_FULL,
       "help contextual por primitiva (params/example/ajuda) - mesma fonte para painel, CLI e API" },
+    // v1.9 (Ponte In-Process): ULTIMO de proposito — register_bridge instala o 2o tick hook e o
+    // factory opt-in do `Instance.new`; a ordem garante que ele roda depois do mod_instance.
+    { "bridge",     "in-process",     F_BRIDGE,  register_bridge,  RBX_MOD_PARTIAL,
+      "factory com slot no heap do host, Service Router com cache, CFrame Bridge (12 floats + readback) e Event Bus; lado cliente depende do canal aberto (injecao em RobloxPlayerBeta medida como bloqueada)" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

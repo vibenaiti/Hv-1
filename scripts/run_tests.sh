@@ -69,9 +69,15 @@ echo "== verify-compat (v1.8: adapter, interceptor, partial mode) =="
 bash roblox/tool/verify-compat.sh > "$COMPAT_OUT" 2>&1; COMPAT=$?
 grep -E '^TOTAL' "$COMPAT_OUT" || tail -3 "$COMPAT_OUT"
 
+# v1.9: ponte in-process (factory, service router, cframe bridge, event bus)
+BRIDGE_OUT=${BRIDGE_OUT:-C:/hv/run_tests_bridge.txt}
+echo "== verify-bridge (v1.9: factory, service router, cframe bridge, event bus) =="
+bash roblox/tool/verify-bridge.sh > "$BRIDGE_OUT" 2>&1; BRIDGE=$?
+grep -E '^TOTAL' "$BRIDGE_OUT" || tail -3 "$BRIDGE_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$ALL" -eq 0 ]

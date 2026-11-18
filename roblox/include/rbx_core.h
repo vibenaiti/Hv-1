@@ -156,6 +156,7 @@ void unlock();
 void register_all(lua_State* L);
 // hook chamado a cada passo do scheduler (UI e CLI ja tem loop); usado por mod_instance p/ sinais
 void set_tick_hook(void (*fn)(void));   // registra todos os modulos
+void add_tick_hook(void (*fn)(void));   // 2o tick hook (nao sobrescreve o primeiro)
 void push_status(lua_State* L);    // tabela {modulo = {state, note, funcs}}
 int  module_count();
 int  func_count();
