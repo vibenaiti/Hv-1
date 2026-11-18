@@ -23,6 +23,20 @@ for expr,want in $2:
     if str(got)!=str(want):
         print('MISMATCH',expr,got,want); sys.exit(1)
 " 2>&1; }
+
+# Precondicao "cliente VIVO" — a MESMA definicao que o verify-all.sh usa: processo RobloxPlayerBeta cuja
+# cadeia do DataModel e' LEGIVEL. Cliente aberto no menu/tela de carregamento tem datamodel=0 e nao serve
+# para as checagens que dependem do JOGO ABERTO; elas SKIPam com o motivo em vez de falhar (medido:
+# pid 9224, {"ok":false,"datamodel":0}). O gate nao fica verde por omissao — a checagem continua rodando
+# e tendo de passar sempre que houver jogo aberto.
+AOB_LIVE="$(cd "$(dirname "$0")" && pwd)/probes/aob_live.py"
+client_dm_readable() {
+  local p
+  p=$(tasklist 2>/dev/null | grep -i 'RobloxPlayerBeta' | head -1 | awk '{print $2}')
+  [ -n "${p:-}" ] || return 1
+  "$PY" "$AOB_LIVE" "$p" dm 2>/dev/null \
+    | "$PY" -c "import json,sys;sys.exit(0 if json.load(sys.stdin).get('ok') else 1)" 2>/dev/null
+}
 start_victim() {
   # $1 (opcional) = HV_LATE_LP_MS: apaga pai/userId do LocalPlayer e popula depois de N ms
   MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM rcm_selftest.exe >/dev/null 2>&1
@@ -356,7 +370,7 @@ ck "$(grep -c 'notes_template' /c/Users/Administrator/work/hv-1/version.json)" 1
 ck "$(grep -c 'NOTES=release-notes-v' /c/Users/Administrator/work/hv-1/scripts/run_tests.sh)" 0 "run_tests.sh sem versao fixa de nota"
 
 # (b) place_id: leitura pelo log do cliente + politica (0 -> 5000, >0 -> 2000, desconhecido -> 5000)
-if tasklist | grep -qi 'RobloxPlayerBeta'; then
+if client_dm_readable; then
   "$SELFTEST" --place-id > C:/hv/place_live.txt 2>&1
   grep -E '^PLACE' C:/hv/place_live.txt | sed 's/^/    /'
   ck "$(grep -c 'known=1' C:/hv/place_live.txt)" 1 "place_id lido do log da sessao viva (known=1)"
@@ -365,7 +379,7 @@ import re;t=open(r'C:/hv/place_live.txt').read()
 p=int(re.search(r'place_id=(\d+)',t).group(1)); to=int(re.search(r'timeout_ms=(\d+)',t).group(1))
 print((p>0 and to==2000) or (p==0 and to==5000))" 2>&1)" "True" "politica: place_id>0 -> timeout 2000 ms"
 else
-  sk "sem cliente vivo: leitura de place_id pelo log nao roda"
+  sk "cliente sem DataModel legivel (menu/loading): leitura de place_id pelo log nao roda"
 fi
 ck "$("$SELFTEST" --place-id C:/hv/dir_que_nao_existe 2>&1 | grep -c 'known=0 timeout_ms=5000')" 1 "log ausente -> desconhecido -> 5000 ms (conservador)"
 
@@ -556,7 +570,7 @@ ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/pl_deny2.json'));print(d['e
 ck "$(grep -c 'RUN status=SUCCESS' C:/hv/pl_ok2.log)" 1 "dep=1 + uid correto -> chunk executado (valor=42)"
 ck "$("$PY" -c "import json;d=json.load(open(r'C:/hv/pl_ok2.json'));print(d['player_certified'],d['player_off_uid'],d['player_off_parent'],d['ret_num'])" 2>&1)"    "True 0x48 0x40 42" "JSON de sucesso: player_certified + offsets + retorno 42"
 # cliente vivo: certifica o LocalPlayer do jogo ABERTO (derivacao + varredura no pid real)
-if [ -f C:/hv/live_dm.txt ] && tasklist | grep -qi 'RobloxPlayerBeta'; then
+if [ -f C:/hv/live_dm.txt ] && client_dm_readable; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
   LDM=$(cat C:/hv/live_dm.txt); LSVC=$(cat C:/hv/live_svc.txt); LUID=$(cat C:/hv/live_uid.txt)
   echo "    cliente pid=$RPID dm=$LDM players=$LSVC uid=$LUID"
@@ -565,7 +579,7 @@ if [ -f C:/hv/live_dm.txt ] && tasklist | grep -qi 'RobloxPlayerBeta'; then
   ck "$(grep -m1 '^PLAYER certified' C:/hv/pl_live.txt | grep -c 'certified=1')" 1 "cliente vivo: LocalPlayer CERTIFICADO (UserId + Parent + nome)"
   ck "$(grep -m1 '^PLAYER why' C:/hv/pl_live.txt | grep -c 'com_uid=1')" 1 "cliente vivo: exatamente 1 objeto com o UserId na janela do servico"
 else
-  sk "sem cliente em jogo: certificacao do LocalPlayer no cliente nao rodou"
+  sk "cliente sem DataModel legivel (menu/loading): certificacao do LocalPlayer no cliente nao rodou"
 fi
 
 echo "== 5t. Sistema de Gestao de Assinaturas (mapa por build, derivacao por throw, uid da memoria) =="
