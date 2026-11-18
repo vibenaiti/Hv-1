@@ -65,6 +65,14 @@ static void grow_children(unsigned char* p, unsigned char* extra) {
     arr[n] = extra;
     c->end = c->begin + (n + 1) * 8;
 }
+// v1.18: tira um filho da lista (o "jogador saiu"). O engine nao tem sinal de remocao — a Ponte detecta
+// por DIFF, entao a bancada precisa saber SIMULAR a saida para o gate medir o PlayerRemoving.
+static void shrink_children_to(unsigned char* p, int keep) {
+    Children* c = (Children*)*(unsigned long long*)(p + OFF_INST_CHILDREN);
+    if (!c) return;
+    if (keep < 0) keep = 0;
+    c->end = c->begin + (unsigned long long)keep * 8;
+}
 
 static ClassDesc* mkclass(const char* name) {
     static MStr pool[64]; static int np = 0;
@@ -203,6 +211,7 @@ int main(int argc, char** argv) {
     printf("TARGET NOW READY\n");
     fflush(stdout);
     int late_added = (late_ms <= 0);
+    int leave_at = 0;                              // v1.18: instante em que o 2o jogador "sai"
     for (int i = 0; i < 4000; i++) {
         HvRenderTick((unsigned int)i);
         if (!late_added && (long long)i * 16 >= (long long)late_ms) {
@@ -210,6 +219,13 @@ int main(int argc, char** argv) {
             printf("TARGET PLAYER_ADDED name=Jogador2 ref=0x%llX\n", (unsigned long long)p2);
             fflush(stdout);
             late_added = 1;
+            leave_at = i + 120;                     // v1.18: ~2 s depois, Jogador2 "sai"
+        }
+        if (leave_at > 0 && i >= leave_at) {
+            shrink_children_to(plsvc, 1);            // so' o Jogador1 fica na lista
+            printf("TARGET PLAYER_REMOVED name=Jogador2 ref=0x%llX\n", (unsigned long long)p2);
+            fflush(stdout);
+            leave_at = 0;
         }
         if ((i % 16) == 0) {                       // ~4 Hz: relata a posicao DEPOIS que ela mudou
             if (!g_pos_changed && g_pos &&

@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.17"   // release do produto (v1.17 = "Poke + latencia de sinais + save atomico")
-#define RBX_CLI_VERSION      "1.17"
+#define RBX_EXECUTOR_VERSION "1.18"   // release do produto (v1.18 = "Stack heuristic + poke seguro + latencia + PlayerRemoving")
+#define RBX_CLI_VERSION      "1.18"

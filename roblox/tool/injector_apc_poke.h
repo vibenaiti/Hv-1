@@ -27,6 +27,65 @@ static unsigned long long module_base_in(DWORD pid, const char* dll) {
     return base;
 }
 
+// v1.18: identificacao de thread por HEURISTICA DE STACK. No v1.17 o poke cego (menor TID) matou o cliente;
+// agora a escolha e' por evidencia: le' a pilha da thread (a partir do RSP) e pontua assinaturas.
+static const char* kWaitFns[] = {
+    "NtWaitForAlertByThread", "NtWaitForSingleObject", "NtWaitForMultipleObjects",
+    "NtDelayExecution", "NtUserGetMessage", "NtUserPeekMessage", "NtWaitForWorkViaWorkerFactory", NULL
+};
+
+static int rip_in_wait(unsigned long long rip, unsigned long long nt_target_base, const char** which) {
+    HMODULE ours = GetModuleHandleA("ntdll.dll");
+    if (!ours || !nt_target_base) return 0;
+    for (int i = 0; kWaitFns[i]; i++) {
+        FARPROC f = GetProcAddress(ours, kWaitFns[i]);
+        if (!f) continue;
+        unsigned long long rva = (unsigned long long)(uintptr_t)f - (unsigned long long)(uintptr_t)ours;
+        unsigned long long lo = nt_target_base + rva;
+        if (rip >= lo && rip < lo + 0x400) { if (which) *which = kWaitFns[i]; return 1; }
+    }
+    return 0;
+}
+
+// Pontuacao: RIP em espera da ntdll +5 | pilha com retorno p/ d3d11/d3d12 +4 | retorno p/ o exe +2 |
+// retorno p/ kernel32 +1. Saida: score, rip atual e a lista de assinaturas (para o log do pedido).
+static int thread_score(HANDLE hp, DWORD tid, unsigned long long nt_base, unsigned long long exe_base,
+                        unsigned long long exe_end, unsigned long long k32_base, unsigned long long k32_end,
+                        unsigned long long dx_base, unsigned long long dx_end,
+                        unsigned long long* rip_out, char* sigs, size_t sigsz) {
+    HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!ht) return -1;
+    if (SuspendThread(ht) == (DWORD)-1) { CloseHandle(ht); return -1; }
+    CONTEXT ctx; memset(&ctx, 0, sizeof(ctx)); ctx.ContextFlags = CONTEXT_CONTROL;
+    int score = 0; sigs[0] = 0;
+    if (GetThreadContext(ht, &ctx)) {
+        unsigned long long rip = (unsigned long long)ctx.Rip;
+        unsigned long long rsp = (unsigned long long)ctx.Rsp;
+        if (rip_out) *rip_out = rip;
+        const char* wf = NULL;
+        if (rip_in_wait(rip, nt_base, &wf)) { score += 5; strncat_s(sigs, sigsz, "Wait,", _TRUNCATE); }
+        unsigned char st[512]; SIZE_T got = 0;
+        if (rsp && ReadProcessMemory(hp, (LPCVOID)(uintptr_t)rsp, st, sizeof(st), &got) && got >= 16) {
+            int dx = 0, ex = 0, k32 = 0;
+            for (SIZE_T i = 0; i + 8 <= got; i += 8) {
+                unsigned long long v = 0; memcpy(&v, st + i, 8);
+                if (!v || v < 0x10000) continue;
+                if (dx_base && v >= dx_base && v < dx_end) dx = 1;
+                if (exe_base && v >= exe_base && v < exe_end) ex = 1;
+                if (k32_base && v >= k32_base && v < k32_end) k32 = 1;
+            }
+            if (dx)  { score += 4; strncat_s(sigs, sigsz, "D3D,", _TRUNCATE); }
+            if (ex)  { score += 2; strncat_s(sigs, sigsz, "Exe,", _TRUNCATE); }
+            if (k32) { score += 1; strncat_s(sigs, sigsz, "K32,", _TRUNCATE); }
+        } else {
+            strncat_s(sigs, sigsz, "sem-leitura-de-pilha,", _TRUNCATE);
+        }
+    }
+    ResumeThread(ht);
+    CloseHandle(ht);
+    return score;
+}
+
 static int poke_thread(HANDLE hp, DWORD tid, unsigned long long nt_test_alert) {
     HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
                            FALSE, tid);

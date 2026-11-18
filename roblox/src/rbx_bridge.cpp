@@ -93,8 +93,12 @@ static int g_sig_connects = 0, g_sig_disconnects = 0;                 // v1.16
 // v1.17: varredura do Event Bus com intervalo configuravel + deduplicacao de rajada
 static int    g_sig_interval_ms = 16;      // padrao 16 ms (~60 FPS); hv1.signal.set_interval(ms)
 static double g_sig_last_scan_us = 0;
-static int    g_sig_dedup = 0;
+static int g_sig_dedup = 0;
 static double qpc_us();      // v1.17 (definida mais abaixo; a deduplicacao do Event Bus usa o mesmo relogio)
+// v1.18: cronometragem da entrega (pedido: LATENCY: signal=... delta_ms=...) e diff de PlayerRemoving
+static double g_scan_t0_us = 0;
+static double g_lat_max_ms = 0, g_lat_sum_ms = 0;
+static int    g_lat_n = 0;
 struct BrDedup { char sig[32]; uint64_t va; double t_us; };
 static BrDedup g_dedup[32];
 static int     g_ndedup = 0;
@@ -597,6 +601,15 @@ static int bridge_fire_keyed(lua_State* S, const char* sig, uint64_t src_va, uin
         }
     }
     g_events++;
+    // v1.18: latencia = do inicio da varredura (quando o evento foi DETECTADO no alvo) ate' a chamada do
+    // handler Lua. E' o numero do pedido: LATENCY: signal=... delta_ms=...
+    double lat_ms = (g_scan_t0_us > 0.0) ? (qpc_us() - g_scan_t0_us) / 1000.0 : 0.0;
+    if (invoked) {
+        g_lat_sum_ms += lat_ms; g_lat_n++;
+        if (lat_ms > g_lat_max_ms) g_lat_max_ms = lat_ms;
+    }
+    log("LATENCY: signal=%s, src=0x%llX, delta_ms=%.3f, handler_invoked=%s",
+        sig, (unsigned long long)src_va, lat_ms, invoked ? "true" : "false");
     log("EVENT_BRIDGED: signal=%s, src=0x%llX, payload=%s, handler_invoked=%s",
         sig, (unsigned long long)src_va, has_arg ? "instance" : "none", invoked ? "true" : "false");
     return invoked;
@@ -656,6 +669,7 @@ static int bridge_tick_impl(lua_State* S) {
     }
     if (S && attached() && (qpc_us() - g_sig_last_scan_us) >= (double)g_sig_interval_ms * 1000.0) {
         g_sig_last_scan_us = qpc_us();            // v1.17: intervalo configuravel (padrao 16 ms)
+        g_scan_t0_us = g_sig_last_scan_us;        // v1.18: marco zero da latencia deste ciclo
         uint64_t dm = datamodel();
         if (is_ptr(dm)) {
             uint64_t players = find_child(dm, "Players");
@@ -700,6 +714,39 @@ static int bridge_tick_impl(lua_State* S) {
                             }
                         }
                     }
+                }
+            }
+            // v1.18: PlayerRemoving por DIFF. O engine nao tem sinal de SAIDA: o Player simplesmente some
+            // da lista. Mantemos o rastro (g_seen) e, a cada varredura, quem estava e nao esta' mais recebe
+            // PlayerRemoving chaveado pela VA de Players.
+            {
+                uint64_t players2 = find_child(dm, "Players");
+                if (!is_ptr(players2)) players2 = find_child_by_class(dm, "Players");
+                uint64_t arr2 = is_ptr(players2) ? r64(players2 + OFF_INST_CHILDREN) : 0;
+                uint64_t cur[128]; int ncur = 0;
+                if (is_ptr(arr2)) {
+                    uint64_t s2 = 0, e2 = 0;
+                    mem_read(arr2, &s2, 8); mem_read(arr2 + 8, &e2, 8);
+                    if (is_ptr(s2) && is_ptr(e2) && e2 > s2) {
+                        uint64_t n2 = (e2 - s2) / 8; if (n2 > 128) n2 = 128;
+                        for (uint64_t j = 0; j < n2; j++) {
+                            uint64_t c = r64(s2 + j * 8);
+                            if (!is_ptr(c)) continue;
+                            char cn[64] = {0};
+                            if (!classname_of(c, cn, sizeof(cn)) || _stricmp(cn, "Player")) continue;
+                            if (ncur < 128) cur[ncur++] = c;
+                        }
+                    }
+                }
+                for (int i = 0; i < g_nseen; ) {
+                    int still = 0;
+                    for (int j = 0; j < ncur; j++) if (cur[j] == g_seen[i]) { still = 1; break; }
+                    if (still) { i++; continue; }
+                    bridge_fire_keyed(S, "PlayerRemoving", players2, g_seen[i], 1);
+                    log("PLAYER_REMOVED: ref=0x%llX (diff da lista de Players)", (unsigned long long)g_seen[i]);
+                    for (int k = i; k < g_nseen - 1; k++) g_seen[k] = g_seen[k + 1];
+                    g_nseen--;
+                    acts++;
                 }
             }
             // ChildAdded em qualquer instancia VIVA com pai conhecido (varredura por slot)
@@ -867,6 +914,10 @@ static int l_br_sig_stats(lua_State* S) {
     lua_pushstring(S, "dedup_skipped"); lua_pushinteger(S, g_sig_dedup); lua_settable(S, -3);
     lua_pushstring(S, "connects"); lua_pushinteger(S, g_sig_connects); lua_settable(S, -3);
     lua_pushstring(S, "disconnects"); lua_pushinteger(S, g_sig_disconnects); lua_settable(S, -3);
+    // v1.18: latencia medida (do inicio da varredura ate' a chamada do handler)
+    lua_pushstring(S, "latency_samples"); lua_pushinteger(S, g_lat_n); lua_settable(S, -3);
+    lua_pushstring(S, "latency_max_ms"); lua_pushnumber(S, g_lat_max_ms); lua_settable(S, -3);
+    lua_pushstring(S, "latency_avg_ms"); lua_pushnumber(S, g_lat_n ? g_lat_sum_ms / g_lat_n : 0.0); lua_settable(S, -3);
     return 1;
 }
 

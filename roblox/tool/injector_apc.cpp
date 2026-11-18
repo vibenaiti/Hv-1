@@ -180,8 +180,46 @@ int main(int argc, char** argv) {
             unsigned long long rva = (unsigned long long)(uintptr_t)ta_our - (unsigned long long)(uintptr_t)nt_our;
             unsigned long long ta_t = ntbase_t + rva;
             printf("POKE ntdll alvo=0x%llX NtTestAlert=0x%llX (rva=0x%llX)\n", ntbase_t, ta_t, rva);
-            poke_thread(hp, tid, ta_t);
-            if (module_present(pid, "hv1_native.dll")) printf("POKE_OK: modulo carregado apos o poke\n");
+            // v1.18: pontua TODAS as threads (heuristica de stack) e so pokes a melhor quando o RIP dela
+            // esta comprovadamente numa espera da ntdll. Sem isso, NAO se mexe no contexto
+            // (foi o que matou o cliente no v1.17).
+            unsigned long long exe_b = module_base_in(pid, "RobloxPlayerBeta.exe");
+            unsigned long long exe_e = exe_b ? exe_b + 0x4000000ULL : 0;
+            unsigned long long k32_b = module_base_in(pid, "KERNEL32.DLL");
+            unsigned long long k32_e = k32_b ? k32_b + 0x200000ULL : 0;
+            unsigned long long dx_b = module_base_in(pid, "d3d11.dll");
+            if (!dx_b) dx_b = module_base_in(pid, "d3d12.dll");
+            unsigned long long dx_e = dx_b ? dx_b + 0x400000ULL : 0;
+            printf("POKE modulos: exe=0x%llX k32=0x%llX d3d=0x%llX\n", exe_b, k32_b, dx_b);
+            static DWORD tids2[256];
+            int nt2 = all_tids(pid, tids2, 256);
+            int best_score = -1, best_wait = 0;
+            DWORD best_tid = 0;
+            unsigned long long best_rip = 0;
+            char best_sigs[128] = "";
+            int sem_leitura = 0;
+            for (int i = 0; i < nt2; i++) {
+                unsigned long long rip = 0; char sigs[128] = "";
+                int sc = thread_score(hp, tids2[i], ntbase_t, exe_b, exe_e, k32_b, k32_e, dx_b, dx_e, &rip, sigs, sizeof(sigs));
+                if (sc < 0) continue;
+                if (strstr(sigs, "sem-leitura-de-pilha")) sem_leitura++;
+                int is_wait = rip_in_wait(rip, ntbase_t, NULL);
+                if (sc > 0 && (best_score < 0 || sc > best_score)) {
+                    best_score = sc; best_tid = tids2[i]; best_rip = rip; best_wait = is_wait;
+                    strncpy_s(best_sigs, sizeof(best_sigs), sigs, _TRUNCATE);
+                }
+            }
+            printf("POKE scan: threads=%d sem_leitura_de_pilha=%d\n", nt2, sem_leitura);
+            if (best_tid) printf("POKE_CANDIDATE: tid=%lu rip=0x%llX stack_signatures=[%s] score=%d wait=%d\n",
+                                 best_tid, best_rip, best_sigs, best_score, best_wait);
+            else printf("POKE_CANDIDATE: nenhuma thread com score > 0\n");
+            if (best_tid && best_wait) {
+                poke_thread(hp, best_tid, ta_t);
+                if (module_present(pid, "hv1_native.dll")) printf("POKE_OK: modulo carregado apos o poke seguro\n");
+                else printf("POKE: modulo ainda ausente apos o poke seguro\n");
+            } else {
+                printf("POKE: NAO pokeado (best_score=%d wait=%d) - fallback sugerido: processo suspenso/hollowing, que exige FECHAR o Roblox\n", best_score, best_wait);
+            }
         } else {
             printf("POKE: ntdll/NtTestAlert nao resolvidos (base=0x%llX) - poke nao tentado\n", ntbase_t);
         }

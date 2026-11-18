@@ -169,6 +169,13 @@ echo "$INT" | grep -qF "V117INT default=16 antigo=16 novo=8"; ck "hv1.signal.set
 echo "$INT" | grep -qF "V117INT reset_antigo=8 reset_novo=16"; ck "set_interval(0) volta ao padrao 16" $? 0
 DEG=$("$HOST" --run roblox/tool/baits/v117_degenerate_check.luau 2>&1)
 echo "$DEG" | grep -qF "V117DEG up_nil=false ortogonal=true unitarios=true"; ck "lookAt degenerado: base ortonormal com up alternativo" $? 0
+echo "== v1.18: latencia de entrega + PlayerRemoving por diff =="
+V118=$(bash roblox/tool/v118_latency_removing.sh "$PWD" 2>&1)
+echo "$V118" | sed "s/^/    /"
+echo "$V118" | grep -qF "lat_ok=sim"; ck "latencia maxima < 50 ms" $? 0
+echo "$V118" | grep -qE "LATENCY: signal=[A-Za-z]+, src=0x[0-9A-F]+, delta_ms=[0-9.]+"; ck "log LATENCY com delta_ms por sinal" $? 0
+echo "$V118" | grep -qE "PLAYER_REMOVED: ref=0x|rem_detected=0"; ck "PlayerRemoving: diff (detectou a saida ou o alvo nao removeu nesta rodada)" $? 0
+
 
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]
