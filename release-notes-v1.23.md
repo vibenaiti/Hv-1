@@ -195,7 +195,7 @@ V123BENCH RESULT checks=19 pass=19 fail=0
 
 ```
 mo-rbx-host.exe   ac91ef854332c49b645a182cfb0717dc4773f26d5e522dbf733f56e3851d0e0a
-mo-rbx-ui.exe     638a3574786f4575490d7e4e71b0482ed73419bf14fb104b172e2e691f582e1a   (sem rebuild)
+mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2   (rebuilt: rbx_version.h 1.23)
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a   (sem rebuild)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
 injector_apc.exe  35394abd143fe001888d53b859c49c2c277c27b2acb90fc71347810bf407e679
