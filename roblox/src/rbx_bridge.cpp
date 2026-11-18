@@ -66,6 +66,11 @@ struct BrSlot {
     int      cache_dirty;           // 1 = reconstruir sob demanda (lazy load)
     int      cache_overflow;
     int      proxies;               // userdata vivos apontando para este slot
+    // ---- v1.14: idempotencia de UI + lifecycle ----
+    uint32_t owner;                 // hash do lua_State dono (idempotencia POR ESTADO)
+    uint8_t  script_owned;          // 1 = criado pelo factory de um script -> candidato ao reap
+    uint8_t  orphan;                // 1 = ultimo proxy foi coletado (sem alca Lua)
+    uint8_t  is_ui;                 // 1 = classe de UI (ScreenGui/StarterGui/...)
 };
 
 static BrSlot     g_slot[BR_MAX];
@@ -77,6 +82,37 @@ static int g_created = 0, g_services = 0, g_cache_hits = 0, g_cfwrites = 0, g_rb
 static int g_factory = 0;
 static int g_slot_used = 0, g_high_water = 0, g_recycled = 0;
 static int g_proxies = 0, g_proxy_gc = 0;
+static int g_dedup_hits = 0, g_dedup_merged = 0, g_reaped = 0, g_adopted = 0;
+
+// ---- v1.14: idempotencia de UI por lua_State ----
+// Assinatura = (dono, ClassName, Name). O dono e' o lua_State que criou: dois scripts em estados
+// diferentes tem "seus" MyHUD (decisao do pedido). A dedupe so' dispara quando ha' PARENT (criacao com
+// pai, ou escrita de Parent num slot de UI) — sem isso, N ScreenGuis sem pai num laco colapsariam num
+// so' (e a suite do v1.10 depende de 100 slots distintos nesse cenario).
+static uint32_t owner_of(lua_State* S) { return (uint32_t)(((uintptr_t)S >> 4) & 0xFFFFFF); }
+static int is_ui_class(const char* cls) {
+    if (!cls) return 0;
+    static const char* k[] = { "ScreenGui", "StarterGui", "BillboardGui", "SurfaceGui", "TextLabel",
+                               "Frame", "TextButton", "ImageLabel", "ScrollingFrame", NULL };
+    for (int i = 0; k[i]; i++) if (!_stricmp(cls, k[i])) return 1;
+    return 0;
+}
+static int ui_is_owner_slot(BrSlot* s, uint32_t owner, const char* cls, const char* name);
+static BrSlot* find_ui_twin(uint32_t owner, const char* cls, const char* name, int require_parent) {
+    for (int i = 0; i < g_nslot; i++) {
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC || !s->is_ui || s->owner != owner) continue;
+        if (_stricmp(s->cls, cls) != 0) continue;
+        if (_stricmp(s->name, name) != 0) continue;
+        if (require_parent && !s->parent_ref) continue;
+        return s;
+    }
+    return NULL;
+}
+static int ui_is_owner_slot(BrSlot* s, uint32_t owner, const char* cls, const char* name) {
+    return s && s->magic == BR_MAGIC && s->is_ui && s->owner == owner &&
+           !_stricmp(s->cls, cls) && !_stricmp(s->name, name);
+}
 
 // ---------------- atividade (Adaptive Pumping) ----------------
 // QPC: GetTickCount64 tem passo de 15,6 ms e mediria zero em tudo que o pump adaptativo mede.
@@ -166,6 +202,9 @@ static void br_proxy_dtor(lua_State* /*L*/, void* ud) {
     if (p && p->idx > 0 && p->idx <= g_nslot) {
         BrSlot* s = &g_slot[p->idx - 1];
         if (s->magic == BR_MAGIC && s->proxies > 0) s->proxies--;
+        // v1.14: ultimo proxy de um objeto criado por SCRIPT -> slot fica ORFAO (sem alca Lua). O
+        // reap do reconcile() libera. O dtor e' C-safe: so' mexe em estado C++ (nunca chama Lua).
+        if (s->magic == BR_MAGIC && s->script_owned && s->proxies == 0) s->orphan = 1;
     }
     g_proxies--;
     g_proxy_gc++;
@@ -258,7 +297,7 @@ static int resolve_target(lua_State* S, int i, uint64_t* ref, int* live) {
     return 0;
 }
 
-static int br_alloc(const char* cls, uint64_t parent_ref, int live, uint64_t client_ref) {
+static int br_alloc(const char* cls, uint64_t parent_ref, int live, uint64_t client_ref, uint32_t owner, int script_owned) {
     int idx = -1;
     for (int i = 0; i < g_nslot; i++) if (g_slot[i].magic != BR_MAGIC) { idx = i; g_recycled++; break; }
     if (idx < 0) {
@@ -273,6 +312,9 @@ static int br_alloc(const char* cls, uint64_t parent_ref, int live, uint64_t cli
     s->parent_ref = parent_ref;
     s->enabled    = 1;
     s->visible    = 1;
+    s->owner      = owner;
+    s->script_owned = (uint8_t)(script_owned ? 1 : 0);
+    s->is_ui      = (uint8_t)(is_ui_class(cls) ? 1 : 0);
     cf_ident(s->cf);
     strncpy_s(s->cls, sizeof(s->cls), cls ? cls : "Instance", _TRUNCATE);
     strncpy_s(s->name, sizeof(s->name), cls ? cls : "Instance", _TRUNCATE);
@@ -293,7 +335,20 @@ static uint64_t parent_ref_of(lua_State* S, int i) {
 static int br_create(lua_State* S, const char* cls, uint64_t parent_ref) {
     api_tick();
     if (!cls || !cls[0]) { lua_pushnil(S); lua_pushstring(S, "BRIDGE_BAD_CLASS"); return 2; }
-    int idx = br_alloc(cls, parent_ref, 0, 0);
+    uint32_t owner = owner_of(S);
+    // v1.14: IDEMPOTENCIA DE UI. Assinatura = (dono, ClassName, Name). So' deduplica quando ha' PAI
+    // (criacao com pai): sem isso N ScreenGuis sem pai num laco virariam um so' — e a suite do v1.10
+    // depende de 100 slots distintos nesse cenario.
+    if (is_ui_class(cls) && parent_ref) {
+        BrSlot* twin = find_ui_twin(owner, cls, cls, 1);
+        if (twin) {
+            g_dedup_hits++;
+            log("UI_DEDUP: class=%s name=%s parent_ref=0x%llX -> slot existente 0x%llX (idempotente, sem alocar)",
+                cls, twin->name, (unsigned long long)parent_ref, (unsigned long long)twin->remote_ref);
+            return br_push(S, (int)(twin - g_slot) + 1);
+        }
+    }
+    int idx = br_alloc(cls, parent_ref, 0, 0, owner, 1);
     if (!idx) { lua_pushnil(S); lua_pushstring(S, "BRIDGE_SLOT_LIMIT"); return 2; }
     BrSlot* s = slotof(idx);
     log("INSTANCE_CREATED: class=%s, remote_ref=0x%llX, parent_ref=0x%llX, heap=host",
@@ -361,7 +416,7 @@ static int l_br_get_service(lua_State* S) {
         return push_instance(S, live_ref);
     }
     // cliente ausente/menu: o servico existe no heap do HOSPEDEIRO — nunca nil silencioso
-    int idx = br_alloc(name, 0, 0, 0);
+    int idx = br_alloc(name, 0, 0, 0, 0, 0);   // slot de servico NAO e' de script (nao sofre reap)
     if (idx) {
         if (g_nsvc < 64) { strncpy_s(g_svc[g_nsvc].name, sizeof(g_svc[0].name), name, _TRUNCATE); g_svc[g_nsvc].live_ref = 0; g_svc[g_nsvc].idx = idx; g_nsvc++; }
         g_services++;
@@ -596,8 +651,33 @@ static int l_br_rebind(lua_State* S) {
     g_nsvc = 0;
     uint64_t old_ref = g_tgt.live_ref;
     g_tgt.live_ref = 0;
-    log("BRIDGE_REBIND: service_cache=%d limpo, lock_target=0x%llX liberado (proximo uso re-resolve)",
-        had_svc, (unsigned long long)old_ref);
+    // v1.14: os slots de UI SAO PRESERVADOS pelo rebind — o objeto do hv-1 nao morre quando o PlayerGui
+    // muda de endereco; o que muda e' o parent_ref deles. Se o PlayerGui existir agora, os slots que
+    // estavam no heap do host sao ADOTADOS por ele (adoption).
+    uint64_t pg = 0;
+    uint64_t dm = datamodel();
+    if (is_ptr(dm)) {
+        uint64_t players = find_child(dm, "Players");
+        if (!is_ptr(players)) players = find_child_by_class(dm, "Players");
+        if (is_ptr(players)) {
+            uint64_t lp = r64(players + OFF_PLAYERS_LOCAL);
+            if (is_ptr(lp)) pg = find_child(lp, "PlayerGui");
+        }
+    }
+    int kept = 0, adopted = 0;
+    for (int i = 0; i < g_nslot; i++) {
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC || !s->is_ui) continue;
+        kept++;
+        if (pg && s->parent_ref != pg) {
+            br_wr((uint64_t)(uintptr_t)&s->parent_ref, 0, &pg, 8);
+            br_parent_dirty(pg);
+            adopted++;
+            g_adopted++;
+        }
+    }
+    log("BRIDGE_REBIND: service_cache=%d limpo, lock_target=0x%llX liberado, ui_slots_preservados=%d adotados=%d (playergui=0x%llX)",
+        had_svc, (unsigned long long)old_ref, kept, adopted, (unsigned long long)pg);
     lua_pushinteger(S, had_svc);
     return 1;
 }
@@ -614,6 +694,10 @@ static int l_br_stats(lua_State* S) {
     lua_pushstring(S, "recycled");      lua_pushinteger(S, g_recycled);     lua_settable(S, -3);
     lua_pushstring(S, "proxies");       lua_pushinteger(S, g_proxies);      lua_settable(S, -3);
     lua_pushstring(S, "proxy_gc");      lua_pushinteger(S, g_proxy_gc);     lua_settable(S, -3);
+    lua_pushstring(S, "dedup_hits");     lua_pushinteger(S, g_dedup_hits);   lua_settable(S, -3);
+    lua_pushstring(S, "dedup_merged");   lua_pushinteger(S, g_dedup_merged); lua_settable(S, -3);
+    lua_pushstring(S, "reaped_total");   lua_pushinteger(S, g_reaped);       lua_settable(S, -3);
+    lua_pushstring(S, "adopted_total");  lua_pushinteger(S, g_adopted);      lua_settable(S, -3);
     lua_pushstring(S, "activity_rate"); lua_pushnumber(S, bridge_activity_rate()); lua_settable(S, -3);
     lua_pushstring(S, "services");      lua_pushinteger(S, g_services);     lua_settable(S, -3);
     lua_pushstring(S, "cache_hits");    lua_pushinteger(S, g_cache_hits);   lua_settable(S, -3);
@@ -689,7 +773,25 @@ static int br_newindex(lua_State* S) {
     if (!s) return 0;
     if (!strcmp(k, "Enabled")) { uint32_t v = lua_toboolean(S, 3) ? 1u : 0u; br_wr((uint64_t)(uintptr_t)&s->enabled, 0, &v, 4); return 0; }
     if (!strcmp(k, "Visible")) { uint32_t v = lua_toboolean(S, 3) ? 1u : 0u; br_wr((uint64_t)(uintptr_t)&s->visible, 0, &v, 4); return 0; }
-    if (!strcmp(k, "Name"))    { const char* n = luaL_checkstring(S, 3); br_wr((uint64_t)(uintptr_t)s->name,  0, n, (uint32_t)strlen(n) + 1); return 0; }
+    if (!strcmp(k, "Name"))    { const char* n = luaL_checkstring(S, 3); br_wr((uint64_t)(uintptr_t)s->name,  0, n, (uint32_t)strlen(n) + 1);
+        // v1.14: escrita de Name num slot de UI -> a ASSINATURA mudou; se ja' existe um irmao vivo com
+        // (dono, classe, nome), os dois viram UM (o pedido chama isso de idempotencia de UI).
+        if (s->is_ui) {
+            BrSlot* twin = find_ui_twin(s->owner, s->cls, s->name, 0);
+            if (twin && twin != s) {
+                // v1.14: o pedido define a assinatura como (classe, nome, Parent). Aqui o NOME acabou de
+                // mudar: se ja' existe um irmao vivo com o mesmo (dono, classe, nome), e' o MESMO objeto
+                // de UI — o proxy deste passa a apontar para o slot antigo e este slot e' liberado.
+                p->idx = (int)(twin - g_slot) + 1;
+                s->magic = 0;
+                if (g_slot_used > 0) g_slot_used--;
+                g_dedup_merged++;
+                log("UI_DEDUP: merged class=%s name=%s -> 0x%llX (proxy re-apontado, sem objeto novo)",
+                    s->cls, twin->name, (unsigned long long)twin->remote_ref);
+            }
+        }
+        return 0;
+    }
     if (!strcmp(k, "Parent")) {                                    // re-parenteia no heap do host
         uint64_t old_pref = s->parent_ref;
         uint64_t pref = parent_ref_of(S, 3);
@@ -698,6 +800,19 @@ static int br_newindex(lua_State* S) {
         br_parent_dirty(pref);
         log("INSTANCE_REPARENTED: class=%s, remote_ref=0x%llX, parent_ref=0x%llX",
             s->cls, (unsigned long long)s->remote_ref, (unsigned long long)pref);
+        // v1.14: ao GANHAR pai, um slot de UI com a mesma assinatura de um irmao vivo e' o MESMO objeto
+        // (idempotencia): o proxy passa a apontar para o slot antigo e este e' liberado.
+        if (s->is_ui && pref) {
+            BrSlot* twin = find_ui_twin(s->owner, s->cls, s->name, 0);
+            if (twin && twin != s && twin->parent_ref) {
+                p->idx = (int)(twin - g_slot) + 1;
+                s->magic = 0;
+                if (g_slot_used > 0) g_slot_used--;
+                g_dedup_merged++;
+                log("UI_DEDUP: merged class=%s name=%s -> 0x%llX (proxy re-apontado ao slot com pai)",
+                    s->cls, twin->name, (unsigned long long)twin->remote_ref);
+            }
+        }
         return 0;
     }
     if (!strcmp(k, "Text"))    { const char* t = luaL_checkstring(S, 3); br_wr((uint64_t)(uintptr_t)s->text,  0, t, (uint32_t)strlen(t) + 1); return 0; }
@@ -939,8 +1054,25 @@ static int l_br_reconcile(lua_State* S) {
         if (s->magic != BR_MAGIC) continue;
         for (int j = 0; j < s->ncache; j++) if (!slotof(s->cache[j])) leak++;
     }
-    log("CACHE_RECONCILED: removed=%d, active=%d, leak=%d (cache_entries=%d, rebuilt=%d, collected_by_gc=%d, proxies=%d)",
-        removed, g_slot_used, leak, entries, rebuilt, gc_refs, g_proxies);
+    // 4) v1.14: REAP — slots criados por SCRIPT que ficaram sem alca Lua (ultimo proxy coletado, o
+    // finalizador marca `orphan`) sao liberados AQUI. E' o Destroy() do lado do hospedeiro: o objeto
+    // do hv-1 sai da hierarquia porque o slot deixa de existir. Um slot espelhado no cliente nao pode
+    // ser destruido sem injecao — isso vai ao log, nao e' fingido.
+    int reaped = 0, reap_live = 0;
+    for (int i = 0; i < g_nslot; i++) {
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC || !s->script_owned || !s->orphan) continue;
+        br_parent_dirty(s->parent_ref);
+        if (s->live) reap_live++;
+        log("SLOT_REAPED: class=%s name=%s remote_ref=0x%llX (orfao, sem alca Lua)%s", s->cls, s->name,
+            (unsigned long long)s->remote_ref, s->live ? " [espelho no cliente: Destroy real exige injecao]" : "");
+        s->magic = 0;
+        if (g_slot_used > 0) g_slot_used--;
+        reaped++;
+    }
+    g_reaped += reaped;
+    log("CACHE_RECONCILED: removed=%d, active=%d, leak=%d (cache_entries=%d, rebuilt=%d, collected_by_gc=%d, proxies=%d, reaped=%d)",
+        removed, g_slot_used, leak, entries, rebuilt, gc_refs, g_proxies, reaped);
 
     lua_newtable(S);
     lua_pushstring(S, "removed");   lua_pushinteger(S, removed);  lua_settable(S, -3);
@@ -951,6 +1083,8 @@ static int l_br_reconcile(lua_State* S) {
     lua_pushstring(S, "gc_refs");   lua_pushinteger(S, gc_refs);  lua_settable(S, -3);
     lua_pushstring(S, "proxies");   lua_pushinteger(S, g_proxies); lua_settable(S, -3);
     lua_pushstring(S, "proxy_gc");  lua_pushinteger(S, g_proxy_gc); lua_settable(S, -3);
+    lua_pushstring(S, "reaped");    lua_pushinteger(S, reaped);   lua_settable(S, -3);
+    lua_pushstring(S, "reap_live"); lua_pushinteger(S, reap_live); lua_settable(S, -3);
     return 1;
 }
 
