@@ -75,3 +75,28 @@ Pins ativos hoje: `clientsettingscdn=108.138.14.89`, `setup.rbxcdn=92.123.8.205`
 3. **Os pins do hosts envelhecem** (IPs de CDN rotacionam). O script mede, mas é um retrato.
 4. `1.1.1.1` e `8.8.8.8` em **443** falham 3/3 nesta rede (provável bloqueio a endpoints de DoH);
    por isso a verdade de DNS foi obtida pelo DoH do Cloudflare **via HTTPS** (`cloudflare-dns.com`).
+
+## 6. Retentativa no bootstrapper (medido)
+
+O Fishstrap **não retenta**: uma falha de rede mata a execução. Como cada tentativa tem ~2/3 de chance de
+passar (medido por IP com `curl --resolve`), `roblox/tool/start_fishstrap.sh` repete a execução e decide
+sucesso/falha pelo estado real:
+
+```
+ATTEMPT 1: FALHA (falha_de_rede_no_log, t~18s)
+ATTEMPT 2: FALHA (falha_de_rede_no_log, t~18s)
+ATTEMPT 3: SUCESSO (cliente_rodando, t~4s)
+FISHSTRAP_OK: cliente rodando apos 3 tentativa(s)
+```
+
+Re-pin medido hoje: `clientsettingscdn.roblox.com` estava fixado em `108.138.14.89` (**0/3** de connect) e
+foi trocado por `23.202.25.127` (**2/3**). `setup.rbxcdn.com` segue `92.123.8.205` (1/3 — nenhum candidato
+passou de 1/3 nesta janela).
+
+### Uso (para continuarmos)
+
+```
+bash roblox/tool/start_fishstrap.sh "roblox-player:1+launchmode:play"   # sobe o cliente pelo Fishstrap, com retentativa
+bash roblox/tool/launch_client.sh                                       # caminho direto, sem rede (2 s medidos)
+bash roblox/tool/fix_bootstrap_network.sh                               # remede os IPs e regrave os pins
+```
