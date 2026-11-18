@@ -71,6 +71,11 @@ struct BrSlot {
     uint8_t  script_owned;          // 1 = criado pelo factory de um script -> candidato ao reap
     uint8_t  orphan;                // 1 = ultimo proxy foi coletado (sem alca Lua)
     uint8_t  is_ui;                 // 1 = classe de UI (ScreenGui/StarterGui/...)
+    // ---- v1.15: polyfill syn.* ----
+    uint8_t  protected_gui;         // 1 = syn.protect_gui -> Destroy/reap RECUSAM liberar o slot
+    uint8_t  nprot;                 // chaves bloqueadas p/ ESCRITA de outro lua_State
+    uint32_t prot_owner;            // dono que registrou as chaves protegidas
+    char     prot_keys[4][24];
 };
 
 static BrSlot     g_slot[BR_MAX];
@@ -83,6 +88,7 @@ static int g_factory = 0;
 static int g_slot_used = 0, g_high_water = 0, g_recycled = 0;
 static int g_proxies = 0, g_proxy_gc = 0;
 static int g_dedup_hits = 0, g_dedup_merged = 0, g_reaped = 0, g_adopted = 0;
+static int g_syn_protected = 0, g_syn_index = 0, g_syn_refused = 0;   // v1.15
 
 // ---- v1.14: idempotencia de UI por lua_State ----
 // Assinatura = (dono, ClassName, Name). O dono e' o lua_State que criou: dois scripts em estados
@@ -155,6 +161,8 @@ static int br_findfirstchild(lua_State* S);
 static int br_getchildren(lua_State* S);
 static int br_isa(lua_State* S);
 static int br_destroy(lua_State* S);
+extern "C" int rbx_cf_from_ud(lua_State* S, int i, float cf[12]);   // v1.15 (mod_instance.cpp: dono do tipo)
+static uint64_t bridge_playergui();          // v1.15 (definida mais abaixo; usada nos diagnosticos de UI)
 static int br_getfullname(lua_State* S);
 static int bridge_fire(lua_State* S, const char* sig, uint64_t arg_inst, int has_arg);
 static int bridge_tick_impl(lua_State* S);
@@ -353,6 +361,15 @@ static int br_create(lua_State* S, const char* cls, uint64_t parent_ref) {
     BrSlot* s = slotof(idx);
     log("INSTANCE_CREATED: class=%s, remote_ref=0x%llX, parent_ref=0x%llX, heap=host",
         cls, (unsigned long long)s->remote_ref, (unsigned long long)parent_ref);
+    // v1.15: diagnostico de UI no cliente REAL (pedido): cada criacao de classe de UI imprime o slot, o
+    // Parent PEDIDO e o PlayerGui que a Ponte esta' achando AGORA no alvo. Sem este par de linhas, "a UI
+    // nao apareceu" nao diz se o problema e' o PlayerGui (nil/VA errada) ou o attach.
+    if (s->is_ui) {
+        uint64_t pg = bridge_playergui();
+        log("UI_CREATE: class=%s name=%s parent_va=0x%llX", cls, s->name, (unsigned long long)parent_ref);
+        log("UI_PARENT_CHECK: player_gui_found=%s va=0x%llX (parent_pedido=0x%llX)",
+            is_ptr(pg) ? "true" : "false", (unsigned long long)pg, (unsigned long long)parent_ref);
+    }
     br_push(S, idx);
     return 1;
 }
@@ -543,8 +560,40 @@ static int bridge_fire(lua_State* S, const char* sig, uint64_t arg_inst, int has
 }
 
 // ---------------- tick (CFrame Lock + PlayerAdded do cliente) ----------------
+static int g_pg_cache = 0;
+static uint64_t g_pg_last = 0;
+
 static int bridge_tick_impl(lua_State* S) {
     int acts = 0;
+    // v1.15: REBIND AUTOMATICO do PlayerGui. No cliente real o PlayerGui troca de endereco no respawn; o
+    // pedido exige que a UI criada pela Ponte seja re-ancorada SEM o usuario rodar o script de novo.
+    // Varredura a cada 120 ticks (barata) e so' quando ha' slot de UI vivo.
+    if (attached() && ++g_pg_cache >= 120) {
+        g_pg_cache = 0;
+        int ui = 0;
+        for (int i = 0; i < g_nslot; i++) if (g_slot[i].magic == BR_MAGIC && g_slot[i].is_ui) ui++;
+        if (ui) {
+            uint64_t pg = bridge_playergui();
+            if (is_ptr(pg) && pg != g_pg_last) {
+                int moved = 0;
+                for (int i = 0; i < g_nslot; i++) {
+                    BrSlot* s = &g_slot[i];
+                    if (s->magic != BR_MAGIC || !s->is_ui) continue;
+                    if (s->parent_ref == g_pg_last || !is_ptr(s->parent_ref)) {   // estava no PlayerGui antigo
+                        br_wr((uint64_t)(uintptr_t)&s->parent_ref, 0, &pg, 8);
+                        br_parent_dirty(pg);
+                        moved++;
+                    }
+                }
+                log("UI_REBIND: playergui 0x%llX -> 0x%llX (respawn), ui_slots=%d reancorados=%d",
+                    (unsigned long long)g_pg_last, (unsigned long long)pg, ui, moved);
+                g_pg_last = pg;
+                acts++;
+            } else if (is_ptr(pg)) {
+                g_pg_last = pg;
+            }
+        }
+    }
     if (g_tgt.locked) {
         uint64_t ref = 0; int live = 1;
         if (find_hrp(&ref, &live)) {
@@ -654,16 +703,7 @@ static int l_br_rebind(lua_State* S) {
     // v1.14: os slots de UI SAO PRESERVADOS pelo rebind — o objeto do hv-1 nao morre quando o PlayerGui
     // muda de endereco; o que muda e' o parent_ref deles. Se o PlayerGui existir agora, os slots que
     // estavam no heap do host sao ADOTADOS por ele (adoption).
-    uint64_t pg = 0;
-    uint64_t dm = datamodel();
-    if (is_ptr(dm)) {
-        uint64_t players = find_child(dm, "Players");
-        if (!is_ptr(players)) players = find_child_by_class(dm, "Players");
-        if (is_ptr(players)) {
-            uint64_t lp = r64(players + OFF_PLAYERS_LOCAL);
-            if (is_ptr(lp)) pg = find_child(lp, "PlayerGui");
-        }
-    }
+    uint64_t pg = bridge_playergui();
     int kept = 0, adopted = 0;
     for (int i = 0; i < g_nslot; i++) {
         BrSlot* s = &g_slot[i];
@@ -698,6 +738,9 @@ static int l_br_stats(lua_State* S) {
     lua_pushstring(S, "dedup_merged");   lua_pushinteger(S, g_dedup_merged); lua_settable(S, -3);
     lua_pushstring(S, "reaped_total");   lua_pushinteger(S, g_reaped);       lua_settable(S, -3);
     lua_pushstring(S, "adopted_total");  lua_pushinteger(S, g_adopted);      lua_settable(S, -3);
+    lua_pushstring(S, "syn_protected");  lua_pushinteger(S, g_syn_protected); lua_settable(S, -3);
+    lua_pushstring(S, "syn_protected_index"); lua_pushinteger(S, g_syn_index); lua_settable(S, -3);
+    lua_pushstring(S, "syn_refused");    lua_pushinteger(S, g_syn_refused);  lua_settable(S, -3);
     lua_pushstring(S, "activity_rate"); lua_pushnumber(S, bridge_activity_rate()); lua_settable(S, -3);
     lua_pushstring(S, "services");      lua_pushinteger(S, g_services);     lua_settable(S, -3);
     lua_pushstring(S, "cache_hits");    lua_pushinteger(S, g_cache_hits);   lua_settable(S, -3);
@@ -771,6 +814,17 @@ static int br_newindex(lua_State* S) {
     BrSlot*  s = slotof(p->idx);
     const char* k = luaL_checkstring(S, 2);
     if (!s) return 0;
+    // v1.15: syn.protect_index -> chave protegida; escrita de OUTRO lua_State e' recusada e o fato vai
+    // ao log. (Do proprio dono que protegeu a escrita passa: a protecao e' entre scripts, nao uma
+    // trava para quem a instalou.)
+    for (int i = 0; i < s->nprot; i++) {
+        if (!strcmp(s->prot_keys[i], k) && owner_of(S) != s->prot_owner) {
+            g_syn_refused++;
+            log("SYN_PROTECTED_INDEX: write refused class=%s key=%s owner=0x%X (protegida por 0x%X)",
+                s->cls, k, owner_of(S), s->prot_owner);
+            return 0;
+        }
+    }
     if (!strcmp(k, "Enabled")) { uint32_t v = lua_toboolean(S, 3) ? 1u : 0u; br_wr((uint64_t)(uintptr_t)&s->enabled, 0, &v, 4); return 0; }
     if (!strcmp(k, "Visible")) { uint32_t v = lua_toboolean(S, 3) ? 1u : 0u; br_wr((uint64_t)(uintptr_t)&s->visible, 0, &v, 4); return 0; }
     if (!strcmp(k, "Name"))    { const char* n = luaL_checkstring(S, 3); br_wr((uint64_t)(uintptr_t)s->name,  0, n, (uint32_t)strlen(n) + 1);
@@ -800,6 +854,18 @@ static int br_newindex(lua_State* S) {
         br_parent_dirty(pref);
         log("INSTANCE_REPARENTED: class=%s, remote_ref=0x%llX, parent_ref=0x%llX",
             s->cls, (unsigned long long)s->remote_ref, (unsigned long long)pref);
+        // v1.15: o veredito do attach de UI (pedido: UI_ATTACH / UI_ATTACH_FAIL: player_gui_nil). O que
+        // se mede aqui e' o Parent que o script pediu CONTRA o PlayerGui que a Ponte acha no alvo.
+        if (s->is_ui) {
+            uint64_t pg = bridge_playergui();
+            if (!pref) log("UI_ATTACH_FAIL: parent_nil class=%s name=%s", s->cls, s->name);
+            else if (!is_ptr(pg)) log("UI_ATTACH_FAIL: player_gui_nil class=%s name=%s (parent_va=0x%llX NAO e' o PlayerGui)",
+                                      s->cls, s->name, (unsigned long long)pref);
+            else if (pref == pg) log("UI_ATTACH: success class=%s name=%s player_gui_va=0x%llX",
+                                     s->cls, s->name, (unsigned long long)pg);
+            else log("UI_ATTACH: success class=%s name=%s parent_va=0x%llX (PlayerGui corrente=0x%llX)",
+                     s->cls, s->name, (unsigned long long)pref, (unsigned long long)pg);
+        }
         // v1.14: ao GANHAR pai, um slot de UI com a mesma assinatura de um irmao vivo e' o MESMO objeto
         // (idempotencia): o proxy passa a apontar para o slot antigo e este e' liberado.
         if (s->is_ui && pref) {
@@ -830,9 +896,15 @@ static int br_newindex(lua_State* S) {
         float cf[BR_CF_FLOATS];
         cf_ident(cf);
         if (is_meta(S, 3, "RBX.CFrame") || is_meta(S, 3, "RBX.Vector3")) {
-            lua_getfield(S, 3, "X"); cf[9]  = (float)lua_tonumber(S, -1); lua_pop(S, 1);
-            lua_getfield(S, 3, "Y"); cf[10] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
-            lua_getfield(S, 3, "Z"); cf[11] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+            // v1.15: PEDE OS 12 FLOATS ao shim do mod_instance (dono do tipo CFrame). Antes desta versao
+            // a Ponte lia so' X/Y/Z e a rotacao ia em identidade — medido: `hrp.CFrame = cf` perdia a
+            // rotacao mesmo com o caminho de escrita do C++ pronto para carregar 9 floats.
+            if (!rbx_cf_from_ud(S, 3, cf)) {
+                cf_ident(cf);
+                lua_getfield(S, 3, "X"); cf[9]  = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+                lua_getfield(S, 3, "Y"); cf[10] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+                lua_getfield(S, 3, "Z"); cf[11] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+            }
         }
         int ok = cframe_write(s->remote_ref, (int)s->live, cf);
         g_cfwrites++;
@@ -899,6 +971,16 @@ static int br_isa(lua_State* S) {
 static int br_destroy(lua_State* S) {
     BrSlot* s = slotof(toprox(S, 1)->idx);
     if (s) {
+        // v1.15: syn.protect_gui marcou este slot -> a bridge RECUSA e loga (pedido: "SYN_PROTECTED: gui
+        // preserved"). Nao ha' metatable para impedir o script de chamar Destroy; o que existe e' a
+        // recusa do lado da Ponte, com o fato registrado.
+        if (s->protected_gui) {
+            g_syn_refused++;
+            log("SYN_PROTECTED: gui preserved class=%s remote_ref=0x%llX (Destroy recusado)",
+                s->cls, (unsigned long long)s->remote_ref);
+            lua_pushboolean(S, 0);
+            return 1;
+        }
         uint64_t pref = s->parent_ref;
         log("INSTANCE_DESTROYED: class=%s, remote_ref=0x%llX", s->cls, (unsigned long long)s->remote_ref);
         s->magic = 0;                 // libera o slot (volta para a lista livre)
@@ -907,6 +989,84 @@ static int br_destroy(lua_State* S) {
         // remove contando `removed` — e' exatamente o vazamento que o v2.0 fecha. A leitura nunca usa
         // a entrada morta (slotof() devolve NULL), entao a correteza nao depende do reconcile.
     }
+    lua_pushboolean(S, 1);
+    return 1;
+}
+
+// ---------------- v1.15: polyfill syn.* ----------------
+// O PlayerGui corrente no alvo (0 quando nao ha': menu/loading/canal nulo). Usado pelo syn.addgui para
+// garantir o Parent e pelo rebind (adoption) — mesma logica, um lugar so'.
+static uint64_t bridge_playergui() {
+    uint64_t dm = datamodel();
+    if (!is_ptr(dm)) return 0;
+    uint64_t players = find_child(dm, "Players");
+    if (!is_ptr(players)) players = find_child_by_class(dm, "Players");
+    if (!is_ptr(players)) return 0;
+    uint64_t lp = r64(players + OFF_PLAYERS_LOCAL);
+    if (!is_ptr(lp)) return 0;
+    return find_child(lp, "PlayerGui");
+}
+
+// hv1.bridge.protect(gui) -> true|false  (marca protected=1: Destroy e reap recusam)
+static int l_br_protect(lua_State* S) {
+    api_tick();
+    BrProxy* p = toprox(S, 1);
+    BrSlot* s = p ? slotof(p->idx) : NULL;
+    if (!s) { lua_pushboolean(S, 0); return 1; }
+    s->protected_gui = 1;
+    g_syn_protected++;
+    log("SYN_PROTECTED: gui protected class=%s name=%s remote_ref=0x%llX (Destroy/reap recusam)",
+        s->cls, s->name, (unsigned long long)s->remote_ref);
+    lua_pushboolean(S, 1);
+    return 1;
+}
+
+// hv1.bridge.protect_index(obj, key) -> true|false  (escrita de OUTRO lua_State e' recusada)
+static int l_br_protect_index(lua_State* S) {
+    api_tick();
+    BrProxy* p = toprox(S, 1);
+    BrSlot* s = p ? slotof(p->idx) : NULL;
+    const char* k = luaL_checkstring(S, 2);
+    if (!s || !k || !k[0]) { lua_pushboolean(S, 0); return 1; }
+    for (int i = 0; i < s->nprot; i++) if (!strcmp(s->prot_keys[i], k)) { lua_pushboolean(S, 1); return 1; }
+    if (s->nprot >= 4) { lua_pushboolean(S, 0); return 1; }
+    strncpy_s(s->prot_keys[s->nprot], sizeof(s->prot_keys[0]), k, _TRUNCATE);
+    s->nprot++;
+    s->prot_owner = owner_of(S);
+    g_syn_index++;
+    log("SYN_PROTECTED_INDEX: class=%s key=%s owner=0x%X nprot=%d (escrita de outro estado e' recusada)",
+        s->cls, k, s->prot_owner, (int)s->nprot);
+    lua_pushboolean(S, 1);
+    return 1;
+}
+
+// hv1.bridge.playergui() -> VA do PlayerGui no alvo, 0 quando nao existe (menu/canal nulo)
+static int l_br_playergui(lua_State* S) {
+    uint64_t pg = bridge_playergui();
+    lua_pushnumber(S, (double)pg);
+    return 1;
+}
+
+// hv1.bridge.adopt(gui) -> true|false  (garante o Parent no PlayerGui corrente; adoption do v1.14)
+static int l_br_adopt(lua_State* S) {
+    api_tick();
+    BrProxy* p = toprox(S, 1);
+    BrSlot* s = p ? slotof(p->idx) : NULL;
+    if (!s) { lua_pushboolean(S, 0); return 1; }
+    uint64_t pg = bridge_playergui();
+    if (!is_ptr(pg)) {
+        log("SYN_ADDGUI: class=%s name=%s sem PlayerGui no alvo (slot fica no heap do host)",
+            s->cls, s->name);
+        lua_pushboolean(S, 1);
+        return 1;
+    }
+    uint64_t old = s->parent_ref;
+    br_wr((uint64_t)(uintptr_t)&s->parent_ref, 0, &pg, 8);
+    br_parent_dirty(old);
+    br_parent_dirty(pg);
+    g_adopted++;
+    log("SYN_ADDGUI: class=%s name=%s parent_ref=0x%llX (PlayerGui)", s->cls, s->name, (unsigned long long)pg);
+    log("UI_ATTACH: success class=%s name=%s player_gui_va=0x%llX (via syn.addgui)", s->cls, s->name, (unsigned long long)pg);
     lua_pushboolean(S, 1);
     return 1;
 }
@@ -1058,10 +1218,19 @@ static int l_br_reconcile(lua_State* S) {
     // finalizador marca `orphan`) sao liberados AQUI. E' o Destroy() do lado do hospedeiro: o objeto
     // do hv-1 sai da hierarquia porque o slot deixa de existir. Um slot espelhado no cliente nao pode
     // ser destruido sem injecao — isso vai ao log, nao e' fingido.
-    int reaped = 0, reap_live = 0;
+    int reaped = 0, reap_live = 0, reap_denied = 0;
     for (int i = 0; i < g_nslot; i++) {
         BrSlot* s = &g_slot[i];
         if (s->magic != BR_MAGIC || !s->script_owned || !s->orphan) continue;
+        // v1.15: syn.protect_gui -> o reap tambem RECUSA (o pedido nomeia as duas vias: Destroy e
+        // reconcile). O slot continua vivo e o fato vai ao log.
+        if (s->protected_gui) {
+            reap_denied++;
+            g_syn_refused++;
+            log("SYN_PROTECTED: gui preserved class=%s name=%s remote_ref=0x%llX (reap recusado)",
+                s->cls, s->name, (unsigned long long)s->remote_ref);
+            continue;
+        }
         br_parent_dirty(s->parent_ref);
         if (s->live) reap_live++;
         log("SLOT_REAPED: class=%s name=%s remote_ref=0x%llX (orfao, sem alca Lua)%s", s->cls, s->name,
@@ -1071,8 +1240,8 @@ static int l_br_reconcile(lua_State* S) {
         reaped++;
     }
     g_reaped += reaped;
-    log("CACHE_RECONCILED: removed=%d, active=%d, leak=%d (cache_entries=%d, rebuilt=%d, collected_by_gc=%d, proxies=%d, reaped=%d)",
-        removed, g_slot_used, leak, entries, rebuilt, gc_refs, g_proxies, reaped);
+    log("CACHE_RECONCILED: removed=%d, active=%d, leak=%d (cache_entries=%d, rebuilt=%d, collected_by_gc=%d, proxies=%d, reaped=%d, reap_denied=%d)",
+        removed, g_slot_used, leak, entries, rebuilt, gc_refs, g_proxies, reaped, reap_denied);
 
     lua_newtable(S);
     lua_pushstring(S, "removed");   lua_pushinteger(S, removed);  lua_settable(S, -3);
@@ -1085,6 +1254,7 @@ static int l_br_reconcile(lua_State* S) {
     lua_pushstring(S, "proxy_gc");  lua_pushinteger(S, g_proxy_gc); lua_settable(S, -3);
     lua_pushstring(S, "reaped");    lua_pushinteger(S, reaped);   lua_settable(S, -3);
     lua_pushstring(S, "reap_live"); lua_pushinteger(S, reap_live); lua_settable(S, -3);
+    lua_pushstring(S, "reap_denied"); lua_pushinteger(S, reap_denied); lua_settable(S, -3);
     return 1;
 }
 
@@ -1178,6 +1348,10 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "memory",          l_br_memory);
     RBX_REG(S, "gc_collect",      l_br_gc_collect);
     RBX_REG(S, "rebind",          l_br_rebind);
+    RBX_REG(S, "protect",         l_br_protect);
+    RBX_REG(S, "protect_index",   l_br_protect_index);
+    RBX_REG(S, "adopt",           l_br_adopt);
+    RBX_REG(S, "playergui",       l_br_playergui);
     lua_setfield(S, -2, "bridge");
     lua_pop(S, 1);
 }

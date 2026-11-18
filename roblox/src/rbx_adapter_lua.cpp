@@ -92,6 +92,69 @@ static const char* kPreludeHead =
     "    return mod\n"
     "end\n";
 
+// v1.15: POLYFILL syn.* - compatibilidade com scripts do Wave sem modificacao. Lua PURO no preludio
+// (decisao do pedido): o usuario pode sobrescrever cada funcao depois. Os defaults delegam para
+// primitivas reais da Ponte (protect / protect_index / adopt / on) - nada aqui e' stub.
+static const char* kPreludeSyn =
+    "do\n"
+    "    if type(hv1) ~= \"table\" then hv1 = {} end\n"
+    "    if type(syn) ~= \"table\" then syn = {} end\n"
+    "    hv1.__syn = hv1.__syn or { protected = 0, addgui = 0, refusals = 0 }\n"
+    "    -- hv1.bridge e hv1.__syn sao resolvidos NA CHAMADA: este preludio roda no bootstrap do ambiente,\n"
+    "    -- antes de a Ponte registrar suas tabelas (capturar a referencia aqui deixava B = nil).\n"
+    "    local function BR() return hv1 and hv1.bridge end\n"
+    "    local function SY() return hv1 and hv1.__syn end\n"
+    "    local function isinst(v)\n"
+    "        if type(v) ~= \"userdata\" then return false end\n"
+    "        local ok, t = pcall(function() return typeof(v) end)\n"
+    "        return ok and (t == \"Instance\")\n"
+    "    end\n"
+    "    if not syn.protect_gui then\n"
+    "        syn.protect_gui = function(gui)\n"
+    "            local B, S = BR(), SY()\n"
+    "            if B and isinst(gui) then local ok = B.protect(gui); if ok and S then S.protected = S.protected + 1 end end\n"
+    "            return gui\n"
+    "        end\n"
+    "    end\n"
+    "    if not syn.addgui then\n"
+    "        syn.addgui = function(gui)\n"
+    "            local B, S = BR(), SY()\n"
+    "            if B and isinst(gui) then local ok = B.adopt(gui); if ok and S then S.addgui = S.addgui + 1 end end\n"
+    "            return gui\n"
+    "        end\n"
+    "    end\n"
+    "    if not syn.protect_index then\n"
+    "        syn.protect_index = function(obj, key)\n"
+    "            local B = BR()\n"
+    "            if B and isinst(obj) and key ~= nil then B.protect_index(obj, tostring(key)) end\n"
+    "            return obj\n"
+    "        end\n"
+    "    end\n"
+    "    if not syn.connect then\n"
+    "        syn.connect = function(sig, fn)\n"
+    "            if type(fn) ~= \"function\" then return { Disconnect = function() end } end\n"
+    "            local B = BR()\n"
+    "            if type(sig) == \"string\" and B and B.on then\n"
+    "                local h = B.on(sig, function(payload)\n"
+    "                    if type(payload) == \"table\" then fn(payload.player or payload.value or payload) else fn(payload) end\n"
+    "                end)\n"
+    "                if type(h) == \"table\" or type(h) == \"userdata\" then return h end\n"
+    "                return { Disconnect = function() end }\n"
+    "            end\n"
+    "            local ok, c = pcall(function() return sig.Connect end)\n"
+    "            if ok and c then\n"
+    "                local ok2, h = pcall(c, sig, fn)\n"
+    "                if ok2 and h then return h end\n"
+    "            end\n"
+    "            return { Disconnect = function() end }\n"
+    "        end\n"
+    "    end\n"
+    "end\n";
+
+// v1.15: o mesmo preludio e' aplicado por mod_env no bootstrap do ambiente — um script rodado por
+// `hv1.run`/--run (que NAO passa pelo adapter) tambem tem syn.*. Fonte unica: nao existe segunda copia.
+extern "C" const char* rbx_syn_prelude() { return kPreludeSyn; }
+
 // feature: CFrame Lock (so' entra quando ativa)
 static const char* kPreludeLock =
     "hv1.__adapter.cframe_lock = { enabled = true, applied = 0, corrections = 0 }\n"
@@ -170,6 +233,7 @@ static int l_hv1_run(lua_State* L) {
     std::string code;
     code.reserve(mlen + 4096);
     code += kPreludeHead;
+    code += kPreludeSyn;
     if (f.cframe_lock) code += kPreludeLock;
     if (f.telemetry)   code += kPreludeHud;
     code += "-- ===== script externo (adaptado) =====\n";

@@ -10,6 +10,9 @@
 #include <windows.h>
 
 #include "lua.h"
+
+// v1.15: preludio do syn.* (dono: rbx_adapter_lua.cpp) — declarado aqui em escopo de arquivo.
+extern "C" const char* rbx_syn_prelude();
 #include "lualib.h"
 
 namespace rbx {
@@ -137,6 +140,31 @@ static int l_getenv(lua_State* L) {
 }
 
 void register_env(lua_State* L) {
+    // v1.15: syn.* (compatibilidade Wave) no ambiente global — o preludio do adapter so' entra em run
+    // composto; aqui ele entra para TODO run. Idempotente (guardas `if not syn.X`), entao o preludio
+    // continua dono e o usuario pode sobrescrever depois.
+    {
+        const char* syn_src = rbx_syn_prelude();
+        if (syn_src) {
+            // padrao do projeto: texto -> bytecode (rbx::compile_source) -> luau_load -> pcall
+            char* blob = NULL; size_t blen = 0;
+            int rc = rbx::compile_source(syn_src, strlen(syn_src), &blob, &blen);
+            if (rc == 0) rc = luau_load(L, "=syn_prelude", blob, blen, 0);
+            if (blob) free(blob);
+            if (rc == 0) rc = lua_pcall(L, 0, 0, 0);
+            if (rc != 0) {
+                const char* e = lua_tostring(L, -1);
+                rbx::log("[gap] preludio syn.* falhou: %s", e ? e : "?");
+                lua_pop(L, 1);
+            } else {
+                lua_getglobal(L, "syn");
+                int ok = lua_istable(L, -1);
+                lua_pop(L, 1);
+                rbx::log("SYN_POLYFILL: syn.* registrado no ambiente (protect_gui/addgui/connect/protect_index), tabela=%s",
+                         ok ? "ok" : "AUSENTE");
+            }
+        }
+    }
     // hv1.env(name) -> string | nil
     lua_getglobal(L, "hv1");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
