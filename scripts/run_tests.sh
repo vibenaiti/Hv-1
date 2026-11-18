@@ -17,6 +17,11 @@ case "$NOTES_FILE" in
   /*|?:*) ;;
   *) NOTES_FILE="$PWD/$NOTES_FILE" ;;
 esac
+# --no-build: repassa para cada suite (re-verificacao sem rebuild dos binarios).
+# O harness de medicao deste repo e' caro em build: com ele a rodada completa passa de 6 min.
+NB=""
+[ "${1:-}" = "--no-build" ] && NB="--no-build"
+
 echo "run_tests: version.json = $VERSION -> NOTAS=$NOTES_FILE"
 if [ ! -f "$NOTES_FILE" ]; then
   echo "run_tests: FAIL nota da versao $VERSION ausente ($NOTES_FILE)"
@@ -24,71 +29,71 @@ if [ ! -f "$NOTES_FILE" ]; then
 fi
 
 echo "== verify-prod (build + checagens) =="
-bash roblox/tool/verify-prod.sh > "$PROD_OUT" 2>&1; PROD=$?
+bash roblox/tool/verify-prod.sh $NB > "$PROD_OUT" 2>&1; PROD=$?
 grep -E '^TOTAL' "$PROD_OUT" || tail -3 "$PROD_OUT"
 
 # v1.1: debugger / mirror / hub. Sem esta linha o gate novo existiria e ninguem o executaria.
 WAVE_OUT=${WAVE_OUT:-C:/hv/run_tests_wave.txt}
 echo "== verify-wave (v1.1: debugger, mirror, hub) =="
-bash roblox/tool/verify-wave.sh > "$WAVE_OUT" 2>&1; WAVE=$?
+bash roblox/tool/verify-wave.sh $NB > "$WAVE_OUT" 2>&1; WAVE=$?
 grep -E '^TOTAL|SKIP ' "$WAVE_OUT" || tail -3 "$WAVE_OUT"
 
 # v1.2: composer / profiler / community hub
 COMP_OUT=${COMP_OUT:-C:/hv/run_tests_composer.txt}
 echo "== verify-composer (v1.2: composer, profiler, community) =="
-bash roblox/tool/verify-composer.sh > "$COMP_OUT" 2>&1; COMP=$?
+bash roblox/tool/verify-composer.sh $NB > "$COMP_OUT" 2>&1; COMP=$?
 grep -E '^TOTAL' "$COMP_OUT" || tail -3 "$COMP_OUT"
 
 # v1.3: integrity / sandbox / telemetria
 SEC_OUT=${SEC_OUT:-C:/hv/run_tests_secure.txt}
 echo "== verify-secure (v1.3: integrity, sandbox, telemetry) =="
-bash roblox/tool/verify-secure.sh > "$SEC_OUT" 2>&1; SEC=$?
+bash roblox/tool/verify-secure.sh $NB > "$SEC_OUT" 2>&1; SEC=$?
 grep -E '^TOTAL' "$SEC_OUT" || tail -3 "$SEC_OUT"
 
 # v1.4: editor / cloud / analytics
 DIST_OUT=${DIST_OUT:-C:/hv/run_tests_dist.txt}
 echo "== verify-dist (v1.4: editor, cloud, analytics) =="
-bash roblox/tool/verify-dist.sh > "$DIST_OUT" 2>&1; DIST=$?
+bash roblox/tool/verify-dist.sh $NB > "$DIST_OUT" 2>&1; DIST=$?
 grep -E '^TOTAL' "$DIST_OUT" || tail -3 "$DIST_OUT"
 
 # v1.5: native UI / wave API / marketplace
 INT_OUT=${INT_OUT:-C:/hv/run_tests_integ.txt}
 echo "== verify-integ (v1.5: native ui, wave api, marketplace) =="
-bash roblox/tool/verify-integ.sh > "$INT_OUT" 2>&1; INT=$?
+bash roblox/tool/verify-integ.sh $NB > "$INT_OUT" 2>&1; INT=$?
 grep -E '^TOTAL' "$INT_OUT" || tail -3 "$INT_OUT"
 
 # v1.6: auto-update / debugger de wave / docs
 HARD_OUT=${HARD_OUT:-C:/hv/run_tests_harden.txt}
 echo "== verify-harden (v1.6: update, wavedbg, docs) =="
-bash roblox/tool/verify-harden.sh > "$HARD_OUT" 2>&1; HARD=$?
+bash roblox/tool/verify-harden.sh $NB > "$HARD_OUT" 2>&1; HARD=$?
 grep -E '^TOTAL' "$HARD_OUT" || tail -3 "$HARD_OUT"
 
 # v1.8: adapter universal (pre-processador AST, interceptor, modo parcial)
 COMPAT_OUT=${COMPAT_OUT:-C:/hv/run_tests_compat.txt}
 echo "== verify-compat (v1.8: adapter, interceptor, partial mode) =="
-bash roblox/tool/verify-compat.sh > "$COMPAT_OUT" 2>&1; COMPAT=$?
+bash roblox/tool/verify-compat.sh $NB > "$COMPAT_OUT" 2>&1; COMPAT=$?
 grep -E '^TOTAL' "$COMPAT_OUT" || tail -3 "$COMPAT_OUT"
 
 # v1.9: ponte in-process (factory, service router, cframe bridge, event bus)
 BRIDGE_OUT=${BRIDGE_OUT:-C:/hv/run_tests_bridge.txt}
 echo "== verify-bridge (v1.9: factory, service router, cframe bridge, event bus) =="
-bash roblox/tool/verify-bridge.sh > "$BRIDGE_OUT" 2>&1; BRIDGE=$?
+bash roblox/tool/verify-bridge.sh $NB > "$BRIDGE_OUT" 2>&1; BRIDGE=$?
 grep -E '^TOTAL' "$BRIDGE_OUT" || tail -3 "$BRIDGE_OUT"
 
 # v2.0: adaptive pump, parent reconciler, wave orchestrator + message bus
 MASTER_OUT=${MASTER_OUT:-C:/hv/run_tests_master.txt}
 echo "== verify-master (v2.0: adaptive pump, reconciler, orchestrator) =="
-bash roblox/tool/verify-master.sh > "$MASTER_OUT" 2>&1; MASTER=$?
+bash roblox/tool/verify-master.sh $NB > "$MASTER_OUT" 2>&1; MASTER=$?
 grep -E '^TOTAL' "$MASTER_OUT" || tail -3 "$MASTER_OUT"
 
 # v1.11: cloud (delta sync), analytics (dashboard) e marketplace versionado
 PLATFORM_OUT=${PLATFORM_OUT:-C:/hv/run_tests_platform.txt}
 echo "== verify-platform (v1.11: cloud, analytics, marketplace) =="
-bash roblox/tool/verify-platform.sh > "$PLATFORM_OUT" 2>&1; PLATFORM=$?
+bash roblox/tool/verify-platform.sh $NB > "$PLATFORM_OUT" 2>&1; PLATFORM=$?
 grep -E '^TOTAL' "$PLATFORM_OUT" || tail -3 "$PLATFORM_OUT"
 
 echo "== verify-all (canonica: build, notas, canario, repo) =="
-NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
+NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh $NB > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
 echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM all=$ALL notas=$NOTES_FILE"
