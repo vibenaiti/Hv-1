@@ -48,19 +48,46 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
-## v1.7 - 2026-11-17 - Marketplace global, Analytics na URL e Editor com clique de execucao
-- Marketplace: publish(name,version) SEM fonte passa a usar a ultima fonte composta na sessao e
-  require('hv1://marketplace/<nome>@<versao>') resolve no caminho versionado (waves/<nome>@<versao>.luau).
-  Medido: 1.0 e 1.1 publicados, install de outra conta pelo hub, modulo baixado executa.
-- Analytics: `hv_dr --analytics` publica o dashboard por padrao (porta 8795; --once para one-shot).
-  Medido: URL 200 com HTML (1392 B) e /analytics.json com users/waves/avg_cpu/primitives.
-- Editor: botao [Executar wave] no painel - salva e roda o wave (PANEL_RUN + telemetria 1/1/1).
-  Primeira versao chamava a VM dentro do WndProc -> exit 3; separado em sinal + execucao fora do handler.
-- verify-integ 43 checks / verify-dist 35 checks ; run_tests.sh roda as 8 suites ; 228/39/30/35 sem regressao.
-- Hash: e4fa31f195284d78fc440ba74ae9499d0f064512408622c7736125495c4016c0 /
-        084b34e9b7085ec7e8146864af2153ac1af10f9314f36a7b72276458a1a9b4dc /
+## v1.8 - 2026-11-17 - Wave Adapter Universal (pre-processador AST, interceptor, modo parcial)
+- Novo src/rbx_adapter.cpp: o Parser do Luau localiza as chamadas e o rewriter troca por SPLICE de
+  offset - loadstring->hv1.load (devolve chunk), require->hv1.modules.resolve, game:GetService->
+  hv1.services_at (cache). Nao casa API em comentario/literal; sintaxe quebrada = fail-closed.
+- Interceptor: injeta feature por CONTEUDO do script (.CFrame -> CFrame Lock; Instance.new/ScreenGui
+  -> Telemetry HUD). Script neutro nao recebe nada. HUD sem heap de instancias fica 'ativo em console'.
+- Partial mode: hv1.run(script, {cframe_lock=false, telemetry=true}) - flag vence a deteccao.
+- Bugs proprios corrigidos: elsebody NULL -> segfault no analyze; hv1.modules ausente no preludio;
+  loadstring->hv1.run quebrava semantica (tabela chamada); marketplace poluindo caminho de arquivo.
+- verify-compat.sh (novo, 23 checks) ; run_tests.sh roda as 9 suites ; 228/39/30/35/38/46/43 sem regressao.
+- Hash: eee31d3ba695c055fd34373352af844669be1a9b309eb8b354b1b7150429f7c8 /
+        2e8625352f7ea36e200a4d9f6212a48465da9e7ede356ef808892f4e4b289d9d /
         a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 
+## v1.7 - 2026-11-17 - Marketplace global, Analytics na URL e Editor com clique de execucao
+
+- Marketplace: publish(name,version) SEM fonte passa a usar a ultima fonte composta na sessao e
+
+  require('hv1://marketplace/<nome>@<versao>') resolve no caminho versionado (waves/<nome>@<versao>.luau).
+
+  Medido: 1.0 e 1.1 publicados, install de outra conta pelo hub, modulo baixado executa.
+
+- Analytics: `hv_dr --analytics` publica o dashboard por padrao (porta 8795; --once para one-shot).
+
+  Medido: URL 200 com HTML (1392 B) e /analytics.json com users/waves/avg_cpu/primitives.
+
+- Editor: botao [Executar wave] no painel - salva e roda o wave (PANEL_RUN + telemetria 1/1/1).
+
+  Primeira versao chamava a VM dentro do WndProc -> exit 3; separado em sinal + execucao fora do handler.
+
+- verify-integ 43 checks / verify-dist 35 checks ; run_tests.sh roda as 8 suites ; 228/39/30/35 sem regressao.
+
+- Hash: e4fa31f195284d78fc440ba74ae9499d0f064512408622c7736125495c4016c0 /
+
+        084b34e9b7085ec7e8146864af2153ac1af10f9314f36a7b72276458a1a9b4dc /
+
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+
+
 ## v1.6 - 2026-11-17 - Auto-Update (delta por chunk), Wave Debugger (breakpoint por node) e Wave Docs
 
 - Novo src/rbx_update.cpp: manifesto por chunk (4096 B), delta (baixa so' o divergente), integrity do

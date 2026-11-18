@@ -27,4 +27,5 @@ void register_platform(lua_State* L);
 void register_wavedbg(lua_State* L);
 void register_docs(lua_State* L);
 void register_update(lua_State* L);
+void register_adapter(lua_State* L);
 }

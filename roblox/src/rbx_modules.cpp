@@ -110,6 +110,10 @@ static const char* F_DOCS[] = {
     "hv1.docs.for_node", "hv1.docs.all", "hv1.docs.tooltip", NULL
 };
 static const char* F_UPDATE[] = { "hv1.update.check", "hv1.update.apply", "hv1.update.pending", NULL };
+static const char* F_ADAPTER[] = {
+    "hv1.run", "hv1.adapter.analyze", "hv1.modules.resolve", "hv1.services",
+    NULL
+};
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -176,6 +180,8 @@ static RbxModule g_modules[] = {
       "agrega 1 JSON por usuario/maquina; dashboard HTTP local em /analytics.json e /" },
     { "wavedbg",    "wave-ide",       F_WAVEDBG, register_wavedbg, RBX_MOD_FULL,
       "breakpoint por node: o Core Runtime para ANTES da primitiva, expoe o estado e o driver retoma (one-shot)" },
+    { "adapter",    "compat",         F_ADAPTER, register_adapter, RBX_MOD_FULL,
+      "pre-processador por AST (loadstring/require/GetService), interceptor de Core Runtime e modo parcial por flags" },
     { "update",     "self-healing",   F_UPDATE,  register_update, RBX_MOD_PARTIAL,
       "delta por chunk + sha do todo antes do swap; o swap acontece no proximo start (imagem mapeada)" },
     { "docs",       "insight",        F_DOCS,    register_docs, RBX_MOD_FULL,
