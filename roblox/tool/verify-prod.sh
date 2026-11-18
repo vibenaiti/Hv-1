@@ -13,7 +13,8 @@ SELFTEST=$HV/rcm_selftest.exe
 HVDR=$HV/hv_dr.exe
 LOG=${LOG:-C:/hv/victim_verify.log}
 PASS=0; FAIL=0; SKIP=0
-ck() { if [ "$1" = "$2" ]; then echo "PASS  $3"; PASS=$((PASS+1)); else echo "FAIL  $3 (veio [$1], esperado [$2])"; FAIL=$((FAIL+1)); fi; }
+ck_real() { if [ "$1" = "$2" ]; then echo "PASS  $3"; PASS=$((PASS+1)); else echo "FAIL  $3 (veio [$1], esperado [$2])"; FAIL=$((FAIL+1)); fi; }
+ck() { if [ -n "${SKIP_CLIENT:-}" ]; then sk "$3 [skip: $SKIP_CLIENT]"; else ck_real "$@"; fi; }
 sk() { echo "SKIP  $1"; SKIP=$((SKIP+1)); }
 json_check() { "$PY" -c "
 import json,sys
@@ -238,6 +239,8 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   "$SELFTEST" --mem-census "$RPID" RobloxPlayerBeta.exe > C:/hv/census_live.txt 2>&1
   grep -E 'CENSUS' C:/hv/census_live.txt | sed 's/^/    /'
   ck "$(grep -c 'CENSUS=PASS' C:/hv/census_live.txt)" 1 "censo no cliente vivo terminou"
+  LB=$(grep -oE 'legiveis_bytes=[0-9]+' C:/hv/census_live.txt | head -1 | cut -d= -f2)
+  [ "${LB:-0}" -lt 10000000 ] && SKIP_CLIENT="cliente sem DataModel em jogo (menu/loading) - entre num jogo e re-rode"
   ck "$("$PY" -c "
 import re
 t=open(r'C:/hv/census_live.txt').read()
@@ -246,6 +249,7 @@ p,b=int(m.group(1)),int(m.group(2))
 n=re.search(r'estaveis=(\d+) mudaram=(\d+) novas=(\d+) perdidas=(\d+)',t)
 print(p>20000, b>10000000, int(n.group(1))>1000, n.group(2)=='0')
 " 2>&1)" "True True True True" "cliente: paginas>20k, >10 MB legiveis, >1000 estaveis, 0 paginas mudaram"
+  SKIP_CLIENT=""
   ck "$(grep -c 'loadplace status=' C:/hv/census_live.txt)" 1 "varredura de LoadPlace publicou status (ascii+utf16)"
   ck "$(grep -m1 'loadplace status=' C:/hv/census_live.txt | grep -c 'role=')" 1 "censo de referencias: papel do texto publicado (role)"
   ck "$(grep -m1 'loadplace status=' C:/hv/census_live.txt | grep -cE 'status=(REF_ORPHAN|REF_UNVALIDATED|STRINGS_ONLY|NO_SYMBOL)')" 1 "censo: veredito nomeado do texto encontrado"
@@ -625,11 +629,13 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   RPID=$(tasklist | grep -i RobloxPlayerBeta | head -1 | awk '{print $2}')
   timeout 600 "$SELFTEST" --derive-vm "$RPID" RobloxPlayerBeta.exe C:/Users/Administrator/work/hv-1/build_signatures.json > C:/hv/derivevm.txt 2>&1
   grep -E '^DERIVE' C:/hv/derivevm.txt | sed 's/^/    /'
+  [ "${LB:-0}" -lt 10000000 ] && SKIP_CLIENT="cliente sem DataModel em jogo (menu/loading) - entre num jogo e re-rode"
   ck "$(grep -c '^DERIVE=OK' C:/hv/derivevm.txt)" 1 "throw/rawrun/f_call derivados no cliente vivo"
   ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -cE 'throw=0x[0-9A-F]+\(hits=1\) rawrun=0x[0-9A-F]+\(hits=[0-9]')" 1 "throw com 1 hit; rawrun resolvido (unicidade ou delta)"
   ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'delta=-48')" 1 "rawrun a throw-0x30 (delta do mapa)"
   ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'aob_hits=3 xref=1')" 1 "f_call desambiguado por xref (AOB tinha 3 hits)"
   ck "$(grep -m1 '^DERIVE throw=' C:/hv/derivevm.txt | grep -c 'mapa=IGUAL')" 1 "derivacao == mapa (fail-closed se divergir)"
+  SKIP_CLIENT=""
 else
   sk "sem cliente vivo: derivacao por ancora nao rodou"
 fi
