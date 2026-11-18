@@ -75,11 +75,16 @@ if [ -f "$SET" ]; then
   "/c/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe" - "$SET" <<'PY'
 import json, sys
 p = sys.argv[1]
-d = open(p, encoding='utf-8-sig').read()
-d = d.replace('"CheckForUpdates": true', '"CheckForUpdates": false').replace('"BackgroundUpdatesEnabled": true', '"BackgroundUpdatesEnabled": false')
-open(p, 'w', encoding='utf-8-sig').write(d)
-j = json.loads(open(p, encoding='utf-8-sig').read())
-print('   CheckForUpdates =', j.get('CheckForUpdates'))
+# IMPORTANTE: o .NET (System.Text.Json) RECUSA BOM -> abrir/gravar SEM utf-8-sig, em binario.
+raw = open(p, 'rb').read()
+if raw[:3] == b'ï»¿':
+    raw = raw[3:]
+j = json.loads(raw.decode('utf-8'))
+j['CheckForUpdates'] = False
+j['BackgroundUpdatesEnabled'] = False
+open(p, 'wb').write(json.dumps(j, indent=2, ensure_ascii=False).encode('utf-8'))
+j2 = json.loads(open(p, 'rb').read().decode('utf-8'))
+print('   CheckForUpdates =', j2.get('CheckForUpdates'), '| BOM =', open(p, 'rb').read()[:3] == b'ï»¿')
 PY
 fi
 
