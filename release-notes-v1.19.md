@@ -93,6 +93,17 @@ os dois checks de latência passaram a tolerar a bancada silenciosa (`lat_max=?`
 - `verify-prod.sh` com cliente **em jogo**: não executado nesta rodada — o cliente está em menu. Exige você
   entrar num servidor.
 
+
+## Hashes desta release (build /Brepro)
+
+```
+mo-rbx-host.exe  4db9288b4e7852f6ec5121f501b47d09d0a9b5d26b41201151c7bba653e63c7d
+mo-rbx-ui.exe    2bdddc2c611acc6f63fa777825869453177f090d9bdfa4f50ca5c0d75be1ca8a
+hv1_native.dll   b5bb62614ab3ebe318c3db22affb80f39afc580937779a0d3d5467f9499692d1
+mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
+injector_apc.exe (build propria: build-injector-apc.bat)
+```
+
 ## Pontos fracos auto-declarados (todos medidos, nenhum suposto)
 
 1. **UI não aparece** e `hv1_native.dll` não carrega: o syscall direto provou que o sanitizador está abaixo
