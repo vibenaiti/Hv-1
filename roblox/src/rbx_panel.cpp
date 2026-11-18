@@ -17,6 +17,7 @@
 // se houve arrasto, se houve edicao e se salvou — mais um BMP da janela (captura propria).
 #include "rbx_editor.h"
 #include "rbx_panel.h"
+#include "rbx_docs.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -50,6 +51,9 @@ static RECT node_rect(const EdNode* n) {
     r.left = n->x; r.top = n->y + TOOLBAR_H; r.right = r.left + NODE_W; r.bottom = r.top + NODE_H;
     return r;
 }
+
+// o painel nao linka o log do core: escreve a linha de docs no stdout (e' o que o gate le)
+static void log_panel(const char* line) { printf("%s\n", line); fflush(stdout); }
 
 static int hit_node(int mx, int my) {
     for (int i = 0; i < g_graph->nnodes; i++) {
@@ -298,6 +302,23 @@ static void draw(HDC dc) {
         g_rep->nodes_drawn++;
     }
 
+    // TOOLTIP: ajuda contextual do node selecionado (mesma fonte do hv1.docs e do --docs)
+    if (g_sel >= 0 && g_sel < g_graph->nnodes) {
+        char tip[512];
+        docs_tooltip(g_graph->nodes[g_sel].kind, tip, sizeof(tip));
+        RECT box = {10, rc.bottom - 96, rc.right - 10, rc.bottom - 8};
+        HBRUSH bg2 = CreateSolidBrush(RGB(26, 30, 38));
+        FillRect(dc, &box, bg2);
+        DeleteObject(bg2);
+        HBRUSH bd2 = CreateSolidBrush(RGB(70, 76, 90));
+        FrameRect(dc, &box, bd2);
+        DeleteObject(bd2);
+        RECT tr2 = box;
+        tr2.left += 10; tr2.top += 6; tr2.right -= 10;
+        SetTextColor(dc, RGB(190, 200, 210));
+        DrawTextA(dc, tip, -1, &tr2, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
+    }
+
     SetTextColor(dc, RGB(140, 146, 158));
     RECT st = {rc.right - 300, 8, rc.right - 10, 26};
     char s[200];
@@ -429,6 +450,11 @@ static LRESULT CALLBACK panel_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         if (mx >= sb.left && mx <= sb.right && my >= sb.top && my <= sb.bottom) { do_save(); return 0; }
         if (mx >= ab.left && mx <= ab.right && my >= ab.top && my <= ab.bottom) { g_demo = 1; g_demo_t0 = GetTickCount(); return 0; }
         int i = hit_node(mx, my);
+        if (i >= 0 && i != g_sel && g_graph) {
+            char line[512];
+            docs_line(g_graph->nodes[i].kind, line, sizeof(line));
+            log_panel(line);
+        }
         g_sel = i;
         if (i >= 0) {
             RECT r = node_rect(&g_graph->nodes[i]);

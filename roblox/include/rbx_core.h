@@ -9,6 +9,8 @@
 #include "lualib.h"
 
 #define RBX_VERSION      "2.9.0"
+#define RBX_EXECUTOR_VERSION "1.6"   // release do produto (v1.6)
+#define RBX_CLI_VERSION      "1.6"
 #define RBX_EXECUTOR     "HV-2"
 #define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
 #define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"
@@ -130,6 +132,9 @@ double prof_last_cpu_ms();
 
 // ---- sandbox (v1.3) ----
 int   sandbox_child_main(const char* srcfile, const char* outfile, int budget_ms);
+
+// ---- wavedbg (v1.6) ----
+void wavedbg_reset();
 
 // ---- scheduler (task.*) ----
 void task_init(lua_State* L);

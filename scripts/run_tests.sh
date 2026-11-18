@@ -57,9 +57,15 @@ echo "== verify-integ (v1.5: native ui, wave api, marketplace) =="
 bash roblox/tool/verify-integ.sh > "$INT_OUT" 2>&1; INT=$?
 grep -E '^TOTAL' "$INT_OUT" || tail -3 "$INT_OUT"
 
+# v1.6: auto-update / debugger de wave / docs
+HARD_OUT=${HARD_OUT:-C:/hv/run_tests_harden.txt}
+echo "== verify-harden (v1.6: update, wavedbg, docs) =="
+bash roblox/tool/verify-harden.sh > "$HARD_OUT" 2>&1; HARD=$?
+grep -E '^TOTAL' "$HARD_OUT" || tail -3 "$HARD_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$ALL" -eq 0 ]

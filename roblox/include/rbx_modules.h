@@ -24,4 +24,7 @@ void register_sandbox(lua_State* L);
 void register_telemetry(lua_State* L);
 void register_editor(lua_State* L);
 void register_platform(lua_State* L);
+void register_wavedbg(lua_State* L);
+void register_docs(lua_State* L);
+void register_update(lua_State* L);
 }

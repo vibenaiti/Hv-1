@@ -102,6 +102,14 @@ static const char* F_EDITOR[] = {
 };
 static const char* F_CLOUD[] = { "hv1.cloud.sync", NULL };
 static const char* F_ANALYTICS[] = { "hv1.analytics.aggregate", "hv1.analytics.hud", NULL };
+static const char* F_WAVEDBG[] = {
+    "hv1.wavedbg.breakpoint", "hv1.wavedbg.clear", "hv1.wavedbg.rearm", "hv1.wavedbg.hit",
+    "hv1.wavedbg.paused", "hv1.wavedbg.state", "hv1.wavedbg.resume", NULL
+};
+static const char* F_DOCS[] = {
+    "hv1.docs.for_node", "hv1.docs.all", "hv1.docs.tooltip", NULL
+};
+static const char* F_UPDATE[] = { "hv1.update.check", "hv1.update.apply", "hv1.update.pending", NULL };
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
     "hv1.marketplace.root", "hv1.marketplace.clear", NULL
@@ -166,6 +174,12 @@ static RbxModule g_modules[] = {
       "sync por DELTA com origin HTTP (manifesto + sha); sem auth/conta — o origin e' definido por quem opera" },
     { "analytics",  "insight",        F_ANALYTICS, register_platform, RBX_MOD_PARTIAL,
       "agrega 1 JSON por usuario/maquina; dashboard HTTP local em /analytics.json e /" },
+    { "wavedbg",    "wave-ide",       F_WAVEDBG, register_wavedbg, RBX_MOD_FULL,
+      "breakpoint por node: o Core Runtime para ANTES da primitiva, expoe o estado e o driver retoma (one-shot)" },
+    { "update",     "self-healing",   F_UPDATE,  register_update, RBX_MOD_PARTIAL,
+      "delta por chunk + sha do todo antes do swap; o swap acontece no proximo start (imagem mapeada)" },
+    { "docs",       "insight",        F_DOCS,    register_docs, RBX_MOD_FULL,
+      "help contextual por primitiva (params/example/ajuda) - mesma fonte para painel, CLI e API" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

@@ -48,22 +48,52 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
-## v1.5 - 2026-11-17 - Native UI (painel GDI), Wave API assincrona e Marketplace versionado
-- Novo src/rbx_panel.cpp + hv_dr --panel: janela nativa com nodes desenhados, arrasto, dialogo de
-  parametro, salvar e captura BMP. Medido: 3 nodes, 2 arestas, drag dx=140, edit 5->2.5. Premissa
-  REFUTADA: ImGui nao existe no repo/bancada (0 arquivos imgui*) - a funcao pedida foi entregue em
-  GDI nativo, sem fingir a biblioteca.
-- Wave API: hv1.cloud.sync_async em thread propria (1128 voltas de VM durante a transferencia);
-  hv1.panel.script(); hv1.env(name).
-- Marketplace publico com versao: publish/versions/install (sha conferido antes de gravar). Medido:
-  1.0 e 1.1 publicados, install de outra conta pelo hub.
-- Bugs proprios corrigidos: out-params de http_fetch dereferenciados (exit 139 no publish); JSON do
-  painel com backslash cru; dialogo modal travando o roteiro; --seconds/--demo fora do pre-scan.
-- verify-integ.sh (novo, 33 checks) ; run_tests.sh roda as 7 suites ; 228/39/30/35/32 sem regressao.
-- Hash: 192fc6f0a3f2725ac2a49fcb596d91f9d39d79d6e626277b2a1932b8faacc1ac /
-        e1f7cbee803fe9e3be7dc417666bc6c0271d858b9d89069f40b4fd3cda7b8228 /
+## v1.6 - 2026-11-17 - Auto-Update (delta por chunk), Wave Debugger (breakpoint por node) e Wave Docs
+- Novo src/rbx_update.cpp: manifesto por chunk (4096 B), delta (baixa so' o divergente), integrity do
+  arquivo montado antes de gravar e swap no proximo start. Medido: patch de 1 byte -> 1 chunk de 129
+  (4096 B); 1.6 -> 1.7 com sha identico ao candidato; chunk adulterado = SECURITY_VIOLATION.
+- Novo src/rbx_wavedbg.cpp: breakpoint por node consultado ANTES da primitiva; pausa com estado
+  ('node teleport, state={x=0,y=100,z=0,lock=true}'), 0 execucoes enquanto pausado, resume() executa.
+- Novo src/rbx_docs.cpp: help contextual (params/example/ajuda) - mesma fonte no painel, na CLI e na API.
+- Bugs proprios corrigidos: patch que inseria byte (delta falso de 27%); --check-update que escrevia .new
+  (agora --dry-run); chunk adulterado no teste era um chunk nao transferido.
+- verify-harden.sh (novo, 40 checks) ; run_tests.sh roda as 8 suites ; 228/39/30/35/32/36 sem regressao.
+- Hash: 47c8f143af62454420c96bd27ec61b89847c768e968c77abde1d7a5bf26fa629 /
+        620eb8e1716448b78a417543a23042a6d0e209abaa7660d33affbeba61b329ad /
         a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 
+## v1.5 - 2026-11-17 - Native UI (painel GDI), Wave API assincrona e Marketplace versionado
+
+- Novo src/rbx_panel.cpp + hv_dr --panel: janela nativa com nodes desenhados, arrasto, dialogo de
+
+  parametro, salvar e captura BMP. Medido: 3 nodes, 2 arestas, drag dx=140, edit 5->2.5. Premissa
+
+  REFUTADA: ImGui nao existe no repo/bancada (0 arquivos imgui*) - a funcao pedida foi entregue em
+
+  GDI nativo, sem fingir a biblioteca.
+
+- Wave API: hv1.cloud.sync_async em thread propria (1128 voltas de VM durante a transferencia);
+
+  hv1.panel.script(); hv1.env(name).
+
+- Marketplace publico com versao: publish/versions/install (sha conferido antes de gravar). Medido:
+
+  1.0 e 1.1 publicados, install de outra conta pelo hub.
+
+- Bugs proprios corrigidos: out-params de http_fetch dereferenciados (exit 139 no publish); JSON do
+
+  painel com backslash cru; dialogo modal travando o roteiro; --seconds/--demo fora do pre-scan.
+
+- verify-integ.sh (novo, 33 checks) ; run_tests.sh roda as 7 suites ; 228/39/30/35/32 sem regressao.
+
+- Hash: 192fc6f0a3f2725ac2a49fcb596d91f9d39d79d6e626277b2a1932b8faacc1ac /
+
+        e1f7cbee803fe9e3be7dc417666bc6c0271d858b9d89069f40b4fd3cda7b8228 /
+
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+
+
 ## v1.4 - 2026-11-17 - Wave Editor (nodes), Wave Cloud (delta sync) e Wave Analytics (dashboard)
 
 - Novo src/rbx_editor.cpp + hv1.editor.*: grafo de nodes com validacao nomeada (E_CYCLE/E_UNKNOWN_KIND/

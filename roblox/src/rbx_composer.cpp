@@ -162,7 +162,8 @@ struct JParser {
 // E' o "Core Runtime injetado": o script gerado nao faz require de nada.
 static const char* kRuntime = R"LUAU(-- Core Runtime hv-1 (inlined pelo Wave Composer v1.2)
 local CORE = { primitives = PRIMITIVES, name = WAVE_NAME,
-    state = { teleports = 0, afk_ticks = 0, mirror_snapshots = 0, errors = 0 }, conn = nil }
+    state = { teleports = 0, afk_ticks = 0, mirror_snapshots = 0, errors = 0 }, conn = nil,
+    dbg = (hv1 and hv1.wavedbg) or nil, paused_at = nil }
 local function svc(n)
     local ok, v = pcall(function() return game:GetService(n) end)
     if ok then return v end
@@ -227,6 +228,16 @@ function RT.mirror(p)
     return out
 end
 local _wave_registered = false
+-- estado do node (os parametros sao as variaveis locais da primitiva) — e' o que o debugger inspeciona
+local function state_of(p)
+    if p.kind == "teleport" then
+        return string.format("{x=%g, y=%g, z=%g, lock=%s}", p.target[1], p.target[2], p.target[3], tostring(p.lock ~= false))
+    elseif p.kind == "afk" then
+        return string.format("{interval=%g, action=%q}", p.interval or 5, p.action or "jump")
+    end
+    return string.format("{players=%s, hud=%s}", tostring(p.players ~= false), tostring(p.hud == true))
+end
+
 function CORE.tick(dt)
     if not _wave_registered then
         _wave_registered = true
@@ -235,6 +246,11 @@ function CORE.tick(dt)
     end
     for i = 1, #CORE.primitives do
         local p = CORE.primitives[i]
+        -- v1.6: breakpoint — o debugger para ANTES de executar o node
+        if CORE.dbg and CORE.dbg.hit and CORE.dbg.hit(p.kind, state_of(p)) then
+            CORE.paused_at = p.kind
+            return CORE.state
+        end
         local f = RT[p.kind]
         if f then
             local ok, err = pcall(f, p, dt)

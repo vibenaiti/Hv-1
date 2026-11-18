@@ -21,6 +21,10 @@
 #include "rbx_cloud.h"
 #include "rbx_analytics.h"
 #include "rbx_panel.h"
+#include "rbx_docs.h"
+#include <windows.h>
+
+#include "rbx_update.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -269,6 +273,104 @@ void register_editor(lua_State* L) {
     lua_setfield(L, -2, "panel");
     lua_pop(L, 1);
     lua_setfield(L, -2, "editor");
+    lua_pop(L, 1);
+}
+
+// v1.6: documentacao contextual (mesma fonte que o tooltip do painel)
+static int l_docs_for_node(lua_State* L) {
+    const char* kind = luaL_checkstring(L, 1);
+    char line[512];
+    lua_pushstring(L, docs_line(kind, line, sizeof(line)));
+    lua_pushstring(L, docs_params(kind) ? docs_params(kind) : "");
+    lua_pushstring(L, docs_example(kind) ? docs_example(kind) : "");
+    lua_pushstring(L, docs_help(kind) ? docs_help(kind) : "");
+    return 4;
+}
+static int l_docs_all(lua_State* L) {
+    lua_newtable(L);
+    int n = docs_count();
+    for (int i = 0; i < n; i++) {
+        lua_pushinteger(L, i + 1);
+        lua_pushstring(L, docs_kind(i));
+        lua_settable(L, -3);
+    }
+    return 1;
+}
+static int l_docs_tooltip(lua_State* L) {
+    const char* kind = luaL_checkstring(L, 1);
+    char buf[512];
+    lua_pushstring(L, docs_tooltip(kind, buf, sizeof(buf)));
+    return 1;
+}
+
+void register_docs(lua_State* L) {
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_newtable(L);
+    RBX_REG(L, "for_node", l_docs_for_node);
+    RBX_REG(L, "all",      l_docs_all);
+    RBX_REG(L, "tooltip",  l_docs_tooltip);
+    lua_setfield(L, -2, "docs");
+    lua_pop(L, 1);
+}
+
+// v1.6: auto-update exposto na API (mesma engine do `hv_dr --check-update`)
+static void push_update(lua_State* L, const UpdateCheck& r, const char* logline) {
+    lua_newtable(L);
+    lua_pushstring(L, "version");   lua_pushstring(L, r.version);        lua_settable(L, -3);
+    lua_pushstring(L, "up_to_date"); lua_pushboolean(L, r.up_to_date);    lua_settable(L, -3);
+    lua_pushstring(L, "local_sha"); lua_pushstring(L, r.local_sha);      lua_settable(L, -3);
+    lua_pushstring(L, "expected_sha"); lua_pushstring(L, r.expected_sha); lua_settable(L, -3);
+    lua_pushstring(L, "local_size"); lua_pushinteger(L, (lua_Integer)r.local_size); lua_settable(L, -3);
+    lua_pushstring(L, "total_size"); lua_pushinteger(L, (lua_Integer)r.total_size); lua_settable(L, -3);
+    lua_pushstring(L, "delta_bytes"); lua_pushinteger(L, (lua_Integer)r.delta_bytes); lua_settable(L, -3);
+    lua_pushstring(L, "chunks_changed"); lua_pushinteger(L, r.chunks_changed); lua_settable(L, -3);
+    lua_pushstring(L, "chunks_total");   lua_pushinteger(L, r.chunks_changed + r.chunks_same); lua_settable(L, -3);
+    lua_pushstring(L, "written");   lua_pushboolean(L, r.written);        lua_settable(L, -3);
+    lua_pushstring(L, "staged_path"); lua_pushstring(L, r.staged_path);   lua_settable(L, -3);
+    lua_pushstring(L, "error");     lua_pushstring(L, r.err);             lua_settable(L, -3);
+    lua_pushstring(L, "log");       lua_pushstring(L, logline ? logline : ""); lua_settable(L, -3);
+}
+
+static int l_upd_check(lua_State* L) {
+    const char* origin = luaL_optstring(L, 1, "http://127.0.0.1:8799/");
+    int dry = lua_toboolean(L, 2) ? 1 : 0;      // default: SEGURO (check nao escreve nada)
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    UpdateCheck res;
+    char line[512];
+    update_check(self, origin, dry, &res, line, sizeof(line));
+    push_update(L, res, line);
+    lua_pushstring(L, line);
+    return 2;
+}
+static int l_upd_apply(lua_State* L) {
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    char line[512];
+    int rc = update_apply(self, line, sizeof(line));
+    lua_pushboolean(L, rc == 0);
+    lua_pushstring(L, line);
+    return 2;
+}
+static int l_upd_pending(lua_State* L) {
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    char staged[600] = {0};
+    int p = update_pending(self, staged, sizeof(staged));
+    lua_pushboolean(L, p);
+    lua_pushstring(L, staged);
+    return 2;
+}
+
+void register_update(lua_State* L) {
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_newtable(L);
+    RBX_REG(L, "check",   l_upd_check);
+    RBX_REG(L, "apply",   l_upd_apply);
+    RBX_REG(L, "pending", l_upd_pending);
+    lua_setfield(L, -2, "update");
     lua_pop(L, 1);
 }
 

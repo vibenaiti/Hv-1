@@ -12,6 +12,7 @@
 //   mo-rbx-host.exe --write-baseline [path]            grava o baseline da build (usado pelo build)
 #include "rbx_core.h"
 #include "rbx_modules.h"
+#include "rbx_update.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -171,6 +172,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--run"))    { mode = "run";    if (i + 1 < argc && argv[i+1][0] != '-') file = argv[++i]; }
         else if (!strcmp(argv[i], "--exec"))   { mode = "exec";   if (i + 1 < argc) inline_ = argv[++i]; }
         else if (!strcmp(argv[i], "--integrity")) { mode = "integrity"; }
+        else if (!strcmp(argv[i], "--version")) { mode = "version"; }
         else if (!strcmp(argv[i], "--sandbox-child")) {
             mode = "sandbox-child";
             if (i + 2 < argc) { file = argv[++i]; enc = argv[++i]; if (i + 1 < argc && argv[i+1][0] != '-') outpath = argv[++i]; }
@@ -192,6 +194,29 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // ---- v1.6: AUTO-UPDATE: swap pendente e limpeza do .old -----------------------
+    // O updater grava <exe>.new e verifica o sha; a TROCA so' pode acontecer fora da execucao do
+    // arquivo mapeado, entao acontece aqui, no primeiro start depois do download. `--selftest` tambem
+    // passa por aqui (o binario novo tem de assumir antes de qualquer diagnostico).
+    {
+        char self[MAX_PATH] = {0};
+        GetModuleFileNameA(NULL, self, MAX_PATH);
+        char staged[600] = {0};
+        if (rbx::update_pending(self, staged, sizeof(staged)) && strcmp(mode, "version") != 0) {
+            char line[512];
+            int arc = rbx::update_apply(self, line, sizeof(line));
+            printf("%s\n", line);
+            if (arc == 0) {
+                printf("UPDATE_APPLIED: reinicie para usar o binario novo (esta execucao continua a antiga)\n");
+            }
+            rbx::update_cleanup_old(self, line, sizeof(line));
+            fflush(stdout);
+        } else {
+            char line[512];
+            rbx::update_cleanup_old(self, line, sizeof(line));
+        }
+    }
+
     // ---- v1.3: INTEGRITY VERIFIER ------------------------------------------------
     // Roda antes do canal e do luaL_newstate: binario adulterado nao abre VM, nao le o alvo e nao
     // executa script. `--selftest` e' isento de proposito (e' o caminho de diagnostico que precisa
@@ -211,6 +236,10 @@ int main(int argc, char** argv) {
         printf("%s\n", rc == 0 ? "BASELINE_WRITTEN" : "BASELINE_FAIL");
         printf("%s\n", why);
         return rc == 0 ? 0 : 1;
+    }
+    if (strcmp(mode, "version") == 0) {
+        printf("%s %s\n", RBX_EXECUTOR, RBX_EXECUTOR_VERSION);
+        return 0;
     }
     if (strcmp(mode, "integrity") == 0) {
         char why[512];

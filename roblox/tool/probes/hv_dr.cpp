@@ -26,6 +26,8 @@
 #include "rbx_cloud.h"
 #include "rbx_analytics.h"
 #include "rbx_panel.h"
+#include "rbx_update.h"
+#include "rbx_docs.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
 #include "luau_xref_scanner.h"
@@ -1557,6 +1559,44 @@ static int run_editor(const char* out_path) {
     return 0;
 }
 
+// ---------------- v1.6: Auto-Update / Docs ----------------
+static int run_check_update(const char* origin, int dry_run) {
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    rbx::UpdateCheck res;
+    char line[512];
+    rbx::update_check(self, origin ? origin : "http://127.0.0.1:8799/", dry_run, &res, line, sizeof(line));
+    printf("%s\n", line);
+    printf("UPDATE_DETAIL: local=%llu B (%s) remoto=%llu B (%s) chunks=%d/%d delta=%llu B staged=%s\n",
+           res.local_size, res.local_sha, res.total_size, res.expected_sha,
+           res.chunks_changed, res.chunks_changed + res.chunks_same, res.delta_bytes,
+           res.written ? res.staged_path : "(nada)");
+    if (res.err[0]) printf("UPDATE_ERR: %s\n", res.err);
+    return 0;
+}
+
+static int run_apply_update(void) {
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    char line[512];
+    int rc = rbx::update_apply(self, line, sizeof(line));
+    printf("%s\n", line);
+    return rc == 0 ? 0 : 1;
+}
+
+static int run_docs(const char* kind) {
+    if (kind) {
+        char line[512];
+        printf("%s\n", rbx::docs_line(kind, line, sizeof(line)));
+        return 0;
+    }
+    for (int i = 0; i < rbx::docs_count(); i++) {
+        char line[512];
+        printf("%s\n", rbx::docs_line(rbx::docs_kind(i), line, sizeof(line)));
+    }
+    return 0;
+}
+
 // ---------------- v1.5: Native UI (painel de nodes) ----------------
 // Abre a janela do editor. `--demo` roda o roteiro (arrasto real + edicao + salvar) para medir sem
 // humano; `--seconds N` fecha sozinho. O relatorio vai para o stdout E para o JSON do --out.
@@ -1651,6 +1691,25 @@ static int run_analytics(const char* events, int serve_port) {
 }
 
 int main(int argc, char** argv) {
+    // v1.6: o binario do usuario aplica o update pendente ANTES de qualquer coisa — a troca nao pode
+    // acontecer com a imagem mapeada, entao ela acontece no primeiro start depois do download.
+    {
+        char self[MAX_PATH] = {0};
+        GetModuleFileNameA(NULL, self, MAX_PATH);
+        char staged[600] = {0};
+        if (rbx::update_pending(self, staged, sizeof(staged))) {
+            char line[512];
+            if (rbx::update_apply(self, line, sizeof(line)) == 0) {
+                printf("%s\n", line);
+                printf("UPDATE_APPLIED: esta execucao continua o binario antigo; a proxima usa o novo\n");
+            }
+            rbx::update_cleanup_old(self, line, sizeof(line));
+            fflush(stdout);
+        } else {
+            char line[512];
+            rbx::update_cleanup_old(self, line, sizeof(line));
+        }
+    }
     // v1.2: --compose e' resolvido ANTES do pid — compor um wave nao toca no alvo, e exigir um pid
     // vivo so' para gerar texto seria acoplar duas coisas independentes (medido: `hv_dr 0 --compose`
     // morria em "alvo nao encontrado" antes de chegar no compose).
@@ -1663,10 +1722,19 @@ int main(int argc, char** argv) {
         int serve = 0;
         const char* compose = NULL;
         int seconds = 0, demo = 0, script = 0;
+        int check_update = 0, apply_update = 0, show_version = 0, dry_run = 0;
+        const char* docs_kind_arg = NULL;
+        const char* up_origin = NULL;
         for (int k = 1; k < argc; k++) {
             if (!strcmp(argv[k], "--seconds") && k + 1 < argc) seconds = atoi(argv[k + 1]);
             else if (!strcmp(argv[k], "--demo")) demo = 1;
             else if (!strcmp(argv[k], "--script")) script = 1;
+            else if (!strcmp(argv[k], "--check-update")) check_update = 1;
+            else if (!strcmp(argv[k], "--dry-run")) dry_run = 1;
+            else if (!strcmp(argv[k], "--apply-update")) apply_update = 1;
+            else if (!strcmp(argv[k], "--version")) show_version = 1;
+            else if (!strcmp(argv[k], "--docs")) { docs_kind_arg = (k + 1 < argc && argv[k+1][0] != '-') ? argv[k+1] : (const char*)""; }
+            else if (!strcmp(argv[k], "--update-origin") && k + 1 < argc) up_origin = argv[k + 1];
             if (!strcmp(argv[k], "--out") && k + 1 < argc) out = argv[k + 1];
             else if (!strcmp(argv[k], "--waves") && k + 1 < argc) root = argv[k + 1];
             else if (!strcmp(argv[k], "--origin") && k + 1 < argc) origin = argv[k + 1];
@@ -1678,6 +1746,10 @@ int main(int argc, char** argv) {
             if (!strcmp(argv[k], "--compose") && compose) return run_compose(compose, out);
             if (!strcmp(argv[k], "--editor"))    return run_editor(out);
             if (!strcmp(argv[k], "--panel"))     return run_panel(seconds, demo, script, out);
+            if (!strcmp(argv[k], "--check-update")) return run_check_update(up_origin, dry_run);
+            if (!strcmp(argv[k], "--apply-update")) return run_apply_update();
+            if (!strcmp(argv[k], "--docs"))         return run_docs(docs_kind_arg && docs_kind_arg[0] ? docs_kind_arg : NULL);
+            if (!strcmp(argv[k], "--version"))      { printf("hv_dr %s\n", "1.6"); return 0; }
             if (!strcmp(argv[k], "--cloud-sync")) return run_cloud_sync(root, origin);
             if (!strcmp(argv[k], "--analytics")) return run_analytics(events, serve);
         }
