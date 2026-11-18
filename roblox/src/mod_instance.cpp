@@ -745,6 +745,12 @@ static int inst_index(lua_State* S) {
     if (!strcmp(k, "ClassName")) { char c[64]={0}; classname_of(r->va, c, sizeof(c)); lua_pushstring(S, c); return 1; }
     if (!strcmp(k, "Parent")) { return pushinst(S, r64(r->va + 0x60)); }
     if (!strcmp(k, "LocalPlayer")) { return pushinst(S, r64(r->va + 0x118)); }
+    // v1.21: os sinais que a PONTE implementa vem DELA (senao o registrador do mod_instance cria um
+    // sinal proprio e o dispatcher da Ponte nunca ve o handler: medido, connects=0 com handler rodando).
+    {   char cls_here[64] = {0};
+        if (classname_of(r->va, cls_here, sizeof(cls_here)) &&
+            rbx_bridge_signal_proxy(S, r->va, cls_here, k)) return 1;
+    }
     { int si = sig_index_of(k); if (si >= 0) return sig_push(S, r->va, SIG_NAMES[si]); }
     if (!strcmp(k, "GetPropertyChangedSignal")) { lua_pushcfunction(S, inst_getpropchanged); return 1; }
     char cls[64] = {0};
@@ -804,9 +810,6 @@ static int inst_index(lua_State* S) {
         if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WORKSPACE)); }
     }
     if (!strcmp(k, "Visible")) { uint8_t v = 0; mem_read(r->va + OFF_GUI_VISIBLE, &v, 1); lua_pushboolean(S, v); return 1; }
-    // v1.16: chaves que SAO sinal (game.Players.PlayerAdded, Player.CharacterAdded, inst.ChildAdded...)
-    // devolvem o proxy de sinal da Ponte — o mesmo objeto que o syn.connect entrega ao script.
-    if (rbx_bridge_signal_proxy(S, r->va, cls, k)) return 1;
     if (!strcmp(k, "CFrame")) {                       // v1.15: BasePart — 9 floats de rotacao + 3 de posicao
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
         if (is_ptr(prim)) {

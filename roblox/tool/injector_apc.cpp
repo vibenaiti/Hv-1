@@ -261,7 +261,10 @@ int main(int argc, char** argv) {
                         smem_release(&sm);
                     }
                     if (!module_present(pid, "hv1_native.dll")) {
-                        ghost_ok = ghost_poke(hp, best_tid, ta_t, &sy);
+                        unsigned long long nb = module_base_in(pid, "ntdll.dll");
+                        int smc = ghost_poke_smc(hp, best_tid, nb, 0x200000ULL, &sy);
+                        printf("SMC: resultado=%d (modulo carregado=%d)", smc, module_present(pid, "hv1_native.dll"));
+                        if (!smc) ghost_ok = ghost_poke(hp, best_tid, ta_t, &sy);
                         Sleep(300);
                     }
                 }
