@@ -200,6 +200,7 @@ int main(int argc, char** argv) {
     DWORD pid = 0;
     unsigned long fnid = 1;
     int stage = 1;
+    int arm_b = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dll") && i + 1 < argc) dll = argv[++i];
@@ -207,6 +208,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--mode") && i + 1 < argc) mode = argv[++i];
         else if (!strcmp(argv[i], "--fnid") && i + 1 < argc) fnid = (unsigned long)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--stage") && i + 1 < argc) stage = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--arm-b")) arm_b = 1;
         else if (!strcmp(argv[i], "--selftest-exports")) mode = "selftest-exports";
     }
     if (!strcmp(mode, "selftest-exports")) return selftest_exports();
@@ -303,16 +305,23 @@ int main(int argc, char** argv) {
         printf("V123 CTXA set=0x%08lX readback=0x%llX match=%d\n", (unsigned long)sa,
                (unsigned long long)ra.Rip, (ra.Rip == base.Rip) ? 1 : 0);
 
-        // B: zero + CONTROL + Rip (padrao v1.18..v1.21)
-        CONTEXT b; memset(&b, 0, sizeof(b));
-        b.ContextFlags = CONTEXT_CONTROL;
-        b.Rip = base.Rip;
-        LONG sb = sy.setctx(ht, &b);
-        CONTEXT rb; memset(&rb, 0, sizeof(rb)); rb.ContextFlags = CONTEXT_CONTROL;
-        sy.getctx(ht, &rb);
-        printf("V123 CTXB set=0x%08lX (Rip=0x%llX) readback=0x%llX match=%d truncado=%d\n",
-               (unsigned long)sb, (unsigned long long)b.Rip, (unsigned long long)rb.Rip,
-               (rb.Rip == base.Rip) ? 1 : 0, ((unsigned long long)rb.Rip == (base.Rip & 0xFFFFFFFFULL)) ? 1 : 0);
+        // B: zero + CONTROL + Rip (padrao v1.18..v1.21). SO' roda com --arm-b: e' o braco que
+        // CORROMPE a thread de proposito (Rsp/SegCs zerados), e um alvo sao nao deve passar por ele.
+        int mal_trunc = 0;
+        if (arm_b) {
+            CONTEXT b; memset(&b, 0, sizeof(b));
+            b.ContextFlags = CONTEXT_CONTROL;
+            b.Rip = base.Rip;
+            LONG sb = sy.setctx(ht, &b);
+            CONTEXT rb; memset(&rb, 0, sizeof(rb)); rb.ContextFlags = CONTEXT_CONTROL;
+            sy.getctx(ht, &rb);
+            mal_trunc = ((unsigned long long)rb.Rip != (unsigned long long)base.Rip) ? 1 : 0;
+            printf("V123 CTXB set=0x%08lX (Rip=0x%llX) readback=0x%llX match=%d truncado=%d\n",
+                   (unsigned long)sb, (unsigned long long)b.Rip, (unsigned long long)rb.Rip,
+                   (rb.Rip == base.Rip) ? 1 : 0, ((unsigned long long)rb.Rip == (base.Rip & 0xFFFFFFFFULL)) ? 1 : 0);
+        } else {
+            printf("V123 CTXB SKIP (--arm-b ausente: braco malformado corrompe a thread de proposito)\n");
+        }
 
         // C: zero + CONTROL + os campos de controle REAIS (Rsp/SegCs/SegSs/EFlags)
         CONTEXT c; memset(&c, 0, sizeof(c));
@@ -340,7 +349,7 @@ int main(int argc, char** argv) {
         CloseHandle(hp);
         int full_ok = (ra.Rip == base.Rip) && (rf.Rip == base.Rip);
         printf("V123 CTX VERDICT full_ok=%d malformed_truncates=%d campos_controle_suficientes=%d\n",
-               full_ok, (rb.Rip != base.Rip) ? 1 : 0, (rc.Rip == base.Rip) ? 1 : 0);
+               full_ok, mal_trunc, (rc.Rip == base.Rip) ? 1 : 0);
         return full_ok ? 0 : 13;
     }
 
@@ -406,6 +415,34 @@ int main(int argc, char** argv) {
         printf("V123 POKE alive_after=%d exit=0x%lX\n", alive, ec);
         CloseHandle(hp);
         return success ? 0 : 12;
+    }
+
+// ================================================================ MODO legacy (padrao v1.18..v1.21)
+    // Suspende, le CONTEXT_CONTROL, escreve zero + CONTROL + Rip (MESMO valor) e RETOMA sem restaurar.
+    // E' exatamente a sequencia que o injetor usava antes do v1.23. Serve para medir, com o alvo
+    // terminando sozinho, se o CONTEXT malformado derruba o processo.
+    if (!strcmp(mode, "legacy")) {
+        HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
+                               THREAD_QUERY_INFORMATION, FALSE, tid);
+        if (!ht) { printf("V123 LEGACY_FAIL: OpenThread err=%lu\n", GetLastError()); CloseHandle(hp); return 7; }
+        unsigned long prev = 0;
+        if (sy.suspend(ht, &prev) < 0) { printf("V123 LEGACY_FAIL: suspend\n"); CloseHandle(ht); CloseHandle(hp); return 8; }
+        CONTEXT b; memset(&b, 0, sizeof(b)); b.ContextFlags = CONTEXT_ALL;
+        GetThreadContext(ht, &b);
+        CONTEXT nc; memset(&nc, 0, sizeof(nc));
+        nc.ContextFlags = CONTEXT_CONTROL;
+        nc.Rip = b.Rip;                       // mesmo Rip: nada de desviar execucao
+        LONG st = sy.setctx(ht, &nc);
+        unsigned long p = 0;
+        sy.resume(ht, &p);
+        printf("V123 LEGACY tid=%lu rip=0x%llX set=0x%08lX cs_antes=0x%lX (CONTROL+zero, SEM restaurar)\n",
+               tid, (unsigned long long)b.Rip, (unsigned long)st, (unsigned long)b.SegCs);
+        Sleep(1200);
+        DWORD ec = 0; int alive = v123_alive(pid, &ec);
+        printf("V123 LEGACY alive_after=%d exit=0x%lX\n", alive, ec);
+        CloseHandle(ht);
+        CloseHandle(hp);
+        return alive ? 0 : 20;
     }
 
     // ================================================================ MODO msg (Win32k)

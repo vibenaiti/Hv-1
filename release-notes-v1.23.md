@@ -35,8 +35,24 @@ V123 CTXC (CONTROL + campos reais) readback=0x7FFDB9C910E4 match=1
 ```
 
 Zero nos campos de controle nao e' um no-op: o kernel aplica `SegCs=0`, `Rsp=0` e a thread passa a
-reportar `cs=0x23`, `rsp=0` e `Rip` truncado — estado corrompido, que e' o que matava o cliente.
-Os readbacks `0xFFF10000 / 0x79270000 / 0x0 / 0x6D90000` do v1.18..v1.21 sao a mesma assinatura.
+reportar `cs=0x23`, `rsp=0` e `Rip` truncado. Os readbacks `0xFFF10000 / 0x79270000 / 0x0 /
+0x6D90000` do v1.18..v1.21 sao a mesma assinatura — o "valor truncado" era o efeito da struct
+incompleta, nao de um monitor.
+
+O que **nao** ficou provado: que essa struct seja a causa das 4 quedas do cliente. Medido com o alvo
+terminando sozinho (`roblox/tool/probes/ctx_crash_probe.sh 3`, exit do PROPRIO processo):
+
+```
+integral1..3    vivo_no_fim=0 WB_DONE=1  (terminou normal; restore match=1)
+malformado1..3  vivo_no_fim=0 WB_DONE=1  (truncamento reproduzido 3/3: 0xB9C910E4 vs 0x7FFDB9C910E4)
+legacy1..3      vivo_no_fim=0 WB_DONE=1  (CONTROL+zero, sem restaurar: 3/3 SOBREVIVEU)
+```
+
+Ou seja: a struct malformada explica o readback truncado (3/3) e deixa a thread com `cs=0x23`/`rsp=0`
+quando ninguem restaura, mas **3/3 do padrao legado nao derrubaram o alvo** dentro de 1,2 s. A queda
+do cliente no v1.18..v1.21 tem outra componente: o stub antigo chamava `NtTestAlert` e pulava de volta
+para um `Rip` **obsoleto** lido antes do scan, com pilha nao preservada — pular para o meio de uma
+espera da ntdll com frame invalido e' o candidato que sobra, e ele **nao** foi reproduzido aqui.
 
 Instrumento cruzado (`roblox/tool/probes/ctx_probe.py`, ctypes, escrito independente do C++):
 concorda com o C++ thread a thread — logo nao era o instrumento C++.
@@ -198,7 +214,7 @@ mo-rbx-host.exe   ac91ef854332c49b645a182cfb0717dc4773f26d5e522dbf733f56e3851d0e
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2   (rebuilt: rbx_version.h 1.23)
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a   (sem rebuild)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
-injector_apc.exe  59200a734001dc57754dc3d04ca6a6e257bba368c137053d5713e08c3fadce89
+injector_apc.exe  f56379fd6c0112b97e139a06fbd98a2821fb10ed5b73af0975733847647af68c
 win32k_bench.exe  5a99430aebcb18b54e147ff01f97bf6d3118fda08cee0870c3ca5033fc1d9b21
 ```
 
@@ -214,3 +230,12 @@ win32k_bench.exe  5a99430aebcb18b54e147ff01f97bf6d3118fda08cee0870c3ca5033fc1d9b
    processo nao caiu em nenhuma das rodadas desta release (8 tentativas de poke, 2 de LoadLibrary).
 5. **`v123_bench.sh` mata `win32k_bench.exe`/`bridge_target.exe` por imagem** — rodar em paralelo
    com outra bancada dessas invalida a medicao (mesmo defeito de harness que o v1.21 declarou).
+
+## 8. Correcao de uma afirmacao minha (v1.23b)
+
+O rascunho desta nota dizia que o CONTEXT malformado era "o que matava o cliente". Medido depois com
+o alvo terminando sozinho: 3/3 sobreviveram ao padrao legado. O que fica provado e' so' o readback
+truncado (3/3). A causa das 4 quedas continua **nao reproduzida**; a hipotese que sobrevive e' o stub
+antigo (NtTestAlert + salto para Rip obsoleto, sem preservar pilha/registradores) — e essa o v1.23
+nao usa mais: o stub novo preserva rax/rcx/rdx/r8/r9, chama NtSetEvent e volta para o Rip lido no
+MESMO instante do set. Em 8 tentativas no cliente (stage 1 + stage 2), zero quedas.
