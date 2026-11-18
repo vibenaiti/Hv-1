@@ -25,6 +25,7 @@
 #include "rbx_editor.h"
 #include "rbx_cloud.h"
 #include "rbx_analytics.h"
+#include "rbx_panel.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
 #include "luau_xref_scanner.h"
@@ -457,6 +458,7 @@ static const char HV_SNIPPET[] =
 static const char* g_run_file = NULL;
 static const char* g_compose_file = NULL;   // v1.2: --compose <json>
 static int         g_editor = 0, g_cloud = 0, g_analytics = 0, g_serve = 0;
+static int         g_panel = 0, g_demo = 0, g_seconds = 0;
 static const char* g_waves_dir = NULL;
 static const char* g_events_dir = NULL;
 static const char* g_origin = NULL;                        // --run <script.luau>
@@ -1555,6 +1557,57 @@ static int run_editor(const char* out_path) {
     return 0;
 }
 
+// ---------------- v1.5: Native UI (painel de nodes) ----------------
+// Abre a janela do editor. `--demo` roda o roteiro (arrasto real + edicao + salvar) para medir sem
+// humano; `--seconds N` fecha sozinho. O relatorio vai para o stdout E para o JSON do --out.
+// JSON exige backslash dobrado: emitir "C:\hv\x.json" cru deixa o arquivo INVALIDO
+// (medido: json.load falha com "Invalid \escape" na linha do save_path).
+static char* json_esc(const char* in, char* out, size_t cap) {
+    size_t o = 0;
+    for (const char* p = in; *p && o + 2 < cap; p++) {
+        if (*p == '\\' || *p == '"') out[o++] = '\\';
+        out[o++] = *p;
+    }
+    out[o] = 0;
+    return out;
+}
+
+static int run_panel(int seconds, int demo, int script, const char* out_path) {
+    rbx::EdGraph g;
+    rbx::editor_default(&g);
+    rbx::PanelReport rep;
+    int rc = script ? rbx::panel_run_script(&g, &rep)
+                    : rbx::panel_run(&g, seconds > 0 ? seconds * 1000 : 0, demo, 0, &rep);
+    char line[512];
+    rbx::panel_report_json(&rep, line, sizeof(line));
+    printf("%s\n", line);
+    printf("PANEL_STEPS: demo_calls=%d\n", rep.demo_calls);
+    printf("PANEL_IMGUI: %s (0 = nenhum arquivo imgui* nesta bancada)\n", rep.imgui_present ? "presente" : "ausente");
+    printf("PANEL_REPORT: nodes=%d edges=%d frames=%d drag=%d(node=%d src=%d dx=%d dy=%d -> %d,%d) edit=%d(campo=%d %.4g->%.4g) saved=%d\n",
+           rep.nodes_drawn, rep.edges_drawn, rep.frames, rep.dragged, rep.drag_node, rep.drag_src,
+           rep.drag_dx, rep.drag_dy, rep.drag_to_x, rep.drag_to_y,
+           rep.edited, rep.edit_field, rep.edit_from, rep.edit_to, rep.saved);
+    printf("PANEL_SAVE: %s\n", rep.saved ? rep.save_path : "(nao salvou)");
+    printf("PANEL_CAPTURE: %s (%s)\n", rep.capture_path, rep.capture_ok ? "ok" : "falhou");
+    if (out_path) {
+        char esc1[1200] = {0}, esc2[1200] = {0};
+        FILE* f = NULL;
+        if (fopen_s(&f, out_path, "wb") == 0 && f) {
+            fprintf(f, "{\n  \"nodes_drawn\": %d,\n  \"edges_drawn\": %d,\n  \"frames\": %d,\n"
+                       "  \"dragged\": %d, \"drag_dx\": %d, \"drag_dy\": %d, \"drag_node\": %d,\n"
+                       "  \"edited\": %d, \"edit_field\": %d, \"edit_from\": %.4g, \"edit_to\": %.4g,\n"
+                       "  \"saved\": %d, \"save_path\": \"%s\", \"capture\": \"%s\", \"imgui\": %d\n}\n",
+                    rep.nodes_drawn, rep.edges_drawn, rep.frames,
+                    rep.dragged, rep.drag_dx, rep.drag_dy, rep.drag_node,
+                    rep.edited, rep.edit_field, rep.edit_from, rep.edit_to,
+                    rep.saved, json_esc(rep.save_path, esc1, sizeof(esc1)),
+                    json_esc(rep.capture_path, esc2, sizeof(esc2)), rep.imgui_present);
+            fclose(f);
+        }
+    }
+    return rc;
+}
+
 // ---------------- v1.4: Wave Cloud (delta sync) ----------------
 static int run_cloud_sync(const char* root, const char* origin) {
     rbx::CloudResult res;
@@ -1609,7 +1662,11 @@ int main(int argc, char** argv) {
         const char* events = NULL;
         int serve = 0;
         const char* compose = NULL;
+        int seconds = 0, demo = 0, script = 0;
         for (int k = 1; k < argc; k++) {
+            if (!strcmp(argv[k], "--seconds") && k + 1 < argc) seconds = atoi(argv[k + 1]);
+            else if (!strcmp(argv[k], "--demo")) demo = 1;
+            else if (!strcmp(argv[k], "--script")) script = 1;
             if (!strcmp(argv[k], "--out") && k + 1 < argc) out = argv[k + 1];
             else if (!strcmp(argv[k], "--waves") && k + 1 < argc) root = argv[k + 1];
             else if (!strcmp(argv[k], "--origin") && k + 1 < argc) origin = argv[k + 1];
@@ -1620,6 +1677,7 @@ int main(int argc, char** argv) {
         for (int k = 1; k < argc; k++) {
             if (!strcmp(argv[k], "--compose") && compose) return run_compose(compose, out);
             if (!strcmp(argv[k], "--editor"))    return run_editor(out);
+            if (!strcmp(argv[k], "--panel"))     return run_panel(seconds, demo, script, out);
             if (!strcmp(argv[k], "--cloud-sync")) return run_cloud_sync(root, origin);
             if (!strcmp(argv[k], "--analytics")) return run_analytics(events, serve);
         }
@@ -1667,6 +1725,9 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--run") && i + 1 < argc) g_run_file = argv[++i];
         if (!strcmp(argv[i], "--compose") && i + 1 < argc) g_compose_file = argv[++i];
         if (!strcmp(argv[i], "--editor")) g_editor = 1;
+        if (!strcmp(argv[i], "--panel")) g_panel = 1;
+        if (!strcmp(argv[i], "--demo")) g_demo = 1;
+        if (!strcmp(argv[i], "--seconds") && i + 1 < argc) g_seconds = atoi(argv[++i]);
         if (!strcmp(argv[i], "--cloud-sync")) g_cloud = 1;
         if (!strcmp(argv[i], "--analytics")) g_analytics = 1;
         if (!strcmp(argv[i], "--waves") && i + 1 < argc) g_waves_dir = argv[++i];

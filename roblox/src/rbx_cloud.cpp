@@ -333,4 +333,53 @@ int cloud_sync(const char* root, const char* origin, CloudResult* res, char* log
     return res->failed == 0 ? 0 : 1;
 }
 
+// ---------------- v1.5: sync ASSINCRONO ----------------
+// O chamador (script Lua, game thread) nao pode ficar parado esperando HTTP. O job roda numa thread
+// propria e publica o resultado por estado: 0 = idle, 1 = rodando, 2 = concluido.
+// Um job por vez (segundo sync com um em andamento devolve BUSY, nao enfileira).
+struct CloudJob {
+    volatile LONG state;
+    CloudResult   res;
+    char          log[512];
+    char          root[512];
+    char          origin[512];
+    HANDLE        thread;
+    DWORD         started_ms;
+};
+
+static CloudJob g_job = { 0, {0,0,0,0,0,{0}}, {0}, {0}, {0}, NULL, 0 };
+
+static DWORD WINAPI cloud_job_thread(LPVOID arg) {
+    CloudJob* j = (CloudJob*)arg;
+    CloudResult res;
+    char line[512];
+    cloud_sync(j->root, j->origin, &res, line, sizeof(line));
+    memcpy(&j->res, &res, sizeof(res));
+    strncpy_s(j->log, sizeof(j->log), line, _TRUNCATE);
+    InterlockedExchange(&j->state, 2);
+    return 0;
+}
+
+int cloud_sync_async(const char* root, const char* origin) {
+    if (InterlockedCompareExchange(&g_job.state, 1, 0) != 0) return 1;   // BUSY
+    strncpy_s(g_job.root, sizeof(g_job.root), root ? root : "C:\\hv\\waves", _TRUNCATE);
+    strncpy_s(g_job.origin, sizeof(g_job.origin), origin ? origin : "http://127.0.0.1:8796/", _TRUNCATE);
+    memset(&g_job.res, 0, sizeof(g_job.res));
+    g_job.log[0] = 0;
+    g_job.started_ms = GetTickCount();
+    if (g_job.thread) { CloseHandle(g_job.thread); g_job.thread = NULL; }
+    g_job.thread = CreateThread(NULL, 0, cloud_job_thread, &g_job, 0, NULL);
+    if (!g_job.thread) { InterlockedExchange(&g_job.state, 0); return 2; }
+    return 0;
+}
+
+int cloud_job_state() { return (int)InterlockedCompareExchange(&g_job.state, g_job.state, g_job.state); }
+
+int cloud_job_snapshot(CloudResult* out, char* log, size_t logcap) {
+    int st = g_job.state;
+    if (out) memcpy(out, &g_job.res, sizeof(*out));
+    if (log && logcap) strncpy_s(log, logcap, g_job.log, _TRUNCATE);
+    return st;
+}
+
 } // namespace rbx

@@ -20,6 +20,7 @@
 #include "rbx_editor.h"
 #include "rbx_cloud.h"
 #include "rbx_analytics.h"
+#include "rbx_panel.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -155,6 +156,32 @@ static int l_cloud_sync(lua_State* L) {
     return 1;
 }
 
+// v1.5: sync assincrono — dispara e devolve; o script continua rodando (o polling e' hv1.cloud.status)
+static int l_cloud_sync_async(lua_State* L) {
+    const char* root = luaL_optstring(L, 1, "C:\\hv\\waves");
+    const char* origin = luaL_optstring(L, 2, "http://127.0.0.1:8796/");
+    int rc = cloud_sync_async(root, origin);
+    lua_pushboolean(L, rc == 0);
+    lua_pushinteger(L, rc);          // 0 = iniciado | 1 = BUSY | 2 = sem thread
+    return 2;
+}
+
+static int l_cloud_status(lua_State* L) {
+    CloudResult res;
+    char logbuf[512];
+    int st = cloud_job_snapshot(&res, logbuf, sizeof(logbuf));
+    lua_newtable(L);
+    lua_pushstring(L, "state");      lua_pushinteger(L, st);              lua_settable(L, -3);
+    lua_pushstring(L, "running");    lua_pushboolean(L, st == 1);         lua_settable(L, -3);
+    lua_pushstring(L, "done");       lua_pushboolean(L, st == 2);         lua_settable(L, -3);
+    lua_pushstring(L, "uploaded");   lua_pushinteger(L, res.uploaded);    lua_settable(L, -3);
+    lua_pushstring(L, "downloaded"); lua_pushinteger(L, res.downloaded);  lua_settable(L, -3);
+    lua_pushstring(L, "unchanged");  lua_pushinteger(L, res.unchanged);   lua_settable(L, -3);
+    lua_pushstring(L, "failed");     lua_pushinteger(L, res.failed);      lua_settable(L, -3);
+    lua_pushstring(L, "log");        lua_pushstring(L, logbuf);           lua_settable(L, -3);
+    return 1;
+}
+
 // ---------------- analytics ----------------
 static void push_agg(lua_State* L) {
     lua_newtable(L);
@@ -201,6 +228,28 @@ static int l_an_hud(lua_State* L) {
     return 1;
 }
 
+// v1.5: o painel NATIVO exposto na API. Roda o roteiro deterministico (janela real + mesmos
+// handlers + salvamento) e devolve o relatorio. E' o que o Ace usa para "criar um wave na UI".
+static int l_panel_script(lua_State* L) {
+    if (!g_ed_init) { editor_default(&g_ed); g_ed_init = true; }
+    PanelReport rep;
+    int rc = panel_run_script(&g_ed, &rep);
+    lua_newtable(L);
+    lua_pushstring(L, "ok");          lua_pushboolean(L, rc == 0);        lua_settable(L, -3);
+    lua_pushstring(L, "nodes_drawn"); lua_pushinteger(L, rep.nodes_drawn); lua_settable(L, -3);
+    lua_pushstring(L, "edges_drawn"); lua_pushinteger(L, rep.edges_drawn); lua_settable(L, -3);
+    lua_pushstring(L, "dragged");     lua_pushboolean(L, rep.dragged);     lua_settable(L, -3);
+    lua_pushstring(L, "drag_dx");     lua_pushinteger(L, rep.drag_dx);     lua_settable(L, -3);
+    lua_pushstring(L, "edited");      lua_pushboolean(L, rep.edited);      lua_settable(L, -3);
+    lua_pushstring(L, "edit_from");   lua_pushnumber(L, rep.edit_from);    lua_settable(L, -3);
+    lua_pushstring(L, "edit_to");     lua_pushnumber(L, rep.edit_to);      lua_settable(L, -3);
+    lua_pushstring(L, "saved");       lua_pushboolean(L, rep.saved);       lua_settable(L, -3);
+    lua_pushstring(L, "save_path");   lua_pushstring(L, rep.save_path);    lua_settable(L, -3);
+    lua_pushstring(L, "capture");     lua_pushstring(L, rep.capture_path); lua_settable(L, -3);
+    lua_pushstring(L, "imgui");       lua_pushboolean(L, rep.imgui_present); lua_settable(L, -3);
+    return 1;
+}
+
 void register_editor(lua_State* L) {
     lua_getglobal(L, "hv1");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
@@ -213,6 +262,12 @@ void register_editor(lua_State* L) {
     RBX_REG(L, "render",            l_ed_render);
     RBX_REG(L, "to_composer_json",  l_ed_json);
     RBX_REG(L, "nodes",             l_ed_nodes);
+
+    lua_getglobal(L, "hv1");
+    lua_newtable(L);
+    RBX_REG(L, "script", l_panel_script);
+    lua_setfield(L, -2, "panel");
+    lua_pop(L, 1);
     lua_setfield(L, -2, "editor");
     lua_pop(L, 1);
 }
@@ -222,7 +277,9 @@ void register_platform(lua_State* L) {
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
 
     lua_newtable(L);
-    RBX_REG(L, "sync", l_cloud_sync);
+    RBX_REG(L, "sync",       l_cloud_sync);
+    RBX_REG(L, "sync_async", l_cloud_sync_async);
+    RBX_REG(L, "status",     l_cloud_status);
     lua_setfield(L, -2, "cloud");
 
     lua_newtable(L);

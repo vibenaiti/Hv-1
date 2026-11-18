@@ -167,8 +167,13 @@ static int mkdir_if_missing(const char* path) {
 }
 
 // chama o `request` do mod_http. 1 = recebeu corpo; 0 = falha (err preenchido).
-static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, int* code, char* err, size_t errcap) {
-    *body = NULL; *blen = 0; *code = 0;
+static int http_fetch_ex(lua_State* L, const char* url, const char* method, const char* reqbody, size_t reqlen,
+                         char** body, size_t* blen, int* code, char* err, size_t errcap) {
+    // out-params sao OPCIONAIS: o publish faz PUT sem querer o corpo de volta (passa NULL).
+    // Sem estas guardas a dereferencia e' NULL e o processo morre com exit 139 (medido).
+    if (body) *body = NULL;
+    if (blen) *blen = 0;
+    if (code) *code = 0;
     lua_getglobal(L, "request");
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
@@ -177,7 +182,12 @@ static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, 
     }
     lua_newtable(L);
     lua_pushstring(L, "Url");    lua_pushstring(L, url); lua_settable(L, -3);
-    lua_pushstring(L, "Method"); lua_pushstring(L, "GET"); lua_settable(L, -3);
+    lua_pushstring(L, "Method"); lua_pushstring(L, method ? method : "GET"); lua_settable(L, -3);
+    if (reqbody && reqlen) {
+        lua_pushstring(L, "Body");
+        lua_pushlstring(L, reqbody, reqlen);
+        lua_settable(L, -3);
+    }
     if (lua_pcall(L, 1, 1, 0) != 0) {
         const char* e = lua_tostring(L, -1);
         _snprintf_s(err, errcap, _TRUNCATE, "%s", e ? e : "request falhou");
@@ -200,14 +210,29 @@ static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, 
             return 0;
         }
         char* copy = (char*)malloc(n);
-        if (copy) { memcpy(copy, b, n); *body = copy; *blen = n; }
+        if (copy && body && blen) { memcpy(copy, b, n); *body = copy; *blen = n; }
+        else free(copy);
     }
     lua_pop(L, 2);
+    if (!body || !blen) {
+        // quem faz PUT nao pede corpo de volta: o sucesso e' o status 2xx, nao o tamanho da resposta
+        // (medido: o servidor devolve "ok", mas o chamador passava NULL e a checagem de corpo zerado
+        // reprovava um PUT que tinha funcionado).
+        if (*code < 200 || *code >= 300) {
+            _snprintf_s(err, errcap, _TRUNCATE, "MARKET_HTTP_FAIL (http=%d)", *code);
+            return 0;
+        }
+        return 1;
+    }
     if (!*body) {
         _snprintf_s(err, errcap, _TRUNCATE, "MARKET_FETCH_FAIL (http=%d, bytes=0)", *code);
         return 0;
     }
     return 1;
+}
+
+static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, int* code, char* err, size_t errcap) {
+    return http_fetch_ex(L, url, "GET", NULL, 0, body, blen, code, err, errcap);
 }
 
 static void sha_of(const char* data, size_t len, char out[65]) {
@@ -509,12 +534,194 @@ static int l_clear(lua_State* L) {
     return 1;
 }
 
+// ---------------- v1.5: marketplace publico com VERSAO ----------------
+// Convencao de nomes no hub (sem JSON de indice para o blob):
+//   <origin>waves/<nome>@<versao>.luau          blob publicado
+//   <origin>waves/<nome>@<versao>.luau.sha256   sha do blob (verificacao no download)
+//   <origin>waves/<nome>.index                  uma versao por linha (texto: append trivial)
+// "Outra conta" = outro diretorio/cache com o MESMO origin; o flush do cache e' o download.
+static bool valid_version(const char* v) {
+    if (!v || !*v || strlen(v) > 16) return false;
+    int dots = 0;
+    for (const char* p = v; *p; p++) {
+        if (*p == '.') { dots++; continue; }
+        if (*p < '0' || *p > '9') return false;
+    }
+    return dots == 1;
+}
+
+static int l_publish(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    const char* ver  = luaL_checkstring(L, 2);
+    size_t slen = 0;
+    const char* src = luaL_optlstring(L, 3, NULL, &slen);
+    if (!valid_name(name)) return RBX_ERR(L, "MARKETPLACE_BAD_NAME: '%s'", name);
+    if (!valid_version(ver)) return RBX_ERR(L, "MARKETPLACE_BAD_VERSION: '%s' (esperado MAJOR.MINOR)", ver);
+
+    // O 3o argumento e' o CONTEUDO do wave (o que hv1.composer.from_json devolve) ou um caminho de
+    // arquivo. Fonte com quebra de linha = conteudo; uma linha so' e' tentada como caminho primeiro.
+    char* blob = NULL;
+    size_t blen = 0;
+    char path[512];
+    if (src && slen) {
+        if (!strchr(src, '\n')) {
+            _snprintf_s(path, sizeof(path), _TRUNCATE, "%s", src);
+            if (!read_file(path, &blob, &blen) || !blob) blob = NULL;
+        }
+        if (!blob) {
+            blob = (char*)malloc(slen);
+            if (!blob) return RBX_ERR(L, "MARKETPLACE_NO_MEM");
+            memcpy(blob, src, slen);
+            blen = slen;
+            _snprintf_s(path, sizeof(path), _TRUNCATE, "(conteudo inline, %llu B)", (unsigned long long)slen);
+        }
+    } else {
+        name_to_path("marketplace", name, path, sizeof(path));
+        if (!read_file(path, &blob, &blen) || !blob) return RBX_ERR(L, "MARKETPLACE_NO_BLOB: nada em %s", path);
+    }
+    char sha[65] = {0};
+    sha_of(blob, blen, sha);
+
+    char base[512];
+    origin_for("marketplace", base, sizeof(base));
+    char url[1024], surl[1024], iurl[1024];
+    _snprintf_s(url, sizeof(url), _TRUNCATE, "%swaves/%s@%s.luau", base, name, ver);
+    _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%swaves/%s@%s.luau.sha256", base, name, ver);
+    _snprintf_s(iurl, sizeof(iurl), _TRUNCATE, "%swaves/%s.index", base, name);
+
+    int code = 0;
+    char err[256] = {0};
+    char* rb = NULL;
+    size_t rl = 0;
+    if (!http_fetch_ex(L, url, "PUT", blob, blen, NULL, NULL, &code, err, sizeof(err)) || code < 200 || code >= 300) {
+        free(blob);
+        return RBX_ERR(L, "MARKETPLACE_PUT_FAIL: %s (http=%d %s)", name, code, err);
+    }
+    http_fetch_ex(L, surl, "PUT", sha, 64, NULL, NULL, &code, err, sizeof(err));
+    free(blob);
+
+    // indice de versoes: le, acrescenta se faltar, regrava
+    char idx[2048] = {0};
+    size_t ilen = 0;
+    if (http_fetch_ex(L, iurl, "GET", NULL, 0, &rb, &rl, &code, err, sizeof(err)) && rb) {
+        size_t cp = rl < sizeof(idx) - 1 ? rl : sizeof(idx) - 1;
+        memcpy(idx, rb, cp);
+        idx[cp] = 0;
+        ilen = cp;
+        free(rb);
+    }
+    char needle[64];
+    _snprintf_s(needle, sizeof(needle), _TRUNCATE, "%s\n", ver);
+    char needle2[64];
+    _snprintf_s(needle2, sizeof(needle2), _TRUNCATE, "%s", ver);
+    bool has = (strstr(idx, needle) != NULL) || (ilen && !strcmp(idx, needle2));
+    if (!has) {
+        size_t nl = strlen(ver);
+        if (ilen + nl + 2 < sizeof(idx)) {
+            memcpy(idx + ilen, ver, nl);
+            idx[ilen + nl] = '\n';
+            idx[ilen + nl + 1] = 0;
+            ilen += nl + 1;
+        }
+        http_fetch_ex(L, iurl, "PUT", idx, ilen, NULL, NULL, &code, err, sizeof(err));
+    }
+
+    log("MARKETPLACE_OK: %s@%s published to global hub (%llu B, sha=%s)", name, ver, (unsigned long long)blen, sha);
+    lua_newtable(L);
+    lua_pushstring(L, "name");    lua_pushstring(L, name);   lua_settable(L, -3);
+    lua_pushstring(L, "version"); lua_pushstring(L, ver);    lua_settable(L, -3);
+    lua_pushstring(L, "sha256");  lua_pushstring(L, sha);    lua_settable(L, -3);
+    lua_pushstring(L, "bytes");   lua_pushinteger(L, (lua_Integer)blen); lua_settable(L, -3);
+    lua_pushstring(L, "url");     lua_pushstring(L, url);    lua_settable(L, -3);
+    return 1;
+}
+
+static int l_versions(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    char base[512];
+    origin_for("marketplace", base, sizeof(base));
+    char iurl[1024];
+    _snprintf_s(iurl, sizeof(iurl), _TRUNCATE, "%swaves/%s.index", base, name);
+    int code = 0;
+    char err[256] = {0};
+    char* rb = NULL;
+    size_t rl = 0;
+    lua_newtable(L);
+    if (!http_fetch_ex(L, iurl, "GET", NULL, 0, &rb, &rl, &code, err, sizeof(err)) || !rb || code != 200) {
+        free(rb);
+        return 1;                       // sem indice = sem versoes publicadas
+    }
+    int n = 0;
+    char* line = rb;
+    for (size_t i = 0; i <= rl; i++) {
+        if (i == rl || rb[i] == '\n') {
+            rb[i] = 0;
+            if (*line) { lua_pushinteger(L, ++n); lua_pushstring(L, line); lua_settable(L, -3); }
+            line = rb + i + 1;
+        }
+    }
+    free(rb);
+    return 1;
+}
+
+static int l_install(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    const char* ver  = luaL_checkstring(L, 2);
+    if (!valid_name(name) || !valid_version(ver)) return RBX_ERR(L, "MARKETPLACE_BAD_SPEC: %s@%s", name, ver);
+    char base[512];
+    origin_for("marketplace", base, sizeof(base));
+    char url[1024], surl[1024];
+    _snprintf_s(url, sizeof(url), _TRUNCATE, "%swaves/%s@%s.luau", base, name, ver);
+    _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%swaves/%s@%s.luau.sha256", base, name, ver);
+
+    int code = 0;
+    char err[256] = {0};
+    char* blob = NULL;
+    size_t blen = 0;
+    if (!http_fetch_ex(L, url, "GET", NULL, 0, &blob, &blen, &code, err, sizeof(err)) || !blob || code != 200) {
+        free(blob);
+        return RBX_ERR(L, "MARKETPLACE_DOWNLOAD_FAIL: %s@%s (http=%d %s)", name, ver, code, err);
+    }
+    char sha[65] = {0};
+    sha_of(blob, blen, sha);
+    char* shb = NULL;
+    size_t shl = 0;
+    int ok = 0;
+    if (http_fetch_ex(L, surl, "GET", NULL, 0, &shb, &shl, &code, err, sizeof(err)) && shb) {
+        char want[65];
+        size_t k = 0;
+        while (k < shl && k < 64 && isxdigit((unsigned char)shb[k])) { want[k] = (char)tolower((unsigned char)shb[k]); k++; }
+        want[k] = 0;
+        ok = (k == 64 && !strcmp(want, sha));
+        free(shb);
+    }
+    if (!ok) { free(blob); return RBX_ERR(L, "MARKETPLACE_SHA_MISMATCH: %s@%s", name, ver); }
+
+    char dest[600];
+    _snprintf_s(dest, sizeof(dest), _TRUNCATE, "%s\\%s@%s.luau", market_root(), name, ver);
+    mkdir_if_missing(market_root());
+    mkdir_parents(dest);
+    if (!write_file_atomic(dest, blob, blen)) { free(blob); return RBX_ERR(L, "MARKETPLACE_WRITE_FAIL: %s", dest); }
+    free(blob);
+    log("MARKETPLACE_INSTALL: %s@%s -> %s", name, ver, dest);
+    lua_newtable(L);
+    lua_pushstring(L, "name");    lua_pushstring(L, name);  lua_settable(L, -3);
+    lua_pushstring(L, "version"); lua_pushstring(L, ver);   lua_settable(L, -3);
+    lua_pushstring(L, "sha256");  lua_pushstring(L, sha);   lua_settable(L, -3);
+    lua_pushstring(L, "path");    lua_pushstring(L, dest);  lua_settable(L, -3);
+    lua_pushstring(L, "bytes");   lua_pushinteger(L, (lua_Integer)blen); lua_settable(L, -3);
+    return 1;
+}
+
 void register_market(lua_State* L) {
     lua_newtable(L);
     RBX_REG(L, "status", l_status);
     RBX_REG(L, "origin", l_origin);
     RBX_REG(L, "root",   l_root);
     RBX_REG(L, "clear",  l_clear);
+    RBX_REG(L, "publish",  l_publish);
+    RBX_REG(L, "versions", l_versions);
+    RBX_REG(L, "install",  l_install);
 
     lua_getglobal(L, "hv1");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
