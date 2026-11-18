@@ -100,3 +100,45 @@ bash roblox/tool/start_fishstrap.sh "roblox-player:1+launchmode:play"   # sobe o
 bash roblox/tool/launch_client.sh                                       # caminho direto, sem rede (2 s medidos)
 bash roblox/tool/fix_bootstrap_network.sh                               # remede os IPs e regrave os pins
 ```
+
+## 7. Reinstalação completa do Fishstrap (feita em 2026-11-18)
+
+**Alvo**: `v3.3.0` (a última release). Estado antes: app **3.2.1** (15.668.291 B); o instalador que existia
+em `%USERPROFILE%\Downloads` era **3.1.2** (mais velho que o instalado — não servia).
+
+**O download (a parte difícil)**: `github.com:443` estava em fase ruim (~1/6 a 2/3 de sucesso). O
+`roblox/tool/fetch_fishstrap.py` alterna o URL direto do release e o endpoint da API (que redireciona para
+`release-assets.githubusercontent.com`, fixado no hosts em 185.199.110/111.133 — medidos alcançáveis).
+
+```
+ATTEMPT 1..8: bytes=0 (Connection timed out after ~8 s)
+ATTEMPT 9: bytes=15693379   -> FETCH_OK
+  sha256=84dade8c05c42f5d7a110f9173f4caf3bb73134fadc4916b20098f99a0955421
+  confere_tamanho_da_API=True (API=15693379)     <- tamanho declarado pela API do GitHub confere
+```
+
+**A reinstalação** (`roblox/tool/reinstall_fishstrap.sh`, medido):
+
+```
+2) backup da config em C:/hv/fishstrap-backup-20261118-105507 (Settings/State/Data/RobloxState + Modifications/CustomThemes)
+3) app afastado para ...\Fishstrap.old-20261118-105507 (Versions/ e Downloads/ PRESERVADOS e devolvidos)
+4) instalador silencioso (/S) rc=0 -> app instalado: 15693379 bytes
+5) config restaurada + CheckForUpdates = False
+6) app_bytes=15693379 | versao=3.3.0 | clientes preservados=1 | app antigo em Fishstrap.old-20261118-105507
+```
+
+**Verificação de launch (após a reinstalação)**:
+
+```
+ATTEMPT 1: SUCESSO (cliente_rodando, t~2s)
+FISHSTRAP_OK: cliente rodando apos 1 tentativa(s)
+log: erros_de_rede=0 | Got https://setup-ak.rbxcdn.com as the optimal base URL
+     Bootstrapper::Run: Connectivity check finished | Deployment::GetInfo: Getting deploy info
+```
+
+**Ponto de atenção medido**: o próprio Fishstrap 3.3.0 **limpou** o cliente antigo
+(`version-63eb6055af4e4688` sumiu; ficou só o LIVE `version-2c6fd5e09aaf4cfa`) e podou a cache
+`Downloads/` de 742 MB para 218 MB. Nada do que usamos foi perdido (o cliente que interessa é o LIVE).
+
+**Reverter**: a pasta antiga está em `%LOCALAPPDATA%\Fishstrap.old-20261118-105507` e a config em
+`C:/hv/fishstrap-backup-20261118-105507`.
