@@ -66,7 +66,7 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 - MEDIDO: "458 checks" nao era o baseline. Antes de mexer: 502 (prod 228 + wave 39 + composer 30 +
 
-  secure 35 + dist 38 + integ 49 + harden 43 + compat 25 + all 15). Com o gate novo (33): 535.
+  secure 35 + dist 38 + integ 49 + harden 43 + compat 25 + all 15). Com o gate novo (37 com build): 539.
 
 - MEDIDO (refutacao de premissa): injecao de codigo no RobloxPlayerBeta segue bloqueada (LoadLibrary,
 
@@ -77,6 +77,10 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
   (tool/probes/bridge_target.cpp): canal UM real, outro processo, prova independente no log do alvo.
 
 - rbx_task.cpp: add_tick_hook (2o slot). Com um slot so', registrar a Ponte apagava o instance_pump.
+
+- Versao: RBX_EXECUTOR_VERSION/RBX_CLI_VERSION 1.8 -> 1.9 (o gate do harden assere `--version` contra o
+
+  version.json, e o candidato do Auto-Update e' derivado do literal DENTRO do binario).
 
 - Novos: roblox/tool/baits/test_wave_inprocess.luau (Ace, 24 checagens), roblox/tool/verify-bridge.sh
 

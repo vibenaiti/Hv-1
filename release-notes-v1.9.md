@@ -2,8 +2,8 @@
 
 Data: 2026-11-18
 Base: v1.8 (Wave Adapter Universal). **Sem regressão:** as nove suítes anteriores seguem verdes;
-gate novo `verify-bridge.sh` **33 pass / 0 fail / 0 skip** e o comando canônico
-`bash scripts/run_tests.sh` fecha **535 pass / 0 fail**.
+gate novo `verify-bridge.sh` **33 pass / 0 fail / 0 skip** (37 quando o gate faz o próprio build) e o
+comando canônico `bash scripts/run_tests.sh` fecha **539 pass / 0 fail** em 3 SKIP de ambiente.
 
 ## Premissas medidas ANTES de implementar (o que o pedido afirmava e o que a medição mostrou)
 
@@ -25,7 +25,7 @@ gate novo `verify-bridge.sh` **33 pass / 0 fail / 0 skip** e o comando canônico
 "A suíte deve permanecer 458 checks pass"
     -> FALSO na data desta release. Baseline MEDIDO antes de mexer: 502 checks
        (prod 228 + wave 39 + composer 30 + secure 35 + dist 38 + integ 49 + harden 43 + compat 25
-        + all 15). Com o gate novo (33) o canônico fecha 535.
+        + all 15). Com o gate novo (37, incluindo o build do proprio gate) o canônico fecha 539.
 ```
 
 Consequencia de desenho: a Ponte foi implementada onde ela e' PROVAVEL e VERIFICAVEL — dentro do
@@ -111,7 +111,7 @@ ainda levanta por padrão, `set_cframe` fail-closed com alvo inválido, e o Ace 
 ## Hashes desta release (build reproduzível, /Brepro)
 
 ```
-mo-rbx-host.exe  ace31899dcd8addc05140c3e67170fac88c445e2e4f04062676cc4786f7346bf
+mo-rbx-host.exe  7def788cbf80ce3dfdc81e33dc4dbf116026f17925bef228ef946368076ae284
 mo-rbx-ui.exe    c84c0aac5f47c853991316bd76fb2dc01154d99d1dc66a66d8e15ca081a602e9
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
 ```
