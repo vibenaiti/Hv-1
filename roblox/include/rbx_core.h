@@ -133,6 +133,9 @@ double prof_last_cpu_ms();
 // ---- sandbox (v1.3) ----
 int   sandbox_child_main(const char* srcfile, const char* outfile, int budget_ms);
 
+// ultima fonte composta por nome (v1.6b): o publish de 2 argumentos depende disto
+const char* composer_last_source(const char* name, size_t* len);
+
 // ---- wavedbg (v1.6) ----
 void wavedbg_reset();
 

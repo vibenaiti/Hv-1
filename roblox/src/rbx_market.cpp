@@ -79,7 +79,7 @@ static int valid_name(const char* n) {
     if (strstr(n, "..")) return 0;
     for (const char* p = n; *p; p++) {
         unsigned char c = (unsigned char)*p;
-        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/')) return 0;
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == '@')) return 0;
     }
     return 1;
 }
@@ -355,7 +355,10 @@ static int l_require_impl(lua_State* L) {
         char url[768];
         char base[512];
         origin_for(ns, base, sizeof(base));
-        _snprintf_s(url, sizeof(url), _TRUNCATE, "%s%s.luau", base, name);
+        // v1.6b: "hv1://marketplace/<nome>@<versao>" mora em waves/<nome>@<versao>.luau (o caminho que
+        // o publish usa). Sem versao, o caminho plano historico (<nome>.luau) continua valendo.
+        if (strchr(name, '@')) _snprintf_s(url, sizeof(url), _TRUNCATE, "%swaves/%s.luau", base, name);
+        else                   _snprintf_s(url, sizeof(url), _TRUNCATE, "%s%s.luau", base, name);
         network = 1;
         if (!http_fetch(L, url, &blob, &blen, &code, err, sizeof(err))) {
             if (blob) { free(blob); blob = NULL; }
@@ -378,7 +381,8 @@ static int l_require_impl(lua_State* L) {
                 char surl[800];
                 char sbase[512];
                 origin_for(ns, sbase, sizeof(sbase));
-                _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%s%s.luau.sha256", sbase, name);
+                if (strchr(name, '@')) _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%swaves/%s.luau.sha256", sbase, name);
+                else                   _snprintf_s(surl, sizeof(surl), _TRUNCATE, "%s%s.luau.sha256", sbase, name);
                 int c2 = 0;
                 char e2[256] = {0};
                 char* remote = NULL;
@@ -577,7 +581,18 @@ static int l_publish(lua_State* L) {
         }
     } else {
         name_to_path("marketplace", name, path, sizeof(path));
-        if (!read_file(path, &blob, &blen) || !blob) return RBX_ERR(L, "MARKETPLACE_NO_BLOB: nada em %s", path);
+        if (!read_file(path, &blob, &blen) || !blob) {
+            // 2a porta (v1.6b): a ultima fonte composta com esse nome NESTA sessao. E' o que faz o
+            // call do briefing (`publish("my_wave","1.0")`, sem fonte) funcionar logo depois de compor.
+            blob = NULL;
+            size_t lsrc = 0;
+            const char* l = composer_last_source(name, &lsrc);
+            if (l && lsrc) {
+                blob = (char*)malloc(lsrc);
+                if (blob) { memcpy(blob, l, lsrc); blen = lsrc; _snprintf_s(path, sizeof(path), _TRUNCATE, "(ultimo composto na sessao, %llu B)", (unsigned long long)lsrc); }
+            }
+            if (!blob) return RBX_ERR(L, "MARKETPLACE_NO_BLOB: nada em %s (nem fonte composta nesta sessao)", path);
+        }
     }
     char sha[65] = {0};
     sha_of(blob, blen, sha);

@@ -48,20 +48,40 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
-## v1.6 - 2026-11-17 - Auto-Update (delta por chunk), Wave Debugger (breakpoint por node) e Wave Docs
-- Novo src/rbx_update.cpp: manifesto por chunk (4096 B), delta (baixa so' o divergente), integrity do
-  arquivo montado antes de gravar e swap no proximo start. Medido: patch de 1 byte -> 1 chunk de 129
-  (4096 B); 1.6 -> 1.7 com sha identico ao candidato; chunk adulterado = SECURITY_VIOLATION.
-- Novo src/rbx_wavedbg.cpp: breakpoint por node consultado ANTES da primitiva; pausa com estado
-  ('node teleport, state={x=0,y=100,z=0,lock=true}'), 0 execucoes enquanto pausado, resume() executa.
-- Novo src/rbx_docs.cpp: help contextual (params/example/ajuda) - mesma fonte no painel, na CLI e na API.
-- Bugs proprios corrigidos: patch que inseria byte (delta falso de 27%); --check-update que escrevia .new
-  (agora --dry-run); chunk adulterado no teste era um chunk nao transferido.
-- verify-harden.sh (novo, 40 checks) ; run_tests.sh roda as 8 suites ; 228/39/30/35/32/36 sem regressao.
-- Hash: 47c8f143af62454420c96bd27ec61b89847c768e968c77abde1d7a5bf26fa629 /
-        620eb8e1716448b78a417543a23042a6d0e209abaa7660d33affbeba61b329ad /
-        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-
+## v1.6 - 2026-11-17 - Auto-Update (delta por chunk), Wave Debugger (breakpoint por node) e Wave Docs
+
+- Novo src/rbx_update.cpp: manifesto por chunk (4096 B), delta (baixa so' o divergente), integrity do
+
+  arquivo montado antes de gravar e swap no proximo start. Medido: patch de 1 byte -> 1 chunk de 129
+
+  (4096 B); 1.6 -> 1.7 com sha identico ao candidato; chunk adulterado = SECURITY_VIOLATION.
+
+- Novo src/rbx_wavedbg.cpp: breakpoint por node consultado ANTES da primitiva; pausa com estado
+
+  ('node teleport, state={x=0,y=100,z=0,lock=true}'), 0 execucoes enquanto pausado, resume() executa.
+
+- Novo src/rbx_docs.cpp: help contextual (params/example/ajuda) - mesma fonte no painel, na CLI e na API.
+
+- Bugs proprios corrigidos: patch que inseria byte (delta falso de 27%); --check-update que escrevia .new
+
+  (agora --dry-run); chunk adulterado no teste era um chunk nao transferido.
+
+- Marketplace: publish(name, version) SEM fonte passa a usar a ultima fonte composta na sessao (era
+
+  MARKETPLACE_NO_BLOB) e require('hv1://marketplace/<nome>@<versao>') passa a resolver no caminho
+
+  versionado (waves/<nome>@<versao>.luau) - antes o '@' era recusado como nome invalido.
+
+- verify-harden.sh (novo, 40 checks) ; verify-integ 38 checks ; run_tests.sh roda as 8 suites.
+
+- Hash: aa9a27bff95a2f9bc79aac76153ee5e54bb3c886f296259464d7c2021c004f16 /
+
+        c3d8ce826e80748c635eca2087b8f7c378ca8792967514eb4ed5b2ea183b9678 /
+
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
+
+
 ## v1.5 - 2026-11-17 - Native UI (painel GDI), Wave API assincrona e Marketplace versionado
 
 - Novo src/rbx_panel.cpp + hv_dr --panel: janela nativa com nodes desenhados, arrasto, dialogo de

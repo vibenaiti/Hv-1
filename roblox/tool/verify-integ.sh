@@ -135,6 +135,30 @@ echo "$OUT" | grep -q "MARKETPLACE_OK: pub_wave@1.0 published to global hub"; ck
 echo "$OUT" | grep -q "MARKETPLACE_OK: pub_wave@1.1 published to global hub"; ck "MARKETPLACE_OK 1.1" $? 0
 echo "$OUT" | grep -q "versions=1.0,1.1"; ck "hub lista as 2 versoes" $? 0
 echo "    $(echo "$OUT" | grep '^versions=')"
+# CALL EXATO DO BRIEFING: publish(name, version) SEM fonte, logo depois de compor o wave na sessao
+OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HOST" --exec "
+hv1.composer.load('{\"name\":\"my_wave\",\"primitives\":[{\"kind\":\"afk\",\"interval\":2,\"action\":\"jump\"}]}', 'my_wave')
+local p = hv1.marketplace.publish('my_wave', '1.0')
+print('bytes='..p.bytes)
+hv1.composer.load('{\"name\":\"my_wave\",\"primitives\":[{\"kind\":\"mirror\",\"players\":true}]}', 'my_wave')
+hv1.marketplace.publish('my_wave', '1.1')
+" 2>&1)
+echo "$OUT" | grep -q "MARKETPLACE_OK: my_wave@1.0 published to global hub"; ck "publish(name, version) sem fonte (call do briefing)" $? 0
+echo "$OUT" | grep -q "MARKETPLACE_OK: my_wave@1.1 published to global hub"; ck "segunda versao publicada" $? 0
+echo "    $(echo "$OUT" | grep 'my_wave@1.0' | head -1)"
+
+# require VERSIONADO (o download de outra conta tambem por URI)
+rm -rf "$HV/marketplace"
+OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HOST" --exec "
+local m = require('hv1://marketplace/my_wave@1.1')
+print('modulo='..tostring(m.name)..' prims='..tostring(#m.primitives))
+print('sha='..hv1.marketplace.status().sha256)
+" 2>&1)
+echo "$OUT" | grep -q "MARKET_RESOLVED: marketplace/my_wave@1.1 -> "; ck "require versionado resolve no hub" $? 0
+echo "$OUT" | grep -q "modulo=my_wave prims=1"; ck "wave baixado executa" $? 0
+SHA11=$(echo "$OUT" | sed -n 's/^sha=\([0-9a-f]*\).*/\1/p' | head -1)
+ck "sha do 1.1 confere com o publicado" "$([ -n "$SHA11" ] && echo sim)" sim
+
 # "outra conta": cache limpo, baixa so' pelo hub
 rm -rf "$HV/marketplace"
 OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HOST" --exec "

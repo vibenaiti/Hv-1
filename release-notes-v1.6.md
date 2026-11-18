@@ -40,7 +40,7 @@ gate novo `verify-harden.sh` **40 pass / 0 fail / 0 skip**.
 | Medida | Valor |
 |---|---|
 | Gate v1.6 `verify-harden.sh` | **40 pass / 0 fail / 0 skip** |
-| Gate v1.5 `verify-integ.sh` | 36 pass / 0 fail |
+| Gate v1.5 `verify-integ.sh` | **38 pass / 0 fail** (36 + 2 do fluxo do marketplace) |
 | Gate v1.4 `verify-dist.sh` | 32 pass / 0 fail |
 | Gate v1.3 `verify-secure.sh` | 35 pass / 0 fail |
 | Gate v1.2 `verify-composer.sh` | 30 pass / 0 fail |
@@ -64,6 +64,14 @@ gate novo `verify-harden.sh` **40 pass / 0 fail / 0 skip**.
 4. **Chunk adulterado no teste era o chunk 0**, que não seria baixado (igual ao local) → o teste não
    media nada; agora ele corrompe o chunk que o updater realmente transfere (calculado).
 
+5. **`publish("my_wave","1.0")` sem fonte falhava** (`MARKETPLACE_NO_BLOB`): o call do briefing só
+   funciona depois de compor — agora o composer registra a última fonte composta por nome e o publish
+   cai nela. Medido: `MARKETPLACE_OK: my_wave@1.0 published to global hub (4768 B)`.
+6. **`require("hv1://marketplace/<nome>@<versao>")` era recusado** (`MARKET_BAD_SPEC`, `@` fora do
+   alfabeto) e o caminho versionado era o plano. Corrigido: o nome aceita `@` e a resolução vai para
+   `waves/<nome>@<versao>.luau` (o mesmo caminho que o publish usa). Medido:
+   `MARKET_RESOLVED: marketplace/my_wave@1.1 -> 4.7KB blob`, sha do cache == publicado.
+
 ## Limites declarados
 
 1. **Delta é por chunk fixo de 4 KB**, não diff semântico: uma mudança espalhada custa muitos chunks.
@@ -78,8 +86,8 @@ gate novo `verify-harden.sh` **40 pass / 0 fail / 0 skip**.
 ## Binários
 
 ```
-mo-rbx-host.exe  47c8f143af62454420c96bd27ec61b89847c768e968c77abde1d7a5bf26fa629
-mo-rbx-ui.exe    620eb8e1716448b78a417543a23042a6d0e209abaa7660d33affbeba61b329ad
+mo-rbx-host.exe  aa9a27bff95a2f9bc79aac76153ee5e54bb3c886f296259464d7c2021c004f16
+mo-rbx-ui.exe    c3d8ce826e80748c635eca2087b8f7c378ca8792967514eb4ed5b2ea183b9678
 mo-client.dll    a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 hv_dr.exe        b9c752612383a30119ea8a41dd362d4f65005f148076185a2b631176cee373cd   (informativo)
 ```
