@@ -5,13 +5,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "rbx_version.h"
+
 #include "lua.h"
 #include "lualib.h"
 
 #define RBX_VERSION      "2.9.0"
-#define RBX_EXECUTOR_VERSION "1.10"   // release do produto (v1.10 = "The Wave Master")
-#define RBX_CLI_VERSION      "1.10"
-#define RBX_EXECUTOR     "HV-2"
 #define RBX_FS_ROOT      "C:\\hv\\rbx-fs"
 #define RBX_SCRIPTS_ROOT "C:\\hv\\rbx-scripts"
 

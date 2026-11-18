@@ -129,7 +129,8 @@ static const char* F_WAVES[] = {
 };
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
-    "hv1.marketplace.root", "hv1.marketplace.clear", NULL
+    "hv1.marketplace.root", "hv1.marketplace.clear", "hv1.marketplace.publish",
+    "hv1.marketplace.versions", "hv1.marketplace.install", "hv1.marketplace.update", NULL
 };
 
 // ---------------- manifesto ----------------

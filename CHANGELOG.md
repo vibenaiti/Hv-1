@@ -48,6 +48,48 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.11 - 2026-11-18 - "Wave Platform" (cloud delta sync, analytics dashboard, marketplace versionado)
+
+- Numeracao: pedido rotulado v2.0 pela terceira vez; a v2.0 do repo ja' existe (linha M/O 2.0) e o
+
+  version.json resolve as notas pelo numero -> esta entrega e' a v1.11. O "Ace v2.0" pedido tambem nao
+
+  pode reusar o nome: test_wave_distributed.luau e' o Ace da v1.4, pinado pelo verify-dist.sh -> o Ace
+
+  desta release e' test_wave_platform.luau.
+
+- MEDIDO antes de mexer: cloud (delta sync + manifesto sha256), analytics (dashboard por URL) e
+
+  marketplace (publish/versions/install com sha) JA' existiam desde a v1.4/v1.5 e ja' estavam gateados
+
+  (verify-dist §4/§5, verify-integ §6). O pedido re-descreve comportamento existente.
+
+- O que faltava e foi entregue: (a) hv1.marketplace.update(nome) NAO existia; (b) token integrity=OK no
+
+  CLOUD_SYNC (o log dizia manifest_ok=1); (c) metricas users_online/active_waves no JSON/HTML do
+
+  dashboard; (d) hv_dr --version preso no literal "1.8" -> rbx_version.h (versao unica host+driver).
+
+- CAUSA RAIZ corrigida: http_fetch_ex alocava malloc(n) SEM terminador e os parsers de .index
+
+  escreviam buf[len]=0 -> overflow de 1 byte no heap, rc=127 intermitente dentro de marketplace.update.
+
+  Conserto: malloc(n+1) + copy[n]=0 e index_next_line() lendo para buffer local (usado tambem pelo
+
+  versions, que tinha o mesmo defeito latente desde o v1.5).
+
+- MEDIDO: CLOUD_SYNC 2 uploaded / 2 downloaded / integrity=OK / 2a passada unchanged=2; ANALYTICS_OK
+
+  3 users, 3 waves, avg_cpu=0.01ms/frame com dashboard 200 na URL; MARKETPLACE_OK 1.0 installed, sha=
+
+  e MARKETPLACE_UPDATE 1.0 -> 1.1 com o sha do publish conferido.
+
+- Novos: tool/baits/test_wave_platform.luau (Ace, 21 checagens), tool/verify-platform.sh (37 sem build),
+
+  docs/PLATFORM.md, include/rbx_version.h. run_tests.sh roda o gate novo.
+
+
+
 ## v1.10 - 2026-11-18 - "The Wave Master" (adaptive pumping, parent cache reconciler, wave orchestrator)
 
 - Numeracao: o pedido veio rotulado v2.0, mas a v2.0 do repo ja' existe (linha M/O 2.0) e o version.json

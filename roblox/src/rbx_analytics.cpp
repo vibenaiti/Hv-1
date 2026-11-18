@@ -157,8 +157,10 @@ static double avg_cpu(const AnAgg* a) { return a->cpu_samples ? (a->cpu_sum / a-
 std::string analytics_json(const AnAgg* a) {
     std::string o;
     char b[512];
-    _snprintf_s(b, sizeof(b), _TRUNCATE, "{\n  \"users\": %d,\n  \"waves\": %d,\n  \"avg_cpu_ms\": %.4f,\n  \"cpu_samples\": %d,\n",
-                a->users, a->waves, avg_cpu(a), a->cpu_samples);
+    // v1.11: o contrato de distribuicao pede metrica nomeada. `users_online`/`active_waves` sao os
+    // MESMOS numeros medidos (users/waves) com o nome do pedido — nao ha' contagem nova inventada.
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "{\n  \"users\": %d,\n  \"waves\": %d,\n  \"users_online\": %d,\n  \"active_waves\": %d,\n  \"avg_cpu_ms\": %.4f,\n  \"cpu_samples\": %d,\n",
+                a->users, a->waves, a->users, a->waves, avg_cpu(a), a->cpu_samples);
     o += b;
     o += "  \"primitives\": {";
     bool first = true;
@@ -200,7 +202,11 @@ std::string analytics_html(const AnAgg* a, int port) {
     o += b;
     _snprintf_s(b, sizeof(b), _TRUNCATE, "<div class=\"k\">%d</div><div class=\"sub\">waves</div>", a->waves);
     o += b;
-    _snprintf_s(b, sizeof(b), _TRUNCATE, "<div class=\"k\">%.2f ms/frame</div><div class=\"sub\">overhead medio (%d amostras)</div>",
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "<div class=\"k\">%d</div><div class=\"sub\">users_online</div>", a->users);
+    o += b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "<div class=\"k\">%d</div><div class=\"sub\">active_waves</div>", a->waves);
+    o += b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "<div class=\\\"k\\\">%.2f ms/frame</div><div class=\\\"sub\\\">overhead medio (%d amostras)</div>",
                 avg_cpu(a), a->cpu_samples);
     o += b;
 

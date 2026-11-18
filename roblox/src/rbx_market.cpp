@@ -209,8 +209,11 @@ static int http_fetch_ex(lua_State* L, const char* url, const char* method, cons
             lua_pop(L, 2);
             return 0;
         }
-        char* copy = (char*)malloc(n);
-        if (copy && body && blen) { memcpy(copy, b, n); *body = copy; *blen = n; }
+        // malloc(n+1) + terminador: o buffer tem de ser NUL-terminavel. A 1a versao alocava `n` bytes
+        // exatos e quem parseava escrevia em buf[len] — overflow de 1 byte no heap que derrubava o
+        // processo na alocacao seguinte (medido: rc=127 dentro do marketplace.update).
+        char* copy = (char*)malloc(n + 1);
+        if (copy && body && blen) { memcpy(copy, b, n); copy[n] = 0; *body = copy; *blen = n; }
         else free(copy);
     }
     lua_pop(L, 2);
@@ -237,6 +240,24 @@ static int http_fetch(lua_State* L, const char* url, char** body, size_t* blen, 
 
 static void sha_of(const char* data, size_t len, char out[65]) {
     if (!sha256_hex(data, len, out)) out[0] = 0;
+}
+
+// Le uma linha de um <nome>.index SEM escrever no buffer do HTTP (posicao + buffer local).
+// Devolve 1 enquanto houver linha. Tolerante a quebra CR/LF e a ultima linha sem quebra.
+static int index_next_line(const char* buf, size_t len, size_t* pos, char* out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = *pos; i < len; i++) {
+        char c = buf[i];
+        if (c == 10 || c == 13) {          // 10 = LF, 13 = CR (codigos: sem escape no fonte)
+            *pos = i + 1;
+            if (n) { out[n] = 0; return 1; }
+            continue;
+        }
+        if (n < cap - 1) out[n++] = c;
+    }
+    *pos = len;
+    if (n) { out[n] = 0; return 1; }
+    return 0;
 }
 
 // ---------------- require ----------------
@@ -667,22 +688,18 @@ static int l_versions(lua_State* L) {
         return 1;                       // sem indice = sem versoes publicadas
     }
     int n = 0;
-    char* line = rb;
-    for (size_t i = 0; i <= rl; i++) {
-        if (i == rl || rb[i] == '\n') {
-            rb[i] = 0;
-            if (*line) { lua_pushinteger(L, ++n); lua_pushstring(L, line); lua_settable(L, -3); }
-            line = rb + i + 1;
-        }
+    size_t pos = 0;
+    char line[64];
+    while (index_next_line(rb, rl, &pos, line, sizeof(line))) {
+        if (*line) { lua_pushinteger(L, ++n); lua_pushstring(L, line); lua_settable(L, -3); }
     }
     free(rb);
     return 1;
 }
 
-static int l_install(lua_State* L) {
-    const char* name = luaL_checkstring(L, 1);
-    const char* ver  = luaL_checkstring(L, 2);
-    if (!valid_name(name) || !valid_version(ver)) return RBX_ERR(L, "MARKETPLACE_BAD_SPEC: %s@%s", name, ver);
+// corpo compartilhado por install e update: baixa o blob, confere o sha publicado, grava blob +
+// sidecar (fail-closed) e empilha a tabela do resultado. Erros sobem por luaL_error, como no install.
+static int market_install_body(lua_State* L, const char* name, const char* ver) {
     char base[512];
     origin_for("marketplace", base, sizeof(base));
     char url[1024], surl[1024];
@@ -726,7 +743,7 @@ static int l_install(lua_State* L) {
         _snprintf_s(shdest, sizeof(shdest), _TRUNCATE, "%s.sha256", dest);
         write_file_atomic(shdest, sha, strlen(sha));
     }
-    log("MARKETPLACE_INSTALL: %s@%s -> %s", name, ver, dest);
+    log("MARKETPLACE_OK: %s@%s installed, sha=%s (%s)", name, ver, sha, dest);
     lua_newtable(L);
     lua_pushstring(L, "name");    lua_pushstring(L, name);  lua_settable(L, -3);
     lua_pushstring(L, "version"); lua_pushstring(L, ver);   lua_settable(L, -3);
@@ -734,6 +751,115 @@ static int l_install(lua_State* L) {
     lua_pushstring(L, "path");    lua_pushstring(L, dest);  lua_settable(L, -3);
     lua_pushstring(L, "bytes");   lua_pushinteger(L, (lua_Integer)blen); lua_settable(L, -3);
     return 1;
+}
+
+// ---------------- v1.11: install / UPDATE versionado ----------------
+static void ver_num(const char* v, int* maj, int* min) {
+    *maj = 0; *min = 0;
+    if (!v) return;
+    const char* dot = strchr(v, '.');
+    if (!dot) { *maj = atoi(v); return; }
+    char a[16] = {0};
+    size_t n = (size_t)(dot - v);
+    if (n >= sizeof(a)) n = sizeof(a) - 1;
+    memcpy(a, v, n);
+    *maj = atoi(a);
+    *min = atoi(dot + 1);
+}
+// 1 = a > b, 0 = iguais, -1 = a < b
+static int ver_cmp(const char* a, const char* b) {
+    int am, an, bm, bn;
+    ver_num(a, &am, &an);
+    ver_num(b, &bm, &bn);
+    if (am != bm) return am > bm ? 1 : -1;
+    if (an != bn) return an > bn ? 1 : -1;
+    return 0;
+}
+
+// versao instalada de maior numero em <root>\<nome>@*.luau (a que o update compara). "" = nenhuma.
+static void market_installed_newest(const char* name, char* out, size_t cap) {
+    out[0] = 0;
+    char pattern[700];
+    _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\%s@*.luau", market_root(), name);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    size_t nlen = strlen(name);
+    do {
+        const char* f = fd.cFileName;
+        if (strncmp(f, name, nlen) != 0 || f[nlen] != '@') continue;
+        const char* v = f + nlen + 1;
+        size_t vl = strlen(v);
+        if (vl < 6 || strcmp(v + vl - 5, ".luau") != 0) continue;   // tira o sufixo .luau
+        char ver[24] = {0};
+        size_t k = vl - 5;
+        if (k >= sizeof(ver)) k = sizeof(ver) - 1;
+        memcpy(ver, v, k);
+        if (!valid_version(ver)) continue;
+        if (!out[0] || ver_cmp(ver, out) > 0) strncpy_s(out, cap, ver, _TRUNCATE);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+static int l_install(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    const char* ver  = luaL_checkstring(L, 2);
+    if (!valid_name(name) || !valid_version(ver)) return RBX_ERR(L, "MARKETPLACE_BAD_SPEC: %s@%s", name, ver);
+    return market_install_body(L, name, ver);
+}
+
+// hv1.marketplace.update(nome): descobre a MAIOR versao publicada no hub, compara com a instalada e
+// instala so' quando ha' versao nova (o mesmo caminho verificado do install). Devolve a tabela do
+// install acrescida de from/updated.
+static int l_update(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    if (!valid_name(name)) return RBX_ERR(L, "MARKETPLACE_BAD_NAME: '%s'", name);
+
+    char base[512];
+    origin_for("marketplace", base, sizeof(base));
+    char iurl[1024];
+    _snprintf_s(iurl, sizeof(iurl), _TRUNCATE, "%swaves/%s.index", base, name);
+    int code = 0;
+    char err[256] = {0};
+    char* rb = NULL;
+    size_t rl = 0;
+    char newest[24] = {0};
+    int count = 0;
+    if (http_fetch_ex(L, iurl, "GET", NULL, 0, &rb, &rl, &code, err, sizeof(err)) && rb && code == 200) {
+        char* line = rb;
+        for (size_t i = 0; i <= rl; i++) {
+            if (i == rl || rb[i] == '\n') {
+                rb[i] = 0;
+                if (*line && valid_version(line)) {
+                    count++;
+                    if (!newest[0] || ver_cmp(line, newest) > 0) strncpy_s(newest, sizeof(newest), line, _TRUNCATE);
+                }
+                line = rb + i + 1;
+            }
+        }
+    }
+    free(rb);
+    if (!newest[0]) return RBX_ERR(L, "MARKETPLACE_NO_VERSIONS: '%s' sem versao publicada no hub", name);
+
+    char cur[24] = {0};
+    market_installed_newest(name, cur, sizeof(cur));
+    int cmp = cur[0] ? ver_cmp(newest, cur) : 1;
+    if (cmp <= 0) {
+        log("MARKETPLACE_UP_TO_DATE: %s@%s (hub tem %s, %d versoes)", name, cur, newest, count);
+        lua_newtable(L);
+        lua_pushstring(L, "name");      lua_pushstring(L, name);     lua_settable(L, -3);
+        lua_pushstring(L, "version");   lua_pushstring(L, cur);      lua_settable(L, -3);
+        lua_pushstring(L, "updated");   lua_pushboolean(L, 0);       lua_settable(L, -3);
+        lua_pushstring(L, "hub_newest");lua_pushstring(L, newest);   lua_settable(L, -3);
+        return 1;
+    }
+    int n = market_install_body(L, name, newest);      // empilha a tabela do install
+    if (n == 1 && lua_istable(L, -1)) {
+        lua_pushstring(L, "updated"); lua_pushboolean(L, 1);                    lua_settable(L, -3);
+        lua_pushstring(L, "from");    lua_pushstring(L, cur[0] ? cur : "none"); lua_settable(L, -3);
+    }
+    log("MARKETPLACE_UPDATE: %s %s -> %s (hub tem %d versoes)", name, cur[0] ? cur : "(none)", newest, count);
+    return n;
 }
 
 void register_market(lua_State* L) {
@@ -745,6 +871,7 @@ void register_market(lua_State* L) {
     RBX_REG(L, "publish",  l_publish);
     RBX_REG(L, "versions", l_versions);
     RBX_REG(L, "install",  l_install);
+    RBX_REG(L, "update",   l_update);
 
     lua_getglobal(L, "hv1");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }

@@ -327,8 +327,9 @@ int cloud_sync(const char* root, const char* origin, CloudResult* res, char* log
 
     if (logbuf && logcap) {
         _snprintf_s(logbuf, logcap, _TRUNCATE,
-                    "CLOUD_SYNC: %d waves uploaded, %d wave downloaded (unchanged=%d failed=%d manifest_ok=%d)",
-                    res->uploaded, res->downloaded, res->unchanged, res->failed, res->manifest_ok);
+                    "CLOUD_SYNC: %d waves uploaded, %d wave downloaded, integrity=%s (unchanged=%d failed=%d manifest_ok=%d)",
+                    res->uploaded, res->downloaded, res->manifest_ok ? "OK" : "FAIL",
+                    res->unchanged, res->failed, res->manifest_ok);
     }
     return res->failed == 0 ? 0 : 1;
 }

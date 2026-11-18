@@ -165,7 +165,7 @@ OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HOST" --exec "
 local i = hv1.marketplace.install('pub_wave','1.1')
 print('install='..i.bytes..' sha='..string.sub(i.sha256,1,8)..' path='..i.path)
 " 2>&1)
-echo "$OUT" | grep -q "MARKETPLACE_INSTALL: pub_wave@1.1"; ck "outra conta baixa do hub" $? 0
+echo "$OUT" | grep -q "MARKETPLACE_OK: pub_wave@1.1 installed, sha="; ck "outra conta baixa do hub" $? 0
 ck "blob instalado em disco" "$([ -s "$HV/marketplace/pub_wave@1.1.luau" ] && echo sim)" sim
 # INSTALADO tem de ser legivel OFFLINE: o install grava blob + sidecar, e o require do cache nao vai
 # a rede. Sem o sidecar, um wave instalado caia em MARKET_FETCH_FAIL com o hub fora (medido).

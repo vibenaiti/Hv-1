@@ -27,6 +27,7 @@
 #include "rbx_analytics.h"
 #include "rbx_panel.h"
 #include "rbx_update.h"
+#include "rbx_version.h"
 #include "rbx_docs.h"
 #include "dr_manager.h"
 #include "luau_resolver.h"
@@ -1754,7 +1755,7 @@ int main(int argc, char** argv) {
             if (!strcmp(argv[k], "--check-update")) return run_check_update(up_origin, dry_run);
             if (!strcmp(argv[k], "--apply-update")) return run_apply_update();
             if (!strcmp(argv[k], "--docs"))         return run_docs(docs_kind_arg && docs_kind_arg[0] ? docs_kind_arg : NULL);
-            if (!strcmp(argv[k], "--version"))      { printf("hv_dr %s\n", "1.8"); return 0; }
+            if (!strcmp(argv[k], "--version"))      { printf("hv_dr %s\n", RBX_EXECUTOR_VERSION); return 0; }
             if (!strcmp(argv[k], "--cloud-sync")) return run_cloud_sync(root, origin);
             if (!strcmp(argv[k], "--analytics")) return run_analytics(events, once ? 0 : (serve > 0 ? serve : 8795));
         }
