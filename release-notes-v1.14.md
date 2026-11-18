@@ -2,7 +2,7 @@
 
 Data: 2026-11-18
 Base: v1.13 (Execução Mínima). Gate novo `verify-dedupe.sh` **17 pass / 0 fail / 0 skip** (sem build) e o
-canônico `bash scripts/run_tests.sh --no-build` fecha **636 pass / 0 fail / 6 skip** nas 15 suítes.
+canônico `bash scripts/run_tests.sh --no-build` fecha **637 pass / 0 fail / 6 skip** nas 15 suítes.
 
 ## 1. Idempotência de UI (a queixa do DUP)
 
@@ -82,7 +82,7 @@ não. Medido nos dois eixos (ace §4 e gate §4).
 ```
 bash roblox/tool/verify-dedupe.sh         -> 17 pass / 0 fail / 0 skip
 roblox/tool/baits/test_wave_ui_dedupe.luau -> 14 pass / 0 fail (por hv1.run)
-bash scripts/run_tests.sh --no-build      -> 636 pass / 0 fail / 6 skip (15 suítes)
+bash scripts/run_tests.sh --no-build      -> 637 pass / 0 fail / 6 skip (15 suítes)
 ```
 
 ## Hashes desta release (build reproduzível, /Brepro)
