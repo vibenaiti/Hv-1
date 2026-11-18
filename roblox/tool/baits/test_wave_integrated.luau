@@ -27,6 +27,8 @@ if pr then
           string.format("%s->%s", tostring(pr.edit_from), tostring(pr.edit_to)))
     check("panel.salvou", pr.saved == true, tostring(pr.save_path))
     check("panel.sem_imgui", pr.imgui == false, "gdi nativo")
+    check("panel.botao_executar", pr.run_clicked == true and pr.ran == true,
+          tostring(pr.run_result))
     print(string.format("ACE PANEL nodes=%d edges=%d drag_dx=%s edit=%s->%s saved=%s",
         pr.nodes_drawn, pr.edges_drawn, tostring(pr.drag_dx), tostring(pr.edit_from), tostring(pr.edit_to), tostring(pr.saved)))
 
@@ -72,6 +74,26 @@ local st = hv1.cloud.status()
 print(string.format("ACE CLOUD_API sync completed, %d waves uploaded, %d downloaded (%d voltas)",
     st.uploaded, st.downloaded, spins))
 check("cloud.log_presente", type(st.log) == "string" and st.log:find("CLOUD_SYNC", 1, true) ~= nil, tostring(st.log))
+
+-- ======================= 2b. ANALYTICS: dashboard por URL =======================
+-- O insight e' "global" so' quando alguem consegue VER: consulta a URL do dashboard servido por
+-- `hv_dr --analytics` e confirma o HTML + o JSON agregado (sem inventar audiencia: os numeros sao os
+-- que o agregado tem).
+local AURL = hv1.env("HV1_ANALYTICS_URL") or "http://127.0.0.1:8795/"
+local resp = request({ Url = AURL })
+check("analytics.dashboard_http", resp ~= nil and resp.Success == true and resp.StatusCode == 200,
+      resp and tostring(resp.StatusCode) or "sem resposta")
+if resp and resp.Success then
+    check("analytics.dashboard_html", tostring(resp.Body):find("HV-1 Wave Analytics", 1, true) ~= nil,
+          tostring(#tostring(resp.Body)) .. " B")
+    print(string.format("ACE DASHBOARD %s -> %d (%d B)", AURL, resp.StatusCode, #tostring(resp.Body)))
+end
+local jresp = request({ Url = AURL .. "analytics.json" })
+if check("analytics.dashboard_json", jresp ~= nil and jresp.Success == true, jresp and tostring(jresp.StatusCode) or "-") then
+    local body = tostring(jresp.Body)
+    check("analytics.json_tem_users", body:find("\"users\"", 1, true) ~= nil, body:sub(1, 60))
+    print("ACE DASHBOARD_JSON " .. body:gsub("%s+", " "):sub(1, 120))
+end
 
 -- ============================ 3. MARKETPLACE (versionado) ============================
 local MROOT = hv1.env("HV1_ACE_WAVES") or "C:/hv/ace_v15_waves"

@@ -177,6 +177,10 @@ static int l_comp_primitives(lua_State* L) {
 
 static int l_comp_version(lua_State* L) { lua_pushstring(L, "1.2"); return 1; }
 
+// porta para outros TUs (callback do painel): executa um wave composto pelo mesmo caminho de
+// hv1.composer.load — mesma compilacao, mesmo message handler, sem duplicar logica.
+int composer_load_lua(lua_State* L) { return l_comp_load(L); }
+
 void register_composer(lua_State* L) {
     lua_getglobal(L, "hv1");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }

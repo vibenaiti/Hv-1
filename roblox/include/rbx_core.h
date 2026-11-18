@@ -133,6 +133,9 @@ double prof_last_cpu_ms();
 // ---- sandbox (v1.3) ----
 int   sandbox_child_main(const char* srcfile, const char* outfile, int budget_ms);
 
+// executa um wave composto (mesmo caminho de hv1.composer.load); usado pelo callback do painel
+int composer_load_lua(lua_State* L);
+
 // ultima fonte composta por nome (v1.6b): o publish de 2 argumentos depende disto
 const char* composer_last_source(const char* name, size_t* len);
 

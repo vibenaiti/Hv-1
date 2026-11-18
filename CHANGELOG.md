@@ -48,6 +48,19 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.7 - 2026-11-17 - Marketplace global, Analytics na URL e Editor com clique de execucao
+- Marketplace: publish(name,version) SEM fonte passa a usar a ultima fonte composta na sessao e
+  require('hv1://marketplace/<nome>@<versao>') resolve no caminho versionado (waves/<nome>@<versao>.luau).
+  Medido: 1.0 e 1.1 publicados, install de outra conta pelo hub, modulo baixado executa.
+- Analytics: `hv_dr --analytics` publica o dashboard por padrao (porta 8795; --once para one-shot).
+  Medido: URL 200 com HTML (1392 B) e /analytics.json com users/waves/avg_cpu/primitives.
+- Editor: botao [Executar wave] no painel - salva e roda o wave (PANEL_RUN + telemetria 1/1/1).
+  Primeira versao chamava a VM dentro do WndProc -> exit 3; separado em sinal + execucao fora do handler.
+- verify-integ 43 checks / verify-dist 35 checks ; run_tests.sh roda as 8 suites ; 228/39/30/35 sem regressao.
+- Hash: e4fa31f195284d78fc440ba74ae9499d0f064512408622c7736125495c4016c0 /
+        084b34e9b7085ec7e8146864af2153ac1af10f9314f36a7b72276458a1a9b4dc /
+        a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
+
 ## v1.6 - 2026-11-17 - Auto-Update (delta por chunk), Wave Debugger (breakpoint por node) e Wave Docs
 
 - Novo src/rbx_update.cpp: manifesto por chunk (4096 B), delta (baixa so' o divergente), integrity do
@@ -66,11 +79,14 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
   (agora --dry-run); chunk adulterado no teste era um chunk nao transferido.
 
-- Marketplace: publish(name, version) SEM fonte passa a usar a ultima fonte composta na sessao (era
+- Marketplace: publish(name, version) SEM fonte passa a usar a ultima fonte composta na sessao (era
 
-  MARKETPLACE_NO_BLOB) e require('hv1://marketplace/<nome>@<versao>') passa a resolver no caminho
 
-  versionado (waves/<nome>@<versao>.luau) - antes o '@' era recusado como nome invalido.
+  MARKETPLACE_NO_BLOB) e require('hv1://marketplace/<nome>@<versao>') passa a resolver no caminho
+
+
+  versionado (waves/<nome>@<versao>.luau) - antes o '@' era recusado como nome invalido.
+
 
 - verify-harden.sh (novo, 40 checks) ; verify-integ 38 checks ; run_tests.sh roda as 8 suites.
 

@@ -65,6 +65,15 @@ static int hit_node(int mx, int my) {
 
 static RECT save_btn() { RECT r = {10, 6, 140, 6 + 22}; return r; }
 static RECT auto_btn() { RECT r = {150, 6, 300, 6 + 22}; return r; }
+static RECT run_btn()  { RECT r = {310, 6, 460, 6 + 22}; return r; }
+
+// v1.7: "executar com um clique". O painel NAO executa o wave: ele sinaliza (run_clicked) e salva.
+// Quem executa e' quem tem VM, logo depois, FORA do WndProc — chamar a VM de dentro do handler de
+// mensagem derrubava o processo (medido: exit 3, sem mensagem). Comportamento identico do ponto de
+// vista do usuario (um clique) e sem reentrancia.
+static char g_run_result[256] = {0};
+
+void panel_set_run_result(const char* txt) { strncpy_s(g_run_result, sizeof(g_run_result), txt ? txt : "", _TRUNCATE); }
 
 static void node_label(const EdNode* n, char* out, size_t cap) {
     if (!strcmp(n->kind, "teleport"))
@@ -255,8 +264,13 @@ static void draw(HDC dc) {
     FillRect(dc, &b2, b3);
     DeleteObject(bb);
     DeleteObject(b3);
+    RECT b3r = run_btn();
+    HBRUSH b4 = CreateSolidBrush(RGB(90, 70, 40));
+    FillRect(dc, &b3r, b4);
+    DeleteObject(b4);
     DrawTextA(dc, "Salvar wave", -1, &b1, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DrawTextA(dc, "Demo (arrasto+edicao)", -1, &b2, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextA(dc, "Executar wave", -1, &b3r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // arestas
     HPEN edge = CreatePen(PS_SOLID, 2, RGB(120, 255, 160));
@@ -419,6 +433,11 @@ static void demo_step(void) {
     case 6:
         if (g_dlg_idx >= 0) dlg_apply();
         do_save();
+        {   // "executar com um clique": clica no botao pelo MESMO handler do mouse
+            RECT rb = run_btn();
+            SendMessageA(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rb.left + 20, rb.top + 10));
+            SendMessageA(g_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(rb.left + 20, rb.top + 10));
+        }
         _snprintf_s(g_rep->capture_path, sizeof(g_rep->capture_path), _TRUNCATE, "%s", "C:\\hv\\panel_capture.bmp");
         g_rep->capture_ok = capture_window(g_rep->capture_path);
         g_demo_step = 7;
@@ -446,7 +465,14 @@ static LRESULT CALLBACK panel_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_LBUTTONDOWN: {
         int mx = LOWORD(lp), my = HIWORD(lp);
-        RECT sb = save_btn(), ab = auto_btn();
+        RECT sb = save_btn(), ab = auto_btn(), rb = run_btn();
+        if (mx >= rb.left && mx <= rb.right && my >= rb.top && my <= rb.bottom) {
+            do_save();                       // salvar antes de rodar: o wave executado e' o que esta' na tela
+            g_rep->run_clicked = 1;
+            log_panel("PANEL_RUN_REQUEST: wave salvo e marcado para execucao");
+            InvalidateRect(w, NULL, FALSE);
+            return 0;
+        }
         if (mx >= sb.left && mx <= sb.right && my >= sb.top && my <= sb.bottom) { do_save(); return 0; }
         if (mx >= ab.left && mx <= ab.right && my >= ab.top && my <= ab.bottom) { g_demo = 1; g_demo_t0 = GetTickCount(); return 0; }
         int i = hit_node(mx, my);
@@ -583,6 +609,7 @@ int panel_run(EdGraph* g, int auto_close_ms, int demo, int script, PanelReport* 
         Sleep(15);
     }
     rep->demo_calls = g_demo_calls;
+    if (g_run_result[0]) strncpy_s(rep->run_result, sizeof(rep->run_result), g_run_result, _TRUNCATE);
     if (!rep->capture_ok) {
         _snprintf_s(rep->capture_path, sizeof(rep->capture_path), _TRUNCATE, "%s", "C:\\hv\\panel_capture.bmp");
         rep->capture_ok = capture_window(rep->capture_path);
@@ -641,8 +668,13 @@ int panel_run_script(EdGraph* g, PanelReport* rep) {
         if (g_dlg_idx >= 0) dlg_apply();
     }
 
-    // 3) salvar (mesma funcao do botao) + 4) captura propria
+    // 3) salvar (mesma funcao do botao) e EXECUTAR (clique no botao pelo mesmo handler)
     do_save();
+    {
+        RECT rb = run_btn();
+        SendMessageA(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rb.left + 20, rb.top + 10));
+        SendMessageA(g_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(rb.left + 20, rb.top + 10));
+    }
     _snprintf_s(rep->capture_path, sizeof(rep->capture_path), _TRUNCATE, "%s", "C:\\hv\\panel_capture.bmp");
     RedrawWindow(g_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW);
     rep->capture_ok = capture_window(rep->capture_path);

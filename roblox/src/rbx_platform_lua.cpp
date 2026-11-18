@@ -238,6 +238,65 @@ static int l_panel_script(lua_State* L) {
     if (!g_ed_init) { editor_default(&g_ed); g_ed_init = true; }
     PanelReport rep;
     int rc = panel_run_script(&g_ed, &rep);
+    // [Executar wave] clicado -> executa AGORA (fora do WndProc), pelo mesmo caminho da API publica
+    if (rep.run_clicked) {
+        char* js = NULL;
+        size_t jlen = 0;
+        char e2[200] = {0};
+        if (editor_to_composer_json(&g_ed, &js, &jlen, e2, sizeof(e2)) == 0) {
+            lua_getglobal(L, "hv1");
+            lua_getfield(L, -1, "composer");
+            lua_getfield(L, -1, "load");
+            lua_pushlstring(L, js, jlen);
+            lua_pushstring(L, "panel_wave");
+            int pr = lua_pcall(L, 2, 2, 0);
+            char line[256];
+            if (pr == 0 && !lua_isnil(L, -2)) {
+                rep.ran = 1;
+                // carregar o chunk nao EXECUTA as primitivas: chama CORE:start() (Heartbeat) e um tick
+                // para que o clique realmente rode o wave — e a telemetria prove isso.
+                lua_pushvalue(L, -2);
+                lua_getfield(L, -1, "start");
+                if (lua_isfunction(L, -1)) {
+                    lua_pushvalue(L, -2);
+                    if (lua_pcall(L, 1, 2, 0) != 0) lua_pop(L, 1);
+                    else lua_pop(L, 2);
+                } else lua_pop(L, 2);
+                lua_getfield(L, -1, "tick");
+                if (lua_isfunction(L, -1)) {
+                    lua_pushvalue(L, -2);
+                    lua_pushnumber(L, 0.016);
+                    if (lua_pcall(L, 2, 1, 0) != 0) lua_pop(L, 1);
+                    else lua_pop(L, 1);
+                } else lua_pop(L, 1);
+                lua_pop(L, 1);   // copia do CORE
+                lua_getglobal(L, "hv1");
+                lua_getfield(L, -1, "telemetry");
+                lua_getfield(L, -1, "hud");
+                char tel[256] = {0};
+                if (lua_isfunction(L, -1)) {
+                    if (lua_pcall(L, 0, 1, 0) == 0) {
+                        const char* t = lua_tostring(L, -1);
+                        if (t) strncpy_s(tel, sizeof(tel), t, _TRUNCATE);
+                        lua_pop(L, 1);
+                    } else lua_pop(L, 1);
+                } else lua_pop(L, 1);
+                lua_pop(L, 2);   // telemetry + hv1
+                _snprintf_s(line, sizeof(line), _TRUNCATE,
+                            "PANEL_RUN: wave executado na VM (nodes=%d, %llu B) | %s",
+                            g_ed.nnodes, (unsigned long long)jlen, tel[0] ? tel : "sem telemetria");
+                lua_pop(L, 2);
+            } else {
+                const char* e = lua_tostring(L, -1);
+                _snprintf_s(line, sizeof(line), _TRUNCATE, "PANEL_RUN_FAIL: %s", e ? e : "?");
+                lua_pop(L, 3);
+            }
+            log("%s", line);
+            panel_set_run_result(line);
+            strncpy_s(rep.run_result, sizeof(rep.run_result), line, _TRUNCATE);
+        }
+        free(js);
+    }
     lua_newtable(L);
     lua_pushstring(L, "ok");          lua_pushboolean(L, rc == 0);        lua_settable(L, -3);
     lua_pushstring(L, "nodes_drawn"); lua_pushinteger(L, rep.nodes_drawn); lua_settable(L, -3);
@@ -251,6 +310,9 @@ static int l_panel_script(lua_State* L) {
     lua_pushstring(L, "save_path");   lua_pushstring(L, rep.save_path);    lua_settable(L, -3);
     lua_pushstring(L, "capture");     lua_pushstring(L, rep.capture_path); lua_settable(L, -3);
     lua_pushstring(L, "imgui");       lua_pushboolean(L, rep.imgui_present); lua_settable(L, -3);
+    lua_pushstring(L, "run_clicked"); lua_pushboolean(L, rep.run_clicked); lua_settable(L, -3);
+    lua_pushstring(L, "ran");         lua_pushboolean(L, rep.ran);         lua_settable(L, -3);
+    lua_pushstring(L, "run_result");  lua_pushstring(L, rep.run_result);   lua_settable(L, -3);
     return 1;
 }
 

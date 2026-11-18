@@ -1628,6 +1628,8 @@ static int run_panel(int seconds, int demo, int script, const char* out_path) {
            rep.drag_dx, rep.drag_dy, rep.drag_to_x, rep.drag_to_y,
            rep.edited, rep.edit_field, rep.edit_from, rep.edit_to, rep.saved);
     printf("PANEL_SAVE: %s\n", rep.saved ? rep.save_path : "(nao salvou)");
+    printf("PANEL_RUNBTN: clicked=%d ran=%d result=%s\n", rep.run_clicked, rep.ran,
+           rep.run_result[0] ? rep.run_result : "(sem VM neste binario)");
     printf("PANEL_CAPTURE: %s (%s)\n", rep.capture_path, rep.capture_ok ? "ok" : "falhou");
     if (out_path) {
         char esc1[1200] = {0}, esc2[1200] = {0};
@@ -1659,6 +1661,8 @@ static int run_cloud_sync(const char* root, const char* origin) {
 }
 
 // ---------------- v1.4: Wave Analytics (agregacao + dashboard) ----------------
+// port=0 -> one-shot (agrega, grava e sai). Default: publica o dashboard na porta 8795, porque o
+// criterio do briefing e' "o dashboard deve ser acessivel via URL" no proprio `--analytics`.
 static int run_analytics(const char* events, int serve_port) {
     rbx::AnAgg agg;
     char err[256] = {0};
@@ -1722,7 +1726,7 @@ int main(int argc, char** argv) {
         int serve = 0;
         const char* compose = NULL;
         int seconds = 0, demo = 0, script = 0;
-        int check_update = 0, apply_update = 0, show_version = 0, dry_run = 0;
+        int check_update = 0, apply_update = 0, show_version = 0, dry_run = 0, once = 0;
         const char* docs_kind_arg = NULL;
         const char* up_origin = NULL;
         for (int k = 1; k < argc; k++) {
@@ -1731,6 +1735,7 @@ int main(int argc, char** argv) {
             else if (!strcmp(argv[k], "--script")) script = 1;
             else if (!strcmp(argv[k], "--check-update")) check_update = 1;
             else if (!strcmp(argv[k], "--dry-run")) dry_run = 1;
+            else if (!strcmp(argv[k], "--once")) once = 1;
             else if (!strcmp(argv[k], "--apply-update")) apply_update = 1;
             else if (!strcmp(argv[k], "--version")) show_version = 1;
             else if (!strcmp(argv[k], "--docs")) { docs_kind_arg = (k + 1 < argc && argv[k+1][0] != '-') ? argv[k+1] : (const char*)""; }
@@ -1751,7 +1756,7 @@ int main(int argc, char** argv) {
             if (!strcmp(argv[k], "--docs"))         return run_docs(docs_kind_arg && docs_kind_arg[0] ? docs_kind_arg : NULL);
             if (!strcmp(argv[k], "--version"))      { printf("hv_dr %s\n", "1.6"); return 0; }
             if (!strcmp(argv[k], "--cloud-sync")) return run_cloud_sync(root, origin);
-            if (!strcmp(argv[k], "--analytics")) return run_analytics(events, serve);
+            if (!strcmp(argv[k], "--analytics")) return run_analytics(events, once ? 0 : (serve > 0 ? serve : 8795));
         }
     }
     if (argc < 3) {

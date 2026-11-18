@@ -179,9 +179,32 @@ ACE=roblox/tool/baits/test_wave_integrated.luau
 "$HV/hv_compile.exe" "$ACE" "$HV/ace_v15.luac" client > "$HV/ace_v15.log" 2>&1
 ck "Ace compila (encoder do cliente)" "$(grep -c 'COMPILE=OK' "$HV/ace_v15.log")" 1
 grep -oE 'blob=[0-9]+ B' "$HV/ace_v15.log" | head -1 | sed 's/^/    /'
+# O Ace consulta a URL do dashboard: ele tem de estar no ar, com eventos REAIS desta bancada.
+EV17="$HV/v17_events"; rm -rf "$EV17"; mkdir -p "$EV17"
+for U in u1 u2; do
+  "$HOST" --exec "
+hv1.telemetry.reset(); hv1.profiler.reset()
+local js = '{\"name\":\"w_${U}\",\"primitives\":[{\"kind\":\"teleport\",\"target\":[0,100,0]},{\"kind\":\"afk\",\"interval\":1,\"action\":\"jump\"}]}'
+local c = hv1.composer.load(js, 'w_${U}')
+for f = 1, 3 do hv1.profiler.frame(); for i = 1, 5 do c:tick(0.016) end end
+hv1.profiler.frame()
+hv1.telemetry.publish('$EV17/$U.json', '$U')
+" >/dev/null 2>&1
+done
+ck "eventos de telemetria publicados" "$(ls "$EV17"/*.json 2>/dev/null | wc -l | tr -d ' ')" 2
+killport 8795
+( MSYS2_ARG_CONV_EXCL='*' "$HVDR" --analytics --events "$EV17" --serve 8795 >"$HV/v17_ace_dashboard.log" 2>&1 & )
+CODE=000
+for i in $(seq 1 40); do
+  CODE=$(curl -s -m 2 -o /dev/null -w "%{http_code}" "http://127.0.0.1:8795/" 2>/dev/null)
+  [ "$CODE" = "200" ] && break
+  sleep 0.25
+done
+ck "dashboard no ar para o Ace consultar" "${CODE:-000}" 200
+
 A15="$HV/ace_v15_waves"; rm -rf "$A15"; mkdir -p "$A15"
 MSYS2_ARG_CONV_EXCL='*' "$HVDR" 0 --compose "$HV/v15_w.json" --out "$A15/ace_seed.luau" >/dev/null 2>&1
-OUT=$(HV1_MARKETPLACE_URL="${ORIGIN}marketplace/" HV1_CLOUD_ORIGIN="$ORIGIN" HV1_ACE_WAVES="$A15" HV1_ACE_WAVE_NAME="ace_wave" "$HOST" --run "$ACE" 2>&1)
+OUT=$(HV1_ANALYTICS_URL="http://127.0.0.1:8795/" HV1_MARKETPLACE_URL="${ORIGIN}marketplace/" HV1_CLOUD_ORIGIN="$ORIGIN" HV1_ACE_WAVES="$A15" HV1_ACE_WAVE_NAME="ace_wave" "$HOST" --run "$ACE" 2>&1)
 echo "$OUT" | grep -E "^ACE (PASS|FAIL)" | sed 's/^/    /'
 DONE=$(echo "$OUT" | sed -n 's/.*ACE DONE pass=\([0-9]*\) fail=\([0-9]*\).*/\1 \2/p' | head -1)
 ck "Ace: fail == 0" "$(echo "$DONE" | cut -d' ' -f2)" 0
@@ -189,6 +212,10 @@ ck "Ace: pass >= 14" "$([ "${DONE%% *}" -ge 14 ] 2>/dev/null && echo sim)" sim
 echo "$OUT" | grep -q "^ACE PANEL nodes=3 edges=2"; ck "Ace: painel criou o wave" $? 0
 echo "$OUT" | grep -q "^ACE CLOUD_API sync completed, 1 waves uploaded"; ck "Ace: sync assincrona" $? 0
 echo "$OUT" | grep -q "^ACE MARKETPLACE ace_wave@1.0 published"; ck "Ace: publicou no marketplace" $? 0
+echo "$OUT" | grep -q "^ACE DASHBOARD http://127.0.0.1:8795/ -> 200"; ck "Ace: consultou o dashboard pela URL" $? 0
+echo "$OUT" | grep -q "^ACE DASHBOARD_JSON"; ck "Ace: JSON agregado pela URL" $? 0
+echo "$OUT" | grep -q "ACE PASS panel.botao_executar"; ck "Ace: botao Executar do painel rodou o wave" $? 0
+killport 8795
 
 WPID=$(netstat -ano 2>/dev/null | grep "127.0.0.1:$CPORT " | grep -i LISTENING | awk '{print $5}' | head -1)
 [ -n "${WPID:-}" ] && MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /PID "$WPID" >/dev/null 2>&1

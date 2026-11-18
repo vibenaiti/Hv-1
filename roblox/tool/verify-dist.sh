@@ -127,7 +127,7 @@ hv1.telemetry.publish('$EV/$U.json', '$U')
 " >/dev/null 2>&1
 done
 ck "3 eventos publicados" "$(ls "$EV"/*.json 2>/dev/null | wc -l | tr -d ' ')" 3
-OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --analytics --events "$EV" 2>&1)
+OUT=$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --analytics --once --events "$EV" 2>&1)
 echo "$OUT" | grep -q "^ANALYTICS_OK: 3 users, 3 waves, avg_cpu="; ck "ANALYTICS_OK com os 3 usuarios" $? 0
 echo "    $(echo "$OUT" | head -1)"
 "$PY" -c "
@@ -149,6 +149,32 @@ ck "dashboard responde 200 na URL" "${CODE:-000}" 200
 ck "dashboard tem titulo" "$(curl -s -m 3 "http://127.0.0.1:$APORT/" | grep -c 'HV-1 Wave Analytics')" 1
 ck "/analytics.json serve os numeros" "$(curl -s -m 3 "http://127.0.0.1:$APORT/analytics.json" | grep -c '"users": 3')" 1
 killport "$APORT"
+
+# `hv_dr --analytics` (SEM flags de serve) tem de deixar o dashboard acessivel por URL
+killport 8795
+( MSYS2_ARG_CONV_EXCL='*' "$HVDR" --analytics --events "$EV" >"$HV/v17_analytics_default.log" 2>&1 & )
+CODE=000
+for i in $(seq 1 40); do
+  CODE=$(curl -s -m 2 -o /dev/null -w "%{http_code}" "http://127.0.0.1:8795/" 2>/dev/null)
+  [ "$CODE" = "200" ] && break
+  sleep 0.25
+done
+ck "--analytics puro publica o dashboard (URL 200)" "${CODE:-000}" 200
+ck "dashboard servido tem titulo" "$(curl -s -m 3 "http://127.0.0.1:8795/" | grep -c 'HV-1 Wave Analytics')" 1
+ck "/analytics.json na URL traz a agregacao" "$(curl -s -m 3 "http://127.0.0.1:8795/analytics.json" | grep -c '\"users\": 3')" 1
+killport 8795
+
+# botao [Executar wave] do painel: salva E executa o wave (telemetria prova a execucao)
+OUT=$("$HOST" --exec "
+hv1.telemetry.reset()
+local r = hv1.panel.script()
+print('run='..tostring(r.run_clicked)..'/'..tostring(r.ran))
+print(r.run_result)
+" 2>&1)
+echo "$OUT" | grep -q "PANEL_RUN: wave executado na VM"; ck "painel: botao Executar roda o wave" $? 0
+echo "$OUT" | grep -q "TELEMETRY: teleport=1, afk=1, mirror=1"; ck "painel: execucao contou as 3 primitivas" $? 0
+echo "$OUT" | grep -q "^run=true/true"; ck "painel: clique registrado + execucao confirmada" $? 0
+echo "    $(echo "$OUT" | grep '^PANEL_RUN')"
 
 # ------------------------------------------------------------------ 6. Ace
 echo "== 6. Ace v1.4 (test_wave_distributed.luau) =="
