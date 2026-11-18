@@ -134,6 +134,11 @@ int main(int argc, char** argv) {
     unsigned char* p2    = new_inst(mkclass("Player"),    mkname("Jogador2"));
     unsigned char* chr   = new_inst(mkclass("Model"),     mkname("Character"));
     unsigned char* hrp   = new_inst(mkclass("Part"),      mkname("HumanoidRootPart"));
+    unsigned char* cam   = new_inst(mkclass("Camera"),    mkname("Camera"));
+
+    // Camera (v1.13: o smoke move workspace.CurrentCamera; o engine guarda a posicao em OFF_CAM_POS)
+    float* campos = (float*)(cam + OFF_CAM_POS);
+    campos[0] = 5.0f; campos[1] = 5.0f; campos[2] = 5.0f;
 
     // primitivo do HRP: rot (9 floats @OFF_PRIM_ROT) + pos (3 floats @OFF_PRIM_POS)
     unsigned char* prim = (unsigned char*)calloc(1, 0x200);
@@ -147,10 +152,13 @@ int main(int argc, char** argv) {
     unsigned char* dmkids[2]   = { plsvc, ws };
     unsigned char* plkids[2]   = { p1, NULL };
     unsigned char* chkkids[1]  = { hrp };
+    unsigned char* wskids[1]   = { cam };
     set_children(&dm[0], dmkids, 2, 2);
     set_children(&plsvc[0], plkids, 1, 2);        // capacidade 2: o 2o jogador entra depois
     set_children(&chr[0], chkkids, 1, 1);
-    set_parent(plsvc, dm); set_parent(ws, dm);
+    set_children(&ws[0], wskids, 1, 1);
+    set_parent(plsvc, dm); set_parent(ws, dm); set_parent(cam, ws);
+    *(unsigned long long*)(ws + OFF_WS_CAMERA) = (unsigned long long)cam;   // workspace.CurrentCamera
     set_parent(p1, plsvc); set_parent(p2, plsvc);
     set_parent(chr, p1);   set_parent(hrp, chr);
     *(unsigned long long*)(dm + OFF_DM_WORKSPACE)   = (unsigned long long)ws;

@@ -119,7 +119,8 @@ static const char* F_BRIDGE[] = {
     "hv1.bridge.set_cframe", "hv1.bridge.get_cframe", "hv1.bridge.set_target",
     "hv1.bridge.bind_target", "hv1.bridge.lock", "hv1.bridge.pump",
     "hv1.bridge.on", "hv1.bridge.fire", "hv1.bridge.stats",
-    "hv1.bridge.pump_adaptive", "hv1.bridge.reconcile", "hv1.bridge.memory", NULL
+    "hv1.bridge.pump_adaptive", "hv1.bridge.reconcile", "hv1.bridge.memory",
+    "hv1.bridge.gc_collect", "hv1.bridge.rebind", NULL
 };
 static const char* F_WAVES[] = {
     "hv1.waves.run", "hv1.waves.tick", "hv1.waves.count", "hv1.waves.list",

@@ -36,6 +36,12 @@ double bridge_activity_rate();
 // estados separados: eles precisam da API, mas NAO podem assumir o tick hook nem o g_L do host.
 void bridge_register_api(lua_State* L);
 
+// v1.13: escrita do CFrame de uma instancia VIVA (RBX.Instance) por offset + readback — o MESMO
+// caminho do hv1.bridge.set_cframe. `cf` tem 12 floats (9 de rotacao + 3 de posicao). BasePart usa o
+// primitivo (OFF_PART_PRIM); Camera escreve a posicao onde o engine guarda a dela (OFF_CAM_POS).
+// Devolve 1 se a leitura de volta confirmar o valor. Preenche out_readback (12 floats) quando != NULL.
+int bridge_write_live_cframe(uint64_t inst_va, const float cf[12], float* out_readback, const char** out_mode);
+
 // registro completo no estado do host (API + g_L + tick hook)
 void register_bridge(lua_State* L);
 

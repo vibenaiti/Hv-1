@@ -1,5 +1,5 @@
 {
-  "version": "1.12",
+  "version": "1.13",
   "notes_template": "release-notes-v%s.md",
-  "previous": "1.11"
+  "previous": "1.12"
 }

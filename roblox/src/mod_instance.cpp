@@ -3,6 +3,7 @@
 // aberto, e a UI tinha a unica copia). Regra do projeto: um dono por nome global -> este modulo.
 #include "rbx_core.h"
 #include "rbx_offsets.h"
+#include "rbx_bridge.h"      // v1.13: a escrita de CFrame do objeto vivo tem UM dono (a Ponte)
 #include <windows.h>
 #include <wininet.h>
 #include <stdio.h>
@@ -879,6 +880,16 @@ static int inst_index(lua_State* S) {
     lua_pushnil(S);
     return 1;
 }
+// comparacao de metatable sem luaL_testudata (nao existe no Luau): tolerante a outro userdata
+static int ud_is(lua_State* S, int i, const char* tname) {
+    if (lua_type(S, i) != LUA_TUSERDATA) return 0;
+    if (!lua_getmetatable(S, i)) return 0;
+    luaL_getmetatable(S, tname);
+    int eq = lua_rawequal(S, -1, -2);
+    lua_pop(S, 2);
+    return eq;
+}
+
 static int inst_newindex(lua_State* S) {
     RInst* r = toinst(S, 1);
     const char* k = luaL_checkstring(S, 2);
@@ -889,10 +900,39 @@ static int inst_newindex(lua_State* S) {
         if (!strcmp(k, "JumpPower")) { float v=(float)luaL_checknumber(S,3); mem_write(r->va + OFF_HUM_JUMPPOWER, &v, 4); return 0; }
         if (!strcmp(k, "Health")) { float v=(float)luaL_checknumber(S,3); mem_write(r->va + OFF_HUM_HEALTH, &v, 4); return 0; }
     }
+    // v1.13: CFrame e' VALUE TYPE no script, mas o engine NAO tem "objeto CFrame": ele guarda 12 floats
+    // contiguos (9 de rotacao + 3 de posicao) no primitivo da BasePart (ou a posicao da Camera no
+    // offset dela). Entao `part.CFrame = cf` e' escrita NESSES CAMPOS do objeto vivo, com READBACK
+    // para saber o que o motor aceitou. O caminho e' o MESMO do hv1.bridge.set_cframe (um dono so').
+    if (!strcmp(k, "CFrame")) {
+        if (ud_is(S, 3, "RBX.CFrame") || ud_is(S, 3, "RBX.Vector3")) {
+            float cf[12] = {1,0,0, 0,1,0, 0,0,1, 0,0,0};
+            lua_getfield(S, 3, "X"); cf[9]  = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+            lua_getfield(S, 3, "Y"); cf[10] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+            lua_getfield(S, 3, "Z"); cf[11] = (float)lua_tonumber(S, -1); lua_pop(S, 1);
+            float rb[12] = {0};
+            const char* mode = "?";
+            int ok = bridge_write_live_cframe(r->va, cf, rb, &mode);
+            log("CFRAME_BRIDGE: target=%.1f,%.1f,%.1f (assign em %s/%s), remote_ref=0x%llX, write_ok=%s, readback=%s",
+                cf[9], cf[10], cf[11], cls, mode, (unsigned long long)r->va, ok ? "true" : "false",
+                ok ? "ok" : "FAIL");
+            lua_pushboolean(S, ok);
+            return 1;
+        }
+        return 0;
+    }
     if (!strcmp(k, "Position")) {
         V3* v = tov3(S, 3);
         uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mem_write(prim + OFF_PRIM_POS, p, 12); }
+        if (is_ptr(prim)) {
+            float p[3] = {v->x, v->y, v->z};
+            int w = mem_write(prim + OFF_PRIM_POS, p, 12);
+            float rb[3] = {0};
+            int rd = mem_read(prim + OFF_PRIM_POS, rb, 12);
+            int ok = (w && rd && rb[0] == p[0] && rb[1] == p[1] && rb[2] == p[2]);
+            log("CFRAME_BRIDGE: target=%.1f,%.1f,%.1f (assign .Position), remote_ref=0x%llX, write_ok=%s, readback=%s",
+                p[0], p[1], p[2], (unsigned long long)r->va, w ? "true" : "false", ok ? "ok" : "FAIL");
+        }
         return 0;
     }
     if (!strcmp(k, "Velocity") || !strcmp(k, "AssemblyLinearVelocity")) {

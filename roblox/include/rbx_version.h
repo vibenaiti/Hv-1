@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.12"   // release do produto (v1.12 = "Native Injection")
-#define RBX_CLI_VERSION      "1.12"
+#define RBX_EXECUTOR_VERSION "1.13"   // release do produto (v1.13 = "Execucao Minima")
+#define RBX_CLI_VERSION      "1.13"

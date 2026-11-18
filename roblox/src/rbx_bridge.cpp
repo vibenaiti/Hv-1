@@ -198,6 +198,19 @@ static int cframe_get(uint64_t ref, int live, float cf[BR_CF_FLOATS]) {
         if (!t || t->magic != BR_MAGIC) return 0;
         return br_rd((uint64_t)(uintptr_t)&t->cf[0], 0, cf, 48);
     }
+    // v1.13: a Camera NAO tem primitivo — o engine guarda a posicao dela em OFF_CAM_POS. Sem esta
+    // ramo, ler `camera.CFrame` depois de escrever devolvia nil (medido no smoke: readback_ok=0).
+    {
+        char cls[64] = {0};
+        classname_of(ref, cls, sizeof(cls));
+        if (!_stricmp(cls, "Camera")) {
+            float p[3] = {0, 0, 0};
+            if (!mem_read(ref + OFF_CAM_POS, p, 12)) return 0;
+            cf_ident(cf);
+            cf[9] = p[0]; cf[10] = p[1]; cf[11] = p[2];
+            return 1;
+        }
+    }
     uint64_t prim = r64(ref + OFF_PART_PRIM);
     if (!is_ptr(prim)) return 0;
     if (!mem_read(prim + OFF_PRIM_ROT, cf, 36)) return 0;
@@ -532,7 +545,7 @@ static int l_br_pump(lua_State* S) {
     int acts;
     unsigned long long t0 = GetTickCount64();
     for (;;) {
-        acts = bridge_tick_impl(S);
+        task_step((double)GetTickCount64() / 1000.0);  // avanca o scheduler (task.*) E os tick hooks
         acts += waves_tick_step();          // v2.0: o pump tambem move os waves do orquestrador
         if (acts > 0) break;
         if ((int)(GetTickCount64() - t0) >= wait) break;
@@ -565,6 +578,22 @@ static int l_br_fire(lua_State* S) {               // (signal [, instancia|proxy
         else if (is_meta(S, 2, "RBX.BridgeInst")) { BrSlot* s = slotof(toprox(S, 2)->idx); if (s) { arg = s->remote_ref; has = 1; } }
     }
     lua_pushinteger(S, bridge_fire(S, sig, arg, has));
+    return 1;
+}
+
+// ---------------- v1.13: rebind (resync) ----------------
+// O cache de servicos e o alvo do lock guardam ENDERECOS capturados. Se o PlayerGui/Character mudar
+// (respawn), o endereco antigo deixa de valer: `rebind()` limpa esses caches e o proximo uso re-resolve
+// pela arvore do DataModel. Nao ha' hook automatico por frame — e' explicito e medido.
+static int l_br_rebind(lua_State* S) {
+    api_tick();
+    int had_svc = g_nsvc;
+    g_nsvc = 0;
+    uint64_t old_ref = g_tgt.live_ref;
+    g_tgt.live_ref = 0;
+    log("BRIDGE_REBIND: service_cache=%d limpo, lock_target=0x%llX liberado (proximo uso re-resolve)",
+        had_svc, (unsigned long long)old_ref);
+    lua_pushinteger(S, had_svc);
     return 1;
 }
 
@@ -841,7 +870,7 @@ static int l_br_pump_adaptive(lua_State* S) {
         int active = (rate > 10.0) ? 1 : 0;
         if (last_active >= 0 && active != last_active) transitions++;
         last_active = active;
-        bridge_tick_impl(S);                       // trabalho real do tick (lock + event bus)
+        task_step(now / 1000.0);                   // scheduler (task.*) + tick hooks da Ponte
         waves_tick_step();                         // v2.0: os waves andam DENTRO do pump
         if (ticks > 0) {
             if (active) { sum_act  += period; n_act++;  }
@@ -866,6 +895,7 @@ static int l_br_pump_adaptive(lua_State* S) {
     lua_pushstring(S, "active_ms");    lua_pushnumber(S, avg_act);    lua_settable(S, -3);
     lua_pushstring(S, "idle_ms");      lua_pushnumber(S, avg_idle);   lua_settable(S, -3);
     lua_pushstring(S, "ticks");        lua_pushinteger(S, ticks);     lua_settable(S, -3);
+    lua_pushstring(S, "duration_ms");  lua_pushnumber(S, (qpc_us() - t0) / 1000.0); lua_settable(S, -3);
     lua_pushstring(S, "active_ticks"); lua_pushinteger(S, n_act);     lua_settable(S, -3);
     lua_pushstring(S, "idle_ticks");   lua_pushinteger(S, n_idle);    lua_settable(S, -3);
     lua_pushstring(S, "transitions");  lua_pushinteger(S, transitions); lua_settable(S, -3);
@@ -947,6 +977,29 @@ static int l_br_memory(lua_State* S) {
 
 int bridge_pump() { return g_L ? bridge_tick_impl(g_L) : 0; }
 
+// v1.13: escrita de CFrame numa instancia viva (chamada pelo metamodelo do mod_instance, que e' quem
+// recebe `part.CFrame = cf` do script). CFrame e' VALUE TYPE: o script entrega um valor, mas o engine
+// guarda 12 floats contiguos no primitivo — escrevemos esses campos e LEMOS DE VOLTA para saber o que
+// o motor aceitou (fisica/assembly podem reescrever no frame seguinte; o readback mede o aceite, nao
+// a permanencia).
+int bridge_write_live_cframe(uint64_t inst_va, const float cf[12], float* out_readback, const char** out_mode) {
+    if (!is_ptr(inst_va)) return 0;
+    char cls[64] = {0};
+    classname_of(inst_va, cls, sizeof(cls));
+    if (!_stricmp(cls, "Camera")) {                      // camera: posicao direta (sem primitivo)
+        if (!mem_write(inst_va + OFF_CAM_POS, cf + 9, 12)) { g_rbfail++; if (out_mode) *out_mode = "camera"; return 0; }
+        float rb[3] = {0};
+        if (!mem_read(inst_va + OFF_CAM_POS, rb, 12)) { g_rbfail++; if (out_mode) *out_mode = "camera"; return 0; }
+        if (out_readback) { for (int i = 0; i < 9; i++) out_readback[i] = cf[i]; for (int i = 0; i < 3; i++) out_readback[9 + i] = rb[i]; }
+        if (out_mode) *out_mode = "camera";
+        return (rb[0] == cf[9] && rb[1] == cf[10] && rb[2] == cf[11]) ? 1 : 0;
+    }
+    if (out_mode) *out_mode = "part";
+    int ok = cframe_write(inst_va, 1, cf);
+    if (ok && out_readback) cframe_get(inst_va, 1, out_readback);
+    return ok;
+}
+
 // o tick hook tem assinatura void e o pump devolve o numero de acoes (a API Lua usa esse numero)
 static void bridge_tick_void() { bridge_tick_impl(g_L); }
 
@@ -984,6 +1037,7 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "reconcile",       l_br_reconcile);
     RBX_REG(S, "memory",          l_br_memory);
     RBX_REG(S, "gc_collect",      l_br_gc_collect);
+    RBX_REG(S, "rebind",          l_br_rebind);
     lua_setfield(S, -2, "bridge");
     lua_pop(S, 1);
 }
