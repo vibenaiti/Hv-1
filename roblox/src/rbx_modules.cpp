@@ -118,7 +118,14 @@ static const char* F_BRIDGE[] = {
     "hv1.bridge.create_instance", "hv1.bridge.install_factory", "hv1.bridge.get_service",
     "hv1.bridge.set_cframe", "hv1.bridge.get_cframe", "hv1.bridge.set_target",
     "hv1.bridge.bind_target", "hv1.bridge.lock", "hv1.bridge.pump",
-    "hv1.bridge.on", "hv1.bridge.fire", "hv1.bridge.stats", NULL
+    "hv1.bridge.on", "hv1.bridge.fire", "hv1.bridge.stats",
+    "hv1.bridge.pump_adaptive", "hv1.bridge.reconcile", "hv1.bridge.memory", NULL
+};
+static const char* F_WAVES[] = {
+    "hv1.waves.run", "hv1.waves.tick", "hv1.waves.count", "hv1.waves.list",
+    "hv1.waves.status", "hv1.waves.logs", "hv1.waves.pause", "hv1.waves.resume",
+    "hv1.waves.stop", "hv1.waves.isolation",
+    "hv1.msg.subscribe", "hv1.msg.publish", "hv1.msg.stats", NULL
 };
 static const char* F_MARKET[] = {
     "require", "hv1.marketplace.status", "hv1.marketplace.origin",
@@ -196,6 +203,8 @@ static RbxModule g_modules[] = {
     // factory opt-in do `Instance.new`; a ordem garante que ele roda depois do mod_instance.
     { "bridge",     "in-process",     F_BRIDGE,  register_bridge,  RBX_MOD_PARTIAL,
       "factory com slot no heap do host, Service Router com cache, CFrame Bridge (12 floats + readback) e Event Bus; lado cliente depende do canal aberto (injecao em RobloxPlayerBeta medida como bloqueada)" },
+    { "waves",      "orchestrator",   F_WAVES,   register_waves,   RBX_MOD_FULL,
+      "multiplos waves simultaneos, cada um em lua_State PROPRIO (isolamento real; o Luau deste build nao tem setfenv/_ENV), co-rotina acordada pelo pump, Message Bus entre estados e lifecycle start/pause/resume/stop" },
 };
 
 static const int N_MODULES = (int)(sizeof(g_modules) / sizeof(g_modules[0]));

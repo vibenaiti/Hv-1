@@ -20,6 +20,7 @@
 //    factory — as duas coisas, sem mentir em nenhuma.
 #include "rbx_core.h"
 #include "rbx_bridge.h"
+#include "rbx_waves.h"
 #include "rbx_offsets.h"
 #include "rbx_instance.h"
 
@@ -43,6 +44,11 @@ namespace rbx {
 #define BR_CF_FLOATS 12
 
 // ---------------- slot no heap do hospedeiro ----------------
+// v2.0: o slot tem CACHE DE FILHOS proprio (lazy) e contador de proxies vivos. O dtor do userdata
+// (lua_newuserdatadtor) e' o gancho de GC disponivel no Luau: nao existe callback de GC, mas o
+// finalizador de userdata roda quando o coletor recolhe o proxy.
+#define BR_MAX_CACHE 64          // filhos por pai no cache (o cenario do briefing usa 50); acima
+                                 // disso o pai fica "overflow" e a consulta cai na varredura direta
 struct BrSlot {
     uint32_t magic;
     uint32_t live;            // 1 = espelhado no heap do cliente (remote_ref = VA do objeto)
@@ -55,15 +61,52 @@ struct BrSlot {
     char     cls[48];
     uint64_t remote_ref;      // VA no cliente (live) | endereco DESTE slot (host)
     uint64_t parent_ref;
+    int      cache[BR_MAX_CACHE];   // indices 1-based dos filhos (cache do Parent)
+    int      ncache;
+    int      cache_dirty;           // 1 = reconstruir sob demanda (lazy load)
+    int      cache_overflow;
+    int      proxies;               // userdata vivos apontando para este slot
 };
 
 static BrSlot     g_slot[BR_MAX];
-static int        g_nslot = 0;
+static int        g_nslot = 0;            // posicoes ja' usadas (monotonico, teto BR_MAX)
 static lua_State* g_L     = NULL;
 
-// contadores do laudo (hv1.bridge.stats e o gate)
+// contadores do laudo (hv1.bridge.stats / memory / gate)
 static int g_created = 0, g_services = 0, g_cache_hits = 0, g_cfwrites = 0, g_rbfail = 0, g_events = 0;
 static int g_factory = 0;
+static int g_slot_used = 0, g_high_water = 0, g_recycled = 0;
+static int g_proxies = 0, g_proxy_gc = 0;
+
+// ---------------- atividade (Adaptive Pumping) ----------------
+// QPC: GetTickCount64 tem passo de 15,6 ms e mediria zero em tudo que o pump adaptativo mede.
+// A frequencia e' inicializada NA PROPRIA leitura: com o init dentro de qpc_ticks(), a 1a chamada a
+// qpc_us() lia g_qpc_freq==0 e devolvia 0.0 para sempre — o deadline do pump_adaptive nunca vencia e
+// o modo travava num laco apertado (medido: timeout de 180 s na bancada).
+static unsigned long long g_qpc_freq = 0;
+static double qpc_us() {
+    LARGE_INTEGER c;
+    if (!g_qpc_freq) QueryPerformanceFrequency((LARGE_INTEGER*)&g_qpc_freq);
+    QueryPerformanceCounter(&c);
+    return g_qpc_freq ? (double)c.QuadPart * 1000000.0 / (double)g_qpc_freq : 0.0;
+}
+
+static int g_api_calls = 0;                          // total (informativo)
+static int g_win_calls = 0;
+static double g_win_t0 = 0.0;
+
+static void api_tick() { g_api_calls++; g_win_calls++; }
+
+double bridge_activity_rate() {
+    double now = qpc_us();
+    if (g_win_t0 <= 0.0) { g_win_t0 = now; g_win_calls = 0; return 0.0; }
+    double dt = (now - g_win_t0) / 1000.0;            // ms
+    if (dt < 1000.0) return (double)g_win_calls * 1000.0 / (dt > 0.0 ? dt : 1.0);
+    double rate = (double)g_win_calls * 1000.0 / dt;  // fecha a janela de 1 s
+    g_win_t0 = now;
+    g_win_calls = 0;
+    return rate;
+}
 
 int bridge_live() { return attached() ? 1 : 0; }
 
@@ -89,11 +132,44 @@ static int is_meta(lua_State* S, int i, const char* tname) {
     return eq;
 }
 
+// ---------------- cache de filhos (Parent Cache Reconciler, v2.0) ----------------
+// O cache vive no PAI (indices 1-based dos filhos). Ele e' LAZY: create/reparenteio/destroy apenas
+// marcam o pai como sujo; a lista e' reconstruida na primeira consulta (FindFirstChild/GetChildren/
+// reconcile). Sem isso, cada consulta varria os 256 slots.
+static void br_parent_dirty(uint64_t parent_ref) {
+    if (!parent_ref) return;
+    for (int i = 0; i < g_nslot; i++)
+        if (g_slot[i].magic == BR_MAGIC && g_slot[i].remote_ref == parent_ref) { g_slot[i].cache_dirty = 1; return; }
+}
+static int br_cache_rebuild(BrSlot* s) {          // devolve ncache; marca overflow se passar do teto
+    s->ncache = 0; s->cache_overflow = 0; s->cache_dirty = 0;
+    for (int i = 0; i < g_nslot; i++) {
+        BrSlot* c = &g_slot[i];
+        if (c->magic != BR_MAGIC || c->parent_ref != s->remote_ref) continue;
+        if (s->ncache < BR_MAX_CACHE) s->cache[s->ncache++] = i + 1;
+        else { s->cache_overflow = 1; break; }
+    }
+    return s->ncache;
+}
+
 static BrSlot* slotof(int idx) {
     return (idx > 0 && idx <= g_nslot && g_slot[idx - 1].magic == BR_MAGIC) ? &g_slot[idx - 1] : NULL;
 }
 struct BrProxy { int idx; };
 static BrProxy* toprox(lua_State* S, int i) { return (BrProxy*)luaL_checkudata(S, i, "RBX.BridgeInst"); }
+
+// dtor do userdata = gancho de GC do Luau (v2.0). Roda quando o coletor recolhe o proxy: decrementa a
+// contagem de proxies do slot e o contador global. O slot NAO e' liberado aqui — o objeto do heap do
+// host continua existindo (o proxy e' so' a alca); quem libera o slot e' Destroy().
+static void br_proxy_dtor(lua_State* /*L*/, void* ud) {
+    BrProxy* p = (BrProxy*)ud;
+    if (p && p->idx > 0 && p->idx <= g_nslot) {
+        BrSlot* s = &g_slot[p->idx - 1];
+        if (s->magic == BR_MAGIC && s->proxies > 0) s->proxies--;
+    }
+    g_proxies--;
+    g_proxy_gc++;
+}
 
 // ---------------- memoria: slot do host OU memoria do cliente ----------------
 // live=1 -> canal do cliente (rbx::mem_read/mem_write, fail-closed)
@@ -148,10 +224,12 @@ static int cframe_write(uint64_t ref, int live, const float cf[BR_CF_FLOATS]) {
 
 // ---------------- proxy Lua ----------------
 static int br_push(lua_State* S, int idx) {
-    BrProxy* p = (BrProxy*)lua_newuserdata(S, sizeof(BrProxy));
+    BrProxy* p = (BrProxy*)lua_newuserdatadtor(S, sizeof(BrProxy), br_proxy_dtor);
     p->idx = idx;
     luaL_getmetatable(S, "RBX.BridgeInst");
     lua_setmetatable(S, -2);
+    BrSlot* s = slotof(idx);
+    if (s) { s->proxies++; g_proxies++; }
     return 1;
 }
 
@@ -168,8 +246,13 @@ static int resolve_target(lua_State* S, int i, uint64_t* ref, int* live) {
 }
 
 static int br_alloc(const char* cls, uint64_t parent_ref, int live, uint64_t client_ref) {
-    if (g_nslot >= BR_MAX) return 0;
-    BrSlot* s = &g_slot[g_nslot];
+    int idx = -1;
+    for (int i = 0; i < g_nslot; i++) if (g_slot[i].magic != BR_MAGIC) { idx = i; g_recycled++; break; }
+    if (idx < 0) {
+        if (g_nslot >= BR_MAX) return 0;
+        idx = g_nslot++;
+    }
+    BrSlot* s = &g_slot[idx];
     memset(s, 0, sizeof(*s));
     s->magic      = BR_MAGIC;
     s->live       = (uint32_t)live;
@@ -180,9 +263,11 @@ static int br_alloc(const char* cls, uint64_t parent_ref, int live, uint64_t cli
     cf_ident(s->cf);
     strncpy_s(s->cls, sizeof(s->cls), cls ? cls : "Instance", _TRUNCATE);
     strncpy_s(s->name, sizeof(s->name), cls ? cls : "Instance", _TRUNCATE);
-    g_nslot++;
     g_created++;
-    return g_nslot;                        // indice 1-based
+    g_slot_used++;
+    if (g_slot_used > g_high_water) g_high_water = g_slot_used;
+    br_parent_dirty(parent_ref);
+    return idx + 1;                        // indice 1-based
 }
 
 static uint64_t parent_ref_of(lua_State* S, int i) {
@@ -193,6 +278,7 @@ static uint64_t parent_ref_of(lua_State* S, int i) {
 }
 
 static int br_create(lua_State* S, const char* cls, uint64_t parent_ref) {
+    api_tick();
     if (!cls || !cls[0]) { lua_pushnil(S); lua_pushstring(S, "BRIDGE_BAD_CLASS"); return 2; }
     int idx = br_alloc(cls, parent_ref, 0, 0);
     if (!idx) { lua_pushnil(S); lua_pushstring(S, "BRIDGE_SLOT_LIMIT"); return 2; }
@@ -236,6 +322,7 @@ static BrSvc g_svc[64];
 static int   g_nsvc = 0;
 
 static int l_br_get_service(lua_State* S) {
+    api_tick();
     const char* name = luaL_checkstring(S, 1);
     uint64_t dm = datamodel();
     uint64_t live_ref = 0;
@@ -293,6 +380,7 @@ static void log_cframe(uint64_t ref, int live, const float cf[BR_CF_FLOATS], int
 }
 
 static int l_br_set_cframe(lua_State* S) {
+    api_tick();
     uint64_t ref = 0; int live = 0;
     if (!resolve_target(S, 1, &ref, &live)) return RBX_ERR(S, "set_cframe espera BridgeInst ou Instance");
     float cf[BR_CF_FLOATS];
@@ -445,6 +533,7 @@ static int l_br_pump(lua_State* S) {
     unsigned long long t0 = GetTickCount64();
     for (;;) {
         acts = bridge_tick_impl(S);
+        acts += waves_tick_step();          // v2.0: o pump tambem move os waves do orquestrador
         if (acts > 0) break;
         if ((int)(GetTickCount64() - t0) >= wait) break;
         Sleep(20);
@@ -454,6 +543,7 @@ static int l_br_pump(lua_State* S) {
 }
 
 static int l_br_on(lua_State* S) {
+    api_tick();
     const char* sig = luaL_checkstring(S, 1);
     luaL_checktype(S, 2, LUA_TFUNCTION);
     if (g_nev >= BR_MAX_EV) return RBX_ERR(S, "bridge.on: limite de %d handlers", BR_MAX_EV);
@@ -480,10 +570,17 @@ static int l_br_fire(lua_State* S) {               // (signal [, instancia|proxy
 
 // ---------------- stats ----------------
 static int l_br_stats(lua_State* S) {
+    api_tick();
     lua_newtable(S);
     lua_pushstring(S, "live");          lua_pushboolean(S, bridge_live());  lua_settable(S, -3);
     lua_pushstring(S, "created");       lua_pushinteger(S, g_created);      lua_settable(S, -3);
     lua_pushstring(S, "slots");         lua_pushinteger(S, g_nslot);        lua_settable(S, -3);
+    lua_pushstring(S, "slots_used");    lua_pushinteger(S, g_slot_used);    lua_settable(S, -3);
+    lua_pushstring(S, "high_water");    lua_pushinteger(S, g_high_water);   lua_settable(S, -3);
+    lua_pushstring(S, "recycled");      lua_pushinteger(S, g_recycled);     lua_settable(S, -3);
+    lua_pushstring(S, "proxies");       lua_pushinteger(S, g_proxies);      lua_settable(S, -3);
+    lua_pushstring(S, "proxy_gc");      lua_pushinteger(S, g_proxy_gc);     lua_settable(S, -3);
+    lua_pushstring(S, "activity_rate"); lua_pushnumber(S, bridge_activity_rate()); lua_settable(S, -3);
     lua_pushstring(S, "services");      lua_pushinteger(S, g_services);     lua_settable(S, -3);
     lua_pushstring(S, "cache_hits");    lua_pushinteger(S, g_cache_hits);   lua_settable(S, -3);
     lua_pushstring(S, "cframe_writes"); lua_pushinteger(S, g_cfwrites);     lua_settable(S, -3);
@@ -496,6 +593,7 @@ static int l_br_stats(lua_State* S) {
 
 // ---------------- BridgeInst: metamodelo ----------------
 static int br_index(lua_State* S) {
+    api_tick();
     BrProxy* p = toprox(S, 1);
     BrSlot*  s = slotof(p->idx);
     const char* k = luaL_checkstring(S, 2);
@@ -550,6 +648,7 @@ static int br_index(lua_State* S) {
 }
 
 static int br_newindex(lua_State* S) {
+    api_tick();
     BrProxy* p = toprox(S, 1);
     BrSlot*  s = slotof(p->idx);
     const char* k = luaL_checkstring(S, 2);
@@ -558,8 +657,11 @@ static int br_newindex(lua_State* S) {
     if (!strcmp(k, "Visible")) { uint32_t v = lua_toboolean(S, 3) ? 1u : 0u; br_wr((uint64_t)(uintptr_t)&s->visible, 0, &v, 4); return 0; }
     if (!strcmp(k, "Name"))    { const char* n = luaL_checkstring(S, 3); br_wr((uint64_t)(uintptr_t)s->name,  0, n, (uint32_t)strlen(n) + 1); return 0; }
     if (!strcmp(k, "Parent")) {                                    // re-parenteia no heap do host
+        uint64_t old_pref = s->parent_ref;
         uint64_t pref = parent_ref_of(S, 3);
         br_wr((uint64_t)(uintptr_t)&s->parent_ref, 0, &pref, 8);
+        br_parent_dirty(old_pref);                                 // cache do pai ANTIGO e do NOVO
+        br_parent_dirty(pref);
         log("INSTANCE_REPARENTED: class=%s, remote_ref=0x%llX, parent_ref=0x%llX",
             s->cls, (unsigned long long)s->remote_ref, (unsigned long long)pref);
         return 0;
@@ -603,10 +705,19 @@ static int br_tostring(lua_State* S) {
 static int br_findfirstchild(lua_State* S) {
     BrSlot* s = slotof(toprox(S, 1)->idx);
     const char* want = luaL_checkstring(S, 2);
-    if (s) for (int i = 0; i < g_nslot; i++) {
-        BrSlot* c = &g_slot[i];
-        if (c->magic != BR_MAGIC || c->parent_ref != s->remote_ref) continue;
-        if (!_stricmp(c->name, want) || !_stricmp(c->cls, want)) return br_push(S, i + 1);
+    if (!s) { lua_pushnil(S); return 1; }
+    if (s->cache_dirty) br_cache_rebuild(s);            // lazy load
+    for (int i = 0; i < s->ncache; i++) {
+        BrSlot* c = slotof(s->cache[i]);
+        if (!c) continue;                               // entrada morta: ignorada (reconcile limpa)
+        if (!_stricmp(c->name, want) || !_stricmp(c->cls, want)) return br_push(S, s->cache[i]);
+    }
+    if (s->cache_overflow) {                            // acima do teto: varredura direta (correteza)
+        for (int i = 0; i < g_nslot; i++) {
+            BrSlot* c = &g_slot[i];
+            if (c->magic != BR_MAGIC || c->parent_ref != s->remote_ref) continue;
+            if (!_stricmp(c->name, want) || !_stricmp(c->cls, want)) return br_push(S, i + 1);
+        }
     }
     lua_pushnil(S);
     return 1;
@@ -615,10 +726,18 @@ static int br_getchildren(lua_State* S) {
     BrSlot* s = slotof(toprox(S, 1)->idx);
     lua_newtable(S);
     int n = 1;
-    if (s) for (int i = 0; i < g_nslot; i++) {
-        BrSlot* c = &g_slot[i];
-        if (c->magic != BR_MAGIC || c->parent_ref != s->remote_ref) continue;
-        lua_pushinteger(S, n++); br_push(S, i + 1); lua_settable(S, -3);
+    if (!s) return 1;
+    if (s->cache_dirty) br_cache_rebuild(s);            // lazy load (materializa o cache do pai)
+    for (int i = 0; i < s->ncache; i++) {
+        if (!slotof(s->cache[i])) continue;
+        lua_pushinteger(S, n++); br_push(S, s->cache[i]); lua_settable(S, -3);
+    }
+    if (s->cache_overflow) {
+        for (int i = 0; i < g_nslot; i++) {
+            BrSlot* c = &g_slot[i];
+            if (c->magic != BR_MAGIC || c->parent_ref != s->remote_ref) continue;
+            lua_pushinteger(S, n++); br_push(S, i + 1); lua_settable(S, -3);
+        }
     }
     return 1;
 }
@@ -630,7 +749,15 @@ static int br_isa(lua_State* S) {
 }
 static int br_destroy(lua_State* S) {
     BrSlot* s = slotof(toprox(S, 1)->idx);
-    if (s) { log("INSTANCE_DESTROYED: class=%s, remote_ref=0x%llX", s->cls, (unsigned long long)s->remote_ref); s->magic = 0; }
+    if (s) {
+        uint64_t pref = s->parent_ref;
+        log("INSTANCE_DESTROYED: class=%s, remote_ref=0x%llX", s->cls, (unsigned long long)s->remote_ref);
+        s->magic = 0;                 // libera o slot (volta para a lista livre)
+        if (g_slot_used > 0) g_slot_used--;
+        // NAO marca o pai como sujo de proposito: a entrada fica no cache (stale) e o Reconciler a
+        // remove contando `removed` — e' exatamente o vazamento que o v2.0 fecha. A leitura nunca usa
+        // a entrada morta (slotof() devolve NULL), entao a correteza nao depende do reconcile.
+    }
     lua_pushboolean(S, 1);
     return 1;
 }
@@ -651,14 +778,182 @@ static int br_getfullname(lua_State* S) {
     return 1;
 }
 
+// ---------------- Adaptive Pumping (v2.0) ----------------
+// Latencia do pump = intervalo ENTRE iteracoes consecutivas, medido com QPC. O alvo vem da atividade:
+// > 10 chamadas de API/s = ativo -> 1 ms; caso contrario -> 20 ms (economia).
+//
+// O Sleep(1) do Windows NAO dorme 1 ms: o timer padrao tem passo de ~15,6 ms. Por isso o modo ativo
+// pede timeBeginPeriod(1) enquanto roda — sem isso o numero medido seria ~15 ms e o requisito de
+// < 5 ms nao teria como ser cumprido. timeBeginPeriod/timeEndPeriod vem do winmm (linkado no build).
+extern "C" __declspec(dllimport) unsigned int __stdcall timeBeginPeriod(unsigned int);
+extern "C" __declspec(dllimport) unsigned int __stdcall timeEndPeriod(unsigned int);
+
+// PROCESS_MEMORY_COUNTERS (evita depender de psapi.h; K32GetProcessMemoryInfo vive no kernel32)
+struct PmCounters {
+    unsigned long cb; unsigned long PageFaultCount;
+    size_t PeakWorkingSetSize, WorkingSetSize;
+    size_t QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+    size_t QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+    size_t PagefileUsage, PeakPagefileUsage;
+};
+extern "C" __declspec(dllimport) int __stdcall K32GetProcessMemoryInfo(void* h, PmCounters* p, unsigned long cb);
+
+// ---------------- GC hook / forcar coleta (v2.0) ----------------
+// `collectgarbage` NAO existe neste Luau (nem no host): a unica forma de pedir uma coleta e' `lua_gc`.
+// A API e' deliberada e nomeada: sem ela o dtor de userdata (o gancho de GC) so' roda quando o
+// coletor decidir, e nao haveria como MEDIR a remocao da referencia fraca num teste.
+// gc_collect([wave]) -> coleta no estado do host ou no estado de um wave nomeado.
+static int l_br_gc_collect(lua_State* S) {
+    api_tick();
+    lua_State* T = S;
+    const char* wname = luaL_optstring(S, 1, NULL);
+    if (wname) {
+        lua_State* w = waves_state_of(wname);
+        if (w) T = w;
+    }
+    int before = g_proxy_gc;
+    lua_gc(T, LUA_GCCOLLECT, 0);
+    int collected = g_proxy_gc - before;
+    log("GC_COLLECT: target=%s, proxies_collected=%d, proxies_alive=%d",
+        wname && T != S ? wname : "host", collected, g_proxies);
+    lua_pushinteger(S, collected);
+    return 1;
+}
+
+static double g_last_act_ms = 0.0, g_last_idle_ms = 0.0;
+
+static int l_br_pump_adaptive(lua_State* S) {
+    api_tick();
+    int max_ms = (int)luaL_optinteger(S, 1, 1000);
+    if (max_ms < 0) max_ms = 0;
+    if (max_ms > 60000) max_ms = 60000;
+
+    timeBeginPeriod(1);
+    double t0 = qpc_us(), prev = 0.0;
+    int ticks = 0, n_act = 0, n_idle = 0, transitions = 0;
+    double sum_act = 0.0, sum_idle = 0.0;
+    int last_active = -1;
+    for (;;) {
+        double now = qpc_us();
+        double period = (prev > 0.0) ? (now - prev) / 1000.0 : 0.0;
+        prev = now;
+        double rate = bridge_activity_rate();
+        int active = (rate > 10.0) ? 1 : 0;
+        if (last_active >= 0 && active != last_active) transitions++;
+        last_active = active;
+        bridge_tick_impl(S);                       // trabalho real do tick (lock + event bus)
+        waves_tick_step();                         // v2.0: os waves andam DENTRO do pump
+        if (ticks > 0) {
+            if (active) { sum_act  += period; n_act++;  }
+            else        { sum_idle += period; n_idle++; }
+        }
+        ticks++;
+        if ((now - t0) / 1000.0 >= (double)max_ms) break;
+        double target = active ? 1.0 : 20.0;
+        double work = (qpc_us() - now) / 1000.0;   // custo do proprio tick
+        double wait = target - work;
+        if (wait > 0.05) Sleep((DWORD)(wait + 0.5));
+    }
+    timeEndPeriod(1);
+
+    double avg_act  = n_act  ? sum_act  / n_act  : 0.0;
+    double avg_idle = n_idle ? sum_idle / n_idle : 0.0;
+    g_last_act_ms = avg_act; g_last_idle_ms = avg_idle;
+    log("PUMP_ADAPTIVE: latency=%.1fms (active) -> %.1fms (inactive) | ticks=%d active=%d idle=%d transitions=%d rate=%.1f/s target=1ms/20ms",
+        avg_act, avg_idle, ticks, n_act, n_idle, transitions, bridge_activity_rate());
+
+    lua_newtable(S);
+    lua_pushstring(S, "active_ms");    lua_pushnumber(S, avg_act);    lua_settable(S, -3);
+    lua_pushstring(S, "idle_ms");      lua_pushnumber(S, avg_idle);   lua_settable(S, -3);
+    lua_pushstring(S, "ticks");        lua_pushinteger(S, ticks);     lua_settable(S, -3);
+    lua_pushstring(S, "active_ticks"); lua_pushinteger(S, n_act);     lua_settable(S, -3);
+    lua_pushstring(S, "idle_ticks");   lua_pushinteger(S, n_idle);    lua_settable(S, -3);
+    lua_pushstring(S, "transitions");  lua_pushinteger(S, transitions); lua_settable(S, -3);
+    lua_pushstring(S, "rate");         lua_pushnumber(S, bridge_activity_rate()); lua_settable(S, -3);
+    return 1;
+}
+
+// ---------------- Parent Cache Reconciler (v2.0) ----------------
+static int l_br_reconcile(lua_State* S) {
+    api_tick();
+    int removed = 0, rebuilt = 0, entries = 0, leak = 0, gc_refs = 0;
+    for (int i = 0; i < g_nslot; i++) {                // 1) lazy load dos pais sujos
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC) continue;
+        if (s->cache_dirty) { br_cache_rebuild(s); rebuilt++; }
+    }
+    for (int i = 0; i < g_nslot; i++) {                // 2) poda entradas cujo alvo caiu
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC) continue;
+        int w = 0;
+        for (int j = 0; j < s->ncache; j++) {
+            BrSlot* t = slotof(s->cache[j]);
+            if (!t || t->proxies == 0) {               // slot liberado OU proxy coletado pelo GC
+                if (t && t->proxies == 0) gc_refs++;
+                removed++;
+                continue;
+            }
+            s->cache[w++] = s->cache[j];
+        }
+        s->ncache = w;
+        entries += s->ncache;
+    }
+    for (int i = 0; i < g_nslot; i++) {                // 3) veredito: sobrou entrada invalida?
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC) continue;
+        for (int j = 0; j < s->ncache; j++) if (!slotof(s->cache[j])) leak++;
+    }
+    log("CACHE_RECONCILED: removed=%d, active=%d, leak=%d (cache_entries=%d, rebuilt=%d, collected_by_gc=%d, proxies=%d)",
+        removed, g_slot_used, leak, entries, rebuilt, gc_refs, g_proxies);
+
+    lua_newtable(S);
+    lua_pushstring(S, "removed");   lua_pushinteger(S, removed);  lua_settable(S, -3);
+    lua_pushstring(S, "active");    lua_pushinteger(S, g_slot_used); lua_settable(S, -3);
+    lua_pushstring(S, "leak");      lua_pushinteger(S, leak);     lua_settable(S, -3);
+    lua_pushstring(S, "entries");   lua_pushinteger(S, entries);  lua_settable(S, -3);
+    lua_pushstring(S, "rebuilt");   lua_pushinteger(S, rebuilt);  lua_settable(S, -3);
+    lua_pushstring(S, "gc_refs");   lua_pushinteger(S, gc_refs);  lua_settable(S, -3);
+    lua_pushstring(S, "proxies");   lua_pushinteger(S, g_proxies); lua_settable(S, -3);
+    lua_pushstring(S, "proxy_gc");  lua_pushinteger(S, g_proxy_gc); lua_settable(S, -3);
+    return 1;
+}
+
+// ---------------- memoria (v2.0) ----------------
+static int l_br_memory(lua_State* S) {
+    api_tick();
+    PmCounters pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    unsigned long long ws = 0, peak = 0;
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) { ws = pmc.WorkingSetSize; peak = pmc.PeakWorkingSetSize; }
+    int entries = 0;
+    for (int i = 0; i < g_nslot; i++) if (g_slot[i].magic == BR_MAGIC) entries += g_slot[i].ncache;
+    lua_newtable(S);
+    lua_pushstring(S, "slots_capacity"); lua_pushinteger(S, BR_MAX);      lua_settable(S, -3);
+    lua_pushstring(S, "slots_used");     lua_pushinteger(S, g_slot_used); lua_settable(S, -3);
+    lua_pushstring(S, "slots_free");     lua_pushinteger(S, BR_MAX - g_slot_used); lua_settable(S, -3);
+    lua_pushstring(S, "high_water");     lua_pushinteger(S, g_high_water); lua_settable(S, -3);
+    lua_pushstring(S, "recycled");       lua_pushinteger(S, g_recycled);  lua_settable(S, -3);
+    lua_pushstring(S, "created_total");  lua_pushinteger(S, g_created);   lua_settable(S, -3);
+    lua_pushstring(S, "proxies");        lua_pushinteger(S, g_proxies);   lua_settable(S, -3);
+    lua_pushstring(S, "proxy_gc");       lua_pushinteger(S, g_proxy_gc);  lua_settable(S, -3);
+    lua_pushstring(S, "cache_entries");  lua_pushinteger(S, entries);     lua_settable(S, -3);
+    lua_pushstring(S, "api_calls");      lua_pushinteger(S, g_api_calls); lua_settable(S, -3);
+    lua_pushstring(S, "working_set_kb"); lua_pushnumber(S, (double)ws / 1024.0); lua_settable(S, -3);
+    lua_pushstring(S, "working_set_peak_kb"); lua_pushnumber(S, (double)peak / 1024.0); lua_settable(S, -3);
+    lua_pushstring(S, "slots_bytes");    lua_pushinteger(S, (int)(BR_MAX * sizeof(BrSlot))); lua_settable(S, -3);
+    return 1;
+}
+
 int bridge_pump() { return g_L ? bridge_tick_impl(g_L) : 0; }
 
 // o tick hook tem assinatura void e o pump devolve o numero de acoes (a API Lua usa esse numero)
 static void bridge_tick_void() { bridge_tick_impl(g_L); }
 
 // ---------------- registro ----------------
-void register_bridge(lua_State* S) {
-    g_L = S;
+// bridge_register_api: SO' as tabelas + metatable. Os waves rodam em lua_State PROPRIO e precisam da
+// API; mas eles nao podem assumir o g_L nem o tick hook do host (um wave nao dirige o tick do host).
+void bridge_register_api(lua_State* S) {
     luaL_newmetatable(S, "RBX.BridgeInst");
     lua_pushcfunction(S, br_index);
     lua_setfield(S, -2, "__index");
@@ -685,9 +980,17 @@ void register_bridge(lua_State* S) {
     RBX_REG(S, "on",              l_br_on);
     RBX_REG(S, "fire",            l_br_fire);
     RBX_REG(S, "stats",           l_br_stats);
+    RBX_REG(S, "pump_adaptive",   l_br_pump_adaptive);
+    RBX_REG(S, "reconcile",       l_br_reconcile);
+    RBX_REG(S, "memory",          l_br_memory);
+    RBX_REG(S, "gc_collect",      l_br_gc_collect);
     lua_setfield(S, -2, "bridge");
     lua_pop(S, 1);
+}
 
+void register_bridge(lua_State* S) {
+    g_L = S;
+    bridge_register_api(S);
     add_tick_hook(bridge_tick_void);   // 2o tick hook; o 1o e' o instance_pump do mod_instance
 }
 

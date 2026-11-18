@@ -48,6 +48,44 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.10 - 2026-11-18 - "The Wave Master" (adaptive pumping, parent cache reconciler, wave orchestrator)
+
+- Numeracao: o pedido veio rotulado v2.0, mas a v2.0 do repo ja' existe (linha M/O 2.0) e o version.json
+
+  resolve o arquivo de notas pelo numero -> esta entrega e' a v1.10 (mesmo caso da v1.8).
+
+- Adaptive Pumping: hv1.bridge.pump_adaptive(ms) com alvo de 1 ms (ativo) / 20 ms (inativo) classificado
+
+  pela taxa de chamadas de API (janela de 1 s) e medido com QPC. MEDIDO: ativo 1,91-2,11 ms (requisito
+
+  < 5 ms) e inativo 19,05-20,33 ms. Sem timeBeginPeriod(1) o Sleep(1) do Windows dorme ~15,6 ms.
+
+- Parent Cache Reconciler: cache de filhos por pai (ate' 64, lazy, marca de sujo), gancho de GC via
+
+  lua_newuserdatadtor (o Luau nao tem callback de GC nem collectgarbage; hv1.bridge.gc_collect usa
+
+  lua_gc) e hv1.bridge.reconcile(). MEDIDO: removed=50, active=50, leak=0 e 150 proxies coletados.
+
+- Memoria: lista livre de slots. MEDIDO em 1000 ciclos: reciclados=1000, slots_used 50->50,
+
+  high_water 100->100, working set delta 128 KB.
+
+- Wave Orchestrator (src/rbx_waves.cpp): hv1.waves.run/tick/pause/resume/stop/list/logs/isolation com
+
+  lua_State PROPRIO por wave (setfenv/_ENV nao existem neste Luau) + hv1.msg (bus entre estados, payload
+
+  por copia de valor). MEDIDO: 3 waves ativos, namespace_isolation=ok, bus 14/14 entregues, dropped=0.
+
+- CAUSA RAIZ medida: o corpo do wave roda em co-rotina; assinar dentro dele registrava o handler na
+
+  thread suspensa e a entrega travava (host->wave parou). owner_state() registra/entrega no estado dono.
+
+- Novos: tool/baits/test_wave_master.luau (Ace, 32 checagens), tool/verify-master.sh (25 sem build),
+
+  docs/ORCHESTRATOR.md. build-{host,ui}.bat passam a compilar rbx_waves.cpp e linkar winmm.lib.
+
+
+
 ## v1.9 - 2026-11-18 - Ponte de Execucao In-Process (factory, service router, cframe bridge, event bus)
 
 - Novo src/rbx_bridge.cpp (+ include/rbx_bridge.h): as quatro arestas do pedido. Factory com slot no

@@ -40,7 +40,7 @@ fi
 echo "== 2. regressao dos gates anteriores =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0 (v1.7 nao regride)" $? 0
 "$HOST" --status 2>&1 | grep -q "^bridge"; ck "manifesto lista o bridge" $? 0
-ck "bridge declara 12 funcoes" "$("$HOST" --status 2>&1 | grep -c '^bridge.*12 funcs')" 1
+ck "bridge declara 15 funcoes" "$("$HOST" --status 2>&1 | grep -c '^bridge.*15 funcs')" 1
 ck "manifesto do adapter intacto" "$("$HOST" --status 2>&1 | grep -c '^adapter')" 1
 
 # A porta de falha do Instance.new e' contrato MEDIDO do v1.8 (o cliente nao aceita criacao de

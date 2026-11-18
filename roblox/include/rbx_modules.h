@@ -29,4 +29,5 @@ void register_docs(lua_State* L);
 void register_update(lua_State* L);
 void register_adapter(lua_State* L);
 void register_bridge(lua_State* L);
+void register_waves(lua_State* L);
 }

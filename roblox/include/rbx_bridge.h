@@ -8,7 +8,12 @@
 //   1. Instance Factory  : hv1.bridge.create_instance -> slot no heap do hospedeiro (remote_ref real)
 //   2. Service Router    : hv1.bridge.get_service   -> DataModel do cliente, com cache
 //   3. CFrame Bridge     : hv1.bridge.set_cframe    -> 12 floats no primitivo (9 rot + 3 pos) + readback
-//   4. Event Bus         : hv1.bridge.on/fire/pump  -> sinais do hospedeiro -> handler Luau
+//  4. Event Bus         : hv1.bridge.on/fire/pump  -> sinais do hospedeiro -> handler Luau
+//
+// Tres arestas do v2.0:
+//   5. Adaptive Pumping  : hv1.bridge.pump_adaptive -> Sleep 1 ms (ativo) / 20 ms (inativo) por QPC
+//   6. Parent Reconciler : hv1.bridge.reconcile     -> cache de filhos + dtor de userdata (GC hook)
+//   7. Wave Orchestrator : hv1.waves / hv1.msg      -> multiplos waves em lua_State isolados
 //
 // Regra de qualidade do briefing — "nenhum objeto na VM do hv-1 sem correspondente no heap" — e'
 // imposta pelo fato de create_instance SEMPRE alocar um BrSlot antes de devolver o proxy Lua.
@@ -24,6 +29,14 @@ int bridge_pump();
 // true quando o canal do cliente esta' aberto (CHAN_UM/CHAN_HV)
 int bridge_live();
 
+// chamadas de API da Ponte por segundo, na janela de 1 s corrente (base do Adaptive Pumping)
+double bridge_activity_rate();
+
+// registra SO' a API (tabelas + metatable) num lua_State qualquer. Usado pelos waves, que rodam em
+// estados separados: eles precisam da API, mas NAO podem assumir o tick hook nem o g_L do host.
+void bridge_register_api(lua_State* L);
+
+// registro completo no estado do host (API + g_L + tick hook)
 void register_bridge(lua_State* L);
 
 } // namespace rbx
