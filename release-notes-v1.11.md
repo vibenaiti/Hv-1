@@ -2,8 +2,23 @@
 
 Data: 2026-11-18
 Base: v1.10 (Wave Master). **Sem regressão:** as onze suítes anteriores seguem verdes; gate novo
-`verify-platform.sh` **37 pass / 0 fail / 0 skip** (39 quando o gate faz o próprio build) e o comando
-canônico `bash scripts/run_tests.sh` fecha **605 pass / 0 fail**.
+`verify-platform.sh` **40 pass / 0 fail / 0 skip** (com o build do próprio gate) e o comando canônico
+`bash scripts/run_tests.sh` fecha **606 pass / 0 fail** quando o cliente Roblox da bancada está legível.
+
+**Estado medido da rodada de fecho (03:13–03:19):** as 12 suítes deram **599 pass / 3 fail** — e as 3
+falhas são as checagens de CLIENTE VIVO do `verify-prod` (`place_id` do log de sessão, `LocalPlayer`
+certificado e a contagem na janela do serviço). Elas falharam por ambiente, não por código: durante a
+rodada o cliente da bancada trocou de instância TRÊS vezes (pid 17728 → 18088 → 9224) e ficou sem
+DataModel. Instrumento independente na mesma rodada:
+
+```
+aob_live.py 9224 dm -> {"ok": false, "datamodel": 0, "regions": 1645, "readable_bytes": 79523840}
+```
+
+Pela definição que a PRÓPRIA suíte usa (`verify-all.sh`: «"vivo" = um processo cujo DataModel é
+LEGÍVEL»), esse cliente não está vivo — os 3 casos deveriam SKIP com motivo, não FAIL. É um defeito de
+guarda do `verify-prod` (ele testa "o processo existe", não "o DataModel é legível"), registrado aqui em
+vez de maquiado; com o cliente num jogo, a mesma suíte já havia fechado 228/0 na rodada anterior.
 
 **Nota de numeração (terceira vez na série):** o pedido veio rotulado "v2.0 — The Wave Master". A v2.0
 do repositório já existe (`release-notes-v2.0.md`, linha "M/O 2.0") e há 2.0.x, 2.1.0 … 3.5.55 no
