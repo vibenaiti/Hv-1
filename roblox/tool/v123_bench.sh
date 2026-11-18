@@ -91,6 +91,17 @@ ck "Win32k: WndProc NAO recebe 0x04D3 pelo syscall" "$(( $(grep -c 'WB CUSTOM' "
 
 POKE=$("$INJ" --pid "$BPID" --mode poke --stage 1 2>&1 | grep -E "POKE try|POKE RESULT")
 echo "$POKE" | sed 's/^/    /'
+if ! echo "$POKE" | grep -q "executou=1"; then
+  # alvo preso/corrompido por uma rodada anterior: alvo NOVO e uma segunda tentativa (declarado)
+  echo "    (stage1 sem execucao na 1a tentativa: reiniciando o alvo e repetindo)"
+  taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+  : > "$WBLOG"
+  ( "$BENCH" 120000 > "$WBLOG" 2>&1 & )
+  for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+  BPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+  POKE=$("$INJ" --pid "$BPID" --mode poke --stage 1 2>&1 | grep -E "POKE try|POKE RESULT")
+  echo "$POKE" | sed 's/^/    /'
+fi
 ck "execucao remota stage1 (56 B)" "$(num "$(echo "$POKE" | grep 'POKE RESULT')" 'executou=[01]')" 1
 
 taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1

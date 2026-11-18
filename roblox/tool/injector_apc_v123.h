@@ -345,27 +345,33 @@ static int v123_alive(DWORD pid, DWORD* exit_code) {
 // 9) CONTEXT round-trip: antes -> set -> readback (telemetria exata do pedido)
 // ------------------------------------------------------------------------------------------
 static void v123_context_roundtrip(HANDLE hp, DWORD tid, unsigned long long target_va, SysStubs* sy) {
+    (void)hp;
     HANDLE ht = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
                            THREAD_QUERY_INFORMATION, FALSE, tid);
     if (!ht) { printf("V123 CONTEXT: OpenThread err=%lu\n", GetLastError()); return; }
     unsigned long prev = 0;
     LONG st = sy->suspend(ht, &prev);
     if (st < 0) { printf("V123 CONTEXT: NtSuspendThread 0x%08lX\n", (unsigned long)st); CloseHandle(ht); return; }
-    CONTEXT c0; memset(&c0, 0, sizeof(c0)); c0.ContextFlags = CONTEXT_CONTROL;
-    LONG g0 = sy->getctx(ht, &c0);
-    CONTEXT nc; memset(&nc, 0, sizeof(nc)); nc.ContextFlags = CONTEXT_CONTROL;
+    // v1.23b: CONTEXT INTEGRAL (era CONTROL + Rip, o padrao malformado que corrompia a thread:
+    // Rsp/SegCs/SegSs zerados -> cs=0x23, rsp=0, Rip truncado no readback seguinte)
+    CONTEXT base; memset(&base, 0, sizeof(base));
+    base.ContextFlags = CONTEXT_ALL;
+    int g0 = GetThreadContext(ht, &base) ? 1 : 0;
+    CONTEXT nc; memcpy(&nc, &base, sizeof(nc));
+    nc.ContextFlags = CONTEXT_ALL;
     nc.Rip = (DWORD64)target_va;
     LONG s1 = sy->setctx(ht, &nc);
-    CONTEXT c1; memset(&c1, 0, sizeof(c1)); c1.ContextFlags = CONTEXT_CONTROL;
+    CONTEXT c1; memset(&c1, 0, sizeof(c1)); c1.ContextFlags = CONTEXT_ALL;
     LONG g1 = sy->getctx(ht, &c1);
-    printf("V123 CONTEXT tid=%lu before=0x%llX (getctx=0x%08lX) set=0x%llX (setctx=0x%08lX) "
-           "readback=0x%llX (getctx=0x%08lX) match=%d\n",
-           tid, (unsigned long long)c0.Rip, (unsigned long)g0, target_va, (unsigned long)s1,
+    printf("V123 CONTEXT tid=%lu before=0x%llX (get=%d) set=0x%llX (setctx=0x%08lX) "
+           "readback=0x%llX (getctx=0x%08lX) match=%d cs=0x%lX rsp=0x%llX\n",
+           tid, (unsigned long long)base.Rip, g0, target_va, (unsigned long)s1,
            (unsigned long long)c1.Rip, (unsigned long)g1,
-           ((unsigned long long)c1.Rip == target_va) ? 1 : 0);
-    // restaura o RIP de antes: nao deixar a thread apontando para o stub
-    CONTEXT rc; memset(&rc, 0, sizeof(rc)); rc.ContextFlags = CONTEXT_CONTROL;
-    rc.Rip = c0.Rip;
+           ((unsigned long long)c1.Rip == target_va) ? 1 : 0,
+           (unsigned long)c1.SegCs, (unsigned long long)c1.Rsp);
+    // restaura o contexto INTEGRAL: nenhum campo de controle fica zerado
+    CONTEXT rc; memcpy(&rc, &base, sizeof(rc));
+    rc.ContextFlags = CONTEXT_ALL;
     LONG s2 = sy->setctx(ht, &rc);
     printf("V123 CONTEXT restore setctx=0x%08lX\n", (unsigned long)s2);
     unsigned long p2 = 0;

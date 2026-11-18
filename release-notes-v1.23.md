@@ -198,7 +198,7 @@ mo-rbx-host.exe   ac91ef854332c49b645a182cfb0717dc4773f26d5e522dbf733f56e3851d0e
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2   (rebuilt: rbx_version.h 1.23)
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a   (sem rebuild)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3   (sem rebuild)
-injector_apc.exe  35394abd143fe001888d53b859c49c2c277c27b2acb90fc71347810bf407e679
+injector_apc.exe  59200a734001dc57754dc3d04ca6a6e257bba368c137053d5713e08c3fadce89
 win32k_bench.exe  5a99430aebcb18b54e147ff01f97bf6d3118fda08cee0870c3ca5033fc1d9b21
 ```
 
