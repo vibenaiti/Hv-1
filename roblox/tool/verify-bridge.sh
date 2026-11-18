@@ -74,7 +74,7 @@ grep -qE "SERVICE_RESOLVED: name=Players, remote_ref=0x[0-9A-F]+, cached=1" "$OF
 grep -qE "CFRAME_BRIDGE: target=0,100,0, remote_ref=0x[0-9A-F]+, write_ok=true \(mode=host, 12 floats, readback=ok\)" "$OFF_LOG"; ck "offline: CFRAME_BRIDGE write_ok+readback" $? 0
 grep -q "16 floats" "$OFF_LOG"; ck "offline: NAO escreve 16 floats (layout real = 12)" "$(grep -c '16 floats' "$OFF_LOG")" 0
 grep -q "readback_fail=0" "$OFF_LOG";                          ck "offline: nenhuma falha de readback" $? 0
-grep -q "EVENT_BRIDGED: signal=PlayerAdded, payload=instance, handler_invoked=true" "$OFF_LOG"; ck "offline: EVENT_BRIDGED com handler" $? 0
+grep -q "EVENT_BRIDGED: signal=PlayerAdded, src=0x[0-9A-F]*, payload=instance, handler_invoked=true" "$OFF_LOG"; ck "offline: EVENT_BRIDGED com handler" $? 0
 # invariante do briefing: nenhum objeto na VM sem contraparte no heap
 STATS=$(grep -o 'ACE STATS created=[0-9]* slots=[0-9]*' "$OFF_LOG" | head -1)
 CRE=$(echo "$STATS" | sed -n 's/.*created=\([0-9]*\).*/\1/p')
@@ -101,7 +101,7 @@ grep -q "attach-UM pid=$TPID" "$LIVE_LOG";                     ck "live: canal U
 grep -qE "SERVICE_RESOLVED: name=Players, remote_ref=0x[0-9A-F]+, cached=0 \(heap=client\)" "$LIVE_LOG"; ck "live: Service Router no DataModel do alvo" $? 0
 grep -q "ACE MODE live=true" "$LIVE_LOG";                      ck "live: ace confirma modo cliente" $? 0
 grep -qE "CFRAME_BRIDGE: target=0,100,0, remote_ref=0x[0-9A-F]+, write_ok=true \(mode=client, 12 floats, readback=ok\)" "$LIVE_LOG"; ck "live: CFrame escrito na memoria do alvo" $? 0
-grep -q "EVENT_BRIDGED: signal=PlayerAdded, payload=instance, handler_invoked=true" "$LIVE_LOG"; ck "live: evento do alvo traduzido" $? 0
+grep -q "EVENT_BRIDGED: signal=PlayerAdded, src=0x[0-9A-F]*, payload=instance, handler_invoked=true" "$LIVE_LOG"; ck "live: evento do alvo traduzido" $? 0
 # o handler recebeu EXATAMENTE o objeto que o alvo criou: a VA do payload tem de bater com a do alvo
 TREF=$(grep -o 'PLAYER_ADDED name=Jogador2 ref=0x[0-9A-F]*' "$TGT_LOG" | sed 's/.*ref=//')
 LREF=$(grep -o 'ACE EVENT got=1 mode=live payload=Jogador2 (0x[0-9A-F]*)' "$LIVE_LOG" | sed 's/.*(//; s/)//')
