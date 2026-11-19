@@ -23,6 +23,9 @@ k32.VirtualQueryEx.restype = C.c_size_t
 PID = int(sys.argv[1]) if len(sys.argv) > 1 else 27568
 MAXPAGES = int(sys.argv[2]) if len(sys.argv) > 2 else 30000
 NEEDLE = sys.argv[3].encode() if len(sys.argv) > 3 else b"Signal"
+# v1.35 P5: o criterio de campo `len` em -8/-12/-16 NAO detecta o alvo sintetico (INSTRUMENTO_INVALIDO).
+# Regra que sobreviveu ao controle: o identificador tem de estar NUL-delimitado dos dois lados.
+NULDL = b"\x00" + NEEDLE + b"\x00"
 PAGE = 4096
 
 
@@ -40,7 +43,7 @@ def main():
     addr, mbi = 0, MBI()
     regions = []
     while k32.VirtualQueryEx(h, C.c_void_p(addr), C.byref(mbi), C.sizeof(mbi)):
-        if (mbi.State == 0x1000 and mbi.Type == 0x20000 and mbi.RegionSize >= 0x10000
+        if (mbi.State == 0x1000 and mbi.Type == 0x20000 and mbi.RegionSize >= 0x1000
                 and mbi.Protect in (0x04, 0x40, 0x08)):
             regions.append((mbi.BaseAddress or 0, mbi.RegionSize))
         addr = (mbi.BaseAddress or 0) + mbi.RegionSize
@@ -62,18 +65,10 @@ def main():
             pages += 1
             b = buf.raw
             window.append((a, b))
-            i = b.find(NEEDLE)
+            i = b.find(NULDL)
             while i != -1:
-                ok = False
-                for back in (8, 12, 16):
-                    if i - back >= 0:
-                        ln = struct.unpack_from("<Q", b, i - back)[0]
-                        if ln == len(NEEDLE):
-                            ok = True
-                            break
-                if ok:
-                    tstrings.append((a + i, back))
-                i = b.find(NEEDLE, i + 1)
+                tstrings.append((a + i + 1, 0))       # VA do texto, sem depender de campo len
+                i = b.find(NULDL, i + 1)
         if pages >= MAXPAGES:
             break
 

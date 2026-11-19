@@ -41,7 +41,7 @@ def main():
     regions = []
     mbi = MBI()
     while k32.VirtualQueryEx(h, C.c_void_p(addr), C.byref(mbi), C.sizeof(mbi)):
-        if (mbi.State == 0x1000 and mbi.Type == 0x20000 and mbi.RegionSize >= 0x10000
+        if (mbi.State == 0x1000 and mbi.Type == 0x20000 and mbi.RegionSize >= 0x1000
                 and mbi.Protect in (0x04, 0x40, 0x08)):          # RW, RW+guard-write, WC
             regions.append((mbi.BaseAddress or 0, mbi.RegionSize))
         addr = (mbi.BaseAddress or 0) + mbi.RegionSize
