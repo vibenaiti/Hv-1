@@ -17,14 +17,14 @@ JANELA=${2:-60}
 LOG="${TMPDIR:-/tmp}/hv126_rate"
 mkdir -p "$LOG" 2>/dev/null
 
-mortas=0; vivas=0
+mortas=0; vivas=0; sem_alvo=0
 for i in $(seq 1 "$N"); do
   taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
   f="$LOG/run$i.log"; : > "$f"
   ( "$BENCH" 900000 > "$f" 2>&1 & )
   for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$f" && break; sleep 0.4; done
   pid=$(grep -o "pid=[0-9]*" "$f" | head -1 | cut -d= -f2)
-  if [ -z "${pid:-}" ]; then echo "HV126 RATE run=$i SEM_ALVO"; continue; fi
+  if [ -z "${pid:-}" ]; then echo "HV126 RATE run=$i SEM_ALVO"; sem_alvo=$((sem_alvo+1)); continue; fi
   "$INJ" --pid "$pid" --mode map --dll "$DLL" --peb-register > "$LOG/run$i.map" 2>&1
   dmap=$(grep -oE "dllmain_retornou=[01]" "$LOG/run$i.map" | head -1)
   morreu="vivo"
@@ -42,5 +42,9 @@ for i in $(seq 1 "$N"); do
   taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 done
 
-echo "HV126 RATE total=$N mortas=$mortas vivas=$vivas janela=${JANELA}s"
-[ "$mortas" -eq 0 ] && echo "HV126 RATE VERDICT nao morreu em $N/$N" || echo "HV126 RATE VERDICT morreu em $mortas/$N"
+echo "HV126 RATE total=$N mortas=$mortas vivas=$vivas sem_alvo=$sem_alvo janela=${JANELA}s"
+if [ "$sem_alvo" -gt 0 ]; then
+  echo "HV126 RATE FAIL: $sem_alvo de $N rodadas nao mediram (alvo nao subiu)"
+  exit 2
+fi
+if [ "$mortas" -gt 0 ]; then echo "HV126 RATE VERDICT morreu em $mortas/$N"; else echo "HV126 RATE VERDICT nao morreu em $N/$N"; fi
