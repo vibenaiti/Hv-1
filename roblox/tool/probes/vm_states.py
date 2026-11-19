@@ -90,10 +90,26 @@ def main():
                     else:
                         break
                 if nonascii >= 6 and printable >= 8:      # cabecalho binario + texto legivel
-                    cands.append((L, P, ts, txt[:printable].decode("latin1")))
+                    # v1.35: layout por uso — procurar campo que aponte para pilha plausivel
+                    # (StkId/TValue: tag de tipo em 0..9 com passo 16 bytes)
+                    lay = []
+                    for lo2 in range(0, 0x400, 8):
+                        v = struct.unpack_from("<Q", b, i + lo2)[0] if (i + lo2 + 8) <= len(b) else 0
+                        if v < 0x10000 or v % 8 or v > 0x7FFFFFFFFFFF:
+                            continue
+                        sb = rd(v, 0x80)
+                        if not sb:
+                            continue
+                        tags = [sb[k] for k in range(0, 0x80, 16)]
+                        ok_tags = sum(1 for t in tags if t <= 9)
+                        if ok_tags >= 5:
+                            lay.append((lo2, v, ok_tags))
+                    cands.append((L, P, ts, txt[:printable].decode("latin1"), lay))
     print(f"STATES pid={PID} regs={R_FROM}..{R_TO} paginas={pages} candidatos={len(cands)}")
-    for L, P, ts, s in cands[:12]:
-        print(f"STATES pid={PID}   L=0x{L:X} l_G=0x{P:X} tstring=0x{ts:X} texto={s!r}")
+    for L, P, ts, s, lay in cands[:12]:
+        print(f"STATES pid={PID}   L=0x{L:X} l_G=0x{P:X} tstring=0x{ts:X} texto={s!r} campos_pilha={len(lay)}")
+        for off2, v2, n2 in lay[:3]:
+            print(f"STATES pid={PID}     campo_+0x{off2:X} -> 0x{v2:X} (tags_ok={n2}/8)")
     print(f"STATES pid={PID} VERDICT candidatos_semanticos={len(cands)} cobertura_MB={pages * 4 // 1024}")
     return 0 if cands else 3
 
