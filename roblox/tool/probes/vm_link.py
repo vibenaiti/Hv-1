@@ -87,6 +87,7 @@ def main():
     # Criterio apertado: o campo tem de apontar para a PAGINA que contem o slot do balde de hash.
     lo = min(s for s, _ in refs) & ~0xFFF
     hi = (max(s for s, _ in refs) | 0xFFF) + 1
+    slot_set = set(s for s, _ in refs)               # v1.35 R5.2: enderecos exatos dos slots do balde
 
     # 2+3) candidatos e teste de ligacao
     cands = []
@@ -112,7 +113,7 @@ def main():
                 continue
             for off in range(0, 0x400, 8):
                 v = struct.unpack_from("<Q", cb.raw, off)[0]
-                if lo <= v <= hi:
+                if v in slot_set:                    # v1.35 R5.2: tem de ser o SLOT do balde, nao a pagina
                     linked.append((L, off, v))
                     break
     print(f"LINK pid={PID} candidatos_k0={len(cands)} regiao_tabela=[0x{lo:X},0x{hi:X})")

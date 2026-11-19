@@ -33,6 +33,8 @@ int main(int argc, char** argv) {
     unsigned long long* b = (unsigned long long*)BUCKET;
     b[0] = (unsigned long long)(s + 1);       // VA do texto "Signal"
     b[1] = (unsigned long long)(s + 1);
+    // v1.35 R5.2: o global_State tem de APONTAR para o balde, senao o controle nao testa a ligacao
+    *(unsigned long long*)(G + 0x18) = (unsigned long long)BUCKET;
 
     printf("SYNTH pid=%lu L=0x%llX l_G=0x%llX tstring_texto=0x%llX bucket=0x%llX\n",
            GetCurrentProcessId(),
