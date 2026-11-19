@@ -12,9 +12,9 @@ INNER=${1:-4}
 GAP=${2:-15}
 PY="C:/Program Files/Blender Foundation/Blender 5.3/5.3/python/bin/python.exe"
 
-pid=$(tasklist /fi "imagename eq RobloxPlayerBeta.exe" /fo csv /nh 2>/dev/null \
+pid=$(tasklist /fi "imagename eq ${HV_CLIENT_IMAGE:-RobloxPlayerBeta.exe}" /fo csv /nh 2>/dev/null \
       | awk -F'","' '{print $2}' | tr -d '"' | head -1)
-if [ -z "${pid:-}" ]; then echo "CLIENT_READY pid=NENHUM (RobloxPlayerBeta.exe nao esta' rodando)"; exit 2; fi
+if [ -z "${pid:-}" ]; then echo "CLIENT_READY pid=NENHUM (${HV_CLIENT_IMAGE:-RobloxPlayerBeta.exe} nao esta' rodando)"; exit 2; fi
 
 i=1
 while [ "$i" -le "$INNER" ]; do

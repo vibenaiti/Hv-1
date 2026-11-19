@@ -81,3 +81,12 @@ tree limpo (0) · HEAD == origin/main
 Entrar em um place/jogo com o cliente já vivo (o `place_id` deixar de ser `None`/`datamodel=0`). A
 partir daí a rodada é: `bash roblox/tool/probes/client_ready.sh` (espera sem sleep cego) → itens 2-5 em
 sequência, e o aceite passa a ser verificável check a check com o pid em cada linha.
+
+## 7. Nao-vacuidade do instrumento novo (provada rodando)
+
+```
+HV_CLIENT_IMAGE=NaoExiste.exe bash probes/client_ready.sh 1 0   -> "CLIENT_READY pid=NENHUM (NaoExiste.exe nao esta' rodando)"  rc=2
+bash probes/client_ready.sh 1 0                                 -> VERDICT MENU_OU_LOADING (pid=27568 dm=0)                     rc=1
+```
+
+Ou seja: o probe distingue os tres estados (fechado=2, menu/loading=1, jogando=0) e nao "passa" sozinho.
