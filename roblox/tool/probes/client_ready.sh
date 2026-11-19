@@ -33,8 +33,10 @@ print('ok=%s place_id=%s datamodel=%s regions=%s readable=%s' % (
     ok=True\ place_id=*) case "$line" in *place_id=0\ *) ;; *) echo "CLIENT_READY VERDICT jogando (pid=$pid)"; exit 0;; esac ;;
   esac
   if [ "$i" -lt "$INNER" ]; then
-    # espera limitada, sem sleep no comando do agente: poll curto em bash
-    n=0; while [ "$n" -lt "$((GAP*10))" ]; do n=$((n+1)); done
+    # espera limitada, sem forkar processo e sem queimar CPU: read -t num fluxo que NAO da' EOF
+    # (/dev/null retorna na hora, medido: duracao_s=0 com GAP=3) — /dev/zero mantem o read bloqueado ate'
+    # o timeout vencer.
+    read -t "$GAP" -r _ < /dev/zero 2>/dev/null || true
   fi
   i=$((i+1))
 done
