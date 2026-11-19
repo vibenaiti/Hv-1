@@ -29,6 +29,15 @@ int main(int argc, char** argv) {
     s[0] = 0; memcpy(s + 1, "Signal", 6); s[7] = 0;
     *(unsigned long long*)(L + 0x18) = (unsigned long long)(TS + 0x40);
 
+    // v1.35: TString FIEL ao layout medido (cabecalho binario 0x10 + texto em +0x10),
+    // senao o controle de vm_states (I-S) nao tem o que detectar.
+    unsigned char* T2 = (unsigned char*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(T2, 0, 0x1000);
+    *(unsigned long long*)(T2 + 0x00) = (unsigned long long)BUCKET;      // ponteiro de modulo/next
+    *(unsigned long long*)(T2 + 0x08) = 0x860042193C530676ULL;           // hash nao-ASCII
+    memcpy(T2 + 0x10, "reservationToken", 16);                          // texto em +0x10
+    *(unsigned long long*)(L + 0x68) = (unsigned long long)T2;           // campo que a funcao de erro le
+
     // balde: dois slots adjacentes apontando para o TString
     unsigned long long* b = (unsigned long long*)BUCKET;
     b[0] = (unsigned long long)(s + 1);       // VA do texto "Signal"
