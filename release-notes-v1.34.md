@@ -1,0 +1,103 @@
+# HV-1 v1.34 — Sem edge bloqueante: F1 medido no cliente (3/6), e a classe de busca da VM mudou por medição
+
+**Sem bump** (S6 não verde). Rodada executada com escada de rotas: nada parou por Gate 0.
+
+## Tabela de rotas (obrigatória)
+
+| objetivo | rota | tentativas | resultado medido | número | próxima rota | motivo |
+|---|---|---|---|---|---|---|
+| E1 contexto | R1 cliente em jogo | 1 | reprovado | rc=1, dm=0, regions=1572, readable=81.162.240 | **R2 (menu)** | Gate 0 != 0 |
+| E1 contexto | R2 cliente em menu | 1 | **parcial** | canal UM ok; read PlaceId=0, Color3.R=1; workspace nil | E1-R3 p/ mecânica | menu não tem DataModel |
+| E1 contexto | R3 bancada | — | não usado nesta rodada | — | — | F1/F2 exigem alvo real |
+| F1 (S2) | `--profile client` no cliente | 1 | **3 pass / 3 fail** | 0/4 serviços (`absent_no_datamodel`), latência 0 | repetir com DataModel | mede o menu, não o gate |
+| E2-VM | **R1 xref por strings (offline)** | 1 | **0 candidatos** | 25 alvos de string, **0** xrefs; `.text` 105.075.712 B | **R3 (memória)** | `.text` CIFRADO no disco |
+| E2-VM | R2 vtable/assinatura | 0 | não executada | — | depois de R3 | depende de layout provado |
+| E2-VM | **R3 heap/código em memória** | 1 | **viável** | 1287 páginas legíveis de 4096 (31,4%), **11.942** prólogos, **15.932** `sub rsp` | continuar R3 | código decifrado em memória |
+| E2-VM | R4 fontes auxiliares | 1 | **0** | 0 PDB no diretório, 0 strings `Luau x.y` | — | build sem símbolos |
+| E3 entrega | R1..R5 | 0 | não executadas | — | após E2 verde | sem `lua_State` localizado |
+| E4 efeito | canário externo | 0 | não executado | — | após E3 | — |
+
+## 1. O achado que muda o plano: o `.text` do cliente está CIFRADO em disco
+
+Censo de opcodes (instrumento validado por opcodes onipresentes, não por suposição):
+
+```
+                     disco (.text 105.075.712 B)   memória (.text, 16 MB varridos)
+48 89 5C 24 (prólogo)            0                        11.942
+48 83 EC    (sub rsp)            7                        15.932
+55 48 8B EC (prólogo rbp)        0                        —
+```
+
+Ou seja: **nenhuma xref estática é possível** — não porque o instrumento estivesse cego (a versão
+anterior só aceitava REX `48`; corrigi para `48/4C/49/4D` com `8D/8B` e o total de RIP-relativos no
+`.text` subiu de 398 para… continuou implausível), mas porque **não há código legível no arquivo**. As
+strings de erro do Luau estão em `.rdata` (25 alvos), o código não.
+
+## 2. R1 — 0 candidatos, com causa medida
+
+```
+R1 STRING 'attempt to index' 3 | 'attempt to call' 1 | 'attempt to compare' 1 | 'stack overflow' 6
+R1 STRING 'attempt to perform arithmetic' 2 | 'Luau' 8 | 'table index is nil' 1 | 'invalid option' 3
+R1 ALVOS_RVA=25  R1 XREFS=0 (sitios distintos)  R1 RIP_REL_TOTAL=398
+R4 arquivos_pdb=0  R4 strings_versao_luau=0
+VM_LOCATE VERDICT candidatos_R1=0
+```
+
+## 3. R3 — viável, e com números
+
+```
+RPM 8 MB de uma vez: ok=0 bytes=57344 err=299 (ERROR_PARTIAL_COPY)   -> leitura tem de ser por pagina
+R3 paginas_ok=1287 paginas_ilegiveis=2809 janela_MB=16 taxa_leitura=31.4%
+R3 prologos=11942 sub_rsp=15932
+R3 VERDICT TEXT_DECIFRADO_LEGIVEL (rota R3 viavel)
+```
+
+Consequência: o localizador da VM tem de operar **em memória, página a página** (31,4% das páginas do
+primeiro 16 MB são legíveis; as demais recusam leitura, coerente com o protetor). É a rota que a medição
+elegeu.
+
+## 4. F1/F2/F3 — estado medido (parciais, sem bloqueio de rodada)
+
+- **F1**: 3/6 no perfil client contra o cliente — canal UM ok, CFrame+readback ok, alvo vivo ok; falham
+  4/4 serviços (`reason=absent_no_datamodel` nos 4) e latência (0 amostras, sem evento do cliente em menu).
+- **F2**: read parcial (PlaceId ok v=0, Color3.R ok v=1, `workspace.Name` nil). Write não medido:
+  sem DataModel, a rota é "Part por VA conhecida" e **não tenho VA de Part** em sonda anterior — o
+  próprio `--exec` não expõe um acessor de VA. Fica registrado como falta de insumo, não como falha.
+- **F3**: não medido. Bloqueio real é E2 (nenhum `lua_State` localizado ainda), não o Gate 0.
+
+## 5. Distância residual (6 pré-condições)
+
+| # | pré-condição | v1.33 | v1.34 | mudou por |
+|---|---|---|---|---|
+| 1 | Gate 0 | 0 | 0 | rc=1 (regions=1572) |
+| 2 | âncora/localização da VM | 0 | 0 | **rota mudou**: R1 impossível (texto cifrado) → R3 viável (31,4% legível) |
+| 3 | canário com efeito externo | 0 | 0 | não executado (sem E2) |
+| 4 | write no cliente | 0 | 0 | sem VA de Part / sem DataModel |
+| 5 | loader aceita o blob | 0 | 0 | sem E2 |
+| 6 | script na VM do cliente | 0 | 0 | sem E2/E3 |
+
+**0/6 = 100%**, agora com **1 de 2** pré-condições de engenharia com rota provada viável (era 0 de 2).
+
+## 6. Pontos fracos auto-declarados (com número)
+
+1. R1 rodou **2 vezes** (instrumento corrigido no meio): a primeira com REX só `48` (0 xrefs), a segunda
+   com `48/4C/49/4D`+`8D/8B` (0 xrefs). O `RIP_REL_TOTAL=398` em 105 MB é o próprio sinal de que não há
+   código legível — mas também significa que **não provei** ausência de xref; provei ausência de *código*.
+2. Varri só os **primeiros 16 MB** do `.text` em memória (de 105 MB): 31,4% de legibilidade é uma medida
+   dessa janela, não do módulo inteiro.
+3. O censo de páginas ilegíveis não distingue "página não mapeada" de "página com acesso negado" — uso o
+   erro 299 agregado.
+4. F2-write ficou sem insumo (nenhuma VA de Part em sonda anterior): **0 de 3** tentativas de write.
+
+## 7. O que NÃO foi entregue
+
+- F1 completo (0/4 serviços), F2-write, F3 inteiro.
+- E3 (5 rotas de entrega) e E4 (canário) não iniciados: dependem de E2.
+- Bump e consolidação v1.28-v1.34 (S8 exige S6 verde).
+
+## 8. Arquivos desta rodada
+
+```
+roblox/tool/probes/vm_locate.py    (novo: classes R1 e R4, offline, exit 3 = 0 candidatos)
+release-notes-v1.34.md             (este laudo)
+```
