@@ -726,6 +726,36 @@ int main(int argc, char** argv) {
                 if (!done) printf("V127 SEH_REGISTERED ok=0 (nao foi possivel chamar no alvo)\n");
             }
         }
+        V127Shm vsh; V127VehLog VLOG; int vlog_ok = 0;
+        memset(&vsh, 0, sizeof(vsh)); memset(&VLOG, 0, sizeof(VLOG));
+        if (veh_on) {
+            if (v127_shm_prepare(&vsh, hp)) {
+                HMODULE k32m3 = GetModuleHandleA("kernel32.dll");
+                FARPROC av3 = k32m3 ? GetProcAddress(k32m3, "AddVectoredExceptionHandler") : NULL;
+                FARPROC tk3 = k32m3 ? GetProcAddress(k32m3, "GetTickCount64") : NULL;
+                unsigned long long k32t3 = v123_module(mods, nmods, "kernel32.dll");
+                unsigned long long fn_av3 = (av3 && k32t3) ? k32t3 + ((unsigned long long)(uintptr_t)av3 - (unsigned long long)(uintptr_t)k32m3) : 0;
+                unsigned long long fn_tk3 = (tk3 && k32t3) ? k32t3 + ((unsigned long long)(uintptr_t)tk3 - (unsigned long long)(uintptr_t)k32m3) : 0;
+                unsigned long long hc3 = 0; int hs3 = 0;
+                if (v127_veh_handler(hp, vsh.remote, fn_tk3, &hc3, &hs3)) {
+                    void* sl3 = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    unsigned long long sl3va = (unsigned long long)(uintptr_t)sl3;
+                    unsigned long long ntb3 = v127_nt_base(hp);
+                    static V123Cand ch3[4];
+                    int nc3 = v123_wait_candidates(pid, ntb3, ch3, 4);
+                    int ins3 = 0;
+                    for (int ci = 0; ci < nc3 && ci < 3 && !ins3; ci++) {
+                        if (v127_call_capture3(hp, ch3[ci].tid, fn_av3, 1, hc3, 0, sl3va, ch3[ci].rip, &sy)) {
+                            for (int w = 0; w < 20 && !ins3; w++) {
+                                unsigned long long rv = 0; Sleep(50);
+                                if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)sl3va, &rv, 8, NULL) && rv) ins3 = 1;
+                            }
+                        }
+                    }
+                    printf("V127 VEH_MAP instalado=%d cands=%d\n", ins3, nc3);
+                }
+            }
+        }
         if (peb_register) {
                     wchar_t wname[64]; memset(wname, 0, sizeof(wname));
                     const char* slash = strrchr(dll, '\\');
@@ -811,6 +841,18 @@ int main(int argc, char** argv) {
             }
             printf("V124 DLLMAIN_RET ret=0x%llX progresso=%llu (0=nao entrou, 1=entrou e nao voltou, 2=voltou) observado=%d\n",
                    rv, mk, obs);
+        }
+        if (veh_on) {
+            vlog_ok = v127_veh_read(&vsh, &VLOG);
+            printf("V127 VEH_MAP leitura=%s handler_entrou=0x%llX\n",
+                   vlog_ok ? "OK" : "LEITURA_INVALIDA", vlog_ok ? VLOG.entered : 0ULL);
+            if (vlog_ok) {
+                unsigned long long ntlo3 = v127_nt_base(hp), nthi3 = ntlo3 ? ntlo3 + 0x200000ULL : 0;
+                v127_classify(&VLOG, m.base, m.base + m.size,
+                              stub_used ? stub_used : 0, stub_used ? stub_used + 0x2000 : 0, ntlo3, nthi3);
+            } else {
+                printf("V127 VEH_MAP CAUSA_NAO_ISOLADA (handler nao completou a gravacao)\n");
+            }
         }
         printf("V124 RESULT dllmain_retornou=%d evento_nomeado=%s sinalizado=%d base=0x%llX entry=0x%llX "
                "secoes=%d relocs=%d imports=%d alive_after=%d exit=0x%lX\n",

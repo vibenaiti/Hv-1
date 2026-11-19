@@ -90,7 +90,7 @@ mo-rbx-host.exe   632c67c6061a28cd971caad23a87f4516cbec7fc71ee7309055c95b7133c2d
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-injector_apc.exe  adc0aeea52236f17498c9aafca65ba1aca6a47a5e03de4e8dcd662a554773405
+injector_apc.exe  0b7434e458b8780b27b53ef32cb79ebac04009a1544cb5d3f06ebff30cfc0724
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
 ```
 
@@ -187,3 +187,71 @@ sintetica derruba. O conserto foi trocar a FONTE da base (PEB), nao "consertar" 
 4. **Entrada LDR completa** (`hModule`, `ObsoleteLoadCount`, `TimeDateStamp`, `HashLinks`): nao feita;
    e' o que destrava a auto-descoberta por PEB.
 5. **Cliente Roblox**: proibido por contrato ate' M2+M3 verdes; nao tocado.
+
+## v1.27c — M2 VERDE (o off-by-one era meu) + M3 com causa nomeada e hipotese unica testada
+
+### M2 — controle negativo provado
+
+Causa do "handler entra mas nao completa": o **meu emissor** calculava `mov [rip+disp32], r64` como 6
+bytes, mas REX+opcode+ModRM+disp32 = **7** — todas as escritas caiam 1 byte depois do slot
+(`VEH_DUMP` mostrou o marcador em `buf+0x59` quando a intencao era `buf+0x58`). Corrigido (`instr + 7`)
+e o controle negativo passa:
+
+```
+V127 VEH_SHARE marcador_local=0x5A5A5A5A (exato; antes 0x5A5A5A5A00)
+V127 VEH_LOG EXCEPTION_CODE=0xC0000005 rip=0x2067E52020A rsp=0x88A23CFAC8 tid=26072 ts=435180718
+             count=1 param0=0x0 param1=0xDEAD0000 handler_entrou=0x5A5A5A5A class=[STUB]
+```
+
+`param1=0xDEAD0000` e' exatamente o endereco que o stub de controle dereferenciou: a captura e' fiel e
+**sobrevive a morte do host** (secao compartilhada com `ViewShare=1`; com `InheritDisposition=2` — que
+era o valor passado no v1.20/1.27a — o marcador ficava invisivel do nosso lado).
+
+### M3 — uma hipotese, condicionada a classificacao do RIP
+
+Crash real mapeado com o VEH instalado (`--mode map --veh`):
+
+```
+V127 STUB_OBS progresso=1 host_morreu_em_ms=200
+V127 VEH_LOG EXCEPTION_CODE=0xC0000005 rip=0x7FFDB9C0ADBD rsp=0x164F34EE18 tid=16264
+             param0=0x0 param1=0xFFFFFFFFFFFFFFFF class=[OTHER]
+```
+
+`rip = ntdll + 0x1ADBD`. Nomeando o RVA (`probes/ida_rva.py`, export table da ntdll de disco):
+export anterior `0x1A9E0 RtlDosApplyFileIsolationRedirection_Ustr` (+0x3DD), posterior
+`0x1AEE0 RtlDosPathNameToRelativeNtPathName_U_WithStatus` — e os bytes no local exato sao
+**`0F 28 44 24 50` = `movaps xmm0,[rsp+0x50]`**, carga alinhada de 16 B. Ou seja: **fault de
+alinhamento de pilha dentro do caminho de resolucao de caminho do loader**.
+
+Hipotese unica: o stub de execucao montava a pilha errada — 5 pushes deixam `rsp%16==0` e o callee tem
+de ver `8`; eu fazia `sub rsp,0x28` (deveria ser `0x20`). Os stubs que sempre funcionaram
+(`TlsAlloc` -> 19, `RtlAddFunctionTable` -> ret=1) usam `0x20`; so' os de execucao do DllMain usavam
+`0x28`. Corrigido nos dois construtores (`v124_dllmain_stub`, `v125_entry_stub`).
+
+**Veredito "o codigo mudou?"** — codigo igual (`0xC0000005`), mas **local e estagio mudaram**:
+
+```
+antes:  rip=ntdll+0x1ADBD (movaps do loader)   dllmain_retornou=0
+depois: rip=base_mapped+0xC8EFC  param1=0x4    dllmain_retornou=1  <- o DllMain RETORNA
+        V127 VEH_RANGES mapped=[0x256939C0000,0x25693BD7000) stub=[0x25692810200,0x25692812200)
+        V127 VEH_LOG ... param0=0x0 param1=0x4 handler_entrou=0x5A5A5A5A class=[MAPPED]
+        V124 RESULT dllmain_retornou=1 ... alive_after=0 exit=0xC0000005
+```
+
+Leitura: o init passa pelo loader (alinhamento resolvido), o `DllMain` **retorna** (o stub sinaliza o
+evento depois dele), e a falta remanescente e' **leitura de `[4]`** dentro da propria imagem mapeada —
+assinatura de dereferencia de ponteiro nulo (`[NULL+4]`) em codigo da DLL. Progresso parcial medido,
+proxima iteracao informada: o que a DLL espera encontrar preenchido (host/estado) e ainda nao existe.
+
+### O que NAO foi entregue (atualizado)
+
+1. **Falta remanescente NAO eliminada**: leitura de `[4]` em `base_mapped+0xC8EFC` (param0=0, param1=0x4).
+   Nomear o ponto exato exige o mapa de simbolos da `hv1_native.dll` (privada) ou desmontagem do RVA
+   0xC8EFC — nao feito.
+2. **Entrada LDR completa** (hModule/ObsoleteLoadCount/TimeDateStamp/HashLinks): nao feita; a
+   auto-descoberta por PEB segue fora do caminho padrao.
+3. **Cliente Roblox**: nao tocado (regra do dono). A bancada ainda morre ao final do init, entao
+   `alive_60s=1` (criterio de sucesso do caminho B) ainda **nao** e' verdadeiro.
+4. **Ponto fraco do instrumento**: quando um mesmo alvo recebe mais de uma tentativa de map, as faixas
+   impressas no `VEH_RANGES` podem ser de outra tentativa (na 1a corrida com `--veh` o `class=[MAPPED]`
+   saiu com base de outra execucao); a corrida citada acima e' internamente consistente.

@@ -401,7 +401,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
                                         // crash do injetor logo apos imprimir EXEC_STUB
     c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;                     // push rax,rcx,rdx
     c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;      // push r8,r9
-    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x28;      // sub rsp,0x28
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x20;   // v1.27c: 5 pushes deixam rsp%16==0; o callee precisa ver 8 -> 0x20 (0x28 desalinhava e o movaps do loader tomava AV)      // sub rsp,0x28
     c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &hinst, 8); k += 8;  // mov rcx, hinst
     c[k++] = 0xBA; { unsigned int one = 1; memcpy(c + k, &one, 4); } k += 4;   // mov edx, DLL_PROCESS_ATTACH
     c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;                     // xor r8, r8
@@ -425,7 +425,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
         c[k++] = 0xFF; c[k++] = 0xD0;
     }
-    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x28;      // add rsp,0x28
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x20;   // v1.27c: par do sub acima      // add rsp,0x28
     c[k++] = 0x41; c[k++] = 0x59; c[k++] = 0x41; c[k++] = 0x58;      // pop r9,r8
     c[k++] = 0x5A; c[k++] = 0x59; c[k++] = 0x58;                     // pop rdx,rcx,rax
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
@@ -623,7 +623,7 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
     unsigned char c[256]; int k = 0;
     c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;
     c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;
-    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x28;
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x20;   // v1.27c: 5 pushes deixam rsp%16==0; o callee precisa ver 8 -> 0x20 (0x28 desalinhava e o movaps do loader tomava AV)
     for (int i = 0; i < tls_n && i < 8; i++) {
         unsigned long long cb = tls[i];
         c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &hinst, 8); k += 8;
@@ -643,7 +643,7 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
         c[k++] = 0xFF; c[k++] = 0xD0;
     }
-    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x28;
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x20;   // v1.27c: par do sub acima
     c[k++] = 0x41; c[k++] = 0x59; c[k++] = 0x41; c[k++] = 0x58;
     c[k++] = 0x5A; c[k++] = 0x59; c[k++] = 0x58;
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
@@ -823,7 +823,9 @@ static void v127e_store_rip(V127Emit* e, unsigned long long target, int reg) {
     static const unsigned char rex[5] = { 0x48, 0x48, 0x48, 0x4C, 0x4C };
     unsigned long long instr = e->base + (unsigned long long)e->n;
     v127e_b(e, rex[reg]); v127e_b(e, 0x89); v127e_b(e, op2[reg]);
-    int disp = (int)((long long)target - (long long)(instr + 6));
+    int disp = (int)((long long)target - (long long)(instr + 7));   // v1.27c: REX+opcode+ModRM+disp32 = 7
+                                                                    // (com 6 o alvo saia +1 byte: foi o
+                                                                    // off-by-one medido no VEH_DUMP)
     memcpy(e->p + e->n, &disp, 4); e->n += 4;
 }
 
