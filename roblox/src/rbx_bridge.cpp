@@ -1636,6 +1636,11 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "stats",        l_br_sig_stats);
     RBX_REG(S, "connect",      l_br_sig_connect);
     lua_setfield(S, -2, "signal");
+    // v1.31: pid do processo na propria tabela hv1 — exigencia do dono: "toda medida com pid na linha".
+    // Antes os baits imprimiam game.PlaceId (0 no host/bancada) no campo pid.
+    lua_pushstring(S, "pid");
+    lua_pushinteger(S, (lua_Integer)GetCurrentProcessId());
+    lua_settable(S, -3);
     lua_pop(S, 1);
 }
 

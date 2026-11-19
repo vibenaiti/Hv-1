@@ -94,6 +94,11 @@ hash_in_notes() { grep -F "$1" "$NOTES" | grep -v "INVALIDO" | grep -oE "[0-9a-f
 ck "nota host"          "$(hash_in_notes 'mo-rbx-host.exe')" "$(sha "$HOST")"
 ck "nota ui"            "$(hash_in_notes 'mo-rbx-ui.exe')"   "$(sha "$UI")"
 ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
+# v1.31 D2: estes dois pares NAO eram comparados (passavam verde com a nota divergindo do disco).
+# Medido antes: hv1_native.dll nota=ca3193e2... vs disco=b3c5e0fb... (DIVERGE); bridge_target.exe
+# nao tinha linha na nota (NOTA_SEM_HASH). Custo: +2 checks (verify-all 12 -> 14 em menu).
+ck "nota hv1_native.dll" "$(hash_in_notes 'hv1_native.dll')" "$(sha "C:/hv/hv1_native.dll")"
+ck "nota bridge_target.exe" "$(hash_in_notes 'bridge_target.exe')" "$(sha "C:/hv/bridge_target.exe")"
 
 echo "== sintaxe dos artefatos Python (py_compile) =="
 "$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \

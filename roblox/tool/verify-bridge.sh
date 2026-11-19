@@ -24,7 +24,14 @@ PASS=0; FAIL=0; SKIP=0
 ck() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS $1 ($2)"; else FAIL=$((FAIL+1)); echo "FAIL $1 got=[$2] want=[$3]"; fi; }
 sk() { echo "SKIP $*"; SKIP=$((SKIP+1)); }
 
-if [ "${1:-}" != "--no-build" ]; then
+# v1.31 D3: dois perfis explicitos. bench = 34 checks (default, comportamento historico).
+# client = subconjunto declarado, SEM nada herdado do roteiro da bancada (nao existe TARGET NOW nem
+# 2o jogador em t+late, logo nao ha' como virar SKIP silencioso nem verde por omissao).
+PROFILE=bench
+case " $* " in *" --profile client "*) PROFILE=client;; esac
+[ -n "${HV_BRIDGE_PROFILE:-}" ] && PROFILE="$HV_BRIDGE_PROFILE"
+
+if [ "${1:-}" = "--no-build" ] || [ "${1:-}" = "--profile" ] || [ "${2:-}" = "--no-build" ]; then :; else
   echo "== 1. build (host + alvo de bancada) =="
   O=$(cmd.exe /c "$(pwd -W)/roblox/build/build-host.bat" 2>&1); RC=$?
   ck "build-host exit" "$RC" 0
@@ -35,6 +42,26 @@ if [ "${1:-}" != "--no-build" ]; then
 fi
 [ -x "$HOST" ]   || { echo "FATAL: $HOST ausente"; exit 2; }
 [ -x "$TARGET" ] || { echo "FATAL: $TARGET ausente"; exit 2; }
+
+# ------------------------------------------------------------------ perfil CLIENT (v1.31 D3)
+if [ "$PROFILE" = "client" ]; then
+  echo "== perfil CLIENT: 6 checks (alvo vivo, canal UM, 4/4 servicos sem heap=host, CFrame+readback, latencia) =="
+  TPID=${HV_BRIDGE_TARGET_PID:-}
+  echo "    alvo externo pid=${TPID:-AUSENTE} (sem spawn, sem kill)"
+  ck "alvo externo vivo" "$(tasklist.exe /fi "pid eq ${TPID:-0}" /fo csv /nh 2>/dev/null | grep -c "${TPID:-0}")" 1
+  "$HOST" --attach "$TPID" --run roblox/tool/baits/v131_client_profile.luau > "$LIVE_LOG.client" 2>&1
+  grep -q "attach-UM pid=$TPID" "$LIVE_LOG.client";                    ck "client: canal UM no pid do alvo" $? 0
+  grep -qE "V131 CLIENTPROF pid=[0-9]+ services=4/4" "$LIVE_LOG.client"; ck "client: 4/4 servicos no heap do alvo (sem heap=host)" $? 0
+  grep -qE "V131 CLIENTPROF .*cframe=true readback=true" "$LIVE_LOG.client"; ck "client: CFrame escrito e relido em Part criada pelo bait" $? 0
+  LS=$(grep -oE "latency_samples=[0-9]+" "$LIVE_LOG.client" | tail -1 | cut -d= -f2)
+  ck "client: latency_samples >= 1" "$([ "${LS:-0}" -ge 1 ] 2>/dev/null && echo sim || echo nao)" sim
+  LM=$(grep -oE "delta_ms=[0-9.]+" "$LIVE_LOG.client" | tail -1 | cut -d= -f2)
+  ck "client: delta_ms > 0 (origem = evento do alvo)" "$(awk -v v="${LM:-0}" 'BEGIN{print (v>0)?"sim":"nao"}')" sim
+  echo
+  echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
+  [ "$FAIL" -eq 0 ]
+  exit $?
+fi
 
 # ------------------------------------------------------------------ 2. regressao
 echo "== 2. regressao dos gates anteriores =="

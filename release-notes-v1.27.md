@@ -86,12 +86,13 @@ estava 36 e virou 39 com as checagens novas — o proprio pin acusou (`got=[39] 
 ## Hashes desta release (build /Brepro)
 
 ```
-mo-rbx-host.exe   76efaee5f573b1a5ca4c275662ef5f51d183b267dda8edc909d74e5a86c98cd3   (rebuilt 1.27)
+mo-rbx-host.exe   3852c8159c73b790ae6491c23ad55a30b100048cb97d2215d2143fcc9a08fbf7   (rebuilt 1.27)
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
-hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
+hv1_native.dll    b3c5e0fbda37a2814a7a3ef73bde49f6b19b77f51f7de5529f47263de0769218   (release: unica copia em disco)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 injector_apc.exe  c3da27945d3eca319fc1b4f22ea09d4450f9a13de00b5d7c07b6e1d8ea66d7f6
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
+bridge_target.exe 614106262a26d3a39affce15c797ee1d272742442d20de742548c01882105116   (alvo de bancada, reconstruido 1.30)
 ```
 
 ## Pontos fracos auto-declarados
@@ -350,3 +351,5 @@ Nota de metodo: foi o proprio gate (verde no caminho padrao, 3/3) que pegou o de
 nomeia a funcao que faltava em vez de "map falhou".
 
 <!-- v1.30 rebuild: mo-rbx-host.exe recompilado (log SERVICE_RESOLVED ganhou reason= + fixture da bancada com os 4 servicos); hash da nota atualizado para 76efaee5f573b1a5 -->
+
+<!-- v1.31 D2: hv1_native.dll: a nota afirmava ca3193e2... (build intermediario, sobrescrito); unica copia em disco = b3c5e0fbda37a281, agora afirmada. bridge_target.exe passou a ter linha propria (614106262a26d3a3). verify-all compara os 2 pares (antes nao comparava). -->
