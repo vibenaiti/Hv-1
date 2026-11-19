@@ -322,3 +322,67 @@ caminho é o que o dono pediu como invariante ("leitura de um nome de script rea
 
 **0/6 = 100%.** A pré-condição 2 saiu de "0 candidatos" para "59 candidatos com `l_G->mainthread == L`",
 a um discriminador semântico de virar 1/6.
+
+## 17. R3 7a passada: âncora semântica por identificador internado (`Signal`) — e um instrumento meu derrubado
+
+### 17.1 Insumo que faltou
+
+`injector_apc.exe --pid 27568 --mode scripts` → **0 entradas** (sem DataModel não há LocalScript/
+ModuleScript para ancorar). A invariante "leitura de um nome de script real" fica indisponível no menu;
+troquei de insumo dentro da mesma classe: identificador internado de nome estável.
+
+### 17.2 Instrumento errado, medido
+
+Primeira tentativa (`vm_tstring.py`) filtrou candidatos por campo `len` em -8/-12/-16 bytes do texto:
+
+```
+TSTR pid=27568 needle=Signal paginas=30000 regioes=1833 tstrings_validas=0
+TSTR pid=27568 VERDICT SEM_ANCORA tstrings=0 ponteiros=0
+```
+
+Diagnóstico sem filtro (mesma janela de 30.000 páginas):
+
+```
+paginas=30000 ocorrencias_b'Signal'=1124
+  va=0x17C2E3D5A95 ctx=...4576656e745369676e616c656457616b65  ("EventSignaledWake")
+  va=0x17C2E497DF8 ctx=...5369676e616c4f626a656374416e6457  ("SignalObjectAndWait")
+bytes_antes(24)=000600000000000000000000000000000000004576656e74
+```
+
+Ou seja: **1124 ocorrências**, quase todas **substrings de identificadores** num blob de nomes — o campo
+`len` não está onde supus. Contagem "0 válidas" era do meu filtro, não da memória.
+
+### 17.3 Regra corrigida (delimitação por NUL) → âncora real
+
+```
+paginas=30000 identificadores_exatos_\0Signal\0 = 3
+ponteiros_para_esses_ids = 2
+  ref=0x17D3B039C70 -> 0x17D3B13FD00
+  ref=0x17D3B039C78 -> 0x17D3B13FD00
+VERDICT ANCORA_NULA_OK
+```
+
+Dois slots **adjacentes** (8 bytes de distância) apontando para o **mesmo** objeto de string — assinatura
+de balde de hash de string table. Isso é a primeira âncora **semântica** (conteúdo, não estrutura):
+- objeto de string em `0x17D3B13FD00`;
+- tabela que o referencia em `0x17D3B039C70/78`.
+
+### 17.4 O passo que isso habilita (não executado)
+
+Procurar quem aponta para a região da tabela (`0x17D3B0xxxxx`) e verificar se um dos 107 candidatos a
+`lua_State` tem um campo `l_G+off` caindo nela. Esse é o discriminador que separa "um estado de VM" de
+"o estado *desta* VM" — e é o único caminho restante antes de declarar E2 sem candidato.
+
+## 18. Distância residual (fim desta continuação)
+
+| # | pré-condição | estado | números |
+|---|---|---|---|
+| 1 | Gate 0 | 0 | rc=1, dm=0 |
+| 2 | localização da VM | 0 | 36 sítios → 1 thunk → função real 0x2584460 → offsets +0x68/+0x80 → 791→108→107 candidatos → **âncora semântica: string `Signal` em 0x17D3B13FD00 com 2 refs em 0x17D3B039C70/78** |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido |
+| 5 | loader aceita o blob | 0 | não medido |
+| 6 | script na VM do cliente | 0 | não medido |
+
+**0/6 = 100%.** Progresso desta continuação: a E2 saiu de "1 função candidata" para "função real +
+offsets por uso + 107 candidatos estruturais + 1 âncora semântica com referências".
