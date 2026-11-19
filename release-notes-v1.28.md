@@ -90,3 +90,32 @@ bash probes/client_ready.sh 1 0                                 -> VERDICT MENU_
 ```
 
 Ou seja: o probe distingue os tres estados (fechado=2, menu/loading=1, jogando=0) e nao "passa" sozinho.
+
+## 8. Adendo medido (mesmo dia): o cliente ESTEVE em jogo e saiu; e um canônico contaminado por mim
+
+### 8.1 O cliente entrou num place as 04:45 e nao esta' mais nele
+
+O log do proprio cliente (evidencia independente do meu instrumento):
+
+```
+log: AppData\Local\Roblox\logs\0.748.0.7481526_20261119T000205Z_Player_F9325_last.log  (2532 linhas)
+2026-11-19T04:45:14 [FLog::GameJoinLoadTime] placeid:97927337336367, universeid:10292
+2026-11-19T04:45:15 [FLog::Network] Replicator created for player 128.116.54.33|63515
+ultima linha do log: 2026-11-19T05:48:20  (so' SessionL2ValidationHelper/heartbeat depois do join)
+13 linhas com GameJoin/Replicator/placeId em toda a sessao
+```
+
+Ou seja: `datamodel=0` **nao** e' "cliente que nunca entrou" — e' "cliente que saiu do place". O
+`placeid` da ultima sessao fica registrado acima (universeid 10292), entao o desbloqueio e' uma acao
+nossa/dele: entrar nesse place (a tela inicial do app nao cria DataModel, e sem DataModel os 3 checks
+do verify-all voltam a SKIP por regra).
+
+### 8.2 Honestidade sobre uma rodada minha: canônico CONTAMINADO (declarado, nao escondido)
+
+Uma execucao do canônico iniciada em `fe4cd32` terminou `EXIT=1 | WALL_S=481 | suites=14 pass=652 fail=0`,
+com `compat: 52 pass, 1 fail`. Ela rodou ENQUANTO eu editava `verify-all.sh`/`client_ready.sh` e
+executava benches em paralelo — o `verify-all` dela reprova por `tree limpa got=2` (correto: eu tinha 2
+arquivos sujos) e o check de compat que caiu e' da classe de contencao ja documentada (bancada/alvo
+disputado por dois processos meus). **Nao e' regressao do produto**: as rodadas limpas no mesmo codigo
+(`10dd78e`, `61cd4df`, `11f4165`) dao `EXIT=0` com `compat 53/0` e o bench `39/39`. A licao e' a que o
+skill ja' registra: nao editar o repo/rodar bancada enquanto o gate esta' rodando.
