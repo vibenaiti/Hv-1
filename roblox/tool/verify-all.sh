@@ -27,24 +27,28 @@ sk() { # sk <mensagem> — checagem pulada por precondicao de ambiente (motivo n
 }
 sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
 
-# --- precondicao de ambiente: existe cliente VIVO? ---
-# As 3 checagens marcadas com sk() so' podem rodar com um cliente vivo que o CLI consiga atachar
-# e ler. "Vivo" = um processo RobloxPlayerBeta.exe cuja cadeia do DataModel e' LEGIVEL
-# (aob_live.py <pid> dm -> ok:true). NAO se exige place_id != 0: a tela inicial (place 0) e' estado
-# NORMAL do cliente (ver commit 4ef5bda) e as 3 checagens PASSAM nela (medido nesta rodada: pid
-# 11200, place 0 -> as 3 PASS). Exigir place_id != 0 trocaria PASS por SKIP e faria o "verde"
-# voltar a depender do ambiente — exatamente o defeito que esta checagem corrige.
-# Cliente fechado (tasklist imprime "INFO: No tasks are running...", que NAO e' pid) -> SKIP.
-# HV_CLIENT_IMAGE aponta para outro nome de build (e permite exercitar o caminho de ausencia
-# sem tocar no cliente em uso).
-client_live() {
-  local p
+# --- precondicao de ambiente: existe cliente VIVO E LEGIVEL? ---
+# As 3 checagens com sk() so' rodam com o CLI atachado e lendo um cliente cuja cadeia do DataModel e'
+# LEGIVEL (aob_live.py <pid> dm -> ok:true). Regra v1.28 (ordem do dono): o gate troca SKIP por PASS
+# apenas com o cliente vivo e legivel, e o motivo impresso tem de CITAR O NUMERO MEDIDO (dm=0 no
+# menu/loading), nao uma frase generica. Medido nesta rodada (pid 27568): 4/4 probes com ok=False,
+# datamodel=0, regions 1613, readable 79.900.672 -> SKIP legitimo com motivo numerado.
+client_probe() {
+  local p r line
+  CLIENT_REASON="cliente fechado (nenhum RobloxPlayerBeta.exe)"
   for p in $(tasklist /fi "imagename eq ${HV_CLIENT_IMAGE:-RobloxPlayerBeta.exe}" /fo csv /nh 2>/dev/null \
              | awk -F'","' '{print $2}' | grep -E '^[0-9]+$'); do
-    if "$PY" roblox/tool/probes/aob_live.py "$p" dm 2>/dev/null \
-       | "$PY" -c "import json,sys;d=json.load(sys.stdin);sys.exit(0 if d.get('ok') else 1)" 2>/dev/null; then
-      return 0
-    fi
+    r=$("$PY" roblox/tool/probes/aob_live.py "$p" dm 2>/dev/null)
+    line=$("$PY" -c "
+import json,sys
+try: d = json.loads(sys.argv[1])
+except Exception: d = {}
+print('ok=%s place=%s dm=%s regions=%s readable=%s' % (d.get('ok'), d.get('place_id'), d.get('datamodel'), d.get('regions'), d.get('readable_bytes')))
+" "$r" 2>/dev/null)
+    case "$line" in
+      ok=True*) CLIENT_REASON="pid=$p $line"; return 0;;
+      *)        CLIENT_REASON="pid=$p $line (dm=0: menu/loading)";;
+    esac
   done
   return 1
 }
@@ -108,7 +112,7 @@ ck "canario AUX discrimina (14 checagens, execucao-sombra)" $CAN 0
 echo "== suite e artefato =="
 # 89 = 83 da suite Luau + 6 testes NATIVOS do encoder de opcode (P1.2a/P1.2b, em rbx_compiler.cpp)
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0 (83 luau + 6 encoder)" $? 0
-if client_live; then
+if client_probe; then
   "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
   O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
   echo "$O" | grep -q "W=Workspace C=1"; ck "workspace/Color3 no CLI" $? 0
@@ -121,9 +125,9 @@ if client_live; then
     | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
   ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"
 else
-  sk "canal UM (sem cliente vivo)"
-  sk "workspace/Color3 no CLI (sem cliente vivo)"
-  sk "CLI game.PlaceId == sonda independente (sem cliente vivo)"
+  sk "canal UM (motivo medido: $CLIENT_REASON)"
+  sk "workspace/Color3 no CLI (motivo medido: $CLIENT_REASON)"
+  sk "CLI game.PlaceId == sonda independente (motivo medido: $CLIENT_REASON)"
 fi
 
 echo "== ledger de veredito =="
