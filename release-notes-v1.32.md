@@ -93,3 +93,85 @@ ambos os lados) antes de tocar em VEH.
 ## 6. Verificação canônica
 
 `bash scripts/run_tests.sh --no-build` — ver fechamento do commit desta rodada.
+
+## 7. Segunda ordem v1.32 (VM do cliente): Gate 0 reprovado; canário de âncora entregue e hipótese (a) refutada
+
+### 7.1 D1 — Gate 0
+
+```
+CLIENT_READY tentativa=3 pid=27568 ok=False place_id=None datamodel=0 regions=1590 readable=80289792
+rc=1
+```
+D2 (write no cliente), D5 (canário no cliente) e D6 (script externo) **não mediram**.
+
+### 7.2 D4 — a premissa "canário contra bridge_target.exe" está REFUTADA por medição
+
+`dumpbin /imports C:/hv/bridge_target.exe` → apenas `USER32.dll` e `KERNEL32.dll`; **0** símbolos
+`lua*`. O alvo de bancada **não tem VM Luau** (é um DataModel falso), então um canário de `lua_State`
+não tem onde rodar ali. A bancada que tem VM é o próprio host — o que é **Track A (fallback)** e assim
+fica declarado, nunca vendido como D6.
+
+### 7.3 D3 — hipótese escolhida: (a) troca de ponteiro em tabela gravável do `lua_State`
+Pré-condição obrigatória: existir **âncora observável** do `lua_State`. Canário:
+`roblox/tool/probes/vm_canary.py` (+ controle positivo `lua_anchor_ctl.c` → `C:/hv/lua_anchor_ctl.dll`).
+
+**Controle positivo** (PE exportando `lua_gettop`, `lua_pcall`):
+```
+VM_CANARY file=C:/hv/lua_anchor_ctl.dll exports_lua=2 lua_gettop lua_pcall
+VM_CANARY VERDICT ANCORA_OK (controle positivo)          rc=0
+```
+**Alvo real** (cliente, pid 27568):
+```
+VM_CANARY pid=27568 modulos=113 modulos_com_lua_no_nome=0
+VM_CANARY pid=27568 modulo_principal=RobloxPlayerBeta.exe base=0x7FF7C6BC0000 size=0x9368000 (147.4 MB)
+VM_CANARY pid=27568 ancora_exportada=0
+VM_CANARY VERDICT SEM_ANCORA — hipotese (a) NAO testavel sem localizar o lua_State por assinatura  rc=3
+```
+E o mesmo critério aplicado aos NOSSOS binários:
+```
+VM_CANARY file=C:/hv/bridge_target.exe  exports_lua=0  VERDICT SEM_ANCORA   rc=3
+VM_CANARY file=C:/hv/mo-rbx-host.exe    exports_lua=0  VERDICT SEM_ANCORA   rc=3
+```
+Consequência medida: **nenhum** binário do projeto (nem o host que comprovadamente contém Luau) exporta
+`lua_*`, porque o Luau é ligado estaticamente. Logo a âncora da hipótese (a) **não existe por export** —
+nem no cliente, nem em casa. O próximo passo é um localizador por assinatura dentro do módulo de 147 MB
+sem símbolos, e só depois a troca de ponteiro.
+
+### 7.4 Distância residual para "script externo rodando na VM do cliente" (medida, não estimada)
+
+| # | pré-condição | estado medido | classe |
+|---|---|---|---|
+| 1 | Gate 0 (cliente em jogo) | rc=1, dm=0, 113 módulos | bloqueio externo |
+| 2 | âncora do `lua_State` por evidência | `SEM_ANCORA` (0/113 módulos; detector provado) | engenharia |
+| 3 | canário com efeito externo na bancada | premissa refutada (alvo sem VM) | engenharia |
+| 4 | write pela API do cliente (D2) | não medido (Gate 0) | bloqueio externo |
+| 5 | loader do nosso blob no cliente | não medido (Gate 0) | bloqueio externo |
+| 6 | script rodando na VM do cliente (D6) | não medido (Gate 0) | bloqueio externo |
+
+**0 de 6 verde = 100% de distância**. Do total, **4 pré-condições (67%)** estão travadas por ambiente
+(`Gate 0`) e **2 (33%)** são trabalho de engenharia que não depende do cliente.
+
+### 7.5 Pontos fracos auto-declarados (com número)
+
+1. O canário mede a âncora **por nome de módulo/export**, não por assinatura de código: `0/113` prova que
+   não há âncora exportada, **não** prova ausência de `lua_State` no processo.
+2. O controle positivo é uma DLL de 2 KB com 2 exports triviais — prova que o detector lê exports, não
+   que ele acharia um Luau embutido.
+3. D4 não foi executado como o dono pediu (canário na bancada) porque a bancada não tem VM: é a própria
+   refutação, mas significa que **nenhuma** execução de canário aconteceu nesta rodada (0 de 3 previstos).
+4. Marcador de D2 e D5: 0 medições (Gate 0).
+
+### 7.6 O que NÃO foi entregue
+
+- D2 (write no cliente), D5 (canário no cliente), D6 (script externo na VM do cliente): **todos**
+  bloqueados no Gate 0.
+- D4 como especificado (3/3 na bancada): impossível — alvo sem VM (refutação acima).
+- Bump: não feito (D6 não atingido).
+
+### 7.7 Arquivos desta rodada
+
+```
+roblox/tool/probes/vm_canary.py          (novo, com --pid e --file, exit 3 = SEM_ANCORA)
+roblox/tool/probes/lua_anchor_ctl.c      (novo, controle positivo)
+C:/hv/lua_anchor_ctl.dll                 (2048 B, 2 exports lua_*)
+```
