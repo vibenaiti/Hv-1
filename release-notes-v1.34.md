@@ -386,3 +386,46 @@ Procurar quem aponta para a região da tabela (`0x17D3B0xxxxx`) e verificar se u
 
 **0/6 = 100%.** Progresso desta continuação: a E2 saiu de "1 função candidata" para "função real +
 offsets por uso + 107 candidatos estruturais + 1 âncora semântica com referências".
+
+## 19. R3 8a passada: tentativa de ligar a âncora ao candidato — 3 variantes, 0 resultado, classe trocada
+
+Probe: `roblox/tool/probes/vm_link.py`. Três critérios de ligação, mesma classe ("campo do candidato
+aponta para a página do balde de hash"), todos medidos:
+
+| variante | critério | candidatos | ligados | leitura |
+|---|---|---|---|---|
+| A | campo de `L` (lua_State) na página do slot, ±4 MB | 413 | **70** | ruído: janela de 8 MB; o campo casado era `L+0x0` = `next` do GC |
+| B | idem, apertado para a PÁGINA exata do slot | 415 | **0** | a tabela não está em campo direto do `lua_State` |
+| C | varrer `l_G` (global_State, 0x400 B) atrás da página | 416 | **0** | a tabela também não está nos primeiros 0x400 B do `l_G` |
+
+```
+LINK pid=27568 paginas=30000 janela_MB=117
+LINK pid=27568 ids_\0Signal\0=3 refs=2
+LINK pid=27568 candidatos_k0=416 regiao_tabela=[0x17D3B039000,0x17D3B03A000)
+LINK pid=27568 VERDICT SEM_LIGACAO ligados=0
+```
+
+**Regra do contrato aplicada**: 3 falhas da mesma classe → troca de CLASSE, não de tentativa. A classe
+seguinte não é "varrer mais campos", é **caminhar o grafo a partir da âncora**:
+`TString (0x17D3B13FD00)` → slots que a referenciam (`0x17D3B039C70/78`) → base da região que contém
+esses slots → quem aponta para essa base. Isso é o inverso de "olhar candidatos e ver se algum aponta
+para a tabela", e é o único caminho que não depende de eu adivinhar em qual offset o campo mora.
+
+### Ponto fraco declarado (com número)
+
+Os 416 "candidatos_k0" que uso como universo vêm de 30.000 páginas (117 MB de 3.984 MB = **2,9%** do heap
+RW privado). Qualquer conclusão dos tipos "não existe ligação" vale **só para essa janela** — e é por isso
+que o veredito acima é `SEM_LIGACAO`, não "não há ligação".
+
+## 20. Distância residual (fim desta continuação)
+
+| # | pré-condição | estado | números |
+|---|---|---|---|
+| 1 | Gate 0 | 0 | rc=1, dm=0 |
+| 2 | localização da VM | 0 | 36 sítios → thunk → função real 0x2584460 → offsets +0x68/+0x80 → 416 candidatos k0 → âncora `Signal` 0x17D3B13FD00 com 2 refs; **ligação: 3 variantes, 0 confirmadas** |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido |
+| 5 | loader aceita o blob | 0 | não medido |
+| 6 | script na VM do cliente | 0 | não medido |
+
+**0/6 = 100%.**
