@@ -271,3 +271,54 @@ scan direcionado — **não executado nesta rodada**.
 
 **0/6 = 100%**; a pré-condição 2 saiu de "0 candidatos" para "função real identificada + 2 offsets
 medidos por uso".
+
+## 15. R3 6a passada: heap scan — 791 → 108 → e o offset de `mainthread` aparece
+
+Probe: `roblox/tool/probes/vm_heap_scan.py`. Invariantes aplicadas em sequência sobre regiões
+MEM_COMMIT/MEM_PRIVATE/RW:
+
+| passo | invariantes | teto de páginas | I1 passou | candidatos |
+|---|---|---|---|---|
+| 1 | I1 (`[L+0x80]` ponteiro legível) + I2 (`[[L+0x80]+k] == L`) | 30.000 | 1.252.321 | **791** |
+| 2 | + I3 (`[L+0x68]` legível) + I4 (`[L+0x18]` alinhado 16 e legível) | 30.000 | 1.254.400 | **108** |
+| 3 | histograma de `k` (qual offset devolve `L`) | 30.000 | 1.253.369 | **107** |
+
+```
+HEAP pid=27568 regioes_RW_privadas=1632 MB=3983.8
+HEAP pid=27568 paginas_varridas=30000 I1_passou=1253369 candidatos_I1I2=107
+HEAP pid=27568 HISTOGRAMA_OFFSET_MAINTHREAD=0x0:59, 0x28:11, 0x10:9, 0x8:7, 0x20:7, 0x18:6, 0x30:5, 0x38:3
+HEAP pid=27568 VERDICT CANDIDATO_ENCONTRADO n=107
+```
+
+**Leitura:** `k=0x0` concentra 59/107 — ou seja, no candidato dominante o ponteiro em `[L+0x80]`
+(global_State) **aponta de volta para L no offset 0**, que é exatamente a posição de `mainthread` na
+estrutura `global_State` do Luau. Isso é um achado de layout **por medição no cliente**, não por
+comparação com a documentação: a distribuição dos demais `k` (0x28, 0x10, 0x8…) é ruído estrutural.
+
+### O que isso ainda NÃO é
+
+- **59 candidatos** (não 1): `l_G->mainthread == L` é verdadeiro para todo *main thread* de cada VM; o
+  cliente tem dezenas de `lua_State`s. Não sei ainda **qual** delas serve o scheduler de scripts.
+- Os 4 invariantes usados são todos "ponteiro legível/self-reference": nenhum ancora em conteúdo
+  semântico (nome de script, tabela de strings). É por isso que não convergem para 1.
+
+### Próximo discriminador (medido como necessário, não executado)
+
+Ler o campo que aponta para a tabela de strings internadas e validar que a primeira entrada é um objeto
+com `type tag == 5` (LUA_TSTRING) e um comprimento plausível; ou confrontar os candidatos com os nomes de
+script que o cliente conhece (`--scripts` do injetor lista LocalScript/ModuleScript com VA). O segundo
+caminho é o que o dono pediu como invariante ("leitura de um nome de script real").
+
+## 16. Distância residual (fim desta continuação)
+
+| # | pré-condição | estado | números |
+|---|---|---|---|
+| 1 | Gate 0 | 0 | rc=1, dm=0 |
+| 2 | localização da VM | 0 | 36 sítios → 1 função (0x25851A0, thunk) → real 0x2584460 → offsets +0x68/+0x80 → **791 → 108 → 59 candidatos a main thread**, `mainthread` em `l_G+0x0` |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido |
+| 5 | loader aceita o blob | 0 | não medido |
+| 6 | script na VM do cliente | 0 | não medido |
+
+**0/6 = 100%.** A pré-condição 2 saiu de "0 candidatos" para "59 candidatos com `l_G->mainthread == L`",
+a um discriminador semântico de virar 1/6.
