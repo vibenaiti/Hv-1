@@ -207,3 +207,67 @@ fecha a hipótese "tabela de mensagens" e explica por que elas não tinham xref 
 | 6 | script na VM do cliente | 0 | não medido |
 
 **0/6 = 100%**, com a pré-condição 2 a um passo mensurável de virar 1/2 invariantes.
+
+## 13. R3 4a/5a passada: a função de erro é um thunk, e o layout aparece por uso (+0x68, +0x80)
+
+### 13.1 0x25851A0 é um thunk de varargs, não a função
+
+```
+VM_FN  pid=27568 va=0x7FF7C91451A0 hex=48895424104c894424184c894c24204883ec284c8d442440e8a3f2ffff...
+      mov [rsp+0x10], rdx ; mov [rsp+0x18], r8 ; mov [rsp+0x20], r9 ; sub rsp,0x28
+      lea r8,[rsp+0x40]   ; call 0x2584460 ; add rsp,0x28 ; ret
+```
+Ele **não toca em rcx** (arg1 passa intacto) — é o prólogo de `vsnprintf`-style. O alvo do `call` é
+`RVA 0x2584460`, decodificado em seguida.
+
+### 13.2 A função real: `rsi = rcx` e dois campos lidos
+
+```
+VM_FN2 pid=27568 va=0x7FF7C9144460 rva=0x2584460 bytes=512
+VM_FN2 pid=27568 ALIAS rsi=rcx (off 0x13)
+VM_FN2 pid=27568 OFFSET +0x68 usos=1 tipos=qword_read
+VM_FN2 pid=27568 OFFSET +0x80 usos=1 tipos=qword_read32
+VM_FN2 pid=27568 RESUMO offsets_distintos=2 aliases=2
+VM_FN2 pid=27568 VERDICT LAYOUT_POR_USO offsets=['0x68', '0x80']
+```
+
+Decodificação manual dos primeiros bytes (para não depender de "parece"):
+```
+40 53 56 57 41 54 41 55          push rbx/rsi/rdi/r12/r13
+48 81 EC 78 02 00 00             sub rsp, 0x278
+49 8B D8                         mov rbx, r8
+48 8B FA                         mov rdi, rdx          ; fmt
+48 8B F1                         mov rsi, rcx          ; rsi = arg1 (estado)
+48 8B 86 80 00 00 00             mov rax, [rsi+0x80]   ; CAMPO +0x80 (qword)
+```
+
+**Layout medido por uso**: ponteiro em `+0x80` lido no caminho de erro; `+0x68` também lido.
+
+### 13.3 Dois instrumentos meus estavam cegos (de novo, e de novo por medição)
+
+1. `vm_dump_fn.py` só reconhecia `[rcx+X]` e `mov [rsp+d], rcx` → deu `SEM_ACESSO_A_RCX` numa função que
+   acessa dois campos. Causa: o compilador faz `mov rsi, rcx` e usa `[rsi+X]`.
+2. `vm_dump_fn2.py` corrigiu o alias mas só tratava `disp8` (mod=01) → perdeu `[rsi+0x80]`, que é `disp32`
+   (mod=10). Após corrigir, os dois offsets apareceram.
+
+Registro isto porque é o mesmo padrão de falha da ordem: instrumento que reporta 0 e parece veredito.
+
+### 13.4 O que falta para 2 invariantes
+
+Com os offsets em mão, o teste é: achar no processo vivo um valor `L` tal que `[L+0x80]` seja um ponteiro
+legível (candidato a `l_G`) e `[[L+0x80] + k]` volte a apontar para `L` (mainthread). Isso exige um heap
+scan direcionado — **não executado nesta rodada**.
+
+## 14. Distância residual (fim da continuação)
+
+| # | pré-condição | estado | números desta rodada |
+|---|---|---|---|
+| 1 | Gate 0 | 0 | rc=1, dm=0, regions=1572 |
+| 2 | localização da VM | 0 | 0 → 36 sítios → 1 função (0x25851A0) → thunk → função real 0x2584460 → **offsets +0x68, +0x80 por uso**; invariantes 0/2 |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido |
+| 5 | loader aceita o blob | 0 | não medido |
+| 6 | script na VM do cliente | 0 | não medido |
+
+**0/6 = 100%**; a pré-condição 2 saiu de "0 candidatos" para "função real identificada + 2 offsets
+medidos por uso".
