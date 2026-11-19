@@ -181,7 +181,7 @@ echo
 echo "== v1.23: resolver de exports (B), CONTEXT integral (A), Win32k (A), forcer/PlayerRemoving (C/D) =="
 V123=$(bash roblox/tool/v123_bench.sh "${1:-}" 2>&1); V123RC=$?
 echo "$V123" | grep -E "V123BENCH (FAIL|RESULT)" | sed 's/^/    /'
-ck "v123 bench completo (checks=19 fail=0)" "$V123RC" 0
+ck "v123 bench completo (fail=0; tamanho pinado dentro do script)" "$V123RC" 0
 
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"
 [ "$FAIL" -eq 0 ]

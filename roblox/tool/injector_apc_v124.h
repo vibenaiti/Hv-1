@@ -431,6 +431,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
     c[k++] = 0xFF; c[k++] = 0xE0;                                    // jmp orig_rip
 
+    if (k > (int)sizeof(c)) { printf("V127 EXEC_FAIL: stub %d B > buffer %d\n", k, (int)sizeof(c)); return 0; }
     if (!WriteProcessMemory(hp, (void*)(uintptr_t)thunk, t, ti, NULL) ||
         !WriteProcessMemory(hp, (void*)(uintptr_t)code, c, k, NULL)) {
         printf("V124 EXEC_FAIL: WriteProcessMemory err=%lu\n", GetLastError());
@@ -710,6 +711,48 @@ static int v126_call_capture(HANDLE hp, DWORD tid, unsigned long long fn, unsign
     return 1;
 }
 
+// v1.27) SEH: o loader registra a tabela de excecoes da imagem (.pdata -> RtlAddFunctionTable).
+// Sem isso, QUALQUER excecao dentro do DllMain mapeado nao tem unwind -> 0xC0000005. Medido no v1.26:
+// hv1_native.dll tem 4224 RUNTIME_FUNCTION e o modo B morria com AV imediato.
+// ------------------------------------------------------------------------------------------
+typedef LONG(NTAPI* pV127AddFnTable)(void*, unsigned long, unsigned long long);
+
+// chama fn(a1,a2,a3) no alvo e captura o retorno (rcx/rdx/r8 -> convencao x64)
+static int v127_call_capture3(HANDLE hp, DWORD tid, unsigned long long fn,
+                              unsigned long long a1, unsigned long long a2, unsigned long long a3,
+                              unsigned long long slot_va, unsigned long long orig_rip, SysStubs* sy) {
+    void* block = VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!block) { printf("V127 SEH_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); return 0; }
+    unsigned long long b = (unsigned long long)(uintptr_t)block;
+    unsigned long long code = b + 0x200;
+    unsigned char c[512]; int k = 0;
+    c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;
+    c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x20;
+    c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &a1, 8); k += 8;      // rcx
+    c[k++] = 0x48; c[k++] = 0xBA; memcpy(c + k, &a2, 8); k += 8;      // rdx
+    c[k++] = 0x49; c[k++] = 0xB8; memcpy(c + k, &a3, 8); k += 8;      // r8
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &fn, 8); k += 8;      // rax
+    c[k++] = 0xFF; c[k++] = 0xD0;                                     // call rax
+    c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &slot_va, 8); k += 8; // mov [slot], rax
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x20;
+    c[k++] = 0x41; c[k++] = 0x59; c[k++] = 0x41; c[k++] = 0x58;
+    c[k++] = 0x5A; c[k++] = 0x59; c[k++] = 0x58;
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
+    c[k++] = 0xFF; c[k++] = 0xE0;
+    if (k > (int)sizeof(c)) { printf("V127 EXEC_FAIL: stub %d B > buffer %d\n", k, (int)sizeof(c)); return 0; }
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)code, c, k, NULL)) {
+        printf("V127 SEH_FAIL: WriteProcessMemory err=%lu\n", GetLastError());
+        VirtualFreeEx(hp, block, 0, MEM_RELEASE);
+        return 0;
+    }
+    unsigned long long o = 0;
+    if (!v123_poke_full(hp, tid, sy, code, &o)) return 0;
+    printf("V127 SEH_CALL stub=0x%llX (%d B) fn=0x%llX args=[0x%llX,0x%llX,0x%llX] tid=%lu\n",
+           code, k, fn, a1, a2, a3, tid);
+    return 1;
+}
+
 struct V126Census {
     unsigned long long image_base, size_of_image, entry_rva;
     int imports_dlls, imports_fns, delay_dlls, delay_fns;
@@ -913,16 +956,32 @@ static int v126_peb_register(HANDLE hp, unsigned long long base, unsigned long l
     auto put64 = [&](int off, unsigned long long v) { memcpy(e + off, &v, 8); };
     auto put16 = [&](int off, unsigned short v) { memcpy(e + off, &v, 2); };
     auto put32 = [&](int off, unsigned int v) { memcpy(e + off, &v, 4); };
-    unsigned long long flink = 0, blink = 0;
-    if (!v123_read(hp, in_load, &flink, 8) || !v123_read(hp, in_load + 8, &blink, 8)) {
-        printf("V126 PEB_FAIL: leitura da lista\n"); return 0;
+    // v1.27: as TRES listas do PEB_LDR_DATA tem pares de LIST_ENTRY proprios no entry. Religar so' a
+    // InLoadOrder (v1.26) deixava InMemoryOrder/InInitializationOrder com ponteiros do no' errado, e
+    // um walker dessas listas (inclusive o Toolhelp usado por module_base_in) batia em entrada
+    // inconsistente -> module_base_in("ntdll.dll") falhava -> cands=0 e o DllMain nunca era executado.
+    struct { unsigned long long head; int off; } lists[3];
+    lists[0].head = in_load; lists[0].off = 0x00;
+    lists[1].head = in_mem;  lists[1].off = 0x10;
+    lists[2].head = in_init; lists[2].off = 0x20;
+    for (int li = 0; li < 3; li++) {
+        unsigned long long fl = 0;
+        if (!v123_read(hp, lists[li].head, &fl, 8) || !fl) {
+            printf("V126 PEB_FAIL: lista %d ilegivel (head=0x%llX)\n", li, lists[li].head);
+            return 0;
+        }
+        put64(lists[li].off + 0x00, fl);
+        put64(lists[li].off + 0x08, lists[li].head);
+        if (!WriteProcessMemory(hp, (void*)(uintptr_t)(fl + 8), &entry_va, 8, NULL) ||
+            !WriteProcessMemory(hp, (void*)(uintptr_t)lists[li].head, &entry_va, 8, NULL)) {
+            printf("V126 PEB_FAIL: relink lista %d err=%lu\n", li, GetLastError());
+            return 0;
+        }
     }
-    put64(0x00, flink); put64(0x08, blink);           // InLoadOrder: insere no inicio
-    put64(0x10, flink); put64(0x18, blink);           // InMemoryOrder (espelha)
-    put64(0x20, 0);     put64(0x28, 0);
     put64(0x30, base);
     put64(0x38, entry);
     put32(0x40, (unsigned int)size);
+    put32(0x44, 0x00000004);                          // v1.27: Flags = LDRP_IMAGE_DLL
     put16(0x48, (unsigned short)wlen); put16(0x4A, (unsigned short)wlen);
     put64(0x50, full_va);
     put16(0x58, (unsigned short)wlen); put16(0x5A, (unsigned short)wlen);
@@ -930,18 +989,10 @@ static int v126_peb_register(HANDLE hp, unsigned long long base, unsigned long l
     if (!WriteProcessMemory(hp, (void*)(uintptr_t)entry_va, e, sizeof(e), NULL)) {
         printf("V126 PEB_FAIL: WriteProcessMemory(entry) err=%lu\n", GetLastError()); return 0;
     }
-    // relinka: primeiro->Blink = entry ; head->Flink = entry ; entry->Blink = head
-    unsigned long long head_load_va = in_load;
-    if (!WriteProcessMemory(hp, (void*)(uintptr_t)(flink + 8), &entry_va, 8, NULL) ||
-        !WriteProcessMemory(hp, (void*)(uintptr_t)head_load_va, &entry_va, 8, NULL) ||
-        !WriteProcessMemory(hp, (void*)(uintptr_t)(entry_va + 8), &head_load_va, 8, NULL)) {
-        printf("V126 PEB_FAIL: relink err=%lu\n", GetLastError()); return 0;
-    }
-    (void)in_mem; (void)in_init;
-    // confere por releitura
     unsigned long long chk = 0;
     v123_read(hp, in_load, &chk, 8);
-    printf("V126 PEB_REGISTER entry=0x%llX nome=%ls base=0x%llX size=0x%llX entry_point=0x%llX head_flink=0x%llX ok=%d\n",
+    printf("V126 PEB_REGISTER entry=0x%llX nome=%ls base=0x%llX size=0x%llX entry_point=0x%llX "
+           "head_flink=0x%llX flags=0x4 listas=3 ok=%d\n",
            entry_va, name, base, size, entry, chk, (chk == entry_va) ? 1 : 0);
     return (chk == entry_va) ? 1 : 0;
 }

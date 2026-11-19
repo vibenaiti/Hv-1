@@ -144,6 +144,19 @@ static int selftest_exports(void) {
     return ok ? 0 : 1;
 }
 
+// ------------------------------------------------------------------ v1.27) base da ntdll SEM Toolhelp
+// MEDIDO: depois de inserir a entrada LDR sintetica, o snapshot de modulos do Toolhelp deixa de
+// enumerar (module_base_in -> 0x0) enquanto o walk do PEB continua correto (33 modulos, ntdll em
+// 0x7FFDB9BF0000). Todo seletor de thread usava o Toolhelp para achar a base -> nt_base=0 ->
+// rip_in_wait rejeitava tudo -> cands=0 e o DllMain nunca era executado. Aqui a base vem do PEB.
+static unsigned long long v127_nt_base(HANDLE hp) {
+    static V123Mod m[256];
+    int n = v123_peb_modules(hp, m, 256);
+    unsigned long long b = v123_module(m, n, "ntdll.dll");
+    if (!b) b = module_base_in(GetProcessId(hp), "ntdll.dll");   // fallback (PBE sem Toolhelp)
+    return b;
+}
+
 // ------------------------------------------------------------------ selftest do heuristico por VTABLE
 // Carrega d3d11/dxgi NO NOSSO processo, le as secoes pelo PEB e valida as faixas. Nao depende do
 // cliente: prova que a leitura de .text/.rdata por secao (base da heuristica B) esta' correta.
@@ -168,7 +181,7 @@ static int selftest_vt(void) {
 
 // ------------------------------------------------------------------ v1.25: censo hook-aware (reutilizavel)
 static void v125_hook_census(HANDLE hp, DWORD pid) {
-    unsigned long long ntb = module_base_in(pid, "ntdll.dll");
+    unsigned long long ntb = v127_nt_base(hp);
     const char* names[] = { "NtAllocateVirtualMemory", "NtWriteVirtualMemory", "NtProtectVirtualMemory",
                             "NtSetContextThread", "NtQueueApcThread" };
     int hooked_n = 0, clean_n = 0;
@@ -325,7 +338,7 @@ int main(int argc, char** argv) {
 
     // ---------------------------------------------------------------- v1.25: HOOK-AWARE
     {
-        unsigned long long ntb = module_base_in(pid, "ntdll.dll");
+        unsigned long long ntb = v127_nt_base(hp);
         const char* names[] = { "NtAllocateVirtualMemory", "NtWriteVirtualMemory", "NtProtectVirtualMemory",
                                 "NtSetContextThread", "NtQueueApcThread" };
         int hooked_n = 0, clean_n = 0;
@@ -475,7 +488,7 @@ int main(int argc, char** argv) {
     // se nao executou, RESTAURA o Rip original antes de passar para a proxima thread.
     if (!strcmp(mode, "poke")) {
         typedef LONG(NTAPI* pV123NtAlertThread)(HANDLE);
-        unsigned long long ntbase_t = module_base_in(pid, "ntdll.dll");
+        unsigned long long ntbase_t = v127_nt_base(hp);
         static V123Cand cand[16];
         int nc = v123_wait_candidates(pid, ntbase_t, cand, 16);
         printf("V123 POKE_CANDS n=%d stage=%d\n", nc, stage);
@@ -591,7 +604,7 @@ int main(int argc, char** argv) {
             V123Stub sp;
             if (!v123_stub_build(hp, loadlib, ssnP, (unsigned long long)(uintptr_t)pbuf,
                                  (unsigned long long)(uintptr_t)evPr, &sp)) break;
-            unsigned long long ntbp = module_base_in(pid, "ntdll.dll");
+            unsigned long long ntbp = v127_nt_base(hp);
             static V123Cand cp[4];
             int ncp = v123_wait_candidates(pid, ntbp, cp, 4);
             int loaded = 0;
@@ -635,7 +648,7 @@ int main(int argc, char** argv) {
                 unsigned long long fn = (ta && k32t) ? k32t + ((unsigned long long)(uintptr_t)ta - (unsigned long long)(uintptr_t)k32m) : 0;
                 void* slot = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 unsigned long long slotva = (unsigned long long)(uintptr_t)slot;
-                unsigned long long ntbx = module_base_in(pid, "ntdll.dll");
+                unsigned long long ntbx = v127_nt_base(hp);
                 static V123Cand ct[4];
                 int nct = v123_wait_candidates(pid, ntbx, ct, 4);
                 int done = 0;
@@ -656,6 +669,61 @@ int main(int argc, char** argv) {
                 if (!done) printf("V126 TLS_INDEX nao foi possivel alocar indice no alvo\n");
             }
         }
+        // v1.27) SEH: registra a tabela de excecoes da imagem mapeada (.pdata) via RtlAddFunctionTable.
+        // Sem isso, excecao dentro do DllMain nao tem unwind -> 0xC0000005 (medido no v1.26, modo B).
+        {
+            unsigned int pdata_rva = 0, pdata_count = 0;
+            FILE* pf = fopen(dll, "rb");
+            if (pf) {
+                unsigned char hdr[0x600]; size_t rd = fread(hdr, 1, sizeof(hdr), pf); fclose(pf);
+                if (rd > 0x200 && hdr[0] == 'M') {
+                    unsigned int lf = 0; memcpy(&lf, hdr + 0x3C, 4);
+                    unsigned short nsec = 0, optsz = 0;
+                    memcpy(&nsec, hdr + lf + 6, 2);
+                    memcpy(&optsz, hdr + lf + 20, 2);
+                    unsigned int sh = lf + 0x18 + optsz;
+                    for (int si = 0; si < nsec; si++) {
+                        unsigned int off = sh + (unsigned int)si * 40;
+                        if (off + 40 > rd) break;
+                        if (!_strnicmp((char*)hdr + off, ".pdata", 6)) {
+                            memcpy(&pdata_rva, hdr + off + 12, 4);      // VirtualAddress
+                            unsigned int raw = 0; memcpy(&raw, hdr + off + 16, 4);
+                            pdata_count = raw / 12;                     // RUNTIME_FUNCTION = 12 B
+                            break;
+                        }
+                    }
+                }
+            }
+            printf("V127 SEH pdata_rva=0x%X entradas=%u\n", pdata_rva, pdata_count);
+            if (pdata_rva && pdata_count) {
+                HMODULE ntm = GetModuleHandleA("ntdll.dll");
+                FARPROC af = ntm ? GetProcAddress(ntm, "RtlAddFunctionTable") : NULL;
+                unsigned long long ntt = v123_module(mods, nmods, "ntdll.dll");
+                unsigned long long fn = (af && ntt) ? ntt + ((unsigned long long)(uintptr_t)af - (unsigned long long)(uintptr_t)ntm) : 0;
+                void* slot = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                unsigned long long slotva = (unsigned long long)(uintptr_t)slot;
+                unsigned long long ntbs = v127_nt_base(hp);
+                static V123Cand cs[4];
+                int ncs = v123_wait_candidates(pid, ntbs, cs, 4);
+                printf("V127 SEH RtlAddFunctionTable=0x%llX tid_cands=%d\n", fn, ncs);
+                int done = 0;
+                for (int ci = 0; ci < ncs && ci < 3 && !done; ci++) {
+                    if (v127_call_capture3(hp, cs[ci].tid, fn, m.base + pdata_rva, pdata_count, m.base,
+                                           slotva, cs[ci].rip, &sy)) {
+                        for (int w = 0; w < 20 && !done; w++) {
+                            unsigned long long rv = 0;
+                            Sleep(50);
+                            if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)slotva, &rv, 8, NULL)) {
+                                printf("V127 SEH_REGISTERED table=0x%llX count=%u ret=0x%llX ok=%d\n",
+                                       m.base + pdata_rva, pdata_count, rv, (rv != 0) ? 1 : 0);
+                                done = 1;
+                            }
+                        }
+                    }
+                }
+                if (!done) printf("V127 SEH_REGISTERED ok=0 (nao foi possivel chamar no alvo)\n");
+            }
+        }
         if (peb_register) {
                     wchar_t wname[64]; memset(wname, 0, sizeof(wname));
                     const char* slash = strrchr(dll, '\\');
@@ -672,12 +740,20 @@ int main(int argc, char** argv) {
             CloseHandle(hp);
             return 18;
         }
-        unsigned long long ntbase2 = module_base_in(pid, "ntdll.dll");
+        {
+            int nm2 = 0;
+            static V123Mod chkmods[256];
+            nm2 = v123_peb_modules(hp, chkmods, 256);
+            printf("V127 PEB_DIAG depois do registro: ntdll_toolhelp=0x%llX ntdll_peb=0x%llX modulos_peb=%d\n",
+                   module_base_in(pid, "ntdll.dll"), v123_module(chkmods, nm2, "ntdll.dll"), nm2);
+        }
+        unsigned long long ntbase2 = v127_nt_base(hp);
         static V123Cand cand[8];
         int nc = v123_wait_candidates(pid, ntbase2, cand, 8);
         printf("V124 MAP cands=%d\n", nc);
         int ran = 0;
         unsigned long long stub_used = 0;
+        int obs = -1, dead_at = -1;   // v1.27: observados durante a execucao (sobrevivem a queda do host)
         for (int i = 0; i < nc && i < 4; i++) {
             unsigned long long stub = 0; int ssz = 0;
             int built;
@@ -695,7 +771,24 @@ int main(int argc, char** argv) {
             printf("V124 POKE_BRACKET depois pok=%d orig=0x%llX\n", pok, orig);
             if (!pok) { continue; }
             PostThreadMessageA(cand[i].tid, WM_NULL, 0, 0);
-            DWORD w = WaitForSingleObject(ev2, 1500);
+            // v1.27) A leitura dos slots DEPOIS do wait perde tudo se o host morrer (foi o caso: v1.26
+            // lia progresso=0 sem saber se o stub chegou a entrar). Aqui o marcador e' amostrado
+            // DURANTE a execucao, junto com a vida do processo -> "entrou no stub e morreu dentro do
+            // DllMain" passa a ser distinguivel de "nunca entrou".
+            obs = -1; dead_at = -1;
+            for (int w = 0; w < 30; w++) {
+                if (w) Sleep(20);
+                unsigned long long mk = 0;
+                if (stub_used && ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(stub_used + 0x110), &mk, 8, NULL)) {
+                    if ((int)mk > obs) obs = (int)mk;
+                    if (mk == 2) break;
+                }
+                if (!v123_alive(pid, NULL)) { dead_at = (w + 1) * 50; break; }
+                if (WaitForSingleObject(ev2, 0) == WAIT_OBJECT_0) break;
+            }
+            printf("V127 STUB_OBS progresso=%d host_morreu_em_ms=%d vivo=%d\n",
+                   obs, dead_at, v123_alive(pid, NULL));
+            DWORD w = WaitForSingleObject(ev2, 100);
             printf("V124 MAP try=%d tid=%lu fn=%s wait=%lu dllmain_retornou=%d\n",
                    i, cand[i].tid, cand[i].fn ? cand[i].fn : "?", w, w == WAIT_OBJECT_0 ? 1 : 0);
             if (w == WAIT_OBJECT_0) { ran = 1; break; }
@@ -714,8 +807,8 @@ int main(int argc, char** argv) {
                 ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(stub_used + 0x100), &rv, 8, NULL);
                 ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(stub_used + 0x110), &mk, 8, NULL);
             }
-            printf("V124 DLLMAIN_RET ret=0x%llX progresso=%llu (0=nao entrou, 1=entrou e nao voltou, 2=voltou)\n",
-                   rv, mk);
+            printf("V124 DLLMAIN_RET ret=0x%llX progresso=%llu (0=nao entrou, 1=entrou e nao voltou, 2=voltou) observado=%d\n",
+                   rv, mk, obs);
         }
         printf("V124 RESULT dllmain_retornou=%d evento_nomeado=%s sinalizado=%d base=0x%llX entry=0x%llX "
                "secoes=%d relocs=%d imports=%d alive_after=%d exit=0x%lX\n",
@@ -737,7 +830,7 @@ int main(int argc, char** argv) {
         unsigned char* own = nt ? (unsigned char*)GetProcAddress(nt, "NtCreateSection") : NULL;
         if (!own) { printf("V124 UNHOOK_FAIL: export local ausente\n"); CloseHandle(hp); return 20; }
         unsigned long long rva = (unsigned long long)(uintptr_t)own - (unsigned long long)(uintptr_t)nt;
-        unsigned long long tbase = module_base_in(pid, "ntdll.dll");
+        unsigned long long tbase = v127_nt_base(hp);
         unsigned long long tva = tbase + rva;
         const int N = 32;
         unsigned char orig[32], cur[32];
@@ -944,7 +1037,7 @@ int main(int argc, char** argv) {
 
     // poke (fluxo v1.21) — so' com RIP comprovadamente em espera
     {
-        unsigned long long ntbase_t = module_base_in(pid, "ntdll.dll");
+        unsigned long long ntbase_t = v127_nt_base(hp);
         HMODULE nt_our = GetModuleHandleA("ntdll.dll");
         FARPROC ta_our = nt_our ? GetProcAddress(nt_our, "NtTestAlert") : NULL;
         if (ntbase_t && ta_our && sy_ok) {

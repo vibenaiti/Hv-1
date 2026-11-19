@@ -130,16 +130,20 @@ local cadd = 0
 if ws and ws.ChildAdded and ws.ChildAdded.Connect then ws.ChildAdded:Connect(function() cadd = cadd + 1 end) end
 local okp, part = pcall(function() return B.create_instance("Part", ws) end)
 local created = (okp and part) and 1 or 0
--- (C) PlayerRemoving determinístico
+-- (C) PlayerRemoving determinístico: bombeia ATÉ a condição (não depende do relógio do alvo)
 local P = B.get_service("Players")
 local addN, remN, nome = 0, 0, "?"
 if P.PlayerAdded and P.PlayerAdded.Connect then P.PlayerAdded:Connect(function() addN = addN + 1 end) end
 if P.PlayerRemoving and P.PlayerRemoving.Connect then P.PlayerRemoving:Connect(function(p) remN = remN + 1; nome = (p and p.Name) or "?" end) end
-for i = 1, 160 do B.pump(50) end
+local pumps = 0
+for i = 1, 400 do
+  B.pump(50); pumps = pumps + 1
+  if addN >= 2 and remN >= 1 then break end
+end
 local st2 = hv1.signal.stats()
 print(string.format("V123BENCH forcer invocado=%d lat0=%d lat1=%d delta=%.3f", firc, st0.latency_samples, st1.latency_samples, st1.latency_max_ms))
 print(string.format("V123BENCH part created=%d child_added_handlers=%d", created, cadd))
-print(string.format("V123BENCH removing add=%d rem=%d nome=%s lat=%d", addN, remN, nome, st2.latency_samples))
+print(string.format("V123BENCH removing add=%d rem=%d nome=%s lat=%d pumps=%d", addN, remN, nome, st2.latency_samples, pumps))
 ' 2>&1 | grep -E "^V123BENCH|LATENCY: signal=HvForcer")
 echo "$OUT" | sed 's/^/    /'
 ck "forcer: handler invocado" "$(num "$(echo "$OUT" | grep 'forcer invocado')" 'invocado=[0-9]+')" 1
@@ -202,14 +206,20 @@ taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 ( "$BENCH" 300000 > "$WBLOG" 2>&1 & )
 for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
 MPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
-MAPN=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/hv1_native.dll" --peb-register 2>&1 | grep -E "V126 (PRELOAD [A-Za-z.]+ stub|APISET|TLS_INDEX|PEB_REGISTER_RESULT)|V124 (MAP dll|RESULT)")
-echo "$MAPN" | grep -E "MAP dll|TLS_INDEX|PEB_REGISTER_RESULT|RESULT" | sed 's/^/    /'
+MAPN=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/hv1_native.dll" --peb-register 2>&1 | grep -E "V126 (PRELOAD [A-Za-z.]+ stub|APISET|TLS_INDEX|PEB_REGISTER_RESULT)|V127 (SEH_REGISTERED|STUB_OBS)|V124 (MAP dll|MAP cands|EXEC_STUB|DLLMAIN_RET|RESULT)")
+echo "$MAPN" | grep -E "MAP dll|cands|TLS_INDEX|SEH_REGISTERED|PEB_REGISTER_RESULT|STUB_OBS|DLLMAIN_RET|RESULT" | sed 's/^/    /'
 ck "hv1_native: IAT fechada (214 imports)" "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'imports=[0-9]+')" 214
 ck "hv1_native: relocations aplicadas" "$( [ "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'relocs=[0-9]+')" -ge 1000 ] 2>/dev/null && echo sim )" sim
 ck "hv1_native: registro sintetico no PEB" "$(num "$(echo "$MAPN" | grep PEB_REGISTER_RESULT)" 'ok=[01]')" 1
 ck "hv1_native: indice TLS alocado no alvo" "$(echo "$MAPN" | grep -q 'TLS_INDEX TlsAlloc=[0-9]*' && echo sim)" sim
-ck "hv1_native: bancada viva no instante seguinte ao map" "$(num "$(echo "$MAPN" | grep RESULT)" 'alive_after=[01]')" 1
-ck "hv1_native: DllMain NAO completou (item aberto, medido)" "$(num "$(echo "$MAPN" | grep RESULT)" 'dllmain_retornou=[01]')" 0
+# v1.27: --peb-register zerava os candidatos porque a base da ntdll vinha do Toolhelp (quebrado pela
+# entrada LDR sintetica). Agora vem do PEB: cands >= 1.
+ck "hv1_native: --peb-register NAO zera os candidatos" "$( [ "$(num "$(echo "$MAPN" | grep 'MAP cands')" 'cands=[0-9]+')" -ge 1 ] 2>/dev/null && echo sim )" sim
+ck "hv1_native: SEH registrado no alvo (RtlAddFunctionTable)" "$(num "$(echo "$MAPN" | grep SEH_REGISTERED)" 'ok=[01]')" 1
+# v1.27: o marcador e' amostrado DURANTE a execucao -> "entrou no DllMain" e' distinguivel de "nao entrou"
+ck "hv1_native: stub executou (marcador 1 observado)" "$(num "$(echo "$MAPN" | grep STUB_OBS)" 'progresso=[0-9-]+')" 1
+ck "hv1_native: DllMain nao retornou (marcador 2 ausente)" "$(num "$(echo "$MAPN" | grep DLLMAIN_RET)" 'observado=[0-9-]+')" 1
+ck "hv1_native: host morre DENTRO do DllMain (exit 0xC0000005)" "$(num "$(echo "$MAPN" | grep RESULT)" 'alive_after=[01]')" 0
 # v1.26b: a bancada morre ~26 s depois do map. Medicao unica em probes/hv126_death_rate.sh (o gate
 # chama o probe em vez de duplicar o laço): a 1a versao asseria isso inline com janela de 20 s e
 # reprovava por instrumento.
@@ -218,6 +228,10 @@ echo "$RATE" | sed 's/^/    /'
 ck "hv1_native: bancada MORRE pos-map (probe, janela 40 s)" \
    "$(echo "$RATE" | grep -oE 'morreu em [0-9]+/[0-9]+')" "morreu em 1/1"
 
+TOTAL=$((PASS+FAIL))
+# v1.26c: pino o TAMANHO da suite. Um teste removido por engano nao pode deixar verde com rotulo
+# mentiroso (o rotulo antigo no verify-compat dizia "checks=19" com 36 rodando).
+ck "suite com o tamanho esperado (39 antes desta checagem)" "$TOTAL" 39
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

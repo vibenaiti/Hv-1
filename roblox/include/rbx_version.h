@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.26"   // release do produto (v1.26 = "censo diretivo + map da hv1_native: IAT/relocs/PEB/TLS")
-#define RBX_CLI_VERSION      "1.26"
+#define RBX_EXECUTOR_VERSION "1.27"   // release do produto (v1.27 = "cands=0 era o Toolhelp + SEH registrado; DllMain roda e falta")
+#define RBX_CLI_VERSION      "1.27"
