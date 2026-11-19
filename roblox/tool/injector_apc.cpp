@@ -294,6 +294,7 @@ int main(int argc, char** argv) {
     int arm_b = 0;
     unsigned long long force_base = 0;
     int peb_register = 0;
+    int veh_on = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dll") && i + 1 < argc) dll = argv[++i];
@@ -308,6 +309,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--score-only")) mode = "score-only";
         else if (!strcmp(argv[i], "--dump-deps")) mode = "dump-deps";
         else if (!strcmp(argv[i], "--peb-register")) peb_register = 1;
+        else if (!strcmp(argv[i], "--veh")) veh_on = 1;
     }
     if (!strcmp(mode, "selftest-exports")) return selftest_exports();
     if (!strcmp(mode, "selftest-vt")) return selftest_vt();
@@ -959,6 +961,72 @@ int main(int argc, char** argv) {
         printf("\nV124 WPATCH aplicado=%d alive_after=%d\n", same, v123_alive(pid, NULL));
         CloseHandle(hp);
         return same ? 0 : 28;
+    }
+
+    // ================================================================ MODO veh-control (v1.27)
+    // Controle NEGATIVO do VEH: instala o handler e provoca um AV controlado (mov rax,0xDEAD0000;
+    // mov rax,[rax]) para PROVAR que a captura grava codigo/RIP/RSP/TID/ts na secao compartilhada.
+    if (!strcmp(mode, "veh-control")) {
+        V127Shm sh;
+        if (!v127_shm_prepare(&sh, hp)) { CloseHandle(hp); return 30; }
+        HMODULE k32v = GetModuleHandleA("kernel32.dll");
+        FARPROC av = k32v ? GetProcAddress(k32v, "AddVectoredExceptionHandler") : NULL;
+        FARPROC tk = k32v ? GetProcAddress(k32v, "GetTickCount64") : NULL;
+        unsigned long long k32t = v123_module(mods, nmods, "kernel32.dll");
+        unsigned long long fn_av = (av && k32t) ? k32t + ((unsigned long long)(uintptr_t)av - (unsigned long long)(uintptr_t)k32v) : 0;
+        unsigned long long fn_tk = (tk && k32t) ? k32t + ((unsigned long long)(uintptr_t)tk - (unsigned long long)(uintptr_t)k32v) : 0;
+        unsigned long long hcode = 0; int hsz = 0;
+        if (!v127_veh_handler(hp, sh.remote, fn_tk, &hcode, &hsz)) { CloseHandle(hp); return 31; }
+        void* slot = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        unsigned long long slotva = (unsigned long long)(uintptr_t)slot;
+        unsigned long long ntbs = v127_nt_base(hp);
+        static V123Cand cc[4];
+        int ncc = v123_wait_candidates(pid, ntbs, cc, 4);
+        printf("V127 VEH_INSTALL AddVectoredExceptionHandler=0x%llX cands=%d\n", fn_av, ncc);
+        int inst = 0;
+        for (int ci = 0; ci < ncc && ci < 3 && !inst; ci++) {
+            if (v127_call_capture3(hp, cc[ci].tid, fn_av, 1, hcode, 0, slotva, cc[ci].rip, &sy)) {
+                for (int w = 0; w < 20 && !inst; w++) {
+                    unsigned long long rv = 0; Sleep(50);
+                    if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)slotva, &rv, 8, NULL) && rv) {
+                        printf("V127 VEH_INSTALLED handle=0x%llX ok=1\n", rv);
+                        inst = 1;
+                    }
+                }
+            }
+        }
+        if (!inst) { printf("V127 VEH_INSTALLED ok=0\n"); CloseHandle(hp); return 32; }
+        // provoca o crash
+        unsigned long long cstub = 0; int csz = 0;
+        if (!v127_crash_stub(hp, cc[0].rip, &cstub, &csz)) { CloseHandle(hp); return 33; }
+        unsigned long long orig = 0;
+        int pok = v123_poke_full(hp, cc[0].tid, &sy, cstub, &orig);
+        printf("V127 VEH_CTRL poke=%d tid=%lu stub=0x%llX\n", pok, cc[0].tid, cstub);
+        unsigned long long mk_local = 0, mk_remote = 0;
+        for (int w = 0; w < 60; w++) {
+            Sleep(20);
+            unsigned char* lb = (unsigned char*)sh.local;
+            if (lb) { unsigned long long v = 0; memcpy(&v, lb + 0x58, 8); if (v) mk_local = v; }
+            { unsigned long long v = 0; if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(sh.remote + 0x58), &v, 8, NULL) && v) mk_remote = v; }
+            if (!v123_alive(pid, NULL)) break;
+        }
+        printf("V127 VEH_SHARE marcador_local=0x%llX marcador_via_RPM=0x%llX (iguais=%d)\n",
+               mk_local, mk_remote, (mk_local == mk_remote) ? 1 : 0);
+        if (sh.local) {
+            unsigned char* b = (unsigned char*)sh.local;
+            printf("V127 VEH_DUMP local_base=%p bytes[0x50..0x68]:", sh.local);
+            for (int i = 0x50; i < 0x68; i++) printf(" %02X", b[i]);
+            printf("\n");
+        }
+        V127VehLog L; int got = v127_veh_read(&sh, &L);
+        unsigned long long ntlo = v127_nt_base(hp), nthi = ntlo ? ntlo + 0x200000ULL : 0;
+        { DWORD ecv = 0; int av = v123_alive(pid, &ecv);
+  printf("V127 VEH_CTRL alive_after=%d exit=0x%lX leitura=%s handler_entrou=0x%llX\n",
+         av, ecv, got ? "OK" : "LEITURA_INVALIDA", got ? L.entered : 0ULL); }
+        if (got) v127_classify(&L, 0, 0, cstub, cstub + 0x1000, ntlo, nthi);
+        else printf("V127 VEH_LOG AUSENTE (controle negativo NAO capturou: captura invalida)\n");
+        CloseHandle(hp);
+        return got ? 0 : 34;
     }
 
     // ================================================================ MODO msg (Win32k)

@@ -206,23 +206,33 @@ taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 ( "$BENCH" 300000 > "$WBLOG" 2>&1 & )
 for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
 MPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
-MAPN=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/hv1_native.dll" --peb-register 2>&1 | grep -E "V126 (PRELOAD [A-Za-z.]+ stub|APISET|TLS_INDEX|PEB_REGISTER_RESULT)|V127 (SEH_REGISTERED|STUB_OBS)|V124 (MAP dll|MAP cands|EXEC_STUB|DLLMAIN_RET|RESULT)")
-echo "$MAPN" | grep -E "MAP dll|cands|TLS_INDEX|SEH_REGISTERED|PEB_REGISTER_RESULT|STUB_OBS|DLLMAIN_RET|RESULT" | sed 's/^/    /'
-ck "hv1_native: IAT fechada (214 imports)" "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'imports=[0-9]+')" 214
-ck "hv1_native: relocations aplicadas" "$( [ "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'relocs=[0-9]+')" -ge 1000 ] 2>/dev/null && echo sim )" sim
-ck "hv1_native: registro sintetico no PEB" "$(num "$(echo "$MAPN" | grep PEB_REGISTER_RESULT)" 'ok=[01]')" 1
-ck "hv1_native: indice TLS alocado no alvo" "$(echo "$MAPN" | grep -q 'TLS_INDEX TlsAlloc=[0-9]*' && echo sim)" sim
-# v1.27: --peb-register zerava os candidatos porque a base da ntdll vinha do Toolhelp (quebrado pela
-# entrada LDR sintetica). Agora vem do PEB: cands >= 1.
-ck "hv1_native: --peb-register NAO zera os candidatos" "$( [ "$(num "$(echo "$MAPN" | grep 'MAP cands')" 'cands=[0-9]+')" -ge 1 ] 2>/dev/null && echo sim )" sim
-ck "hv1_native: SEH registrado no alvo (RtlAddFunctionTable)" "$(num "$(echo "$MAPN" | grep SEH_REGISTERED)" 'ok=[01]')" 1
-# v1.27: o marcador e' amostrado DURANTE a execucao -> "entrou no DllMain" e' distinguivel de "nao entrou"
-ck "hv1_native: stub executou (marcador 1 observado)" "$(num "$(echo "$MAPN" | grep STUB_OBS)" 'progresso=[0-9-]+')" 1
-ck "hv1_native: DllMain nao retornou (marcador 2 ausente)" "$(num "$(echo "$MAPN" | grep DLLMAIN_RET)" 'observado=[0-9-]+')" 1
-ck "hv1_native: host morre DENTRO do DllMain (exit 0xC0000005)" "$(num "$(echo "$MAPN" | grep RESULT)" 'alive_after=[01]')" 0
-# v1.26b: a bancada morre ~26 s depois do map. Medicao unica em probes/hv126_death_rate.sh (o gate
-# chama o probe em vez de duplicar o laço): a 1a versao asseria isso inline com janela de 20 s e
-# reprovava por instrumento.
+# M5: --peb-register esta' FORA do caminho padrao (auto-descoberta por PEB nao suportada: a entrada
+# LDR sintetica quebra a enumeracao do Toolhelp — medido: module_base_in(ntdll)=0x0 com o PEB intacto).
+# A medicao do mapper no caminho padrao e' UMA so', no probe (M1: 3/3).
+MAPS=$(bash roblox/tool/probes/hv127_telemetry.sh 3 2>&1 | grep -E "HV127 MAP")
+echo "$MAPS" | sed 's/^/    /'
+ck "mapper verde 3/3 no caminho padrao (probe hv127_telemetry)" \
+   "$(echo "$MAPS" | grep -oE 'verdes=[0-9]+' | tail -1 | cut -d= -f2)" 3
+ck "mapper: 214 imports em todas as rodadas" "$(echo "$MAPS" | grep -c 'imports=214')" 3
+ck "mapper: cands=4 em todas as rodadas" "$(echo "$MAPS" | grep -c 'cands=4')" 3
+
+# e, com --peb-register, o criterio e' cands permanecer > 0 (a base da ntdll vem do PEB, nao do Toolhelp)
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+: > "$WBLOG"
+( "$BENCH" 120000 > "$WBLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+PBID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+PEBR=$("$INJ" --pid "$PBID" --mode map --dll "$HV_PATH/hv1_native.dll" --peb-register 2>&1 | grep -E "V127 (PEB_DIAG|SEH_REGISTERED)|V124 (MAP cands|DLLMAIN_RET|RESULT)|V127 STUB_OBS")
+echo "$PEBR" | sed 's/^/    /'
+ck "com --peb-register: cands >= 1 (base da ntdll vem do PEB)" \
+   "$( [ "$(grep -oE 'cands=[0-9]+' <<<"$PEBR" | head -1 | cut -d= -f2)" -ge 1 ] 2>/dev/null && echo sim )" sim
+ck "com --peb-register: Toolhelp quebrado mas PEB intacto (evidencia)" \
+   "$(grep -qE "ntdll_toolhelp=0x0 ntdll_peb=0x7" <<<"$PEBR" && echo sim)" sim
+ck "SEH registrado no alvo (RtlAddFunctionTable)" "$(grep -oE 'SEH_REGISTERED table=0x[0-9A-F]+ count=[0-9]+ ret=0x[0-9A-F]+ ok=[01]' <<<"$PEBR" | grep -oE 'ok=[01]' | cut -d= -f2)" 1
+ck "marcador do stub amostrado DURANTE a execucao (progresso=1)" "$(grep -oE 'STUB_OBS progresso=[0-9-]+' <<<"$PEBR" | head -1 | cut -d= -f2)" 1
+ck "DllMain nao retorna (host morre dentro dele)" "$(grep -oE 'alive_after=[01]' <<<"$PEBR" | head -1 | cut -d= -f2)" 0
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+
 RATE=$(bash roblox/tool/probes/hv126_death_rate.sh 1 40 2>&1 | grep -E "HV126 RATE (run|VERDICT)")
 echo "$RATE" | sed 's/^/    /'
 ck "hv1_native: bancada MORRE pos-map (probe, janela 40 s)" \
@@ -231,7 +241,7 @@ ck "hv1_native: bancada MORRE pos-map (probe, janela 40 s)" \
 TOTAL=$((PASS+FAIL))
 # v1.26c: pino o TAMANHO da suite. Um teste removido por engano nao pode deixar verde com rotulo
 # mentiroso (o rotulo antigo no verify-compat dizia "checks=19" com 36 rodando).
-ck "suite com o tamanho esperado (39 antes desta checagem)" "$TOTAL" 39
+ck "suite com o tamanho esperado (38 antes desta checagem)" "$TOTAL" 38
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

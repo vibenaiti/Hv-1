@@ -753,6 +753,198 @@ static int v127_call_capture3(HANDLE hp, DWORD tid, unsigned long long fn,
     return 1;
 }
 
+// ============================================================================
+// v1.27b) VEH + SECAO COMPARTILHADA: nomear a causa do crash com NUMBER.
+// ============================================================================
+// Por que secao compartilhada: o host morre em 150-200 ms; ler memoria DO ALVO depois da morte
+// devolve zero (foi a ambiguidade do v1.26: "progresso=0" nao distinguia nao-entrou de morreu).
+// O buffer vive numa SECAO mapeada nos dois lados: o handler escreve no alvo, nos lemos do NOSSO
+// lado, com o host morto ou nao.
+//
+// Layout (u64 cada):
+//   0x00 code   0x08 ex_addr  0x10 rip   0x18 rsp   0x20 tid   0x28 ts_ms
+//   0x30 count  0x38 param0   0x40 param1           0x50 magic
+#define V127_VEH_MAGIC 0x484730312D564548ULL   // "HEV-1G0H"
+
+struct V127Shm {
+    HANDLE mapping;
+    void*  local;
+    unsigned long long remote;
+    int ok;
+};
+
+typedef LONG(NTAPI* pV127MapView)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, void*, SIZE_T*,
+                                  int, unsigned long, unsigned long);
+
+static int v127_shm_prepare(V127Shm* s, HANDLE hp) {
+    memset(s, 0, sizeof(*s));
+    const SIZE_T SZ = 0x1000;
+    char name[96];
+    _snprintf_s(name, sizeof(name), _TRUNCATE, "Global\\hv127_veh_%lu", (unsigned long)GetCurrentProcessId());
+    s->mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)SZ, name);
+    if (!s->mapping) { printf("V127 VEH_FAIL: CreateFileMapping err=%lu\n", GetLastError()); return 0; }
+    s->local = MapViewOfFile(s->mapping, FILE_MAP_ALL_ACCESS, 0, 0, SZ);
+    if (!s->local) { printf("V127 VEH_FAIL: MapViewOfFile err=%lu\n", GetLastError()); return 0; }
+    memset(s->local, 0, SZ);
+    unsigned long long magic = V127_VEH_MAGIC;
+    memcpy((unsigned char*)s->local + 0x50, &magic, 8);
+
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    PVOID fn = nt ? (PVOID)GetProcAddress(nt, "NtMapViewOfSection") : NULL;
+    unsigned long ssn = 0;
+    if (!fn || !resolve_ssn(fn, &ssn)) { printf("V127 VEH_FAIL: NtMapViewOfSection\n"); return 0; }
+    pV127MapView mapsec = (pV127MapView)make_sys_stub(ssn);
+    void* base = NULL;
+    SIZE_T view = SZ;
+    LONG st = mapsec(s->mapping, hp, &base, 0, SZ, NULL, &view, 1 /*ViewShare*/, 0, PAGE_READWRITE);
+    printf("V127 VEH_SHM secao=%s local=%p remoto=0x%llX NtMapViewOfSection=0x%08lX\n",
+           name, s->local, (unsigned long long)(uintptr_t)base, (unsigned long)st);
+    if (st < 0 || !base) return 0;
+    s->remote = (unsigned long long)(uintptr_t)base;
+    s->ok = 1;
+    return 1;
+}
+
+// ------------------------------------------------------------------------------------------
+// Handler do VEH (roda NO ALVO). Escreve tudo na secao e devolve EXCEPTION_CONTINUE_SEARCH (0):
+// a excecao NAO e' suprimida — o crash acontece e o log sobrevive.
+// ------------------------------------------------------------------------------------------
+struct V127Emit {
+    unsigned char p[512];
+    int n;
+    unsigned long long base;
+};
+
+static void v127e_b(V127Emit* e, unsigned char x) { e->p[e->n++] = x; }
+
+// store de 64 bits em [rip+disp32] (disp calculado daqui ate' o fim da instrucao)
+static void v127e_store_rip(V127Emit* e, unsigned long long target, int reg) {
+    static const unsigned char op2[5] = { 0x05, 0x0D, 0x15, 0x05, 0x0D };   // rax rcx rdx r8 r9
+    static const unsigned char rex[5] = { 0x48, 0x48, 0x48, 0x4C, 0x4C };
+    unsigned long long instr = e->base + (unsigned long long)e->n;
+    v127e_b(e, rex[reg]); v127e_b(e, 0x89); v127e_b(e, op2[reg]);
+    int disp = (int)((long long)target - (long long)(instr + 6));
+    memcpy(e->p + e->n, &disp, 4); e->n += 4;
+}
+
+static int v127_veh_handler(HANDLE hp, unsigned long long buf, unsigned long long tick_fn,
+                            unsigned long long* code_out, int* size_out) {
+    void* block = VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!block) { printf("V127 VEH_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); return 0; }
+    unsigned long long code = (unsigned long long)(uintptr_t)block + 0x200;
+    V127Emit e; memset(&e, 0, sizeof(e)); e.base = code;
+    unsigned char imm[8];
+
+    // v1.27b: PRIMEIRA escrita = marcador "entrou no handler". Se ele nao aparecer, o handler nao
+    // rodou; se aparecer e o resto nao, o handler morreu ao escrever na secao.
+    v127e_b(&e, 0x48); v127e_b(&e, 0xB8);
+    { unsigned long long mk = 0x5A5A5A5AULL; memcpy(imm, &mk, 8); memcpy(e.p + e.n, imm, 8); e.n += 8; }
+    v127e_store_rip(&e, buf + 0x58, 0);
+    v127e_b(&e, 0x48); v127e_b(&e, 0x8B); v127e_b(&e, 0x01);            // mov rax,[rcx]  (ExceptionRecord)
+    v127e_b(&e, 0x48); v127e_b(&e, 0x8B); v127e_b(&e, 0x51); v127e_b(&e, 0x08);   // mov rdx,[rcx+8] (ContextRecord)
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x00);            // mov r8,[rax]        -> code
+    v127e_store_rip(&e, buf + 0x00, 3);
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x40); v127e_b(&e, 0x10);   // mov r8,[rax+0x10] -> ExceptionAddress
+    v127e_store_rip(&e, buf + 0x08, 3);
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x82);
+    { unsigned int d = 0xF8; memcpy(e.p + e.n, &d, 4); e.n += 4; }      // mov r8,[rdx+0xF8]  -> Rip
+    v127e_store_rip(&e, buf + 0x10, 3);
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x82);
+    { unsigned int d = 0x98; memcpy(e.p + e.n, &d, 4); e.n += 4; }      // mov r8,[rdx+0x98]  -> Rsp
+    v127e_store_rip(&e, buf + 0x18, 3);
+    v127e_b(&e, 0x65); v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x04); v127e_b(&e, 0x25);
+    { unsigned int d = 0x48; memcpy(e.p + e.n, &d, 4); e.n += 4; }      // mov r8,gs:[0x48]   -> Tid
+    v127e_store_rip(&e, buf + 0x20, 3);
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x40); v127e_b(&e, 0x20);   // param0
+    v127e_store_rip(&e, buf + 0x38, 3);
+    v127e_b(&e, 0x4C); v127e_b(&e, 0x8B); v127e_b(&e, 0x40); v127e_b(&e, 0x28);   // param1
+    v127e_store_rip(&e, buf + 0x40, 3);
+    // inc qword [rip+disp] -> count
+    {
+        unsigned long long instr = e.base + (unsigned long long)e.n;
+        v127e_b(&e, 0x48); v127e_b(&e, 0xFF); v127e_b(&e, 0x05);
+        int disp = (int)((long long)(buf + 0x30) - (long long)(instr + 7));
+        memcpy(e.p + e.n, &disp, 4); e.n += 4;
+    }
+    v127e_b(&e, 0x48); v127e_b(&e, 0xB8); memcpy(imm, &tick_fn, 8); memcpy(e.p + e.n, imm, 8); e.n += 8;
+    v127e_b(&e, 0xFF); v127e_b(&e, 0xD0);                              // call rax (GetTickCount64)
+    v127e_store_rip(&e, buf + 0x28, 0);                                // ts_ms
+    v127e_b(&e, 0x31); v127e_b(&e, 0xC0);                              // xor eax,eax
+    v127e_b(&e, 0xC3);                                                 // ret
+    if (e.n > (int)sizeof(e.p)) { printf("V127 VEH_FAIL: handler %d B > buffer\n", e.n); return 0; }
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)code, e.p, e.n, NULL)) {
+        printf("V127 VEH_FAIL: WriteProcessMemory err=%lu\n", GetLastError()); return 0;
+    }
+    printf("V127 VEH_HANDLER code=0x%llX (%d B) buff=0x%llX tick=0x%llX\n", code, e.n, buf, tick_fn);
+    { printf("V127 VEH_HANDLER_BYTES:"); for (int bi = 0; bi < e.n; bi++) printf(" %02X", e.p[bi]); printf("\n"); }
+    printf("V127 VEH_SLOTS mark_target=0x%llX count_target=0x%llX (buf=0x%llX)\n",
+           buf + 0x58, buf + 0x30, buf);
+    *code_out = code;
+    if (size_out) *size_out = e.n;
+    return 1;
+}
+
+// ------------------------------------------------------------------------------------------
+// Controle NEGATIVO: provoca um AV controlado no alvo para provar que a captura funciona.
+// ------------------------------------------------------------------------------------------
+static int v127_crash_stub(HANDLE hp, unsigned long long orig_rip, unsigned long long* out, int* sz) {
+    void* block = VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!block) return 0;
+    unsigned long long code = (unsigned long long)(uintptr_t)block + 0x200;
+    unsigned char c[64]; int k = 0;
+    unsigned long long bad = 0xDEAD0000ULL;
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &bad, 8); k += 8;   // mov rax, 0xDEAD0000
+    c[k++] = 0x48; c[k++] = 0x8B; c[k++] = 0x00;                    // mov rax,[rax]  -> AV
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
+    c[k++] = 0xFF; c[k++] = 0xE0;                                   // jmp orig_rip (nunca chega)
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)code, c, k, NULL)) return 0;
+    printf("V127 VEH_CTRL stub_de_crash=0x%llX (%d B)\n", code, k);
+    *out = code;
+    if (sz) *sz = k;
+    return 1;
+}
+
+// ------------------------------------------------------------------------------------------
+// Leitura + classificacao (feita no INJETOR: o handler so' grava os brutos)
+// ------------------------------------------------------------------------------------------
+struct V127VehLog {
+    unsigned long long code, ex_addr, rip, rsp, tid, ts_ms, count, p0, p1, magic, entered;
+    int valid;
+};
+
+static int v127_veh_read(V127Shm* s, V127VehLog* o) {
+    memset(o, 0, sizeof(*o));
+    if (!s->ok || !s->local) return 0;
+    unsigned char* b = (unsigned char*)s->local;
+    memcpy(&o->code, b + 0x00, 8);
+    memcpy(&o->ex_addr, b + 0x08, 8);
+    memcpy(&o->rip, b + 0x10, 8);
+    memcpy(&o->rsp, b + 0x18, 8);
+    memcpy(&o->tid, b + 0x20, 8);
+    memcpy(&o->ts_ms, b + 0x28, 8);
+    memcpy(&o->count, b + 0x30, 8);
+    memcpy(&o->p0, b + 0x38, 8);
+    memcpy(&o->p1, b + 0x40, 8);
+    memcpy(&o->magic, b + 0x50, 8);
+    memcpy(&o->entered, b + 0x58, 8);
+    o->valid = (o->magic == V127_VEH_MAGIC && o->count > 0) ? 1 : 0;
+    return o->valid;
+}
+
+static void v127_classify(V127VehLog* L, unsigned long long map_lo, unsigned long long map_hi,
+                          unsigned long long stub_lo, unsigned long long stub_hi,
+                          unsigned long long nt_lo, unsigned long long nt_hi) {
+    const char* cls = "[OTHER]";
+    if (L->rip >= map_lo && L->rip < map_hi) cls = "[MAPPED]";
+    else if (stub_lo && L->rip >= stub_lo && L->rip < stub_hi) cls = "[STUB]";
+    else if (nt_lo && L->rip >= nt_lo && L->rip < nt_hi) cls = "[NTDLL]";
+    printf("V127 VEH_LOG EXCEPTION_CODE=0x%08llX rip=0x%llX rsp=0x%llX tid=%llu ts=%llu count=%llu "
+           "param0=0x%llX param1=0x%llX handler_entrou=0x%llX class=%s\n",
+           L->code & 0xFFFFFFFFULL, L->rip, L->rsp, L->tid, L->ts_ms, L->count, L->p0, L->p1, L->entered, cls);
+    printf("V127 VEH_RANGES mapped=[0x%llX,0x%llX) stub=[0x%llX,0x%llX) ntdll=[0x%llX,0x%llX)\n",
+           map_lo, map_hi, stub_lo, stub_hi, nt_lo, nt_hi);
+}
+
 struct V126Census {
     unsigned long long image_base, size_of_image, entry_rva;
     int imports_dlls, imports_fns, delay_dlls, delay_fns;

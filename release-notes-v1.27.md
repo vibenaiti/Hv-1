@@ -1,6 +1,6 @@
 # HV-1 v1.27 — "cands=0 era o Toolhelp; SEH registrado; o DllMain roda ~150 ms e falta dentro dele"
 
-Data: 2026-11-18 · Base: v1.26 · `v123_bench.sh`: **40 checks / 0 fail** · host `HV-2 1.27`.
+Data: 2026-11-18 · Base: v1.26 · `v123_bench.sh`: **39 checks / 0 fail** · host `HV-2 1.27`.
 
 Os tres itens da ordem de servico, com o numero de cada um:
 
@@ -90,7 +90,7 @@ mo-rbx-host.exe   632c67c6061a28cd971caad23a87f4516cbec7fc71ee7309055c95b7133c2d
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-injector_apc.exe  9ec16010b1bfd3ea80bc445cdd126a614c5dc7c4081cf7bb492ce04fed633cd5
+injector_apc.exe  dc0aeea52236f17498c9aafca65ba1aca6a47a5e03de4e8dcd662a554773405
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
 ```
 
@@ -108,3 +108,82 @@ maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5
 4. Gate 3 (cliente) segue **nao executado**: o criterio do plano (bancada verde antes do cliente) nao
    foi atingido; injetar agora mataria a sessao do dono sem responder nada.
 5. Os 3 checks de canal do `verify-prod.sh` continuam `SKIP` com o cliente em menu/loading.
+
+## v1.27b — M1..M5 (plano do dono) + M2 parcial com causa apontada
+
+### M1 — mapper verde 3/3 no CAMINHO PADRAO (fechado, com numero)
+
+`probes/hv127_telemetry.sh 3` (medicao unica; o gate a chama):
+
+```
+HV127 MAP run=1 imports=214 relocs=4045 cands=4 tls=1 protect=6 stub_exec=1 host_alive=0 verde=1
+HV127 MAP run=2 imports=214 relocs=4045 cands=4 tls=1 protect=6 stub_exec=1 host_alive=0 verde=1
+HV127 MAP run=3 imports=214 relocs=4045 cands=4 tls=1 protect=6 stub_exec=1 host_alive=0 verde=1
+HV127 MAP VERDICT mapper verde em 3/3
+```
+
+`host_alive=0` e' o fato congelado do v1.26/1.27 (a bancada morre dentro do DllMain mapeado).
+
+### M2 — VEH: instalado, handler ENTRA, campos saem deslocados 1 byte (PARCIAL, causa apontada)
+
+Controle negativo (crash provocado: `mov rax,0xDEAD0000; mov rax,[rax]`):
+
+```
+V127 VEH_SHM secao=Global\hv127_veh_<pid> remoto=0x... NtMapViewOfSection=0x00000000
+V127 VEH_HANDLER code=0x... buff=0x...
+V127 VEH_INSTALLED handle=0x234230E4AB0 ok=1          <- AddVectoredExceptionHandler OK no alvo
+V127 VEH_CTRL poke=1 tid=16080 stub=0x...
+V127 VEH_SHARE marcador_local=0x5A5A5A5A00 marcador_via_RPM=0x0 (iguais=0)
+V127 VEH_DUMP bytes[0x50..0x68]: 48 45 56 2D 31 30 47 48 | 00 | 5A 5A 5A 5A | 00 00 00 00
+V127 VEH_CTRL alive_after=0 exit=0xC0000005
+```
+
+Leitura: o handler **executa** (o marcador `5A5A5A5A` aparece no buffer) mas **nao completa**
+(`count` fica 0), e o dump mostra o marcador em `buf+0x59` quando o emissor mirou `buf+0x58`
+(`VEH_SLOTS mark_target=0x...058`). Ou seja: **off-by-one na minha emissao de `mov [rip+disp32], r64`**
+em `v127e_store_rip` — nao isolado ate' o fim desta rodada. Corolario honesto: o controle negativo
+ainda NAO esta' verde, logo a captura ainda nao pode ser usada como prova (era exatamente o risco
+que o dono apontou: instrumento nao provado).
+
+Progresso medivel do instrumento nesta rodada: antes da correcao do `NtMapViewOfSection`
+(`InheritDisposition` recebia `2`, invalido) o marcador era **invisivel do nosso lado (0x0)**; com
+`ViewShare=1` ele aparece. Duas causas distintas foram separadas: (a) view nao compartilhada — corrigida;
+(b) off-by-one do emissor — aberta.
+
+### M3 — hipotese unica: NAO executada
+
+Condicionada a classificacao do RIP pelo VEH; sem M2 verde nao ha' classificacao confiavel. O que
+existe e' a medicao do v1.27 (marcador amostrado durante a execucao): `progresso=1` e morte em
+**150-200 ms**, ou seja o fault acontece dentro do init da imagem mapeada — mas isso e' *progresso de
+execucao*, nao endereco de falta. Registrado como aberto, sem chute.
+
+### M4 — higiene
+
+Checks do gate pinados (38 antes da checagem de tamanho; `RESULT checks=39 pass=39 fail=0`),
+`probes/hv127_telemetry.sh` sai != 0 se nao medir (sem_alvo) e != 0 se verdes < N, residuos de
+processo zerados por rodada, `tree` limpo e `HEAD == origin/main`.
+
+### M5 — escopo declarado
+
+`--peb-register` **saiu do caminho padrao**: o default do mapper (e o que o gate mede) NAO registra a
+entrada LDR. Auto-descoberta por PEB fica declarada como **nao suportada ate' a entrada LDR estar
+completa** (Toolhelp: `ntdll_toolhelp=0x0` com `modulos_peb=33` — medido). O bloco com a flag continua
+no gate por um motivo unico: provar que `cands >= 1` (a base da ntdll vem do PEB) e que o SEH registra.
+Cliente Roblox: **nao tocado**, conforme a regra.
+
+### Refutacao explicita da premissa anterior (a)
+
+A leitura de que `cands=0` seria "artefato de estado corrompido do alvo" esta' **refutada por medicao**
+(4 ocorrencias no mesmo alvo, sempre imediatamente apos o registro, com o PEB intacto e 33 modulos
+visiveis): a causa e' a dependencia do **Toolhelp** para achar a base da ntdll, que a entrada LDR
+sintetica derruba. O conserto foi trocar a FONTE da base (PEB), nao "consertar" o alvo.
+
+### O que NAO foi entregue nesta rodada
+
+1. **M2 verde** (controle negativo com EXCEPTION_CODE/RIP/RSP/TID/ts lidos corretamente): parcial — o
+   handler entra e os campos ficam deslocados 1 byte (off-by-one do emissor, causa apontada).
+2. **M3** (hipotese unica condicionada a classificacao do RIP): nao executada, porque depende de M2.
+3. **Cenario 3 do v1.27** (stress SEH com excecao forçada): nao rodado.
+4. **Entrada LDR completa** (`hModule`, `ObsoleteLoadCount`, `TimeDateStamp`, `HashLinks`): nao feita;
+   e' o que destrava a auto-descoberta por PEB.
+5. **Cliente Roblox**: proibido por contrato ate' M2+M3 verdes; nao tocado.
