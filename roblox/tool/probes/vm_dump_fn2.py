@@ -14,7 +14,7 @@ from ctypes import wintypes as W
 
 k32 = C.WinDLL("kernel32", use_last_error=True)
 k32.OpenProcess.restype = W.HANDLE
-BASE = 0x7FF7C6BC0000
+BASE = int(sys.argv[4], 16) if len(sys.argv) > 4 else 0x7FF7C6BC0000   # v1.35 P5: base parametrizavel
 PID = int(sys.argv[1]) if len(sys.argv) > 1 else 27568
 RVA = int(sys.argv[2], 16) if len(sys.argv) > 2 else 0x2584460
 N = int(sys.argv[3]) if len(sys.argv) > 3 else 512

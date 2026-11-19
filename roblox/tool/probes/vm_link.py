@@ -18,6 +18,9 @@ k32.OpenProcess.restype = W.HANDLE
 k32.VirtualQueryEx.restype = C.c_size_t
 PID = int(sys.argv[1]) if len(sys.argv) > 1 else 27568
 MAXPAGES = int(sys.argv[2]) if len(sys.argv) > 2 else 30000
+# v1.35 R6: faixa de regioes para varrer 100% do heap em passadas (indices inteiros).
+R_FROM = int(sys.argv[3]) if len(sys.argv) > 3 else 0
+R_TO = int(sys.argv[4]) if len(sys.argv) > 4 else 10 ** 9
 PAGE = 4096
 NEEDLE = b"\x00Signal\x00"
 
@@ -46,7 +49,9 @@ def main():
     buf = C.create_string_buffer(PAGE)
     got = C.c_size_t(0)
     win, pages = [], 0
-    for rb, rs in regs:
+    for ridx, (rb, rs) in enumerate(regs):
+        if ridx < R_FROM or ridx >= R_TO:
+            continue
         for off in range(0, rs, PAGE):
             if pages >= MAXPAGES:
                 break
