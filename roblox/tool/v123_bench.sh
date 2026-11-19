@@ -210,14 +210,13 @@ ck "hv1_native: registro sintetico no PEB" "$(num "$(echo "$MAPN" | grep PEB_REG
 ck "hv1_native: indice TLS alocado no alvo" "$(echo "$MAPN" | grep -q 'TLS_INDEX TlsAlloc=[0-9]*' && echo sim)" sim
 ck "hv1_native: bancada viva no instante seguinte ao map" "$(num "$(echo "$MAPN" | grep RESULT)" 'alive_after=[01]')" 1
 ck "hv1_native: DllMain NAO completou (item aberto, medido)" "$(num "$(echo "$MAPN" | grep RESULT)" 'dllmain_retornou=[01]')" 0
-# v1.26b: a bancada morre ~26 s depois do map da hv1_native (medido: probes/hv126_death_rate.sh 3 60
-# -> "morreu em 3/3", 26s em cada). A 1a versao deste check usava janela de 20 s e reprovava por
-# instrumento (morte em 26 s). Janela de 40 s + assercao: o criterio e' o que o mapper faz E o que a
-# execucao da imagem mapeada causa.
-sleep 40
-ALIVE2=$(tasklist /fi "imagename eq win32k_bench.exe" /fo csv /nh 2>/dev/null | grep -c "win32k_bench")
-ck "hv1_native: bancada MORRE na janela de 40 s (26 s medido, 3/3)" "$( [ "${ALIVE2:-0}" -eq 0 ] && echo morta )" morta
-taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+# v1.26b: a bancada morre ~26 s depois do map. Medicao unica em probes/hv126_death_rate.sh (o gate
+# chama o probe em vez de duplicar o laço): a 1a versao asseria isso inline com janela de 20 s e
+# reprovava por instrumento.
+RATE=$(bash roblox/tool/probes/hv126_death_rate.sh 1 40 2>&1 | grep -E "HV126 RATE (run|VERDICT)")
+echo "$RATE" | sed 's/^/    /'
+ck "hv1_native: bancada MORRE pos-map (probe, janela 40 s)" \
+   "$(echo "$RATE" | grep -oE 'morreu em [0-9]+/[0-9]+')" "morreu em 1/1"
 
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
