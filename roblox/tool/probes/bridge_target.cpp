@@ -138,6 +138,10 @@ int main(int argc, char** argv) {
     unsigned char* dm    = new_inst(mkclass("DataModel"), mkname("Game"));
     unsigned char* ws    = new_inst(mkclass("Workspace"), mkname("Workspace"));
     unsigned char* plsvc = new_inst(mkclass("Players"),   mkname("Players"));
+    // v1.30: um DataModel real tem os 4 servicos; a bancada so' criava 2 e o fallback do roteador para
+    // heap=host era CORRETO para um alvo pobre (medido: 2/4 no bait v129). Fixture passa a refletir o real.
+    unsigned char* rsvc  = new_inst(mkclass("ReplicatedStorage"), mkname("ReplicatedStorage"));
+    unsigned char* runsvc= new_inst(mkclass("RunService"),        mkname("RunService"));
     unsigned char* p1    = new_inst(mkclass("Player"),    mkname("Jogador1"));
     unsigned char* p2    = new_inst(mkclass("Player"),    mkname("Jogador2"));
     unsigned char* chr   = new_inst(mkclass("Model"),     mkname("Character"));
@@ -157,15 +161,16 @@ int main(int argc, char** argv) {
     g_pos[0] = 12.0f; g_pos[1] = 3.0f; g_pos[2] = -7.0f;
 
     // parentesco / filhos
-    unsigned char* dmkids[2]   = { plsvc, ws };
+    unsigned char* dmkids[4]   = { plsvc, ws, rsvc, runsvc };
     unsigned char* plkids[2]   = { p1, NULL };
     unsigned char* chkkids[1]  = { hrp };
     unsigned char* wskids[1]   = { cam };
-    set_children(&dm[0], dmkids, 2, 2);
+    set_children(&dm[0], dmkids, 4, 4);
     set_children(&plsvc[0], plkids, 1, 2);        // capacidade 2: o 2o jogador entra depois
     set_children(&chr[0], chkkids, 1, 1);
     set_children(&ws[0], wskids, 1, 1);
     set_parent(plsvc, dm); set_parent(ws, dm); set_parent(cam, ws);
+    set_parent(rsvc, dm); set_parent(runsvc, dm);
     *(unsigned long long*)(ws + OFF_WS_CAMERA) = (unsigned long long)cam;   // workspace.CurrentCamera
     set_parent(p1, plsvc); set_parent(p2, plsvc);
     set_parent(chr, p1);   set_parent(hrp, chr);

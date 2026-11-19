@@ -113,14 +113,20 @@ echo "== suite e artefato =="
 # 89 = 83 da suite Luau + 6 testes NATIVOS do encoder de opcode (P1.2a/P1.2b, em rbx_compiler.cpp)
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0 (83 luau + 6 encoder)" $? 0
 if client_probe; then
-  "$HOST" --run C:/hv/corpus/2.lua --attach 2>&1 | grep -q "canal=UM pid="; ck "canal UM" $? 0
+  # v1.30: o pid do cliente vem da linha "canal=UM pid=<n>" do PRIMEIRO comando; antes ele era procurado
+  # no output do --exec (que nao imprime canal=), entao CPID ficava vazio e o check de PlaceId comparava
+  # contra a sonda num pid 0 -> falha impossivel de passar.
+  CU=$("$HOST" --run C:/hv/corpus/2.lua --attach 2>&1)
+  echo "$CU" | grep -q "canal=UM pid="; ck "canal UM" $? 0
+  CPID=$(echo "$CU" | sed -n 's/.*canal=UM pid=\([0-9][0-9]*\).*/\1/p' | head -1)
   O=$("$HOST" --attach --exec "print('P='..game.PlaceId..' W='..workspace.Name..' C='..tostring(Color3.new(1,0,0).R))" 2>&1)
-  echo "$O" | grep -q "W=Workspace C=1"; ck "workspace/Color3 no CLI" $? 0
+  # v1.30: a regra "nenhum servico no heap do HOST" entra DENTRO deste check (o total do verify-all
+    # continua 12: 9 PASS + 3 SKIP). Se o bridge logar "(heap=host)" no output, este check reprova.
+    echo "$O" | grep -q "W=Workspace C=1" && [ "$(echo "$O" | grep -c '(heap=host)')" = "0" ]; ck "workspace/Color3 no CLI (sem heap=host)" $? 0
   # O place id NAO pode ser constante no script: o cliente vive na tela inicial (place 0) parte do
   # tempo. A checagem que vale e' a de auto-consistencia: o que o CLI le tem de bater com a sonda
   # independente (aob_live.py) no MESMO pid.
   CLIPID=$(echo "$O" | sed -n 's/.*P=\([0-9][0-9]*\).*/\1/p' | head -1)
-  CPID=$(echo "$O" | sed -n 's/^canal=UM pid=\([0-9][0-9]*\).*/\1/p' | head -1)
   LIVEPID=$("$PY" roblox/tool/probes/aob_live.py "${CPID:-0}" dm 2>/dev/null \
     | "$PY" -c "import json,sys;d=json.load(sys.stdin);print(d.get('place_id') if d.get('ok') else 'sonda_falhou')" 2>/dev/null)
   ck "CLI game.PlaceId == sonda independente (pid ${CPID:-?})" "${CLIPID:-sem_P}" "${LIVEPID:-sonda_falhou}"

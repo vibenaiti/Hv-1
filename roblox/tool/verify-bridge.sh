@@ -83,7 +83,16 @@ ck "offline: created == slots (1 slot por objeto)" "$([ -n "$CRE" ] && [ "$CRE" 
 grep -q "ACE MODE live=false" "$OFF_LOG";                      ck "offline: ace declara modo host" $? 0
 
 # ------------------------------------------------------------------ 4. Ace COM canal (outro processo)
+# v1.30: HV_BRIDGE_TARGET_PID=<pid> aponta a suite para um alvo que o CALLER ja' subiu (ex.: o cliente
+# vivo). Nesse modo ela nao sobe nem mata o alvo de bancada; TGT_LOG deve apontar para o log desse alvo.
+# Default (variavel ausente): comportamento byte a byte igual ao de antes.
 echo "== 4. Ace v1.9 com canal UM contra o alvo de bancada =="
+EXT_PID=${HV_BRIDGE_TARGET_PID:-}
+if [ -n "$EXT_PID" ]; then
+  echo "    ALVO EXTERNO pid=$EXT_PID (sem spawn, sem kill; log=$TGT_LOG)"
+  TPID=$EXT_PID
+  ck "alvo externo vivo" "$(tasklist.exe /fi "pid eq $TPID" /fo csv /nh 2>/dev/null | grep -c "$TPID")" 1
+else
 MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM bridge_target.exe >/dev/null 2>&1
 : > "$TGT_LOG"
 # o alvo acrescenta um 2o jogador 8 s depois do start: o Event Bus tem de traduzir ISSO.
@@ -92,6 +101,7 @@ W=0
 until grep -q 'TARGET BEFORE' "$TGT_LOG" 2>/dev/null || [ "$W" -ge 100 ]; do W=$((W+1)); sleep 0.05; done
 TPID=$(grep -o 'pid=[0-9]*' "$TGT_LOG" | head -1 | cut -d= -f2)
 ck "alvo de bancada subiu" "$([ -n "${TPID:-}" ] && echo sim)" sim
+fi
 
 "$HOST" --attach "$TPID" --run "$ACE" > "$LIVE_LOG" 2>&1
 LDONE=$(grep -o 'ACE DONE pass=[0-9]* fail=[0-9]*' "$LIVE_LOG" | head -1)
@@ -99,6 +109,11 @@ ck "live: fail == 0" "$(echo "$LDONE" | sed -n 's/.*fail=\([0-9]*\).*/\1/p')" 0
 ck "live: pass >= 20" "$([ "$(echo "$LDONE" | sed -n 's/.*pass=\([0-9]*\).*/\1/p')" -ge 20 ] 2>/dev/null && echo sim)" sim
 grep -q "attach-UM pid=$TPID" "$LIVE_LOG";                     ck "live: canal UM aberto no alvo" $? 0
 grep -qE "SERVICE_RESOLVED: name=Players, remote_ref=0x[0-9A-F]+, cached=0 \(heap=client\)" "$LIVE_LOG"; ck "live: Service Router no DataModel do alvo" $? 0
+# v1.30: regra explicita de aceite — NENHUM servico pode cair no heap do host. O bait v129 roda os 4
+# servicos no DataModel do alvo e resume "servicos_no_heap_do_cliente=N/4"; aqui o criterio e' 4.
+"$HOST" --attach "$TPID" --run roblox/tool/baits/v129_client_check.luau > "$LIVE_LOG.bait" 2>&1
+BH=$(grep -o 'V129 SUMMARY servicos_no_heap_do_cliente=[0-9]*' "$LIVE_LOG.bait" | sed 's/.*=//' | head -1)
+ck "live: 4/4 servicos no heap do alvo (regra: nenhum heap=host)" "${BH:-0}" 4
 grep -q "ACE MODE live=true" "$LIVE_LOG";                      ck "live: ace confirma modo cliente" $? 0
 grep -qE "CFRAME_BRIDGE: target=0,100,0, remote_ref=0x[0-9A-F]+, write_ok=true \(mode=client, 12 floats, readback=ok\)" "$LIVE_LOG"; ck "live: CFrame escrito na memoria do alvo" $? 0
 grep -q "EVENT_BRIDGED: signal=PlayerAdded, src=0x[0-9A-F]*, payload=instance, handler_invoked=true" "$LIVE_LOG"; ck "live: evento do alvo traduzido" $? 0
@@ -114,7 +129,7 @@ NOW_ORIG=$(grep -c 'TARGET NOW pos=12.00,3.00,-7.00' "$TGT_LOG")
 ck "alvo: relata a posicao escrita pela Ponte (>=1 leitura)" "$([ "$NOW_WRITTEN" -ge 1 ] && echo sim)" sim
 ck "alvo: nenhuma leitura posterior na posicao original" "$NOW_ORIG" 0
 echo "    alvo: leituras na posicao escrita=$NOW_WRITTEN, na original=$NOW_ORIG"
-MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM bridge_target.exe >/dev/null 2>&1
+[ -z "$EXT_PID" ] && MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM bridge_target.exe >/dev/null 2>&1
 
 echo
 echo "TOTAL: $PASS pass, $FAIL fail, $SKIP skip"

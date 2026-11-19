@@ -449,14 +449,14 @@ static int l_br_get_service(lua_State* S) {
         uint64_t shown = g_svc[i].live_ref;
         if (is_ptr(live_ref)) shown = live_ref;
         else if (!shown && g_svc[i].idx) { BrSlot* s = slotof(g_svc[i].idx); if (s) shown = s->remote_ref; }
-        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=1", name, (unsigned long long)shown);
+        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=1, reason=cache_hit", name, (unsigned long long)shown);
         if (g_svc[i].idx) return br_push(S, g_svc[i].idx);
         return push_instance(S, live_ref);
     }
     if (is_ptr(live_ref)) {
         if (g_nsvc < 64) { strncpy_s(g_svc[g_nsvc].name, sizeof(g_svc[0].name), name, _TRUNCATE); g_svc[g_nsvc].live_ref = live_ref; g_svc[g_nsvc].idx = 0; g_nsvc++; }
         g_services++;
-        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=0 (heap=client)", name, (unsigned long long)live_ref);
+        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=0 (heap=client), reason=datamodel_walk", name, (unsigned long long)live_ref);
         return push_instance(S, live_ref);
     }
     // cliente ausente/menu: o servico existe no heap do HOSPEDEIRO — nunca nil silencioso
@@ -464,7 +464,9 @@ static int l_br_get_service(lua_State* S) {
     if (idx) {
         if (g_nsvc < 64) { strncpy_s(g_svc[g_nsvc].name, sizeof(g_svc[0].name), name, _TRUNCATE); g_svc[g_nsvc].live_ref = 0; g_svc[g_nsvc].idx = idx; g_nsvc++; }
         g_services++;
-        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=0 (heap=host)", name, (unsigned long long)g_slot[idx-1].remote_ref);
+        log("SERVICE_RESOLVED: name=%s, remote_ref=0x%llX, cached=0 (heap=host), reason=%s", name,
+            (unsigned long long)g_slot[idx-1].remote_ref,
+            is_ptr(dm) ? "resolve_falhou" : "absent_no_datamodel");
         return br_push(S, idx);
     }
     log("SERVICE_UNRESOLVED: name=%s (nem no DataModel do cliente, nem no heap do host)", name);

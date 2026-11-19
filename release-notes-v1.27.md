@@ -86,7 +86,7 @@ estava 36 e virou 39 com as checagens novas — o proprio pin acusou (`got=[39] 
 ## Hashes desta release (build /Brepro)
 
 ```
-mo-rbx-host.exe   632c67c6061a28cd971caad23a87f4516cbec7fc71ee7309055c95b7133c2dfe   (rebuilt 1.27)
+mo-rbx-host.exe   76efaee5f573b1a5ca4c275662ef5f51d183b267dda8edc909d74e5a86c98cd3   (rebuilt 1.27)
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
@@ -348,3 +348,5 @@ retornou TRUE). Continua nao-deterministico: a rodada 3 nao completou.
 
 Nota de metodo: foi o proprio gate (verde no caminho padrao, 3/3) que pegou o defeito; o log do probe
 nomeia a funcao que faltava em vez de "map falhou".
+
+<!-- v1.30 rebuild: mo-rbx-host.exe recompilado (log SERVICE_RESOLVED ganhou reason= + fixture da bancada com os 4 servicos); hash da nota atualizado para 76efaee5f573b1a5 -->
