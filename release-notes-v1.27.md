@@ -90,7 +90,7 @@ mo-rbx-host.exe   632c67c6061a28cd971caad23a87f4516cbec7fc71ee7309055c95b7133c2d
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-injector_apc.exe  b8ca903c21f7a23aa3ebb00cb198c7ff0a866523bf00c69db1a0d1c8c34cc387
+injector_apc.exe  c3da27945d3eca319fc1b4f22ea09d4450f9a13de00b5d7c07b6e1d8ea66d7f6
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
 ```
 
@@ -315,3 +315,36 @@ Duas fraquezas do MEU instrumento, medidas e declaradas (nao escondidas):
 2. `observado=0` com `host_alive=0` e' **leitura pos-morte** (o slot nao pode ser lido do alvo morto);
    so' e' leitura valida com o host vivo NAQUELE instante — foi o que a rodada `RETORNOU_VIVE` mostrou.
    O probe passa a classificar isso como `NAO_COMPLETOU` (nao afirma nada sobre o DllMain).
+
+## v1.27f — resolucao de exports: o scan por modulo carregado vale para export AUSENTE tambem (taxa 1/5 -> 2/3)
+
+O gate reprovou o M1 no canônico com **2/3** e o log da corrida que falhou nomeou a causa:
+
+```
+V124 IMPORT WINHTTP.dll!WinHttpQueryHeaders NAO resolvido
+V126 PRELOAD_LOOP try=2 err=[import nao resolvido WINHTTP.dll]
+V124 MAP_FAIL: import nao resolvido WINHTTP.dll
+V124 MAP alive_after_fail=0 exit=0xE0464645
+```
+
+Meu `v126_export_fwd` fazia `if (!fwd[0]) return 0;` **antes** do scan por todos os modulos — ou seja,
+o scan so' valia para forwarder (API set). Para export simplesmente ausente no modulo nomeado (o caso
+acima) a resolucao desistia. Corrigido: com `!fwd[0]` o codigo varre os modulos REALMENTE carregados no
+alvo (`V126 EXPORT_ANY <nome> -> <modulo>!<nome>`), com guarda de profundidade (depth <= 2).
+
+Efeito medido (mesma probe, 3 rodadas, `probes/hv127_telemetry.sh 3`):
+
+```
+antes:  imports=? ... verde=0 | imports=214 ... verde=1 | imports=214 ... verde=1   -> 2/3
+depois: run=1 imports=214 relocs=4045 cands=4 tls=1 protect=6 dllmain_ret_observado=2 host_alive=1 verde=1
+        run=2 imports=214 relocs=4045 cands=4 tls=1 protect=6 dllmain_ret_observado=2 host_alive=1 verde=1
+        run=3 imports=214 relocs=4045 cands=4 tls=1 protect=6 dllmain_ret_observado=0 host_alive=0 verde=1
+        HV127 MAP VERDICT mapper verde em 3/3
+```
+
+E o desfecho do caminho B subiu de **1/5** (medido no v1.27e) para **2/3** nesta amostra
+(`dllmain_ret_observado=2` + `host_alive=1`, com `DLLMAIN_RET ret=0x1` numa das corridas — o DllMain
+retornou TRUE). Continua nao-deterministico: a rodada 3 nao completou.
+
+Nota de metodo: foi o proprio gate (verde no caminho padrao, 3/3) que pegou o defeito; o log do probe
+nomeia a funcao que faltava em vez de "map falhou".

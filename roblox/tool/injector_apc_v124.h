@@ -108,7 +108,17 @@ static unsigned long long v126_export_fwd(HANDLE hp, const V123Mod* mods, int nm
     char fwd[128];
     unsigned long long va = v123_export(hp, base, name, fwd, sizeof(fwd));
     if (va) return va;
-    if (!fwd[0] || depth > 2) return 0;
+    if (depth > 2) return 0;
+    // v1.27e: o scan por TODOS os modulos vale tambem quando NAO ha forwarder (export ausente no
+    // modulo nomeado): medido com WINHTTP.dll!WinHttpQueryHeaders, que retornava antes do scan.
+    if (!fwd[0]) {
+        for (int m = 0; m < nmods; m++) {
+            if (!mods[m].base || mods[m].base == base) continue;
+            unsigned long long r = v126_export_fwd(hp, mods, nmods, mods[m].base, name, depth + 1);
+            if (r) { printf("V126 EXPORT_ANY %s -> %s!%s resolvido=0x%llX\n", name, mods[m].name, name, r); return r; }
+        }
+        return 0;
+    }
     char mod[96]; memset(mod, 0, sizeof(mod));
     int i = 0;
     while (fwd[i] && fwd[i] != '.' && i < 95) { mod[i] = fwd[i]; i++; }
@@ -140,6 +150,15 @@ static unsigned long long v126_export_fwd(HANDLE hp, const V123Mod* mods, int nm
                 if (r) { printf("V126 APISET %s -> %s!%s resolvido=0x%llX\n", name, mods[m].name, fn, r); return r; }
             }
         }
+    }
+    // v1.27e: ultimo recurso para API SETS/forwarders — varrer os modulos REALMENTE carregados no alvo,
+    // em ordem, e usar o primeiro que exporta o nome. A lista fixa acima nao cobre todo forwarder
+    // (medido: `import nao resolvido WINHTTP.dll` com o modulo presente, porque o alvo era outro).
+    for (int m = 0; m < nmods; m++) {
+        if (!mods[m].base || mods[m].base == base) continue;
+        if (_stricmp(mods[m].name, "ntdll.dll") == 0) continue;   // ntdll e' o ultimo caso, abaixo
+        unsigned long long r = v126_export_fwd(hp, mods, nmods, mods[m].base, fn, depth + 1);
+        if (r) { printf("V126 APISET_ANY %s -> %s!%s resolvido=0x%llX\n", name, mods[m].name, fn, r); return r; }
     }
     printf("V126 FWD %s -> %s!%s: modulo do forwarder ausente no alvo\n", name, mod, fn);
     return 0;
