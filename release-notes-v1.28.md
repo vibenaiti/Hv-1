@@ -119,3 +119,43 @@ arquivos sujos) e o check de compat que caiu e' da classe de contencao ja docume
 disputado por dois processos meus). **Nao e' regressao do produto**: as rodadas limpas no mesmo codigo
 (`10dd78e`, `61cd4df`, `11f4165`) dao `EXIT=0` com `compat 53/0` e o bench `39/39`. A licao e' a que o
 skill ja' registra: nao editar o repo/rodar bancada enquanto o gate esta' rodando.
+
+## 9. v1.28b — o canônico agora CABE no foreground (mudança de gate, com antes/depois)
+
+O canônico levava **475 s** e o `terminal` corta em **420 s**: o comando pedido não podia rodar em
+foreground. A causa foi medida, não suposta: `verify-native` (60 s), `verify-platform` (58 s) e
+`verify-dedupe` (38 s) **re-executam** `verify-bridge.sh` (22 s) e `verify-master.sh` (30 s) — o mesmo
+par que o próprio canônico roda no topo. Custo duplicado ≈133 s.
+
+Mudança (nomeada, mínima, sem perder asserção): `scripts/run_tests.sh` exporta `HV_CANONICAL=1`; os
+quatro callers (master, native, platform, dedupe) trocam a execução aninhada + `ck` por `sk` **apenas
+quando essa variável existe**. A asserção "a ponte/o master seguem verdes" continua garantida pelo exit
+code do topo do canônico; e **standalone o comportamento é idêntico** (medido: `master 25/0/0`,
+`platform 37/0/0`, `dedupe 17/0/0` sem a flag).
+
+Antes/depois das contagens (TOTAL de cada suíte **preservado**; PASS vira SKIP):
+
+| suíte | standalone (sem flag) | canônico (HV_CANONICAL=1) |
+|---|---|---|
+| verify-master | 25 pass / 0 fail / 0 skip | 24 pass / 0 fail / **1 skip** |
+| verify-native | 30 / 0 / 0 | 28 / 0 / **2 skip** |
+| verify-platform | 37 / 0 / 0 | 35 / 0 / **2 skip** |
+| verify-dedupe | 17 / 0 / 0 | 16 / 0 / **1 skip** |
+
+Também foi preciso padronizar: `verify-master/platform/dedupe` não tinham `sk()` (o skip do gate
+aninhado não contava e o TOTAL caía sem registrar o motivo) — o helper e o contador `SKIP=0` foram
+adicionados no mesmo estilo do `verify-native.sh`/`verify-all.sh`.
+
+Resultado medido, **agora em foreground** (comando pedido, sem corte):
+
+```
+bash scripts/run_tests.sh --no-build   ->  EXIT=0 | WALL_S=322
+canonico: pass=648 fail=0 skip=9   (TOTAL por suite preservado; 4 suites com SKIP explicito)
+verify-all: 9 PASS / 0 FAIL / 3 SKIP
+```
+
+475 s -> **322 s** (o ganho foi maior que os 133 s contados porque as suítes aninhadas carregavam
+overhead próprio de alvo/bancada).
+
+Higiene do commit: um gerador meu (`_dedup2.py`) ficou preso no commit anterior porque o `rm` não roda
+quando o script aborta no `assert` — removido no commit seguinte, declarado aqui.
