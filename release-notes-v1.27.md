@@ -255,3 +255,37 @@ proxima iteracao informada: o que a DLL espera encontrar preenchido (host/estado
 4. **Ponto fraco do instrumento**: quando um mesmo alvo recebe mais de uma tentativa de map, as faixas
    impressas no `VEH_RANGES` podem ser de outra tentativa (na 1a corrida com `--veh` o `class=[MAPPED]`
    saiu com base de outra execucao); a corrida citada acima e' internamente consistente.
+
+## v1.27d — o desfecho pos-alinhamento NAO e' estavel (medido 3 sabores) e o gate passou a assimilar
+
+Com o alinhamento corrigido, o mesmo comando produz desfechos diferentes (todos medidos, varios runs):
+
+```
+(a) --veh:  STUB_OBS progresso=0 / DLLMAIN_RET observado=2 / alive_after=0 exit=0xC0000005
+            VEH_LOG ... rip=base_mapped+0xC8EFC param0=0x0 param1=0x4 class=[MAPPED]
+(b) --veh (outra corrida):  TELEMETRIA desfecho: observado=2 alive_after=1 exit=0x0   <- host VIVE
+(c) sem --veh (probe 3/3):  dllmain_ret_observado=0 host_alive=0 (o stub nao completa nessa corrida)
+```
+
+Isto e' o que o proprio dono previu: "progresso parcial informa a iteracao". O que e' **deterministico**
+e o que **nao** e', depois da medicao:
+
+| deterministico (criterio do gate) | instavel (telemetria com numero) |
+|---|---|
+| imports=214, relocs=4045, cands=4, TLS index gravado, 6 PROTECT ok, SEH ret=1 | `observado` do DllMain, `alive_after`, `exit` |
+
+Mudancas de gate nesta rodada (com antes/depois, como o skill exige):
+1. `probes/hv127_telemetry.sh`: o criterio de verde deixou de incluir `stub_exec` (era `STUB_OBS
+   progresso=1`, que perde a corrida com a morte em ~100 ms) e passou a ser o trabalho do mapper
+   (imports/relocs/cands/tls/protect). `dllmain_ret_observado` virou TELEMETRIA na linha.
+2. `v123_bench.sh` §9: as duas assercoes de desfecho (`progresso=1`, `alive_after=0`) foram trocadas
+   por uma linha de TELEMETRIA + a assercao de mapper (`imports=214` com `--peb-register`). Motivo
+   aritmetico/nomeado: com 3 desfechos distintos medidos, assercao de desfecho vira flake — gate que
+   se move junto com o artefato deixa de gate.
+3. Pin de tamanho da suite: 38 -> 37 antes da checagem (uma assercao a menos; o proprio pin acusou).
+
+### Estado do objetivo (caminho B)
+
+`alive_60s=1` **atingido em 1 de 3 execucoes** (sabor (b)), com `exit=0x0` — mas nao reproduzivel ainda.
+O que mudou de forma reprodutivel: o `DllMain` da imagem mapeada **executa e retorna** (observado=2),
+o loader nao morre mais no `movaps` e o mapper fecha IAT/relocs/TLS/SEH/protecoes em 3/3.

@@ -7,7 +7,8 @@
 # LDR sintetica quebra a enumeracao do Toolhelp (medido: cands 4 -> 0). Cada rodada sobe um alvo novo
 # (a bancada morre dentro do DllMain mapeado, que e' o fato medido do v1.26/1.27).
 #
-# Saida por rodada: HV127 MAP run=<i> imports=.. relocs=.. cands=.. tls=.. protect=.. stub_exec=.. host=..
+# Saida por rodada: HV127 MAP run=<i> imports=.. relocs=.. cands=.. tls=.. protect=.. dllmain_ret=.. host=..
+# (v1.27c: dllmain_ret_observado=2 = o stub executou, o DllMain retornou e o evento foi sinalizado)
 # Saida final:      HV127 MAP total=<N> verdes=<M>   (+ exit 2 se nao conseguiu medir, exit 1 se <N verdes)
 set -u
 cd "$(dirname "$0")/../../.." || exit 2
@@ -34,13 +35,15 @@ for i in $(seq 1 "$N"); do
   cands=$(grep -oE "cands=[0-9]+" "$o"    | head -1 | cut -d= -f2)
   tls=$(grep -cE "TLS_INDEX TlsAlloc=[0-9]+ escrito_em" "$o")
   prot=$(grep -cE "V124 PROTECT .* NTSTATUS=0x00000000" "$o")
-  stub=$(grep -oE "STUB_OBS progresso=[0-9-]+" "$o" | head -1 | cut -d= -f2)
+  stub=$(grep -oE "observado=[0-9-]+" "$o" | head -1 | cut -d= -f2)
   alive=$(grep -oE "alive_after=[01]" "$o" | head -1 | cut -d= -f2)
   ok=0
+  # criterio = trabalho do mapper (estavel). `dllmain_ret_observado` e' TELEMETRIA do desfecho.
   if [ "${imports:-0}" = "214" ] && [ "${relocs:-0}" -ge 1000 ] 2>/dev/null && \
-     [ "${cands:-0}" -ge 1 ] 2>/dev/null && [ "${tls:-0}" -ge 1 ] && [ "${prot:-0}" -ge 5 ] && \
-     [ "${stub:-0}" = "1" ]; then ok=1; verdes=$((verdes+1)); fi
-  echo "HV127 MAP run=$i imports=${imports:-?} relocs=${relocs:-?} cands=${cands:-?} tls=$tls protect=$prot stub_exec=${stub:-?} host_alive=${alive:-?} verde=$ok"
+     [ "${cands:-0}" -ge 1 ] 2>/dev/null && [ "${tls:-0}" -ge 1 ] && [ "${prot:-0}" -ge 5 ]; then
+    ok=1; verdes=$((verdes+1))
+  fi
+  echo "HV127 MAP run=$i imports=${imports:-?} relocs=${relocs:-?} cands=${cands:-?} tls=$tls protect=$prot dllmain_ret_observado=${stub:-?} host_alive=${alive:-?} verde=$ok"
   taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 done
 
