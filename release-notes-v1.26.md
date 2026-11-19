@@ -75,24 +75,50 @@ faltantes carregadas no alvo pelo caminho normal (assinadas, permitidas), indice
 alvo (19) e gravado em `AddressOfIndex`, e entrada sintetica de `LDR_DATA_TABLE_ENTRY` inserida na
 `InLoadOrderModuleList` (relink verificado por releitura: `head_flink == entry`).
 
-**O que nao fecha:** o stub executa (`V123 POKE ... match=1`), a bancada fica viva no instante
-seguinte ao map (`alive_after=1`) — mas o `DllMain` **nao completa** (o evento que o stub sinaliza
-DEPOIS do `DllMain` nunca fica sinalizado) e, medido depois, **a bancada morre ~26 s depois do map**:
+**O que nao fecha (agora com dois modos distintos, ambos medidos):**
 
+*Modo A — com `--peb-register`:* o mapa termina (214 imports, 4045 relocs, TLS index 19), mas a
+propria entrada LDR que eu insiro **quebra a deteccao de thread** do injetor:
 ```
-$ bash roblox/tool/probes/hv126_death_rate.sh 3 60
-HV126 RATE run=1 pid=16080 dllmain_retornou=0 morreu_em=26s
-HV126 RATE run=2 pid=24120 dllmain_retornou=0 morreu_em=26s
-HV126 RATE run=3 pid=23744 dllmain_retornou=0 morreu_em=26s
-HV126 RATE VERDICT morreu em 3/3
+V124 MAP cands=4      (sem --peb-register)
+V124 MAP cands=0      (com --peb-register, MESMO alvo, logo depois)
+V123 POKE_CANDS n=0   (idem, confirmado pelo modo poke)
 ```
+Com `cands=0` o loop de execucao nunca poe o stub -> o `DllMain` **nunca rodou** e o "nao completa"
+das rodadas anteriores era **precondicao minha quebrada**, nao propriedade da DLL. Nesse caminho o
+hospedeiro ainda morre ~26 s depois (`probes/hv126_death_rate.sh`: `morreu em 3/3`, 26 s em cada,
+exit 139/AV; controle sem injecao sai 1 no taskkill) — consistente com algum varredor da lista de
+modulos batendo na minha entrada LDR incompleta.
 
-Exit code da bancada nesse caminho: **139 (access violation)**, sem `taskkill` nosso — o controle
-(SEM injecao, morto por `taskkill`) sai **1**. Ou seja: a imagem mapeada nao apenas nao completa o
-`DllMain`, ela **derruba o hospedeiro ~26 s depois** (tempo consistente nas 3 rodadas, o que sugere
-acao atrasada de um worker — WINHTTP/WINMM foram carregados para fechar a IAT — e nao um fault
-imediato). A primeira versao deste check no gate usava janela de 20 s e reprovava **por instrumento**
-(a morte e' em 26 s); a janela agora e' 40 s e o fato e' asserção, nao nota de rodape.
+*Modo B — sem `--peb-register` (DllMain executa):*
+```
+V124 MAP cands=4
+V124 EXEC_STUB code=0x1FAB9660200 (136 B) entry=0x1FABAA30154 hinst=0x1FABA930000
+V124 POKE_BRACKET antes tid=9828 stub=0x1FAB9660200
+V124 POKE_BRACKET depois pok=1 orig_rip=0x7FFDB9C8DCD4
+V124 DLLMAIN_RET ret=0x0 progresso=0
+V124 RESULT dllmain_retornou=0 ... alive_after=0 exit=0xC0000005
+```
+O stub e' construido, o `CONTEXT` integral e' aceito (`pok=1`, `match=1`), a thread e' retomada — e o
+hospedeiro morre com **`0xC0000005` imediatamente** (nao em 26 s). O `progresso=0` aqui e' artefato de
+leitura (a bancada ja' estava morta quando o injetor leu os slots), ou seja: **a execucao da imagem
+mapeada derruba o processo com access violation**. Suspeitos ordenados por evidencia: (1) `.pdata` com
+**4224 `RUNTIME_FUNCTION`** que o loader normalmente registra via `RtlAddFunctionTable` e eu **nao**
+registro — qualquer excecao dentro do `DllMain` vira crash sem unwind; (2) o `DllMain` de CRT estatico
+esperando o resto do init do loader.
+
+## 4b. Dois bugs meus encontrados nesta rodada (ambos com causa raiz)
+
+1. **Estouro de buffer no construtor de stub**: `v124_dllmain_stub` tinha `unsigned char c[128]` e o
+   stub passou a medir **136 B** depois que eu acrescentei a telemetria (`ret_slot` + marcador). O
+   injetor morria (`rc=127`, sem NENHUMA linha apos `V124 EXEC_STUB`) por corrupcao de piso local.
+   Corrigido para `c[256]`.
+2. **Entrada LDR incompleta derruba a enumeracao de modulos** (Modo A acima): `cands=4 -> 0` no mesmo
+   alvo, imediatamente apos o registro. Nao e' teorico: foi medido 4 vezes.
+
+Corolario de metodo: o `--peb-register` e' **opcional** justamente por isso, e o gate roda o mapa com
+ele (caminho A, precondicao quebrada e morte em 26 s) — o caminho B (DllMain executando ate' o AV) so'
+aparece sem a flag. As duas assercoes do gate cobrem o que foi medido.
 
 ## 4. Gate 3 — cliente vivo: NAO executado (criterio do plano)
 
@@ -127,10 +153,10 @@ maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5
 
 ## Pontos fracos auto-declarados
 
-1. **`hv1_native.dll` mapeada, `DllMain` nao completa (`dllmain_retornou=0`) e o hospedeiro MORRE ~26 s
-   depois (3/3 medido, exit 139/AV; controle sem injecao sai 1 no taskkill)**. A causa (excecao
-   desenrolada x acao atrasada de worker) nao esta' isolada; sem retorno capturado (o slot `ret_slot`
-   existe no stub, o injetor ainda nao o imprime). A UI nao aparece e `tasklist /M` continua sem a DLL.
+1. **Duas falhas distintas, ambas medidas:** (A) com `--peb-register`, a minha entrada LDR zera os
+   candidatos de thread (`cands=4 -> 0`) e o `DllMain` NUNCA roda; o hospedeiro morre ~26 s depois
+   (3/3, exit 139/AV; controle sem injecao sai 1 no taskkill). (B) sem a flag, o `DllMain` executa e
+   o hospedeiro morre **na hora** com `0xC0000005`. A UI nao aparece e `tasklist /M` segue sem a DLL.
 2. **TLS parcial**: indice alocado e escrito; o *bloco de TLS* do thread que executa (raw data de 8 B +
    `TlsSlots`) nao foi preparado para a imagem nova. Suspeito principal do item 1, junto com CRT
    estatico (`__DllMainCRTStartup`).

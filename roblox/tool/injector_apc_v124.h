@@ -388,6 +388,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     unsigned long long thunk = base + 0x100;
     unsigned long long code = base + 0x200;
     unsigned long long ret_slot = base + 0x300;
+    unsigned long long mark_slot = base + 0x310;  // v1.26c: progresso do call do DllMain (1=entrou, 2=voltou)
 
     unsigned char t[16]; int ti = 0;
     t[ti++] = 0x4C; t[ti++] = 0x8B; t[ti++] = 0xD1;
@@ -395,17 +396,30 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     t[ti++] = 0x0F; t[ti++] = 0x05;
     t[ti++] = 0xC3;
 
-    unsigned char c[128]; int k = 0;
+    unsigned char c[256]; int k = 0;   // v1.26c: era c[128] e o stub passou a medir 136 B apos a
+                                        // telemetria (ret + marcador) -> estouro de piso local e
+                                        // crash do injetor logo apos imprimir EXEC_STUB
     c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;                     // push rax,rcx,rdx
     c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;      // push r8,r9
     c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x28;      // sub rsp,0x28
     c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &hinst, 8); k += 8;  // mov rcx, hinst
     c[k++] = 0xBA; { unsigned int one = 1; memcpy(c + k, &one, 4); } k += 4;   // mov edx, DLL_PROCESS_ATTACH
     c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;                     // xor r8, r8
+    {   // v1.26c: marca 1 = vai entrar no call do DllMain
+        unsigned long long one = 1;
+        c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &one, 8); k += 8;
+        c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &mark_slot, 8); k += 8;
+    }
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &entry, 8); k += 8;  // mov rax, entry
     c[k++] = 0xFF; c[k++] = 0xD0;                                    // call rax
     // v1.26: captura do RETORNO do DllMain (distingue "nao retornou" de "retornou FALSE")
     c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &ret_slot, 8); k += 8;
+    {   // v1.26c: marca 1 = entrou no call | 2 = voltou do call
+        unsigned long long one = 1, two = 2;
+        // (marca ANTES do call ja' foi emitida abaixo, entao aqui so' o 2)
+        c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &two, 8); k += 8;
+        c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &mark_slot, 8); k += 8;
+    }
     if (evt_handle && ssn_setevent) {
         c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &evt_handle, 8); k += 8;
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
@@ -598,7 +612,8 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
     unsigned long long base = (unsigned long long)(uintptr_t)block;
     unsigned long long thunk = base + 0x100;
     unsigned long long code = base + 0x200;
-    unsigned long long ret_slot = base + 0x300;
+    unsigned long long ret_slot = base + 0x300;   // v1.26b: valor de retorno do DllMain
+    unsigned long long mark_slot = base + 0x310;  // v1.26c: progresso (1=entrou no call, 2=retornou)
     unsigned char t[16]; int ti = 0;
     t[ti++] = 0x4C; t[ti++] = 0x8B; t[ti++] = 0xD1;
     t[ti++] = 0xB8; memcpy(t + ti, &ssn_setevent, 4); ti += 4;

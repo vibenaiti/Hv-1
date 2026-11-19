@@ -677,6 +677,7 @@ int main(int argc, char** argv) {
         int nc = v123_wait_candidates(pid, ntbase2, cand, 8);
         printf("V124 MAP cands=%d\n", nc);
         int ran = 0;
+        unsigned long long stub_used = 0;
         for (int i = 0; i < nc && i < 4; i++) {
             unsigned long long stub = 0; int ssz = 0;
             int built;
@@ -687,8 +688,12 @@ int main(int argc, char** argv) {
                 built = v124_dllmain_stub(hp, m.entry, m.base, (unsigned long long)(uintptr_t)ev2r,
                                           ssn_setev2, cand[i].rip, &stub, &ssz);
             if (!built) break;
+            stub_used = stub;
             unsigned long long orig = 0;
-            if (!v123_poke_full(hp, cand[i].tid, &sy, stub, &orig)) { continue; }
+            printf("V124 POKE_BRACKET antes tid=%lu stub=0x%llX\n", cand[i].tid, stub);
+            int pok = v123_poke_full(hp, cand[i].tid, &sy, stub, &orig);
+            printf("V124 POKE_BRACKET depois pok=%d orig=0x%llX\n", pok, orig);
+            if (!pok) { continue; }
             PostThreadMessageA(cand[i].tid, WM_NULL, 0, 0);
             DWORD w = WaitForSingleObject(ev2, 1500);
             printf("V124 MAP try=%d tid=%lu fn=%s wait=%lu dllmain_retornou=%d\n",
@@ -703,6 +708,15 @@ int main(int argc, char** argv) {
         int named_ok = 0;
         if (named) { named_ok = (WaitForSingleObject(named, 0) == WAIT_OBJECT_0) ? 1 : 0; CloseHandle(named); }
         DWORD ec = 0; int alive = v123_alive(pid, &ec);
+        {
+            unsigned long long rv = 0, mk = 0;
+            if (stub_used) {
+                ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(stub_used + 0x100), &rv, 8, NULL);
+                ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(stub_used + 0x110), &mk, 8, NULL);
+            }
+            printf("V124 DLLMAIN_RET ret=0x%llX progresso=%llu (0=nao entrou, 1=entrou e nao voltou, 2=voltou)\n",
+                   rv, mk);
+        }
         printf("V124 RESULT dllmain_retornou=%d evento_nomeado=%s sinalizado=%d base=0x%llX entry=0x%llX "
                "secoes=%d relocs=%d imports=%d alive_after=%d exit=0x%lX\n",
                ran, nm, named_ok, m.base, m.entry, m.sections, m.relocs,
