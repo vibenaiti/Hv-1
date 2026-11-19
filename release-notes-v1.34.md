@@ -154,3 +154,56 @@ O que existe é uma lista de 36 sítios para triar, não um `lua_State` localiza
 | 6 | script na VM do cliente | 0 | não |
 
 **0/6 = 100%**, com a pré-condição 2 agora em "36 candidatos, 0 invariantes" em vez de "0 candidatos".
+
+## 11. R3 3a passada: 36 sítios → **1 função candidata única**
+
+Probe: `roblox/tool/probes/vm_calls.py`. Para cada sítio de xref à string `stack overflow`, decodifica o
+primeiro `e8 rel32` e coleta o alvo:
+
+```
+VM_CALLS pid=27568 string_va=0x7FF7CDE89108
+VM_CALLS pid=27568 sitios=36
+VM_CALLS pid=27568 callees_unicos=1
+VM_CALLS pid=27568   callee va=0x7FF7C91451A0 rva=0x25851A0 sitios_que_chamam=36
+VM_CALLS pid=27568 VERDICT candidatos_funcao=1 (ANCORAVEL)
+```
+
+Isto é o primeiro resultado **ancorável** de toda a escada E2: os 36 sítios fazem
+`lea rdx, "stack overflow"` e chamam exatamente **uma** função, em `RVA 0x25851A0`.
+
+### O que está provado e o que NÃO está
+
+Provado (medido): (a) existe código decifrado em memória com densidade normal (`rip_rel_total=50996` em
+16 MB); (b) existe **uma** função chamada por 36 sítios distintos que passam a mensagem de erro em `rdx`;
+(c) essa função é um candidato único, não uma lista difusa.
+
+NÃO provado (e por isso `invariantes 0/2`): que `rcx` na entrada dessa função seja um `lua_State*`; que
+o layout `status/l_G/mainthread` se confirme. Falta o passo de prova de registro — ler a função, achar o
+uso de `rcx` e testar o candidato contra duas invariantes independentes.
+
+### Triagem anterior (2a passada) — tabela de mensagens não existe
+
+```
+TRIAGE pid=27568 strings_discriminantes=7 distintas={'attempt to index': 3, 'attempt to call': 1,
+                                                     'attempt to compare': 1,
+                                                     'attempt to perform arithmetic': 2}
+TRIAGE pid=27568 ponteiros_para_strings=0        (.data 4 MB + .rdata 32 MB varridos)
+TRIAGE pid=27568 RESUMO sitios_triados=8 prologo=0 meio=8 com_call=8
+TRIAGE pid=27568 VERDICT ponteiros=0
+```
+
+Ou seja: as strings discriminantes **não** estão em tabela de ponteiros nessas seções (0 de 7) — o que
+fecha a hipótese "tabela de mensagens" e explica por que elas não tinham xref por `lea` direto.
+
+## 12. Distância residual (atualizada ao fim desta continuação)
+
+| # | pré-condição | estado | mudança |
+|---|---|---|---|
+| 1 | Gate 0 | 0 | rc=1, dm=0 |
+| 2 | localização da VM | 0 | **0 candidatos → 36 sítios → 1 função candidata (RVA 0x25851A0)**; invariantes 0/2 |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido |
+| 5 | loader aceita o blob | 0 | não medido |
+| 6 | script na VM do cliente | 0 | não medido |
+
+**0/6 = 100%**, com a pré-condição 2 a um passo mensurável de virar 1/2 invariantes.
