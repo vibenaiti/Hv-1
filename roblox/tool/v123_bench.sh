@@ -238,10 +238,17 @@ echo "$RATE" | sed 's/^/    /'
 ck "hv1_native: bancada MORRE pos-map (probe, janela 40 s)" \
    "$(echo "$RATE" | grep -oE 'morreu em [0-9]+/[0-9]+')" "morreu em 1/1"
 
+# v1.27d) desfecho pos-alinhamento e' INSTAVEL: medido com probes/hv127_outcome_rate.sh. Entra no gate
+# como TELEMETRIA (linha impressa, sem assercao de valor) — assercao de desfecho flaky seria um gate
+# que se move junto com o artefato.
+OUTC=$(bash roblox/tool/probes/hv127_outcome_rate.sh 2 2>&1 | grep -E "HV127 OUTCOME (run|total)")
+echo "$OUTC" | sed 's/^/    /'
+ck "probe de desfecho executou (instrumento presente)" "$(echo "$OUTC" | grep -c 'HV127 OUTCOME total=2')" 1
+
 TOTAL=$((PASS+FAIL))
 # v1.26c: pino o TAMANHO da suite. Um teste removido por engano nao pode deixar verde com rotulo
 # mentiroso (o rotulo antigo no verify-compat dizia "checks=19" com 36 rodando).
-ck "suite com o tamanho esperado (37 antes desta checagem)" "$TOTAL" 37
+ck "suite com o tamanho esperado (38 antes desta checagem)" "$TOTAL" 38
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

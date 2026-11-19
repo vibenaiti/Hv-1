@@ -289,3 +289,29 @@ Mudancas de gate nesta rodada (com antes/depois, como o skill exige):
 `alive_60s=1` **atingido em 1 de 3 execucoes** (sabor (b)), com `exit=0x0` — mas nao reproduzivel ainda.
 O que mudou de forma reprodutivel: o `DllMain` da imagem mapeada **executa e retorna** (observado=2),
 o loader nao morre mais no `movaps` e o mapper fecha IAT/relocs/TLS/SEH/protecoes em 3/3.
+
+## v1.27e — taxa do desfecho medida (nao mais "1 de 3") e duas fraquezas do instrumento declaradas
+
+`probes/hv127_outcome_rate.sh` (entra no gate como TELEMETRIA; assercao de um valor instavel seria um
+gate que se move junto com o artefato):
+
+```
+HV127 OUTCOME run=1 caso=NAO_COMPLETOU observado=0 host_alive=0 exit=0xC0000005 class=[MAPPED] rip=0x7FFDB9C8DCD4
+HV127 OUTCOME run=2 caso=RETORNOU_VIVE observado=2 host_alive=1 exit=0x0        class=?        rip=0x7FFDB9C8DCD4
+HV127 OUTCOME run=3 caso=NAO_COMPLETOU observado=0 host_alive=0 exit=0xC0000005 class=[MAPPED] rip=0x7FFDB9C8DCD4
+HV127 OUTCOME total=3 retornou=1 vive=1 nao_completou=2 sem_alvo=0
+```
+
+Somando com as corridas do gate: **vive=1 em 5 rodadas medidas** (`RETORNOU_VIVE`, `exit=0x0`) — e' a
+taxa honesta do objetivo `alive_60s=1` hoje: ~1/5, nao reproduzivel por rodada.
+
+Duas fraquezas do MEU instrumento, medidas e declaradas (nao escondidas):
+
+1. `class=[MAPPED]` apareceu em corridas cujo `rip=0x7FFDB9C8DCD4` e' endereco de espera da ntdll (fora
+   da faixa mapeada) — a classificacao usa as faixas no instante do print e elas podem vir de outro
+   momento/execucao. **O campo `class=` nao e' confiavel quando ha mais de uma tentativa no mesmo alvo**;
+   o par que vale e' `rip=` + as faixas impressas no MESMO bloco (como na corrida do v1.27c, onde
+   `rip=base_mapped+0xC8EFC` casou com `VEH_RANGES mapped=[...]`).
+2. `observado=0` com `host_alive=0` e' **leitura pos-morte** (o slot nao pode ser lido do alvo morto);
+   so' e' leitura valida com o host vivo NAQUELE instante — foi o que a rodada `RETORNOU_VIVE` mostrou.
+   O probe passa a classificar isso como `NAO_COMPLETOU` (nao afirma nada sobre o DllMain).
