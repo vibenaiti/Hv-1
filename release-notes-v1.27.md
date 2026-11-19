@@ -90,7 +90,7 @@ mo-rbx-host.exe   632c67c6061a28cd971caad23a87f4516cbec7fc71ee7309055c95b7133c2d
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    ca3193e2dce18c734cd93fbbba2b6ed0471ef51a8beea700245e34274a0cfd5a
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
-injector_apc.exe  dc0aeea52236f17498c9aafca65ba1aca6a47a5e03de4e8dcd662a554773405
+injector_apc.exe  adc0aeea52236f17498c9aafca65ba1aca6a47a5e03de4e8dcd662a554773405
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
 ```
 
