@@ -1,6 +1,6 @@
 # HV-1 v1.26 — "Censo diretivo da hv1_native: mapper completo (IAT/relocs/PEB/TLS), DllMain nao fecha"
 
-Data: 2026-11-18 · Base: v1.25 · `v123_bench.sh`: **35 checks / 0 fail** · `verify-compat.sh`: 53/0 · host `HV-2 1.26`.
+Data: 2026-11-18 · Base: v1.25 · `v123_bench.sh`: **36 checks / 0 fail** · `verify-compat.sh`: 53/0 · host `HV-2 1.26`.
 
 Plano executado na ordem da spec: Gate 0 (ambiente) -> Gate 1 (censo diretivo) -> Gate 2 (bancada).
 Gate 3 (cliente) **nao foi executado** — o criterio do proprio plano ("Gate 2 verde antes do cliente")
@@ -75,13 +75,24 @@ faltantes carregadas no alvo pelo caminho normal (assinadas, permitidas), indice
 alvo (19) e gravado em `AddressOfIndex`, e entrada sintetica de `LDR_DATA_TABLE_ENTRY` inserida na
 `InLoadOrderModuleList` (relink verificado por releitura: `head_flink == entry`).
 
-**O que nao fecha:** o stub executa (`V123 POKE ... match=1`), a bancada **sobrevive** (`alive_after=1`,
-+6 s depois ainda viva, 4 threads), a thread volta ao pump — mas o `DllMain` **nao completa** (o evento
-que o stub sinaliza DEPOIS do `DllMain` nunca fica sinalizado). Isso e' exatamente o cenario previsto no
-plano: ou o `DllMain` levantou excecao e o SEH desenrolou ate' um frame do host, ou ele bloqueou e
-retornou ao pump por outro caminho. Nao ha' retorno capturado ainda — a telemetria de retorno
-(`mov [ret_slot], rax` logo apos o `call entry`) foi implementada no stub, mas o injetor ainda nao
-imprime esse slot; e' a proxima medicao, nao um chute.
+**O que nao fecha:** o stub executa (`V123 POKE ... match=1`), a bancada fica viva no instante
+seguinte ao map (`alive_after=1`) — mas o `DllMain` **nao completa** (o evento que o stub sinaliza
+DEPOIS do `DllMain` nunca fica sinalizado) e, medido depois, **a bancada morre ~26 s depois do map**:
+
+```
+$ bash roblox/tool/probes/hv126_death_rate.sh 3 60
+HV126 RATE run=1 pid=16080 dllmain_retornou=0 morreu_em=26s
+HV126 RATE run=2 pid=24120 dllmain_retornou=0 morreu_em=26s
+HV126 RATE run=3 pid=23744 dllmain_retornou=0 morreu_em=26s
+HV126 RATE VERDICT morreu em 3/3
+```
+
+Exit code da bancada nesse caminho: **139 (access violation)**, sem `taskkill` nosso — o controle
+(SEM injecao, morto por `taskkill`) sai **1**. Ou seja: a imagem mapeada nao apenas nao completa o
+`DllMain`, ela **derruba o hospedeiro ~26 s depois** (tempo consistente nas 3 rodadas, o que sugere
+acao atrasada de um worker — WINHTTP/WINMM foram carregados para fechar a IAT — e nao um fault
+imediato). A primeira versao deste check no gate usava janela de 20 s e reprovava **por instrumento**
+(a morte e' em 26 s); a janela agora e' 40 s e o fato e' asserção, nao nota de rodape.
 
 ## 4. Gate 3 — cliente vivo: NAO executado (criterio do plano)
 
@@ -116,9 +127,10 @@ maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5
 
 ## Pontos fracos auto-declarados
 
-1. **`hv1_native.dll` mapeada mas o `DllMain` nao completa** (`dllmain_retornou=0`): sem retorno
-   capturado ainda, a causa (excecao desenrolada x bloqueio) nao esta' isolada. A UI nao aparece e
-   `tasklist /M` continua sem a DLL.
+1. **`hv1_native.dll` mapeada, `DllMain` nao completa (`dllmain_retornou=0`) e o hospedeiro MORRE ~26 s
+   depois (3/3 medido, exit 139/AV; controle sem injecao sai 1 no taskkill)**. A causa (excecao
+   desenrolada x acao atrasada de worker) nao esta' isolada; sem retorno capturado (o slot `ret_slot`
+   existe no stub, o injetor ainda nao o imprime). A UI nao aparece e `tasklist /M` continua sem a DLL.
 2. **TLS parcial**: indice alocado e escrito; o *bloco de TLS* do thread que executa (raw data de 8 B +
    `TlsSlots`) nao foi preparado para a imagem nova. Suspeito principal do item 1, junto com CRT
    estatico (`__DllMainCRTStartup`).
