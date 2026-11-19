@@ -318,7 +318,6 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                         fn = v124_export_ord(hp, dbase, (unsigned short)(th->u1.Ordinal & 0xFFFF));
                     } else {
                         IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(img + v124_rva2off(nt, (unsigned int)th->u1.AddressOfData));
-                        char fwd[128];
                         fn = v126_export_fwd(hp, mods, nmods, dbase, (const char*)ibn->Name, 0);
                     }
                     if (!fn) { printf("V124 DELAY %s thunk %d NAO resolvido\n", dlln, k); V124_ERR("delay import nao resolvido"); }
@@ -415,7 +414,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     // v1.26: captura do RETORNO do DllMain (distingue "nao retornou" de "retornou FALSE")
     c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &ret_slot, 8); k += 8;
     {   // v1.26c: marca 1 = entrou no call | 2 = voltou do call
-        unsigned long long one = 1, two = 2;
+        unsigned long long two = 2;
         // (marca ANTES do call ja' foi emitida abaixo, entao aqui so' o 2)
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &two, 8); k += 8;
         c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &mark_slot, 8); k += 8;

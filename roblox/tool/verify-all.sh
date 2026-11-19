@@ -96,7 +96,7 @@ echo "== sintaxe dos artefatos Python (py_compile) =="
   roblox/tool/probes/findstate.py roblox/tool/probes/opcodes_verify.py roblox/tool/probes/verify_vm.py \
   roblox/tool/probes/hvwalk.py roblox/tool/probes/memdump.py roblox/tool/probes/xref_dump.py \
   roblox/tool/gen_bytecode_enc.py roblox/tool/audit_encoder_text.py \
-  roblox/tool/gen_canary.py roblox/tool/probes/probe_aux_scope.py
+  roblox/tool/gen_canary.py roblox/tool/probes/probe_aux_scope.py roblox/tool/probes/ida_rva.py
 ck "py_compile dos artefatos" $? 0
 
 echo "== canario de AUX (TS-003 / P1.2b) =="
