@@ -1019,8 +1019,11 @@ int main(int argc, char** argv) {
         unsigned long long fn_tk = (tk && k32t) ? k32t + ((unsigned long long)(uintptr_t)tk - (unsigned long long)(uintptr_t)k32v) : 0;
         unsigned long long hcode = 0; int hsz = 0;
         if (!v127_veh_handler(hp, sh.remote, fn_tk, &hcode, &hsz)) { CloseHandle(hp); return 31; }
-        void* slot = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        unsigned long long slotva = (unsigned long long)(uintptr_t)slot;
+        // v1.32: VirtualAllocEx(hp, 8) falhava com err=5 (ACCESS_DENIED) e o stub escrevia no VA 0 ->
+        // inst=0 -> return 32. O slot de retorno passa a ser um offset livre da secao JA mapeada
+        // (handler em +0x200 por 140 B; marcador em +0x58; +0x400 esta' livre e a secao nasce zerada).
+        unsigned long long slotva = (unsigned long long)sh.remote + 0x400;
+        { unsigned long long z = 0; WriteProcessMemory(hp, (LPVOID)(uintptr_t)slotva, &z, 8, NULL); }
         unsigned long long ntbs = v127_nt_base(hp);
         static V123Cand cc[4];
         int ncc = v123_wait_candidates(pid, ntbs, cc, 4);

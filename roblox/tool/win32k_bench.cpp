@@ -45,6 +45,20 @@ int main(int argc, char** argv) {
         return r ? 0 : 3;
     }
     int ms = (argc > 1) ? atoi(argv[1]) : 15000;
+    // v1.32 M2: crash PROVOCADO e deterministico, para provar que a captura do VEH grava
+    // EXC_CODE/RIP/RSP/TID (controle positivo). Sem isso, "0 eventos" nao distingue VEH quebrado
+    // de ausencia de excecao.
+    if (argc > 2 && !strcmp(argv[1], "--crash-after")) {
+        int delay = atoi(argv[2]);
+        printf("WB CRASH_ARMED pid=%lu in_ms=%d\n", GetCurrentProcessId(), delay);
+        fflush(stdout);
+        Sleep(delay);
+        printf("WB CRASH_NOW pid=%lu tick=%llu\n", GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+        fflush(stdout);
+        *(volatile int*)(uintptr_t)0 = 1;      // AV em endereco 0 (RIP conhecido pelo log)
+        printf("WB CRASH_SURVIVED pid=%lu (nao deveria imprimir)\n", GetCurrentProcessId());
+        return 0;
+    }
     WNDCLASSA wc; memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = GetModuleHandleA(NULL);
