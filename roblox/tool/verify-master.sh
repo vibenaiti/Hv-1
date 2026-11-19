@@ -20,6 +20,7 @@ ACE=roblox/tool/baits/test_wave_master.luau
 OUT_LOG=${OUT_LOG:-C:/hv/master_gate.log}
 PASS=0; FAIL=0; SKIP=0
 ck() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS $1 ($2)"; else FAIL=$((FAIL+1)); echo "FAIL $1 got=[$2] want=[$3]"; fi; }
+sk() { echo "SKIP $*"; SKIP=$((SKIP+1)); }
 num_lt() { awk -v a="$1" -v b="$2" 'BEGIN{ exit !(a+0 < b+0) }' && echo sim || echo nao; }
 num_gt() { awk -v a="$1" -v b="$2" 'BEGIN{ exit !(a+0 > b+0) }' && echo sim || echo nao; }
 
@@ -43,8 +44,12 @@ local ok, err = pcall(function() return Instance.new("ScreenGui") end)
 print("FAILPORT ok=" .. tostring(ok))
 ' 2>&1)
 echo "$FP" | grep -q "FAILPORT ok=false"; ck "Instance.new segue porta de falha (v1.8)" $? 0
-B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.9 segue verde (verify-bridge)" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.9 (ponte) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.9 segue verde (verify-bridge)" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
 
 # ------------------------------------------------------------------ 3. Ace v2.0
 echo "== 3. Ace v2.0 (test_wave_master.luau) =="

@@ -50,10 +50,18 @@ echo "== 2. regressao dos gates anteriores =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0" $? 0
 ck "host e driver na MESMA versao" "$("$HOST" --version)" "HV-2 $(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)"
 ck "driver reporta a versao do produto" "$(MSYS2_ARG_CONV_EXCL='*' "$HVDR" --version)" "hv_dr $(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)"
-B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.9 segue verde" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
-BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.10 segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.9 (ponte) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.9 segue verde" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.10 (orquestrador) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.10 segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
 
 # ------------------------------------------------------------------ 3. injector + modulo nativo
 echo "== 3. Injecao nativa no hospedeiro de bancada =="

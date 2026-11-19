@@ -24,6 +24,7 @@ CPORT=${CPORT:-8798}
 APORT=${APORT:-8794}
 PASS=0; FAIL=0; SKIP=0
 ck() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS $1 ($2)"; else FAIL=$((FAIL+1)); echo "FAIL $1 got=[$2] want=[$3]"; fi; }
+sk() { echo "SKIP $*"; SKIP=$((SKIP+1)); }
 killport() {
   for k in 1 2 3 4 5; do
     P=$(netstat -ano 2>/dev/null | grep "127.0.0.1:$1 " | grep -i LISTENING | awk '{print $5}' | head -1)
@@ -51,10 +52,18 @@ ck "hv_dr reporta a versao do produto" "$("$HVDR" --version)" "hv_dr $(sed -n 's
 ck "marketplace declara update" "$("$HOST" --status 2>&1 | grep -c '^marketplace.*9 funcs')" 1
 FP=$("$HOST" --exec 'local ok = pcall(function() return Instance.new("ScreenGui") end) print("FAILPORT ok=" .. tostring(ok))' 2>&1)
 echo "$FP" | grep -q "FAILPORT ok=false"; ck "Instance.new segue porta de falha (v1.8)" $? 0
-B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.9 segue verde" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
-BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.10 segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.9 (ponte) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  B9=$(bash roblox/tool/verify-bridge.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.9 segue verde" "$(echo "$B9" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.10 (orquestrador) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.10 segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
 
 # ------------------------------------------------------------------ 3. bancada: origin + maquinas
 echo "== 3. bancada (origin HTTP, 2 maquinas, eventos de analytics) =="

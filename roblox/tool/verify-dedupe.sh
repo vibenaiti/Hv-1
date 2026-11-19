@@ -18,6 +18,7 @@ ACE=roblox/tool/baits/test_wave_ui_dedupe.luau
 OUT_LOG=${OUT_LOG:-C:/hv/dedupe_gate.log}
 PASS=0; FAIL=0; SKIP=0
 ck() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "PASS $1 ($2)"; else FAIL=$((FAIL+1)); echo "FAIL $1 got=[$2] want=[$3]"; fi; }
+sk() { echo "SKIP $*"; SKIP=$((SKIP+1)); }
 
 if [ "${1:-}" != "--no-build" ]; then
   echo "== 1. build (host) =="
@@ -30,8 +31,12 @@ fi
 echo "== 2. regressao =="
 "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0" $? 0
 ck "manifesto do bridge intacto (17 funcs)" "$("$HOST" --status 2>&1 | grep -c '^bridge.*17 funcs')" 1
-BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
-ck "gate v1.10 (reconciler/orquestrador) segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+if [ -n "${HV_CANONICAL:-}" ]; then
+  sk "gate v1.10 (reconciler/orquestrador) segue verde (HV_CANONICAL: o canonico ja checa no topo; execucao aninhada pulada)"
+else
+  BM=$(bash roblox/tool/verify-master.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
+  ck "gate v1.10 (reconciler/orquestrador) segue verde" "$(echo "$BM" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
+fi
 BS=$(bash roblox/tool/verify-smoke.sh --no-build 2>&1 | grep -E "^TOTAL" | tail -1)
 ck "gate v1.13 (smoke UI+estado) segue verde" "$(echo "$BS" | sed -n 's/.*, \([0-9]*\) fail.*/\1/p')" 0
 

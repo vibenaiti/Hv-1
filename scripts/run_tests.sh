@@ -21,6 +21,10 @@ esac
 # O harness de medicao deste repo e' caro em build: com ele a rodada completa passa de 6 min.
 NB=""
 [ "${1:-}" = "--no-build" ] && NB="--no-build"
+# v1.28b: marca a rodada canonica. Os callers que re-executam verify-bridge/master (master, native,
+# platform, dedupe) pulam a execucao aninhada: medido ~133 s de duplicacao pura, e a assercao
+# correspondente e coberta pelo exit code do topo daqui. Standalone: comportamento igual.
+export HV_CANONICAL=1
 
 echo "run_tests: version.json = $VERSION -> NOTAS=$NOTES_FILE"
 if [ ! -f "$NOTES_FILE" ]; then
