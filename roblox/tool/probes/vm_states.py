@@ -67,6 +67,8 @@ def main():
                 P = struct.unpack_from("<Q", b, i + 0x80)[0]
                 if P < 0x10000 or P % 8 or P > 0x7FFFFFFFFFFF:
                     continue
+                if abs(P - L) <= 0x1000:        # v1.35: global_State e' alocacao separada, nao vizinho
+                    continue
                 pm = rd(P, 8)
                 if not pm or struct.unpack_from("<Q", pm, 0)[0] != L:
                     continue
