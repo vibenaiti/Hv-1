@@ -165,6 +165,61 @@ static int selftest_vt(void) {
     return sane ? 0 : 1;
 }
 
+
+// ------------------------------------------------------------------ v1.25: censo hook-aware (reutilizavel)
+static void v125_hook_census(HANDLE hp, DWORD pid) {
+    unsigned long long ntb = module_base_in(pid, "ntdll.dll");
+    const char* names[] = { "NtAllocateVirtualMemory", "NtWriteVirtualMemory", "NtProtectVirtualMemory",
+                            "NtSetContextThread", "NtQueueApcThread" };
+    int hooked_n = 0, clean_n = 0;
+    for (int i = 0; i < 5; i++) {
+        int okh = 0; const char* from = "?";
+        unsigned long ssn = ssn_of(names[i], &okh, &from);
+        V125Hook hk;
+        if (!v125_hook_one(hp, ntb, names[i], ssn, &hk)) continue;
+        if (hk.hooked) {
+            hooked_n++;
+            printf("V125 HOOK_DETECT: %s HOOKED (%s) -> Using Local Stub (SSN 0x%lX) dst=0x%llX" "\n",
+                   names[i], hk.hooked == 1 ? "E9" : (hk.hooked == 2 ? "FF25" : "?"), ssn, hk.dst);
+        } else {
+            clean_n++;
+            printf("V125 HOOK_DETECT: %s limpo (4C 8B D1 B8) SSN 0x%lX (fonte %s) -> stub local" "\n",
+                   names[i], ssn, from);
+        }
+    }
+    printf("V125 HOOK_DETECT RESUMO hooks=%d limpos=%d (de 5 criticos) ntdll=0x%llX" "\n",
+           hooked_n, clean_n, ntb);
+    v125_ssn_validate(hp);
+}
+
+// ------------------------------------------------------------------ v1.25: --score-only (nao injeta)
+static int score_only(DWORD pid) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!hp) { printf("V125 SCORE_FAIL: OpenProcess err=%lu" "\n", GetLastError()); return 3; }
+    v125_hook_census(hp, pid);
+    static V123Mod mods[256];
+    int n = v123_peb_modules(hp, mods, 256);
+    V124Vt vt;
+    int vtok = v124_vt_init(hp, mods, n, &vt);
+    printf("V125 SCORE modules=%d vt_ok=%d" "\n", n, vtok);
+    static DWORD tids[256];
+    int nt = all_tids(pid, tids, 256);
+    int nz = 0, nv10 = 0;
+    for (int i = 0; i < nt; i++) {
+        unsigned long long rip = 0; char sg[192] = "";
+        int sc = vtok ? v124_vt_score(hp, tids[i], &vt, &rip, sg, sizeof(sg)) : -1;
+        if (sc < 0) continue;
+        if (sc > 0) {
+            printf("SCORE: tid=%lu rip=0x%llX score=%d signatures=[%s]" "\n", tids[i], rip, sc, sg);
+            nz++;
+            if (sc >= 10) nv10++;
+        }
+    }
+    printf("V125 SCORE RESUMO threads=%d com_score=%d score10=%d" "\n", nt, nz, nv10);
+    CloseHandle(hp);
+    return 0;
+}
+
 // ------------------------------------------------------------------ scan (read-only no alvo)
 static int scan_target(DWORD pid) {
     HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
@@ -236,6 +291,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--base") && i + 1 < argc) force_base = _strtoui64(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--selftest-exports")) mode = "selftest-exports";
         else if (!strcmp(argv[i], "--selftest-vt")) mode = "selftest-vt";
+        else if (!strcmp(argv[i], "--score-only")) mode = "score-only";
     }
     if (!strcmp(mode, "selftest-exports")) return selftest_exports();
     if (!strcmp(mode, "selftest-vt")) return selftest_vt();
@@ -245,6 +301,7 @@ int main(int argc, char** argv) {
     printf("V123 ENV pid=%lu dll=%s mode=%s\n", pid, dll, mode);
 
     if (!strcmp(mode, "scan")) return scan_target(pid);
+    if (!strcmp(mode, "score-only")) return score_only(pid);
 
     if (module_present(pid, "hv1_native.dll")) {
         printf("APC_OK: hv1_native.dll JA esta no alvo (nada a fazer)\n");
@@ -260,6 +317,33 @@ int main(int argc, char** argv) {
     printf("V123 PEB modules=%d\n", nmods);
     V123Sigs sigs;
     v123_resolve_sigs(hp, mods, nmods, &sigs);
+
+
+    // ---------------------------------------------------------------- v1.25: HOOK-AWARE
+    {
+        unsigned long long ntb = module_base_in(pid, "ntdll.dll");
+        const char* names[] = { "NtAllocateVirtualMemory", "NtWriteVirtualMemory", "NtProtectVirtualMemory",
+                                "NtSetContextThread", "NtQueueApcThread" };
+        int hooked_n = 0, clean_n = 0;
+        for (int i = 0; i < 5; i++) {
+            int okh = 0; const char* from = "?";
+            unsigned long ssn = ssn_of(names[i], &okh, &from);
+            V125Hook hk;
+            if (!v125_hook_one(hp, ntb, names[i], ssn, &hk)) continue;
+            if (hk.hooked) {
+                hooked_n++;
+                printf("V125 HOOK_DETECT: %s HOOKED (%s) -> Using Local Stub (SSN 0x%lX) dst=0x%llX\n",
+                       names[i], hk.hooked == 1 ? "E9" : (hk.hooked == 2 ? "FF25" : "?"), ssn, hk.dst);
+            } else {
+                clean_n++;
+                printf("V125 HOOK_DETECT: %s limpo (4C 8B D1 B8) SSN 0x%lX (fonte %s) -> stub local de qualquer forma\n",
+                       names[i], ssn, from);
+            }
+        }
+        printf("V125 HOOK_DETECT RESUMO hooks=%d limpos=%d (de 5 criticos) ntdll=0x%llX\n",
+               hooked_n, clean_n, ntb);
+        v125_ssn_validate(hp);
+    }
 
     unsigned long long k32 = v123_module(mods, nmods, "kernel32.dll");
     char fwd[128];
@@ -503,8 +587,14 @@ int main(int argc, char** argv) {
         int ran = 0;
         for (int i = 0; i < nc && i < 4; i++) {
             unsigned long long stub = 0; int ssz = 0;
-            if (!v124_dllmain_stub(hp, m.entry, m.base, (unsigned long long)(uintptr_t)ev2r,
-                                   ssn_setev2, cand[i].rip, &stub, &ssz)) break;
+            int built;
+            if (m.tls_n)
+                built = v125_entry_stub(hp, m.entry, m.base, m.tls_cb, m.tls_n,
+                                        (unsigned long long)(uintptr_t)ev2r, ssn_setev2, cand[i].rip, &stub, &ssz);
+            else
+                built = v124_dllmain_stub(hp, m.entry, m.base, (unsigned long long)(uintptr_t)ev2r,
+                                          ssn_setev2, cand[i].rip, &stub, &ssz);
+            if (!built) break;
             unsigned long long orig = 0;
             if (!v123_poke_full(hp, cand[i].tid, &sy, stub, &orig)) { continue; }
             PostThreadMessageA(cand[i].tid, WM_NULL, 0, 0);

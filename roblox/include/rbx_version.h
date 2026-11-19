@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.24"   // release do produto (v1.24 = "manual PE mapping + censo de hooks + BYOVD medido")
-#define RBX_CLI_VERSION      "1.24"
+#define RBX_EXECUTOR_VERSION "1.25"   // release do produto (v1.25 = "hook-aware dispatch + SSN validada por efeito + score-only")
+#define RBX_CLI_VERSION      "1.25"

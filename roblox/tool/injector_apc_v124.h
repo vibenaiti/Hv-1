@@ -70,6 +70,8 @@ static size_t v124_rva2off(PIMAGE_NT_HEADERS64 nt, unsigned int rva) {
 struct V124Map {
     unsigned long long base, size, entry, delta;
     int sections, imports_dlls, imports_by_name, imports_by_ord, relocs, protect_ok;
+    int delay_dlls, delay_fns, tls_n;
+    unsigned long long tls_cb[8];
     char err[160];
 };
 
@@ -190,6 +192,8 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                         if (!ReadProcessMemory(hp, (LPCVOID)(uintptr_t)patch_va, &v, 8, NULL)) continue;
                         v += out->delta;
                         sys->wr(hp, (void*)(uintptr_t)patch_va, &v, 8, &wrote);
+                        printf("V124 RELOC rva=0x%lX target_va=0x%llX patch=0x%llX tipo=DIR64\n",
+                               (unsigned long)(blk->VirtualAddress + ofs), patch_va, v);
                         out->relocs++;
                     } else if (type == IMAGE_REL_BASED_HIGHLOW) {
                         unsigned int v = 0;
@@ -240,6 +244,62 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                 if (k == 0) out->imports_dlls++;
             }
             printf("V124 IMPORT %-16s base=0x%llX funcoes=%d\n", dll, dbase, k);
+        }
+    }
+
+
+    // ---- 4b. DELAY-LOAD imports (IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT = 13)
+    {
+        const IMAGE_DATA_DIRECTORY* dd = &nt->OptionalHeader.DataDirectory[13];
+        if (dd->Size) {
+            IMAGE_DELAYLOAD_DESCRIPTOR* dl = (IMAGE_DELAYLOAD_DESCRIPTOR*)(img + v124_rva2off(nt, dd->VirtualAddress));
+            for (; dl->DllNameRVA; dl++) {
+                int use_rva = dl->Attributes.RvaBased ? 1 : 0;
+                unsigned int name_rva = use_rva ? dl->DllNameRVA : (unsigned int)(dl->DllNameRVA - (unsigned int)pref_base);
+                const char* dlln = (const char*)img + v124_rva2off(nt, name_rva);
+                unsigned long long dbase = 0;
+                for (int i = 0; i < nmods; i++) if (!_stricmp(mods[i].name, dlln)) { dbase = mods[i].base; break; }
+                if (!dbase) { printf("V124 DELAY %s base ausente -> falha dura\n", dlln); free(img); snprintf(out->err, sizeof(out->err), "delay modulo ausente: %s", dlln); return 0; }
+                unsigned int int_rva = use_rva ? dl->ImportNameTableRVA : (unsigned int)(dl->ImportNameTableRVA - (unsigned int)pref_base);
+                unsigned int iat_rva = use_rva ? dl->ImportAddressTableRVA : (unsigned int)(dl->ImportAddressTableRVA - (unsigned int)pref_base);
+                IMAGE_THUNK_DATA64* th = (IMAGE_THUNK_DATA64*)(img + v124_rva2off(nt, int_rva));
+                unsigned long long iat_va = out->base + iat_rva;
+                int k = 0;
+                for (; th->u1.AddressOfData; th++, k++) {
+                    unsigned long long fn = 0;
+                    if (th->u1.Ordinal & IMAGE_ORDINAL_FLAG64) {
+                        fn = v124_export_ord(hp, dbase, (unsigned short)(th->u1.Ordinal & 0xFFFF));
+                    } else {
+                        IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(img + v124_rva2off(nt, (unsigned int)th->u1.AddressOfData));
+                        char fwd[128];
+                        fn = v123_export(hp, dbase, (const char*)ibn->Name, fwd, sizeof(fwd));
+                    }
+                    if (!fn) { printf("V124 DELAY %s thunk %d NAO resolvido\n", dlln, k); free(img); snprintf(out->err, sizeof(out->err), "delay import nao resolvido"); return 0; }
+                    sys->wr(hp, (void*)(uintptr_t)(iat_va + (unsigned long long)k * 8), &fn, 8, &wrote);
+                }
+                printf("V124 DELAY %-16s base=0x%llX funcoes=%d (rva_based=%d)\n", dlln, dbase, k, use_rva);
+                out->delay_dlls++; out->delay_fns += k;
+            }
+        }
+    }
+
+    // ---- 4c. TLS CALLBACKS (IMAGE_DIRECTORY_ENTRY_TLS = 9): lidos do alvo JA' com relocs aplicadas
+    {
+        const IMAGE_DATA_DIRECTORY* td = &nt->OptionalHeader.DataDirectory[9];
+        if (td->Size) {
+            unsigned long long tls_struct = out->base + td->VirtualAddress;
+            unsigned long long cbs = 0;
+            if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(tls_struct + 0x18), &cbs, 8, NULL) && cbs) {
+                for (int i = 0; i < 8; i++) {
+                    unsigned long long cb = 0;
+                    if (!ReadProcessMemory(hp, (LPCVOID)(uintptr_t)(cbs + (unsigned long long)i * 8), &cb, 8, NULL)) break;
+                    if (!cb) break;
+                    out->tls_cb[out->tls_n++] = cb;
+                }
+            }
+            printf("V124 TLS dir_rva=0x%lX callbacks=%d%s\n", (unsigned long)td->VirtualAddress, out->tls_n,
+                   out->tls_n ? "" : " (nenhum callback)");
+            for (int i = 0; i < out->tls_n; i++) printf("V124 TLS cb[%d]=0x%llX\n", i, out->tls_cb[i]);
         }
     }
 
@@ -405,6 +465,131 @@ static int v124_vt_score(HANDLE hp, DWORD tid, const V124Vt* v, unsigned long lo
     ResumeThread(ht);
     CloseHandle(ht);
     return score;
+}
+
+
+// ------------------------------------------------------------------------------------------
+// v1.25) HOOK-AWARE: censo dos stubs de syscall NO ALVO + stub local + validacao da SSN.
+// MEDIDO no cliente (v1.24/v1.25): 8 de 17 stubs da ntdll estao com E9 (jmp rel32) para um trampolim
+// privado. O numero de syscall continua valido (o hook troca o INICIO da funcao, nao a tabela), e o
+// injetor nunca chama a ntdll do alvo: usa stub local (mov r10,rcx; mov eax,ssn; syscall; ret).
+// O detector existe para PROVAR isso no log, funcao por funcao.
+// ------------------------------------------------------------------------------------------
+struct V125Hook {
+    const char* fn;
+    unsigned long ssn;
+    int hooked;          // 0 limpo, 1 E9, 2 FF25, 3 outro
+    unsigned long long dst;
+    unsigned char first[8];
+};
+
+static int v125_hook_one(HANDLE hp, unsigned long long nt_base, const char* fn, unsigned long ssn,
+                         V125Hook* out) {
+    memset(out, 0, sizeof(*out));
+    out->fn = fn; out->ssn = ssn;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    unsigned char* own = nt ? (unsigned char*)GetProcAddress(nt, fn) : NULL;
+    if (!own || !nt_base) return 0;
+    unsigned long long rva = (unsigned long long)(uintptr_t)own - (unsigned long long)(uintptr_t)nt;
+    unsigned long long tva = nt_base + rva;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(hp, (LPCVOID)(uintptr_t)tva, out->first, 8, &got) || got != 8) return 0;
+    if (out->first[0] == 0xE9) {
+        int rel = 0; memcpy(&rel, out->first + 1, 4);
+        out->hooked = 1;
+        out->dst = tva + 5 + (long long)rel;
+    } else if (out->first[0] == 0xFF && out->first[1] == 0x25) {
+        int rel = 0; memcpy(&rel, out->first + 2, 4);
+        unsigned long long slot = tva + 6 + (long long)rel;
+        unsigned long long v = 0;
+        ReadProcessMemory(hp, (LPCVOID)(uintptr_t)slot, &v, 8, NULL);
+        out->hooked = 2;
+        out->dst = v;
+    } else {
+        out->hooked = (out->first[0] == 0x4C && out->first[1] == 0x8B) ? 0 : 3;
+    }
+    return 1;
+}
+
+// valida a SSN pelo CAMINHO COMPLETO: chama o stub local de NtSetEvent e confere o EFEITO no objeto
+// (o evento fica sinalizado). NtQuerySystemTime NAO serve de referencia: medido que ele esta' hookado
+// em TODOS os processos desta maquina (inclusive notepad.exe), logo nao existe stub "limpo" para
+// comparar. KUSER_SHARED_DATA+0x300 tambem nao tem tabela de SSN: guarda o stub de transicao.
+static int v125_ssn_validate(HANDLE hp_unused) {
+    (void)hp_unused;
+    unsigned long ssn = 0;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    PVOID fn = nt ? (PVOID)GetProcAddress(nt, "NtSetEvent") : NULL;
+    if (!fn || !resolve_ssn(fn, &ssn)) return 0;
+    typedef LONG(NTAPI* pSetEv)(HANDLE, long*);
+    pSetEv f = (pSetEv)make_sys_stub(ssn);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    long prev = 0;
+    LONG st = ev ? f(ev, &prev) : -1;
+    DWORD w = ev ? WaitForSingleObject(ev, 1000) : 0xFFFFFFFF;
+    int sig = (w == WAIT_OBJECT_0) ? 1 : 0;
+    unsigned long long ksd = 0;
+    memcpy(&ksd, (const void*)0x7FFE0300ULL, 8);
+    printf("V125 SSN_CHECK NtSetEvent ssn=0x%lX stub_nts=0x%08lX evento_sinalizado=%d ok=%d\n",
+           ssn, (unsigned long)st, sig, (st == 0 && sig) ? 1 : 0);
+    printf("V125 SSN_CHECK KUSER_SHARED_DATA+0x300=0x%llX (TickCountMultiplier medido; NAO ha tabela de SSN aqui)\n", ksd);
+    if (ev) CloseHandle(ev);
+    return (st == 0 && sig) ? 1 : 0;
+}
+
+// v1.25: entry stub COM TLS callbacks antes do DllMain (ordem do loader: TLS -> DllMain).
+static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long long hinst,
+                           const unsigned long long* tls, int tls_n,
+                           unsigned long long evt_handle, unsigned long ssn_setevent,
+                           unsigned long long orig_rip, unsigned long long* stub_out, int* size_out) {
+    void* block = VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!block) { printf("V125 EXEC_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); return 0; }
+    unsigned long long base = (unsigned long long)(uintptr_t)block;
+    unsigned long long thunk = base + 0x100;
+    unsigned long long code = base + 0x200;
+    unsigned char t[16]; int ti = 0;
+    t[ti++] = 0x4C; t[ti++] = 0x8B; t[ti++] = 0xD1;
+    t[ti++] = 0xB8; memcpy(t + ti, &ssn_setevent, 4); ti += 4;
+    t[ti++] = 0x0F; t[ti++] = 0x05;
+    t[ti++] = 0xC3;
+    unsigned char c[256]; int k = 0;
+    c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;
+    c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x28;
+    for (int i = 0; i < tls_n && i < 8; i++) {
+        unsigned long long cb = tls[i];
+        c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &hinst, 8); k += 8;
+        c[k++] = 0xBA; { unsigned int one = 1; memcpy(c + k, &one, 4); } k += 4;
+        c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;
+        c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &cb, 8); k += 8;
+        c[k++] = 0xFF; c[k++] = 0xD0;
+    }
+    c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &hinst, 8); k += 8;
+    c[k++] = 0xBA; { unsigned int one = 1; memcpy(c + k, &one, 4); } k += 4;
+    c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &entry, 8); k += 8;
+    c[k++] = 0xFF; c[k++] = 0xD0;
+    if (evt_handle && ssn_setevent) {
+        c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &evt_handle, 8); k += 8;
+        c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
+        c[k++] = 0xFF; c[k++] = 0xD0;
+    }
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x28;
+    c[k++] = 0x41; c[k++] = 0x59; c[k++] = 0x41; c[k++] = 0x58;
+    c[k++] = 0x5A; c[k++] = 0x59; c[k++] = 0x58;
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
+    c[k++] = 0xFF; c[k++] = 0xE0;
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)thunk, t, ti, NULL) ||
+        !WriteProcessMemory(hp, (void*)(uintptr_t)code, c, k, NULL)) {
+        printf("V125 EXEC_FAIL: WriteProcessMemory err=%lu\n", GetLastError());
+        VirtualFreeEx(hp, block, 0, MEM_RELEASE);
+        return 0;
+    }
+    printf("V125 EXEC_STUB code=0x%llX (%d B) tls=%d entry=0x%llX orig_rip=0x%llX\n",
+           code, k, tls_n, entry, orig_rip);
+    *stub_out = code;
+    if (size_out) *size_out = k;
+    return 1;
 }
 
 #endif

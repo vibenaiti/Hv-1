@@ -173,6 +173,20 @@ ck "map: relocations aplicadas (delta != 0)" "$( [ "$(num "$(echo "$MAP2" | grep
 ck "map: DllMain via ponteiro realocado" "$(num "$(echo "$MAP2" | grep RESULT)" 'sinalizado=[01]')" 1
 taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 
+# ============================================================ 8. v1.25: hook-aware + score-only
+echo "== 8. v1.25: hook-aware dispatch + SSN validada + score-only (bancada) =="
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+: > "$WBLOG"
+( "$BENCH" 90000 > "$WBLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+HPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+HSC=$("$INJ" --pid "$HPID" --score-only 2>&1 | grep -E "V125 (HOOK_DETECT RESUMO|SSN_CHECK|SCORE RESUMO)")
+echo "$HSC" | sed 's/^/    /'
+ck "hook-aware: censo roda e conta os 5 criticos" "$(echo "$HSC" | grep -q "V125 HOOK_DETECT RESUMO hooks=[0-9]* limpos=[0-9]* (de 5 criticos)" && echo sim)" sim
+ck "SSN validada por efeito (NtSetEvent)" "$(num "$(echo "$HSC" | grep SSN_CHECK)" 'ok=[01]')" 1
+ck "score-only percorre as threads" "$(echo "$HSC" | grep -q "V125 SCORE RESUMO threads=[0-9]* com_score=[0-9]*" && echo sim)" sim
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]
