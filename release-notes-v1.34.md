@@ -101,3 +101,56 @@ elegeu.
 roblox/tool/probes/vm_locate.py    (novo: classes R1 e R4, offline, exit 3 = 0 candidatos)
 release-notes-v1.34.md             (este laudo)
 ```
+
+## 9. R3 executada (continuação): 36 xrefs em memória — onde R1 dava 0
+
+Probe novo: `roblox/tool/probes/vm_locate_mem.py` (lê `.text` por página, lê `.rdata` para achar as
+strings, e procura xrefs RIP-relativas `48/4C/49/4D` + `8D/8B`, mod=00 rm=101).
+
+```
+VM_MEM pid=27568 base=0x7FF7C6BC0000 janela_MB=16 paginas_ok=1291 ilegiveis=2805 taxa=31.5%
+VM_MEM strings_rva=0x6438000 paginas_ok=... (strings de erro do Luau encontradas em .rdata)
+VM_MEM strings_no_alvo=6  (amostra: stack overflow va=0x7FF7CDE89108 / ...9212)
+VM_MEM rip_rel_total=50996  xrefs_para_strings=36
+VM_MEM   xref va=0x7FF7C733E486 rva=0x77E486 -> 0x7FF7CDE89108 'stack overflow'
+VM_MEM VERDICT XREFS_ENCONTRADOS candidatos=36
+```
+
+Agregação em código (não de cabeça):
+
+```
+xrefs_unicos=36
+  stack overflow                   36
+cluster RVA min=0x77E486 max=0xF65D6F span=8094 KB
+```
+
+Leitura honesta: **36 sítios** de xref existem em memória (R1 no disco: 0, por cifra). Mas **todos os 36
+apontam para a MESMA string** (`stack overflow`) e o cluster se espalha por **8 MB** — ou seja, não é um
+aglomerado de funções da VM, é uma mensagem comum referenciada de muitos pontos. As strings
+discriminantes (`attempt to index`, `attempt to call`, `attempt to compare`) tiveram **0 xrefs** com este
+padrão de instrução, o que indica que elas são carregadas por outro caminho (registrador base / tabela de
+mensagens), não por `lea rip-relativo` direto.
+
+Consequência para o critério do dono ("1 candidato que sobreviva a 2 invariantes"): **NÃO atingido**.
+O que existe é uma lista de 36 sítios para triar, não um `lua_State` localizado.
+
+### Próximo passo medido (não executado nesta rodada)
+
+1. Refinar por string discriminante: procurar xrefs em `.data`/`.rdata` (tabela de mensagens) e não só
+   `lea` direto no `.text`.
+2. Para cada sítio, procurar o padrão de prólogo de `luaG_runerror`/`luaD_throw` e extrair o registrador
+   que carrega `lua_State*`.
+3. Validar 2 invariantes: `status` pequeno (0..6) e `l_G` legível com `mainthread` apontando de volta.
+
+## 10. Distância residual atualizada
+
+| # | pré-condição | estado | mudou nesta continuação |
+|---|---|---|---|
+| 1 | Gate 0 | 0 (rc=1) | não |
+| 2 | localização da VM | 0 | **candidatos 0 -> 36** (R3), invariantes 0/2 |
+| 3 | canário com efeito externo | 0 | não |
+| 4 | write no cliente | 0 | não |
+| 5 | loader aceita o blob | 0 | não |
+| 6 | script na VM do cliente | 0 | não |
+
+**0/6 = 100%**, com a pré-condição 2 agora em "36 candidatos, 0 invariantes" em vez de "0 candidatos".
