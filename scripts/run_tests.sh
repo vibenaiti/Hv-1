@@ -95,7 +95,7 @@ grep -E '^TOTAL' "$PLATFORM_OUT" || tail -3 "$PLATFORM_OUT"
 # v1.12: injecao nativa (injector + modulo in-process + tick hook)
 NATIVE_OUT=${NATIVE_OUT:-C:/hv/run_tests_native.txt}
 echo "== verify-native (v1.12: injector, modulo nativo, tick hook) =="
-bash roblox/tool/verify-native.sh > "$NATIVE_OUT" 2>&1; NATIVE=$?
+bash roblox/tool/verify-native.sh $NB > "$NATIVE_OUT" 2>&1; NATIVE=$?
 grep -E '^TOTAL' "$NATIVE_OUT" || tail -3 "$NATIVE_OUT"
 
 # v1.13: fumaca de execucao minima (UI + estado + persistencia)
