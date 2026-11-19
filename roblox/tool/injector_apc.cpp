@@ -280,6 +280,7 @@ int main(int argc, char** argv) {
     int stage = 1;
     int arm_b = 0;
     unsigned long long force_base = 0;
+    int peb_register = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = (DWORD)atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dll") && i + 1 < argc) dll = argv[++i];
@@ -292,9 +293,12 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--selftest-exports")) mode = "selftest-exports";
         else if (!strcmp(argv[i], "--selftest-vt")) mode = "selftest-vt";
         else if (!strcmp(argv[i], "--score-only")) mode = "score-only";
+        else if (!strcmp(argv[i], "--dump-deps")) mode = "dump-deps";
+        else if (!strcmp(argv[i], "--peb-register")) peb_register = 1;
     }
     if (!strcmp(mode, "selftest-exports")) return selftest_exports();
     if (!strcmp(mode, "selftest-vt")) return selftest_vt();
+    if (!strcmp(mode, "dump-deps")) return v126_dump_deps(dll);
 
     if (!pid) pid = find_pid(exe);
     if (!pid) { printf("APC_FAIL: processo %s nao encontrado\n", exe); return 2; }
@@ -564,13 +568,101 @@ int main(int argc, char** argv) {
         V124Sys vs;
         if (!v124_sys_init(&vs)) { printf("V124 MAP_FAIL: syscalls nao resolvidas\n"); CloseHandle(hp); return 16; }
         V124Map m;
-        if (!v124_map(hp, dll, mods, nmods, &vs, &m, force_base)) {
+        int map_try = 0;
+        while (!v124_map(hp, dll, mods, nmods, &vs, &m, force_base) && map_try++ < 8) {
+            // v1.26: import de DLL de SISTEMA ausente no alvo -> carregar pelo caminho normal
+            // (LoadLibrary de imagem ASSINADA funciona; medido no cliente: DLL assinada carrega,
+            // hv1_native.dll nao). Depois remapeia com o PEB atualizado.
+            printf("V126 PRELOAD_LOOP try=%d err=[%s]\n", map_try, m.err);
+            if (strncmp(m.err, "modulo ausente: ", 16)) break;
+            const char* miss = m.err + 16;
+            printf("V126 PRELOAD %s ausente no alvo -> LoadLibrary no alvo\n", miss);
+            char syspath[MAX_PATH]; memset(syspath, 0, sizeof(syspath));
+            _snprintf_s(syspath, sizeof(syspath), _TRUNCATE, "C:\\Windows\\System32\\%s", miss);
+            size_t need2 = strlen(syspath) + 1;
+            void* pbuf = VirtualAllocEx(hp, NULL, need2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!pbuf) break;
+            WriteProcessMemory(hp, pbuf, syspath, need2, NULL);
+            HANDLE evP = CreateEventA(NULL, TRUE, FALSE, NULL);
+            HANDLE evPr = NULL;
+            DuplicateHandle(GetCurrentProcess(), evP, hp, &evPr, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            int okp = 0; const char* pf2 = "?";
+            unsigned long ssnP = ssn_of("NtSetEvent", &okp, &pf2);
+            V123Stub sp;
+            if (!v123_stub_build(hp, loadlib, ssnP, (unsigned long long)(uintptr_t)pbuf,
+                                 (unsigned long long)(uintptr_t)evPr, &sp)) break;
+            unsigned long long ntbp = module_base_in(pid, "ntdll.dll");
+            static V123Cand cp[4];
+            int ncp = v123_wait_candidates(pid, ntbp, cp, 4);
+            int loaded = 0;
+            for (int ci = 0; ci < ncp && ci < 3; ci++) {
+                unsigned long long o2 = 0;
+                if (!v123_poke_full(hp, cp[ci].tid, &sy, sp.code_va, &o2)) continue;
+                PostThreadMessageA(cp[ci].tid, WM_NULL, 0, 0);
+                if (WaitForSingleObject(evP, 1500) == WAIT_OBJECT_0) { loaded = 1; break; }
+            }
+            CloseHandle(evP);
+            nmods = v123_peb_modules(hp, mods, 256);
+            int present = 0;
+            for (int i = 0; i < nmods; i++) if (!_stricmp(mods[i].name, miss)) present = 1;
+            printf("V126 PRELOAD %s stub_rodou=%d modulo_no_PEB=%d (modulos=%d)\n", miss, loaded, present, nmods);
+            if (!present) break;
+        }
+        if (!m.base) {
             printf("V124 MAP_FAIL: %s\n", m.err);
             DWORD ec0 = 0;
             printf("V124 MAP alive_after_fail=%d exit=0x%lX\n", v123_alive(pid, &ec0), ec0);
             CloseHandle(hp);
             return 17;
         }
+        // v1.26) TLS: aloca indice DENTRO do alvo e grava em AddressOfIndex (CRT estatico depende dele)
+        {
+            unsigned int tls_rva = 0;
+            FILE* tf = fopen(dll, "rb");
+            if (tf) {
+                unsigned char hdr[0x400]; size_t rd = fread(hdr, 1, sizeof(hdr), tf); fclose(tf);
+                if (rd > 0x200 && hdr[0] == 'M') {
+                    unsigned int lf = 0; memcpy(&lf, hdr + 0x3C, 4);
+                    if (lf + 0x100 < rd) memcpy(&tls_rva, hdr + lf + 0x18 + 0x70 + 9 * 8, 4);
+                }
+            }
+            unsigned long long idxva = v126_tls_idx_va(hp, m.base, tls_rva);
+            printf("V126 TLS dir_rva=0x%X AddressOfIndex=0x%llX\n", tls_rva, idxva);
+            if (idxva) {
+                HMODULE k32m = GetModuleHandleA("kernel32.dll");
+                FARPROC ta = k32m ? GetProcAddress(k32m, "TlsAlloc") : NULL;
+                unsigned long long k32t = v123_module(mods, nmods, "kernel32.dll");
+                unsigned long long fn = (ta && k32t) ? k32t + ((unsigned long long)(uintptr_t)ta - (unsigned long long)(uintptr_t)k32m) : 0;
+                void* slot = VirtualAllocEx(hp, NULL, 8, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                unsigned long long slotva = (unsigned long long)(uintptr_t)slot;
+                unsigned long long ntbx = module_base_in(pid, "ntdll.dll");
+                static V123Cand ct[4];
+                int nct = v123_wait_candidates(pid, ntbx, ct, 4);
+                int done = 0;
+                for (int ci = 0; ci < nct && ci < 3 && !done; ci++) {
+                    if (v126_call_capture(hp, ct[ci].tid, fn, slotva, ct[ci].rip, &sy)) {
+                        for (int w = 0; w < 20 && !done; w++) {
+                            unsigned long long v = 0;
+                            Sleep(50);
+                            if (ReadProcessMemory(hp, (LPCVOID)(uintptr_t)slotva, &v, 8, NULL) && v) {
+                                unsigned int ix = (unsigned int)v;
+                                int okw = WriteProcessMemory(hp, (void*)(uintptr_t)idxva, &ix, 4, NULL) ? 1 : 0;
+                                printf("V126 TLS_INDEX TlsAlloc=%u escrito_em=0x%llX ok=%d\n", ix, idxva, okw);
+                                done = 1;
+                            }
+                        }
+                    }
+                }
+                if (!done) printf("V126 TLS_INDEX nao foi possivel alocar indice no alvo\n");
+            }
+        }
+        if (peb_register) {
+                    wchar_t wname[64]; memset(wname, 0, sizeof(wname));
+                    const char* slash = strrchr(dll, '\\');
+                    MultiByteToWideChar(CP_UTF8, 0, slash ? slash + 1 : dll, -1, wname, 63);
+                    int pr = v126_peb_register(hp, m.base, m.size, m.entry, wname);
+                    printf("V126 PEB_REGISTER_RESULT ok=%d modulo=%ls\n", pr, wname);
+                }
         int ok_ev = 0; const char* evfrom = "?";
         unsigned long ssn_setev2 = ssn_of("NtSetEvent", &ok_ev, &evfrom);
         HANDLE ev2 = CreateEventA(NULL, TRUE, FALSE, NULL);

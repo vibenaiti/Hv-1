@@ -187,6 +187,31 @@ ck "SSN validada por efeito (NtSetEvent)" "$(num "$(echo "$HSC" | grep SSN_CHECK
 ck "score-only percorre as threads" "$(echo "$HSC" | grep -q "V125 SCORE RESUMO threads=[0-9]* com_score=[0-9]*" && echo sim)" sim
 taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 
+# ============================================================ 9. v1.26: censo diretivo + map da hv1_native
+echo "== 9. v1.26: --dump-deps (decisoes do mapper) + map da hv1_native.dll =="
+DEPS=$("$INJ" --dump-deps --dll "$HV_PATH/hv1_native.dll" 2>&1 | grep -E "V126 DEPS (CRT|TLS|DELAY|PDATA|SELFREF|DECISION)")
+echo "$DEPS" | sed 's/^/    /'
+ck "deps: hv1_native e' CRT estatico (spec diz /MT)" "$(echo "$DEPS" | grep -q "crt=estatico" && echo sim)" sim
+ck "deps: TLS sem callbacks -> tls_exec=0 (medido)" "$(echo "$DEPS" | grep -q "tls_exec=0" && echo sim)" sim
+ck "deps: auto-descoberta -> peb_register=1" "$(echo "$DEPS" | grep -q "peb_register=1" && echo sim)" sim
+DEPM=$("$INJ" --dump-deps --dll "$HV_PATH/maptest.dll" 2>&1 | grep "V126 DEPS DECISION")
+ck "deps: maptest -> peb_register=0 (controle negativo)" "$(echo "$DEPM" | grep -q "peb_register=0" && echo sim)" sim
+
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+: > "$WBLOG"
+( "$BENCH" 300000 > "$WBLOG" 2>&1 & )
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q "WB pid=" "$WBLOG" && break; sleep 0.4; done
+MPID=$(grep -o "pid=[0-9]*" "$WBLOG" | head -1 | cut -d= -f2)
+MAPN=$("$INJ" --pid "$MPID" --mode map --dll "$HV_PATH/hv1_native.dll" --peb-register 2>&1 | grep -E "V126 (PRELOAD [A-Za-z.]+ stub|APISET|TLS_INDEX|PEB_REGISTER_RESULT)|V124 (MAP dll|RESULT)")
+echo "$MAPN" | grep -E "MAP dll|TLS_INDEX|PEB_REGISTER_RESULT|RESULT" | sed 's/^/    /'
+ck "hv1_native: IAT fechada (214 imports)" "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'imports=[0-9]+')" 214
+ck "hv1_native: relocations aplicadas" "$( [ "$(num "$(echo "$MAPN" | grep 'MAP dll')" 'relocs=[0-9]+')" -ge 1000 ] 2>/dev/null && echo sim )" sim
+ck "hv1_native: registro sintetico no PEB" "$(num "$(echo "$MAPN" | grep PEB_REGISTER_RESULT)" 'ok=[01]')" 1
+ck "hv1_native: indice TLS alocado no alvo" "$(echo "$MAPN" | grep -q 'TLS_INDEX TlsAlloc=[0-9]*' && echo sim)" sim
+ck "hv1_native: bancada viva depois do map" "$(num "$(echo "$MAPN" | grep RESULT)" 'alive_after=[01]')" 1
+ck "hv1_native: DllMain NAO completou (item aberto, medido)" "$(num "$(echo "$MAPN" | grep RESULT)" 'dllmain_retornou=[01]')" 0
+taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
+
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

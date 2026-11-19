@@ -100,12 +100,59 @@ static unsigned long long v124_export_ord(HANDLE hp, unsigned long long base, un
     return base + fn_rva;
 }
 
+// v1.26: resolver com FORWARDER. Export que aponta para dentro do proprio diretorio de export e' um
+// encaminhamento ("NTDLL.NtdllDefWindowProc_A"): resolve no modulo nomeado, dentro do alvo.
+// Medido: USER32!DefWindowProcA da hv1_native.dll e' forwarder — sem isto a IAT nao fecha.
+static unsigned long long v126_export_fwd(HANDLE hp, const V123Mod* mods, int nmods,
+                                          unsigned long long base, const char* name, int depth) {
+    char fwd[128];
+    unsigned long long va = v123_export(hp, base, name, fwd, sizeof(fwd));
+    if (va) return va;
+    if (!fwd[0] || depth > 2) return 0;
+    char mod[96]; memset(mod, 0, sizeof(mod));
+    int i = 0;
+    while (fwd[i] && fwd[i] != '.' && i < 95) { mod[i] = fwd[i]; i++; }
+    if (fwd[i] != '.') return 0;
+    const char* fn = fwd + i + 1;
+    for (int m = 0; m < nmods; m++) {
+        if (_stricmp(mods[m].name, mod)) {
+            // aceita tambem "mod.dll" contra nome sem sufixo
+            char a[96], b[96]; strncpy_s(a, sizeof(a), mods[m].name, _TRUNCATE); strncpy_s(b, sizeof(b), mod, _TRUNCATE);
+            char* d1 = strstr(a, ".dll"); if (d1) *d1 = 0;
+            char* d2 = strstr(b, ".dll"); if (d2) *d2 = 0;
+            if (_stricmp(a, b)) continue;
+        }
+        unsigned long long r = v126_export_fwd(hp, mods, nmods, mods[m].base, fn, depth + 1);
+        printf("V126 FWD %s -> %s!%s resolvido=0x%llX\n", name, mods[m].name, fn, r);
+        return r;
+    }
+    // API SETS (api-ms-win-*, ext-ms-win-*) nao aparecem no PEB: sao virtuais. Medido com
+    // KERNEL32!SleepConditionVariableSRW -> api-ms-win-core-synch-l1-2-0!... A resolucao cai para os
+    // modulos de implementacao presentes no alvo, do mais core para o menos.
+    if (!_strnicmp(mod, "api-ms-", 7) || !_strnicmp(mod, "ext-ms-", 7) || !_strnicmp(mod, "api-", 4)) {
+        const char* fallback[] = { "KERNELBASE.dll", "kernel32.dll", "ntdll.dll", "combase.dll",
+                                   "advapi32.dll", "user32.dll", "gdi32.dll", "ole32.dll",
+                                   "shell32.dll", "ws2_32.dll", "winhttp.dll", "bcrypt.dll", NULL };
+        for (int c = 0; fallback[c]; c++) {
+            for (int m = 0; m < nmods; m++) {
+                if (_stricmp(mods[m].name, fallback[c])) continue;
+                unsigned long long r = v126_export_fwd(hp, mods, nmods, mods[m].base, fn, depth + 1);
+                if (r) { printf("V126 APISET %s -> %s!%s resolvido=0x%llX\n", name, mods[m].name, fn, r); return r; }
+            }
+        }
+    }
+    printf("V126 FWD %s -> %s!%s: modulo do forwarder ausente no alvo\n", name, mod, fn);
+    return 0;
+}
+
 // ------------------------------------------------------------------------------------------
 // MAP: le a imagem local e a replica no alvo (headers, secoes, relocs, IAT) — sem loader.
 // ------------------------------------------------------------------------------------------
 static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                     V124Sys* sys, V124Map* out, unsigned long long force_base) {
     memset(out, 0, sizeof(*out));
+    // toda falha sai com base/entry zerados: o chamador nao pode executar uma imagem meia-mapeada
+    #define V124_ERR(...) do { out->base = 0; out->entry = 0; snprintf(out->err, sizeof(out->err), __VA_ARGS__); free(img); return 0; } while (0)
     FILE* f = fopen(path, "rb");
     if (!f) { snprintf(out->err, sizeof(out->err), "fopen falhou"); return 0; }
     fseek(f, 0, SEEK_END);
@@ -116,14 +163,14 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
     if (!img) { fclose(f); snprintf(out->err, sizeof(out->err), "OOM"); return 0; }
     size_t rd = fread(img, 1, (size_t)fsz, f);
     fclose(f);
-    if (rd != (size_t)fsz) { free(img); snprintf(out->err, sizeof(out->err), "leitura parcial"); return 0; }
+    if (rd != (size_t)fsz) { V124_ERR("leitura parcial"); }
 
     PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)img;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) { free(img); snprintf(out->err, sizeof(out->err), "sem MZ"); return 0; }
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) { V124_ERR("sem MZ"); }
     PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(img + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) { free(img); snprintf(out->err, sizeof(out->err), "sem PE"); return 0; }
+    if (nt->Signature != IMAGE_NT_SIGNATURE) { V124_ERR("sem PE"); }
     if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        free(img); snprintf(out->err, sizeof(out->err), "nao e' PE32+"); return 0;
+        V124_ERR("nao e PE32+");
     }
     const SIZE_T size_of_image = nt->OptionalHeader.SizeOfImage;
     const unsigned long long pref_base = nt->OptionalHeader.ImageBase;
@@ -145,7 +192,7 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
         b = NULL; rsz = size_of_image;
         st = sys->alloc(hp, &b, 0, &rsz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     }
-    if (st < 0 || !b) { free(img); snprintf(out->err, sizeof(out->err), "NtAllocateVirtualMemory 0x%08lX", (unsigned long)st); return 0; }
+    if (st < 0 || !b) { V124_ERR("NtAllocateVirtualMemory 0x%08lX", (unsigned long)st); }
     out->base = (unsigned long long)(uintptr_t)b;
     out->size = rsz;
     out->delta = out->base - pref_base;
@@ -155,7 +202,7 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
     // ---- 3. copia headers + secoes (RW)
     SIZE_T wrote = 0;
     st = sys->wr(hp, (void*)(uintptr_t)out->base, img, nt->OptionalHeader.SizeOfHeaders, &wrote);
-    if (st < 0) { free(img); snprintf(out->err, sizeof(out->err), "write headers 0x%08lX", (unsigned long)st); return 0; }
+    if (st < 0) { V124_ERR("write headers 0x%08lX", (unsigned long)st); }
     PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
     for (unsigned int i = 0; i < nsec; i++) {
         SIZE_T raw = sec[i].SizeOfRawData;
@@ -166,7 +213,7 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
         printf("V124 SECTION %-8.8s va=0x%lX raw=%lu ch=0x%lX write=%s(0x%08lX)\n",
                (char*)sec[i].Name, (unsigned long)sec[i].VirtualAddress, (unsigned long)raw,
                (unsigned long)sec[i].Characteristics, st >= 0 ? "ok" : "FAIL", (unsigned long)st);
-        if (st < 0) { free(img); snprintf(out->err, sizeof(out->err), "write sec %u 0x%08lX", i, (unsigned long)st); return 0; }
+        if (st < 0) { V124_ERR("write sec %u 0x%08lX", i, (unsigned long)st); }
         out->sections++;
     }
 
@@ -218,7 +265,7 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
             const char* dll = (const char*)img + v124_rva2off(nt, imp->Name);
             unsigned long long dbase = 0;
             for (int i = 0; i < nmods; i++) if (!_stricmp(mods[i].name, dll)) { dbase = mods[i].base; break; }
-            if (!dbase) { printf("V124 IMPORT %s: base AUSENTE no PEB do alvo -> falha dura\n", dll); free(img); snprintf(out->err, sizeof(out->err), "modulo ausente: %s", dll); return 0; }
+            if (!dbase) { printf("V124 IMPORT %s: base AUSENTE no PEB do alvo -> falha dura\n", dll); V124_ERR("modulo ausente: %s", dll); }
             unsigned long long oft = imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk;
             IMAGE_THUNK_DATA64* thunk = (IMAGE_THUNK_DATA64*)(img + v124_rva2off(nt, (unsigned int)oft));
             unsigned long long ft_va = out->base + imp->FirstThunk;
@@ -233,14 +280,14 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                 } else {
                     IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(img + v124_rva2off(nt, (unsigned int)thunk->u1.AddressOfData));
                     char fwd[128];
-                    fn = v123_export(hp, dbase, (const char*)ibn->Name, fwd, sizeof(fwd));
+                    fn = v126_export_fwd(hp, mods, nmods, dbase, (const char*)ibn->Name, 0);
                     if (fn) out->imports_by_name++;
                     else printf("V124 IMPORT %s!%s NAO resolvido%s%s\n", dll, (const char*)ibn->Name,
                                 fwd[0] ? " forwarder=" : "", fwd[0] ? fwd : "");
                 }
-                if (!fn) { free(img); snprintf(out->err, sizeof(out->err), "import nao resolvido %s", dll); return 0; }
+                if (!fn) { V124_ERR("import nao resolvido %s", dll); }
                 st = sys->wr(hp, (void*)(uintptr_t)(ft_va + (unsigned long long)k * 8), &fn, 8, &wrote);
-                if (st < 0) { free(img); snprintf(out->err, sizeof(out->err), "write IAT 0x%08lX", (unsigned long)st); return 0; }
+                if (st < 0) { V124_ERR("write IAT 0x%08lX", (unsigned long)st); }
                 if (k == 0) out->imports_dlls++;
             }
             printf("V124 IMPORT %-16s base=0x%llX funcoes=%d\n", dll, dbase, k);
@@ -259,7 +306,7 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                 const char* dlln = (const char*)img + v124_rva2off(nt, name_rva);
                 unsigned long long dbase = 0;
                 for (int i = 0; i < nmods; i++) if (!_stricmp(mods[i].name, dlln)) { dbase = mods[i].base; break; }
-                if (!dbase) { printf("V124 DELAY %s base ausente -> falha dura\n", dlln); free(img); snprintf(out->err, sizeof(out->err), "delay modulo ausente: %s", dlln); return 0; }
+                if (!dbase) { printf("V124 DELAY %s base ausente -> falha dura\n", dlln); V124_ERR("delay modulo ausente: %s", dlln); }
                 unsigned int int_rva = use_rva ? dl->ImportNameTableRVA : (unsigned int)(dl->ImportNameTableRVA - (unsigned int)pref_base);
                 unsigned int iat_rva = use_rva ? dl->ImportAddressTableRVA : (unsigned int)(dl->ImportAddressTableRVA - (unsigned int)pref_base);
                 IMAGE_THUNK_DATA64* th = (IMAGE_THUNK_DATA64*)(img + v124_rva2off(nt, int_rva));
@@ -272,9 +319,9 @@ static int v124_map(HANDLE hp, const char* path, const V123Mod* mods, int nmods,
                     } else {
                         IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(img + v124_rva2off(nt, (unsigned int)th->u1.AddressOfData));
                         char fwd[128];
-                        fn = v123_export(hp, dbase, (const char*)ibn->Name, fwd, sizeof(fwd));
+                        fn = v126_export_fwd(hp, mods, nmods, dbase, (const char*)ibn->Name, 0);
                     }
-                    if (!fn) { printf("V124 DELAY %s thunk %d NAO resolvido\n", dlln, k); free(img); snprintf(out->err, sizeof(out->err), "delay import nao resolvido"); return 0; }
+                    if (!fn) { printf("V124 DELAY %s thunk %d NAO resolvido\n", dlln, k); V124_ERR("delay import nao resolvido"); }
                     sys->wr(hp, (void*)(uintptr_t)(iat_va + (unsigned long long)k * 8), &fn, 8, &wrote);
                 }
                 printf("V124 DELAY %-16s base=0x%llX funcoes=%d (rva_based=%d)\n", dlln, dbase, k, use_rva);
@@ -340,6 +387,7 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     unsigned long long base = (unsigned long long)(uintptr_t)block;
     unsigned long long thunk = base + 0x100;
     unsigned long long code = base + 0x200;
+    unsigned long long ret_slot = base + 0x300;
 
     unsigned char t[16]; int ti = 0;
     t[ti++] = 0x4C; t[ti++] = 0x8B; t[ti++] = 0xD1;
@@ -356,6 +404,8 @@ static int v124_dllmain_stub(HANDLE hp, unsigned long long entry, unsigned long 
     c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;                     // xor r8, r8
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &entry, 8); k += 8;  // mov rax, entry
     c[k++] = 0xFF; c[k++] = 0xD0;                                    // call rax
+    // v1.26: captura do RETORNO do DllMain (distingue "nao retornou" de "retornou FALSE")
+    c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &ret_slot, 8); k += 8;
     if (evt_handle && ssn_setevent) {
         c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &evt_handle, 8); k += 8;
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
@@ -468,6 +518,7 @@ static int v124_vt_score(HANDLE hp, DWORD tid, const V124Vt* v, unsigned long lo
 }
 
 
+
 // ------------------------------------------------------------------------------------------
 // v1.25) HOOK-AWARE: censo dos stubs de syscall NO ALVO + stub local + validacao da SSN.
 // MEDIDO no cliente (v1.24/v1.25): 8 de 17 stubs da ntdll estao com E9 (jmp rel32) para um trampolim
@@ -547,6 +598,7 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
     unsigned long long base = (unsigned long long)(uintptr_t)block;
     unsigned long long thunk = base + 0x100;
     unsigned long long code = base + 0x200;
+    unsigned long long ret_slot = base + 0x300;
     unsigned char t[16]; int ti = 0;
     t[ti++] = 0x4C; t[ti++] = 0x8B; t[ti++] = 0xD1;
     t[ti++] = 0xB8; memcpy(t + ti, &ssn_setevent, 4); ti += 4;
@@ -569,6 +621,7 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
     c[k++] = 0x45; c[k++] = 0x31; c[k++] = 0xC0;
     c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &entry, 8); k += 8;
     c[k++] = 0xFF; c[k++] = 0xD0;
+    c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &ret_slot, 8); k += 8;
     if (evt_handle && ssn_setevent) {
         c[k++] = 0x48; c[k++] = 0xB9; memcpy(c + k, &evt_handle, 8); k += 8;
         c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &thunk, 8); k += 8;
@@ -592,4 +645,289 @@ static int v125_entry_stub(HANDLE hp, unsigned long long entry, unsigned long lo
     return 1;
 }
 
+// ============================================================================
+// v1.26) CENSO DIRETIVO (--dump-deps) + REGISTRO SINTETICO NO PEB
+// ============================================================================
+// Lê a DLL localmente e DEVOLVE AS DECISOES do mapper: precisa executar TLS? precisa entrar no
+// PEB (auto-descoberta por nome)? tem CRT estatico? tem delay-imports? quantas entradas SEH?
+// Nada de advinhar: o log e' a configuracao.
+
+// ------------------------------------------------------------------------------------------
+// v1.26) TLS: o loader aloca um INDICE de TLS para a imagem e escreve em AddressOfIndex; o CRT
+// ESTATICO (hv1_native.dll e' /MT, medido) usa esse indice (_tls_index) em __declspec(thread).
+// Sem ele o init estatico le lixo. Aqui: chama kernel32!TlsAlloc DENTRO do alvo e grava o indice.
+// ------------------------------------------------------------------------------------------
+static unsigned long long v126_tls_idx_va(HANDLE hp, unsigned long long base, unsigned int tls_rva) {
+    if (!tls_rva) return 0;
+    unsigned long long idx = 0;
+    if (!v123_read(hp, base + tls_rva + 0x10, &idx, 8)) return 0;   // +0x10 = AddressOfIndex
+    return idx;
+}
+
+// Executa fn() no alvo e captura o retorno num slot remoto. Mesmo padrao do stub de execucao:
+// preserva registradores volateis, alinha a pilha e devolve o controle ao Rip original.
+static int v126_call_capture(HANDLE hp, DWORD tid, unsigned long long fn, unsigned long long slot_va,
+                             unsigned long long orig_rip, SysStubs* sy) {
+    void* block = VirtualAllocEx(hp, NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!block) { printf("V126 TLS_CALL_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); return 0; }
+    unsigned long long b = (unsigned long long)(uintptr_t)block;
+    unsigned long long code = b + 0x200;
+    unsigned char c[96]; int k = 0;
+    c[k++] = 0x50; c[k++] = 0x51; c[k++] = 0x52;                     // push rax,rcx,rdx
+    c[k++] = 0x41; c[k++] = 0x50; c[k++] = 0x41; c[k++] = 0x51;      // push r8,r9
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xEC; c[k++] = 0x20;      // sub rsp,0x20
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &fn, 8); k += 8;     // mov rax, fn
+    c[k++] = 0xFF; c[k++] = 0xD0;                                    // call rax
+    c[k++] = 0x48; c[k++] = 0xA3; memcpy(c + k, &slot_va, 8); k += 8;// mov [slot], rax
+    c[k++] = 0x48; c[k++] = 0x83; c[k++] = 0xC4; c[k++] = 0x20;      // add rsp,0x20
+    c[k++] = 0x41; c[k++] = 0x59; c[k++] = 0x41; c[k++] = 0x58;      // pop r9,r8
+    c[k++] = 0x5A; c[k++] = 0x59; c[k++] = 0x58;                     // pop rdx,rcx,rax
+    c[k++] = 0x48; c[k++] = 0xB8; memcpy(c + k, &orig_rip, 8); k += 8;
+    c[k++] = 0xFF; c[k++] = 0xE0;                                    // jmp orig_rip
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)code, c, k, NULL)) {
+        printf("V126 TLS_CALL_FAIL: WriteProcessMemory err=%lu\n", GetLastError());
+        VirtualFreeEx(hp, block, 0, MEM_RELEASE);
+        return 0;
+    }
+    unsigned long long o = 0;
+    if (!v123_poke_full(hp, tid, sy, code, &o)) return 0;
+    printf("V126 TLS_CALL stub=0x%llX (%d B) fn=0x%llX tid=%lu orig_rip=0x%llX\n", code, k, fn, tid, o);
+    return 1;
+}
+
+struct V126Census {
+    unsigned long long image_base, size_of_image, entry_rva;
+    int imports_dlls, imports_fns, delay_dlls, delay_fns;
+    int crt_msvcrt, crt_vcruntime, crt_ucrt, crt_msvcp;
+    int tls_dir, tls_callbacks;
+    unsigned long long tls_raw_start, tls_raw_end, tls_index_va;
+    unsigned long long tls_cb_rva[8];
+    int pdata_entries;
+    int self_getmodulehandle, self_getprocaddress, self_name_present;
+    int peb_register, tls_exec;
+    char names[64][40];
+    int  name_counts[64];
+};
+
+static size_t v126_rva2off(PIMAGE_NT_HEADERS64 nt, unsigned int rva) {
+    PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        unsigned int span = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if (rva >= sec[i].VirtualAddress && rva < sec[i].VirtualAddress + span)
+            return (size_t)sec[i].PointerToRawData + (rva - sec[i].VirtualAddress);
+    }
+    return (size_t)rva;
+}
+
+static int v126_dump_deps(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { printf("V126 DEPS_FAIL: fopen(%s)\n", path); return 1; }
+    fseek(f, 0, SEEK_END); long fsz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (fsz < 0x200) { fclose(f); printf("V126 DEPS_FAIL: arquivo pequeno\n"); return 1; }
+    unsigned char* img = (unsigned char*)malloc((size_t)fsz);
+    if (!img) { fclose(f); return 1; }
+    size_t rd = fread(img, 1, (size_t)fsz, f);
+    fclose(f);
+    if (rd != (size_t)fsz) { free(img); return 1; }
+
+    PIMAGE_DOS_HEADER dos = (PIMAGE_DOS_HEADER)img;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) { free(img); printf("V126 DEPS_FAIL: sem MZ\n"); return 1; }
+    PIMAGE_NT_HEADERS64 nt = (PIMAGE_NT_HEADERS64)(img + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        free(img); printf("V126 DEPS_FAIL: nao e' PE32+\n"); return 1;
+    }
+    V126Census c; memset(&c, 0, sizeof(c));
+    c.image_base = nt->OptionalHeader.ImageBase;
+    c.size_of_image = nt->OptionalHeader.SizeOfImage;
+    c.entry_rva = nt->OptionalHeader.AddressOfEntryPoint;
+    printf("V126 DEPS file=%s bytes=%ld image_base=0x%llX size_of_image=0x%llX entry_rva=0x%llX mach=0x%X\n",
+           path, fsz, c.image_base, c.size_of_image, c.entry_rva, nt->FileHeader.Machine);
+
+    // ---- imports por DLL
+    const IMAGE_DATA_DIRECTORY* idir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (idir->Size) {
+        IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(img + v126_rva2off(nt, idir->VirtualAddress));
+        for (; imp->Name; imp++) {
+            const char* dll = (const char*)img + v126_rva2off(nt, imp->Name);
+            unsigned long long oft = imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk;
+            IMAGE_THUNK_DATA64* th = (IMAGE_THUNK_DATA64*)(img + v126_rva2off(nt, (unsigned int)oft));
+            int k = 0;
+            for (; th->u1.AddressOfData; th++, k++) {
+                if (!(th->u1.Ordinal & IMAGE_ORDINAL_FLAG64)) {
+                    IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(img + v126_rva2off(nt, (unsigned int)th->u1.AddressOfData));
+                    const char* nm = (const char*)ibn->Name;
+                    if (!_stricmp(nm, "GetModuleHandleA") || !_stricmp(nm, "GetModuleHandleW") ||
+                        !_stricmp(nm, "GetModuleHandleExA") || !_stricmp(nm, "GetModuleHandleExW")) c.self_getmodulehandle++;
+                    if (!_stricmp(nm, "GetProcAddress")) c.self_getprocaddress++;
+                }
+            }
+            printf("V126 DEPS IMPORT dll=%-22s funcoes=%d\n", dll, k);
+            if (c.imports_dlls < 64) {
+                strncpy_s(c.names[c.imports_dlls], sizeof(c.names[0]), dll, _TRUNCATE);
+                c.name_counts[c.imports_dlls] = k;
+                c.imports_dlls++;
+            }
+            c.imports_fns += k;
+            if (!_stricmp(dll, "msvcrt.dll")) c.crt_msvcrt = 1;
+            if (!_stricmp(dll, "vcruntime140.dll") || !_stricmp(dll, "vcruntime140_1.dll")) c.crt_vcruntime = 1;
+            if (!_stricmp(dll, "ucrtbase.dll")) c.crt_ucrt = 1;
+            if (!_strnicmp(dll, "msvcp", 5)) c.crt_msvcp = 1;
+        }
+    }
+    printf("V126 DEPS CRT msvcrt=%d vcruntime140=%d ucrtbase=%d msvcp=%d -> crt=%s\n",
+           c.crt_msvcrt, c.crt_vcruntime, c.crt_ucrt, c.crt_msvcp,
+           (c.crt_msvcrt || c.crt_vcruntime || c.crt_ucrt || c.crt_msvcp) ? "dinamico" : "estatico");
+
+    // ---- delay imports
+    const IMAGE_DATA_DIRECTORY* ddir = &nt->OptionalHeader.DataDirectory[13];
+    if (ddir->Size) {
+        IMAGE_DELAYLOAD_DESCRIPTOR* dl = (IMAGE_DELAYLOAD_DESCRIPTOR*)(img + v126_rva2off(nt, ddir->VirtualAddress));
+        for (; dl->DllNameRVA; dl++) {
+            int rva_based = dl->Attributes.RvaBased ? 1 : 0;
+            unsigned int nrva = rva_based ? dl->DllNameRVA : (unsigned int)(dl->DllNameRVA - (unsigned int)c.image_base);
+            const char* dll = (const char*)img + v126_rva2off(nt, nrva);
+            unsigned int int_rva = rva_based ? dl->ImportNameTableRVA : (unsigned int)(dl->ImportNameTableRVA - (unsigned int)c.image_base);
+            IMAGE_THUNK_DATA64* th = (IMAGE_THUNK_DATA64*)(img + v126_rva2off(nt, int_rva));
+            int k = 0;
+            for (; th->u1.AddressOfData; th++, k++) {}
+            printf("V126 DEPS DELAY dll=%-22s funcoes=%d rva_based=%d\n", dll, k, rva_based);
+            c.delay_dlls++; c.delay_fns += k;
+        }
+    }
+    if (!c.delay_dlls) printf("V126 DEPS DELAY nenhum\n");
+
+    // ---- TLS (decisao: executar callbacks antes do DllMain?)
+    const IMAGE_DATA_DIRECTORY* tdir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    if (tdir->Size) {
+        IMAGE_TLS_DIRECTORY64* tls = (IMAGE_TLS_DIRECTORY64*)(img + v126_rva2off(nt, tdir->VirtualAddress));
+        c.tls_dir = 1;
+        c.tls_raw_start = tls->StartAddressOfRawData;
+        c.tls_raw_end = tls->EndAddressOfRawData;
+        c.tls_index_va = tls->AddressOfIndex;
+        printf("V126 DEPS TLS rva=0x%lX raw_start=0x%llX raw_end=0x%llX size=0x%llX index_va=0x%llX callbacks_va=0x%llX\n",
+               (unsigned long)tdir->VirtualAddress, c.tls_raw_start, c.tls_raw_end,
+               c.tls_raw_end - c.tls_raw_start, c.tls_index_va, tls->AddressOfCallBacks);
+        if (tls->AddressOfCallBacks) {
+            unsigned long long cbarr = tls->AddressOfCallBacks - c.image_base;   // VA no arquivo -> RVA
+            unsigned long long* arr = (unsigned long long*)(img + v126_rva2off(nt, (unsigned int)cbarr));
+            for (int i = 0; i < 8; i++) {
+                unsigned long long cb = arr[i];
+                if (!cb) break;
+                c.tls_cb_rva[c.tls_callbacks++] = cb - c.image_base;
+                printf("V126 DEPS TLS cb[%d]=0x%llX (rva=0x%llX)\n", i, cb, cb - c.image_base);
+            }
+        }
+    } else {
+        printf("V126 DEPS TLS diretorio ausente\n");
+    }
+
+    // ---- SEH: entradas de .pdata (RUNTIME_FUNCTION, 12 bytes cada)
+    PIMAGE_SECTION_HEADER sec = IMAGE_FIRST_SECTION(nt);
+    for (unsigned int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        char nm[9]; memset(nm, 0, 9); memcpy(nm, sec[i].Name, 8);
+        if (!_strnicmp(nm, ".pdata", 6)) {
+            c.pdata_entries = (int)(sec[i].SizeOfRawData / 12);
+            printf("V126 DEPS PDATA .pdata raw=%lu entradas_RUNTIME_FUNCTION=%d\n",
+                   (unsigned long)sec[i].SizeOfRawData, c.pdata_entries);
+        }
+    }
+
+    // ---- auto-descoberta: procura o proprio nome dentro das secoes
+    {
+        const char* base_name = strrchr(path, '\\');
+        base_name = base_name ? base_name + 1 : path;
+        const char* slash = strrchr(path, '/');
+        if (slash && slash + 1 > base_name) base_name = slash + 1;
+        for (unsigned int i = 0; i < nt->FileHeader.NumberOfSections && !c.self_name_present; i++) {
+            if (!sec[i].SizeOfRawData) continue;
+            char* hay = (char*)img + sec[i].PointerToRawData;
+            size_t n = sec[i].SizeOfRawData;
+            size_t bl = strlen(base_name);
+            for (size_t off = 0; off + bl < n; off++) {
+                if (!_strnicmp(hay + off, base_name, bl)) { c.self_name_present = 1; break; }
+            }
+        }
+        printf("V126 DEPS SELFREF getmodulehandle=%d getprocaddress=%d nome_proprio_nas_secoes=%d (nome=%s)\n",
+               c.self_getmodulehandle, c.self_getprocaddress, c.self_name_present, base_name);
+    }
+
+    c.tls_exec = c.tls_callbacks ? 1 : 0;
+    c.peb_register = (c.self_getmodulehandle > 0 || c.self_name_present) ? 1 : 0;
+    printf("V126 DEPS DECISION peb_register=%d tls_exec=%d delay=%d seh_entries=%d crt_dinamico=%d\n",
+           c.peb_register, c.tls_exec, c.delay_dlls, c.pdata_entries,
+           (c.crt_msvcrt || c.crt_vcruntime || c.crt_ucrt || c.crt_msvcp) ? 1 : 0);
+    free(img);
+    return 0;
+}
+
+// ------------------------------------------------------------------------------------------
+// REGISTRO SINTETICO NO PEB (LDR_DATA_TABLE_ENTRY): sem isso, GetModuleHandle("nome") da propria
+// DLL e qualquer auto-descoberta por LDR falham (a imagem existe mas nao esta' na lista).
+// Insere na InLoadOrderModuleList e na InMemoryOrderModuleList.
+// ------------------------------------------------------------------------------------------
+static int v126_peb_register(HANDLE hp, unsigned long long base, unsigned long long size,
+                             unsigned long long entry, const wchar_t* name) {
+    struct { ULONG_PTR ExitStatus, PebBase, Affinity, Priority, Pid, Inherited; } pbi;
+    memset(&pbi, 0, sizeof(pbi));
+    typedef LONG(WINAPI* pQIP)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    pQIP qip = nt ? (pQIP)GetProcAddress(nt, "NtQueryInformationProcess") : NULL;
+    if (!qip) return 0;
+    if (qip(hp, 0, &pbi, (ULONG)sizeof(pbi), NULL) < 0 || !pbi.PebBase) return 0;
+    unsigned long long ldr = 0;
+    if (!v123_read(hp, pbi.PebBase + 0x18, &ldr, 8) || !ldr) { printf("V126 PEB_FAIL: Ldr\n"); return 0; }
+    unsigned long long in_load = ldr + 0x10, in_mem = ldr + 0x20, in_init = ldr + 0x30;
+
+    // bloco remoto: entry (0x140) + buffers dos nomes (64 wchars cada)
+    void* blk = VirtualAllocEx(hp, NULL, 0x400, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!blk) { printf("V126 PEB_FAIL: VirtualAllocEx err=%lu\n", GetLastError()); return 0; }
+    unsigned long long blkva = (unsigned long long)(uintptr_t)blk;
+    unsigned long long entry_va = blkva;
+    unsigned long long full_va  = blkva + 0x200;
+    unsigned long long base_va  = blkva + 0x300;
+    SIZE_T wlen = (wcslen(name) + 1) * 2;
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)full_va, name, wlen, NULL) ||
+        !WriteProcessMemory(hp, (void*)(uintptr_t)base_va, name, wlen, NULL)) {
+        printf("V126 PEB_FAIL: WriteProcessMemory(nome) err=%lu\n", GetLastError());
+        return 0;
+    }
+    unsigned char e[0x140];
+    memset(e, 0, sizeof(e));
+    // InLoadOrderLinks(0x00) | InMemoryOrderLinks(0x10) | InInitializationOrderLinks(0x20)
+    // DllBase 0x30 | EntryPoint 0x38 | SizeOfImage 0x40 | FullDllName 0x48 | BaseDllName 0x58
+    auto put64 = [&](int off, unsigned long long v) { memcpy(e + off, &v, 8); };
+    auto put16 = [&](int off, unsigned short v) { memcpy(e + off, &v, 2); };
+    auto put32 = [&](int off, unsigned int v) { memcpy(e + off, &v, 4); };
+    unsigned long long flink = 0, blink = 0;
+    if (!v123_read(hp, in_load, &flink, 8) || !v123_read(hp, in_load + 8, &blink, 8)) {
+        printf("V126 PEB_FAIL: leitura da lista\n"); return 0;
+    }
+    put64(0x00, flink); put64(0x08, blink);           // InLoadOrder: insere no inicio
+    put64(0x10, flink); put64(0x18, blink);           // InMemoryOrder (espelha)
+    put64(0x20, 0);     put64(0x28, 0);
+    put64(0x30, base);
+    put64(0x38, entry);
+    put32(0x40, (unsigned int)size);
+    put16(0x48, (unsigned short)wlen); put16(0x4A, (unsigned short)wlen);
+    put64(0x50, full_va);
+    put16(0x58, (unsigned short)wlen); put16(0x5A, (unsigned short)wlen);
+    put64(0x60, base_va);
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)entry_va, e, sizeof(e), NULL)) {
+        printf("V126 PEB_FAIL: WriteProcessMemory(entry) err=%lu\n", GetLastError()); return 0;
+    }
+    // relinka: primeiro->Blink = entry ; head->Flink = entry ; entry->Blink = head
+    unsigned long long head_load_va = in_load;
+    if (!WriteProcessMemory(hp, (void*)(uintptr_t)(flink + 8), &entry_va, 8, NULL) ||
+        !WriteProcessMemory(hp, (void*)(uintptr_t)head_load_va, &entry_va, 8, NULL) ||
+        !WriteProcessMemory(hp, (void*)(uintptr_t)(entry_va + 8), &head_load_va, 8, NULL)) {
+        printf("V126 PEB_FAIL: relink err=%lu\n", GetLastError()); return 0;
+    }
+    (void)in_mem; (void)in_init;
+    // confere por releitura
+    unsigned long long chk = 0;
+    v123_read(hp, in_load, &chk, 8);
+    printf("V126 PEB_REGISTER entry=0x%llX nome=%ls base=0x%llX size=0x%llX entry_point=0x%llX head_flink=0x%llX ok=%d\n",
+           entry_va, name, base, size, entry, chk, (chk == entry_va) ? 1 : 0);
+    return (chk == entry_va) ? 1 : 0;
+}
 #endif
