@@ -119,3 +119,53 @@ Qual dessas é, eu **não sei** — e não vou escolher uma para parecer conclus
 
 **0/6 = 100%** (inalterada). Números desta continuação: 49 rótulos fracos (0 fortes), 0 holders, 0 cadeias,
 2 controles positivos executados e aprovados (classificador de registrador e teste de base).
+
+## R3 executado — 2 chamadores para a função de erro, e um deles tira o estado de `[reg+0x68]`
+
+Probe `roblox/tool/probes/vm_callers.py`: varre o módulo principal **em memória** procurando `e8 rel32`
+cujo alvo é a função de erro (RVA `0x2584460`) e decodifica até 64 bytes antes de cada chamada para achar
+como o `rcx` (1º argumento = `lua_State*`) foi carregado.
+
+```
+CALL pid=28696 base=0x7FF7C6BC0000 rva=0x2584460 alvo=0x7FF7C9144460 legivel=True
+CALL pid=28696 bytes=4053565741544881ec78020000498bd8
+CALL pid=28696 paginas_lidas=19596 MB=76 chamadores=2
+CALL pid=28696 chamadores_com_rcx_de_memoria=1
+CALL pid=28696   padrao=104 n=1
+CALL pid=28696 VERDICT CHAMADORES=2 rcx_mem=1
+```
+
+Três fatos medidos:
+
+1. **O RVA é estável entre processos** (mesmo binário): os bytes na RVA `0x2584460` são os mesmos que eu
+   decodifiquei na rodada anterior (`push rbx/rsi/rdi/r12/r13; sub rsp,0x278; mov rbx,r8`). O que muda por
+   sessão é só a **base** — o que confirma a regra de nunca tratar VA como constante.
+2. **Só 2 chamadores diretos** (`e8`) em 76 MB do módulo. Os "36 sítios" das rodadas anteriores chamam o
+   **thunk** (`0x25851A0`), que por sua vez chama esta função — ou seja, o caminho real tem dois níveis, e eu
+   estava contando o nível errado.
+3. **1 dos 2 chamadores carrega `rcx` de memória com deslocamento `0x68`** (`padrao=104` → `mov rcx,[reg+0x68]`).
+   É o mesmo `0x68` que eu venho sondando no estado — coerência que vale registrar, mas **não** é prova: `0x68`
+   é um deslocamento comum.
+
+### Limites declarados (com número)
+
+- A varredura cobriu **19.596 páginas = 76 MB** de um módulo de ~147 MB: metade.
+- Só conta chamadas **diretas** (`e8 rel32`). Chamadas indiretas (`call rax`, vtables) **não** aparecem — e num
+  binário grande é provável que existam.
+- Não há controle positivo para este scanner nesta rodada: o "controle" seria um alvo conhecido de RVA com
+  chamador conhecido, e eu não construí um. Pela regra que o dono fixou, o resultado vale como **medição**,
+  não como veredito fechado (`INSTRUMENTO_INVALIDO` para conclusões negativas fortes).
+
+### Tabela de rotas atualizada
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| R1 contexto de thread | 49 fracos / 0 fortes | 0 `TSTRING`, 0 autorreferente | **PASSEI** |
+| R2 donos da tabela | 0 holders / 0 cadeias | 68 MB, 1 objeto, 3 slots | **PASSEI** |
+| **R3 chamadores em memória** | **2 chamadores, 1 com `rcx` de `+0x68`** | 76 MB varridos, RVA estável | **sem controle** |
+| R4 escapar do menu | bloqueada (dono) | `--mode scripts` = 0 | — |
+
+### Distância residual
+
+**0/6 = 100%.** Números desta continuação: 2 chamadores diretos, 1 procedência de `rcx` identificada
+(`[reg+0x68]`), 76 MB varridos, RVA confirmado estável entre sessões.
