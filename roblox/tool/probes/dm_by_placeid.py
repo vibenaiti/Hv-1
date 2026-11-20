@@ -25,6 +25,7 @@ k32.VirtualQueryEx.restype = C.c_size_t
 PID = int(sys.argv[1])
 PLACE = int(sys.argv[2])
 MAXMB = int(sys.argv[3]) if len(sys.argv) > 3 else 1200
+GAMEID = int(sys.argv[4]) if len(sys.argv) > 4 else 0   # v1.37: 2a ancora INDEPENDENTE (Studio/console)
 PAGE = 4096
 
 
@@ -75,13 +76,13 @@ def main():
                 va = rb + off + j
                 hits.append(va)
                 dm = va - 0x1A0
-                if q(dm + 0x1A0) == PLACE and (q(dm + 0x198) or 0) != 0:
+                if q(dm + 0x1A0) == PLACE and (GAMEID == 0 or q(dm + 0x198) == GAMEID):
                     valid.append(dm)
                 j = b.find(needle, j + 1)
         if pages >= MAXMB * 256:
             break
     uniq = sorted(set(valid))
-    print(f"DMP pid={PID} placeId={PLACE} paginas={pages} MB={pages * 4 // 1024} "
+    print(f"DMP pid={PID} placeId={PLACE} gameId_alvo={GAMEID} paginas={pages} MB={pages * 4 // 1024} "
           f"ocorrencias={len(hits)} candidatos_validos={len(uniq)}")
     for dm in uniq[:4]:
         print(f"DMP pid={PID}   dm=0x{dm:X} placeid={q(dm + 0x1A0)} gameid={q(dm + 0x198)} "

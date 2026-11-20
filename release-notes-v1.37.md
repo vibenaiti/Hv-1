@@ -176,3 +176,63 @@ muda o próximo passo: antes de qualquer E2/E3, tenho de consertar a régua.
 Corrigir o resolvedor com critério **não circular**: exigir `[dm+0x198] == universeId conhecido` (o log/console
 dá o universeId) **e** `[dm+0x168]` apontando para um objeto cujo campo de nome leia `Workspace` — duas
 validações cujos valores eu não derivei do próprio acerto. Só então o Gate 0 pode voltar a decidir.
+
+## 12. A régua consertada: DataModel resolvido por 3 invariantes com fontes INDEPENDENTES
+
+### As respostas conhecidas vieram de fora (Studio MCP, peer Edit)
+
+```
+PlaceId=70436455086277 GameId=10774946977 Workspace=Workspace Parts=4
+```
+
+E o `GameId` **bate** com o que eu havia lido da memória do cliente (`[dm+0x198] = 10774946977`) — cruzamento
+entre duas fontes que não se conhecem.
+
+### O critério não circular
+
+O erro anterior era derivar o esperado do próprio acerto (por isso 53 candidatos com placeId falso). Agora:
+
+| # | invariante | fonte do valor esperado |
+|---|---|---|
+| 1 | `[dm+0x1A0] == 70436455086277` (placeId) | **log do cliente** (`GameJoinLoadTime`) |
+| 2 | `[dm+0x198] == 10774946977` (gameId) | **Studio MCP** (`game.GameId`) |
+| 3 | `[dm+0x168]` é instância cujo nome lê `Workspace` | **Studio MCP** (`tostring(game.Workspace)`) |
+
+### Resultado
+
+```
+NEGATIVO (placeId falso 12345, gameId real) -> ocorrencias=59 candidatos_validos=0  VERDICT SEM_DM  (PASSOU)
+REAL     (placeId+gameId das fontes externas) -> candidatos_validos=3               (era 268)
+  dm=0x2769E10D1B0 workspace=0xF              -> degenerado
+  dm=0x2769E43DAC0 workspace=0x2769E11A8D0    -> nome_ptr='Workspace'  <-- O DataModel
+  dm=0x2769EE83C58 workspace=0x0              -> degenerado
+```
+
+**Um único DataModel sobrevive às 3 invariantes**, com o nome do Workspace lido por conteúdo (`'Workspace'`,
+via `OFF_INST_NAME = 0x68 -> ponteiro -> bloco com tamanho u32`).
+
+### O que isso desbloqueia
+
+A pré-condição 1 deixou de ser "não consigo medir": existe agora um caminho **validado e não circular** para
+dizer "o cliente está no place X" — placeId do log, gameId do Studio, nome do Workspace da memória. O
+`client_ready.sh` e o `aob_live.py` ainda usam a cadeia fixa morta (`base+0x8F8E968`), então **a régua está
+consertada na bancada, mas ainda não está ligada no gate** — isso é o próximo passo, e é uma linha de
+fixture, não uma descoberta.
+
+### Números desta rodada
+
+| medida | valor |
+|---|---|
+| offsets do DataModel | vivos (`+0x1A0` placeId, `+0x198` gameId, `+0x168` workspace) |
+| cadeia fixa antiga | **morta** (`*(base+0x8F8E968)` → `0xB15E…`, implausível) |
+| candidatos, critério circular | 268 (e 53 com alvo falso) → **inválido** |
+| candidatos, critério com 2 âncoras externas | **3** |
+| candidatos, com nome do Workspace | **1** |
+| controle negativo | **0** (PASSOU) |
+
+### Distância residual
+
+A pré-condição 1 passa a ter **evidência positiva e validada** de que o cliente está no place
+(`placeid 70436455086277`, `universeid 10774946977`, Workspace lido por nome). Mas o **aceite da rodada**
+continua sendo do dono: o gate oficial ainda mede com a régua velha. Declaro **0/6 fechadas** e a
+pré-condição 1 como **"verde na bancada, pendente de fiação no gate"** — não como entregue.
