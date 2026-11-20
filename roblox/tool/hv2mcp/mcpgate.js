@@ -178,11 +178,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   } else {
     ck('release: 5 binarios com sha256 real do disco', (rel0.binarios || []).filter((b) => b.sha256).length, 5);
   }
-  const tmp = path.join(REPO, 'roblox', 'gate_sujo.tmp');
+  const tmp = path.join(REPO, 'roblox', 'gate_sujo_para_release.txt');
   fs.writeFileSync(tmp, 'x');
   const rel1 = await call('hv_release', {});
   ck('release em arvore suja: recusa', rel1.error, 'RELEASE_TREE_SUJA');
-  ck('release em arvore suja: cita o arquivo', JSON.stringify(rel1.arquivos || []).includes('gate_sujo.tmp'), true);
+  ck('release em arvore suja: cita o arquivo', JSON.stringify(rel1.arquivos || []).includes('gate_sujo_para_release.txt'), true);
   fs.rmSync(tmp, { force: true });
 
   console.log('== D7 aliases + batch ==');
