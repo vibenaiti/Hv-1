@@ -388,3 +388,55 @@ minhas ("0 scripts") por várias rodadas. O caminhador real é `hv2ctl.exe scrip
 - D4 (F1), D5 (F2-write), D6 (E2 com sujeito).
 - Correção dos 3 fails do `wave`.
 - Bump.
+
+## 13. Estado de verificação desta rodada: uma flake declarada, um defeito antigo exposto
+
+### `prod` — 4 FAILs no canônico que **não reproduzem** isolados
+
+O canônico desta rodada terminou com `prod=1 wave=1`. Fui atrás do `prod` antes de aceitar como regressão:
+
+```
+verify-prod.sh  (isolado)  ->  rc=0
+TOTAL: 224 pass, 0 fail, 2 skip
+FAILs: 0
+build-hvdr.bat  (isolado)  ->  BUILD-OK, artefatos presentes:
+   hv_dr.exe 530944 B | rcm_selftest.exe 433664 B | state_scanner.exe 194048 B
+```
+
+No canônico, os 4 FAILs do prod eram: `build-hvdr produz ... (veio [0], esperado [3])`, `bridge: luau_load
+via shim ...`, `disciplina de pilha: topo restaurado`, `bait executa e mede .text antes/depois`. **Classe:
+transitória sob contenção** (canônico + cliente em jogo + Studio em Edit + as minhas varreduras de heap ao
+mesmo tempo). Isolado, com a máquina sem esses vizinhos, os mesmos checks passam e o build produz 3/3.
+
+Registro assim por honestidade metodológica: **não** vou chamar de "prod verde" nem de "prod regrediu" — o
+que eu tenho é (a) o canônico com prod=1 e (b) o isolado com rc=0/0 fail. Re-rodada limpa em andamento.
+
+### `wave` — 3 FAILs reais, expostos pela régua nova
+
+```
+FAIL Ace: fail == 0 got=[2] want=[0]
+FAIL mirror: 1 linha GHOST_PLAYER por jogador got=[0] want=[]
+FAIL mirror: todos com posicao got=[] want=[0]
+TOTAL: 37 pass, 3 fail, 0 skip
+```
+
+Essas três só rodam quando o cliente está visível — e agora está. O `GHOST_PLAYER` é produzido por
+`roblox/tool/hub/marketplace/ghost.luau` (bait) via a Ponte; com 0 linhas, ou o bait não enumerou jogadores,
+ou a Ponte não entregou. Não investigado nesta rodada (não está nos D1–D7).
+
+### Verificação que sustenta as alegações desta rodada
+
+| alegação | medição |
+|---|---|
+| D1 host | CLI lê `P=70436455086277 W=Workspace C=1` 3/3 == sonda independente |
+| D1 in-process | código + header `rbx_anchored.h`; `hv1_native.cpp` imprime `NAT DM path=` (não carregado no cliente nesta rodada) |
+| D2 read | acima (3/3) |
+| D3 scripts | `hv2ctl scripts --pid 30500` → `"count":14` 3/3; contraprova crash handler → `{"ok":false,"error":"raiz de scripts nao encontrada"}` |
+| verify-all | **14 PASS / 0 FAIL / 0 SKIP** |
+| prod isolado | **rc=0, 224 pass / 0 fail / 2 skip** |
+
+## 14. Distância residual: **2/6 = 33,3%**
+
+Sem mudança em relação ao bloco anterior: pré-condições 1 (cliente em jogo e legível) e 2 (leitura de estado)
+verdes; 3 (canário) , 4 (write), 5 (loader) e 6 (script na VM **por entrega nossa**) continuam 0. O censo de
+14 scripts não conta para a 6: ele lê os scripts **do jogo**, não prova entrega nossa na VM.
