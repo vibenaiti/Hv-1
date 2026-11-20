@@ -140,6 +140,12 @@ Os 9 SKIP são os mesmos por precondição de ambiente das rodadas anteriores (c
 binário travado por outra execução) — nenhum por falha nova. Antes desta ordem: 14 suítes 687/0/9 e
 verify-all 20/0/0.
 
+Mesma árvore, `bash roblox/tool/verify-all.sh --no-build` (sem os 6 checks de build, que só existem no modo
+com build): **15 PASS / 0 FAIL / 0 SKIP**. O pin do `bridge_target.exe` na nota é o hash do ÚLTIMO build
+(`04a9a514…`); esse binário não é determinístico, então a regra é: **nota gravada depois do build → `--no-build`
+compara e passa; um build novo muda o binário e o pin precisa ser regravado (`hv_release write=true`)**. No
+modo com build a asserção é presença + pin documentado (o hash muda por desenho).
+
 ## Pontos fracos declarados
 
 1. **D3 só mediu 2 dos 4 estados ao vivo** (cliente em jogo, listener morto). "Cliente no menu" e "Studio
