@@ -92,3 +92,87 @@ do `verify-bridge`.
 
 **0/6 = 100%.** O ambiente mudou (Studio em Play), mas nenhuma das 6 pré-condições depende do Studio: 4 delas
 exigem o **cliente** no place, e as 2 de engenharia seguem sem invariante validada.
+
+## 7. O cliente ENTROU no place — e o meu Gate 0 é que está errado (medido)
+
+### Evidência independente (o log do próprio cliente)
+
+```
+log: 0.748.0.7481526_20261120T041900Z_Player_E5BEC_last.log
+2026-11-20T04:19:04 [FLog::GameJoinLoadTime] placeid:70436455086277, join_time:3.48095022...
+2026-11-20T04:19:04 [FLog::Network] Replicator created for player 128.116.86.33|54243
+2026-11-20T04:21:05 [FLog::CreatorOutput] [WeaponController] SolicitacaoAtaque -> hit 1 dir -0.622...
+2026-11-20T04:21:06 [FLog::CreatorOutput] [WeaponController] SolicitacaoAtaque -> hit 2 dir -0.625...
+2026-11-20T04:21:06 [FLog::CreatorOutput] [WeaponController] SolicitacaoAtaque -> hit 3 dir ...
+21 linhas CreatorOutput no total
+```
+
+O cliente está no place `70436455086277` **e o jogo está rodando** (o `WeaponController` que aparece no censo
+do Studio está imprimindo em tempo real).
+
+### E os meus instrumentos dizem o contrário
+
+```
+client_ready.sh 3 10            -> rc=1  MENU_OU_LOADING (pid=30500 dm=0, place_id=None)
+aob_live.py 30500 dm            -> {"ok": false, "datamodel": 0, "regions": 1513, "readable_bytes": 73265152}
+injector --pid 30500 --mode scripts -> 0 entradas de SCRIPT
+```
+
+**Três instrumentos meus reprovam um cliente que está visivelmente em jogo.** Isso reclassifica a leitura
+das rodadas anteriores: o "0/6" incluía uma pré-condição que eu estava julgando com régua quebrada.
+
+### A causa, medida
+
+`aob_live.py` resolve o DataModel por cadeia fixa: `fake = *(base + 0x8F8E968)` e `dm = *(fake + 0x1F8)`.
+Medido neste build: `fake` devolve `0xB15E…` — valor implausível como ponteiro. Os offsets **do DataModel**
+seguem válidos, o que quebrou foi o ponteiro estático:
+
+```
+DMP pid=30500 placeId=70436455086277 ... 
+DMP pid=30500   dm=0x2769E43DAC0 placeid=70436455086277 gameid=10774946977 workspace=0x2769E11A8D0
+```
+
+`[dm+0x1A0]` = placeId correto e `[dm+0x198]` = universeId `10774946977`, coerente entre ocorrências — ou seja
+**os offsets estão certos e a cadeia fixa está errada**. E **nada aponta para esse `dm`** (0 referências em
+toda a varredura), então o caminho estático antigo mudou de forma neste build.
+
+### E o meu resolvedor novo também não vale: controle negativo FALHOU
+
+```
+placeId FALSO (12345)  -> DMP VERDICT DM_VALIDADO n=53
+placeId REAL           -> DMP VERDICT DM_VALIDADO n=268
+```
+
+O critério é **circular**: eu derivo `dm = ocorrência − 0x1A0` e depois "confirmo" lendo `[dm+0x1A0]`, que é a
+própria ocorrência. O único filtro real era `gameid != 0`, quase sempre verdade. **53 candidatos com alvo
+falso = instrumento inválido** (a mesma regra que o dono fixou). O que sobra de útil desse scan é a
+confirmação de que os offsets do DataModel estão vivos.
+
+## 8. Tabela de rotas (v1.37)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| Studio como laboratório | **não substitui o cliente** (binário 234 MB × 154 MB; playtest não cria processo de cliente) | — | n/a |
+| Gate 0 no cliente **em jogo** | **rc=1 (falso)** | log diz placeid 70436455086277 + 21 CreatorOutput | **FALHEI** |
+| `aob_live.py dm` | **0 (falso)** | `fake=0xB15E…` implausível | **FALHEI** |
+| `--mode scripts` | **0 (falso)** | 0 entradas com o jogo rodando | **FALHEI** |
+| DM por âncora no placeId | offsets do DM válidos, cadeia fixa morta | dm=0x2769E43DAC0, gameid=10774946977, workspace=0x2769E11A8D0 | **FALHEI** (controle negativo deu 53) |
+
+## 9. O que NÃO foi entregue
+
+- Nenhuma pré-condição fechada nesta rodada: os três instrumentos que decidem a pré-condição 1 estão
+  reprovando um cliente que está em jogo.
+- O resolvedor ancorado **não** foi corrigido para ser não-circular (falta exigir universeId conhecido **e**
+  ler o nome do `workspace` como "Workspace").
+
+## 10. Distância residual (reclassificada, com honestidade)
+
+**0/6 = 100% continua**, mas com uma mudança de leitura importante: a pré-condição 1 **não é 0 porque o
+cliente está em menu** — é 0 porque **eu não consigo medir** que ele está em jogo. A diferença é grande e
+muda o próximo passo: antes de qualquer E2/E3, tenho de consertar a régua.
+
+## 11. Próximo passo (não executado)
+
+Corrigir o resolvedor com critério **não circular**: exigir `[dm+0x198] == universeId conhecido` (o log/console
+dá o universeId) **e** `[dm+0x168]` apontando para um objeto cujo campo de nome leia `Workspace` — duas
+validações cujos valores eu não derivei do próprio acerto. Só então o Gate 0 pode voltar a decidir.
