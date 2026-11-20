@@ -504,3 +504,52 @@ defeito de entrega nem da régua.
 
 Sem alteração: verdes em 1 (cliente em jogo e legível) e 2 (leitura de estado — agora com censo de **14
 scripts** reais com `bc`). Zero em canário, write, loader e script-na-VM por entrega nossa.
+
+## 18. Os 3 FAILs do `wave` REPARADOS: 3 → 1, e o que sobra é pré-condição de dado
+
+### A causa era ordem de fixture (nomeada, não suposta)
+
+`verify-wave.sh` **derruba o hub de propósito** (check `hub derrubado (porta fechada)`, ~l.221) — e o bloco do
+ACE, que usa `require("hv1://marketplace/…")`, vinha **depois** (~l.249). Enquanto a régua estava cega esse
+bloco era SKIP; a régua nova o ligou, e ele passou a rodar **com o hub morto**.
+
+Reparo (mínimo, sem nova checagem — é pré-condição): reerguer o hub antes do bloco do ACE.
+
+```
+hub reerguido para o bloco do ACE: CODE=200
+TOTAL: 39 pass, 1 fail, 0 skip      (era 37 pass / 3 fail / 0 skip)
+```
+
+Os dois `MARKET_FETCH_FAIL` e o `mirror: GHOST_PLAYER` **fecharam** com o reparo. Sobrou um.
+
+### O que sobrou: `ghost.nao_so_local (players=1)`
+
+```
+ACE FAIL ghost.nao_so_local (players=1)
+```
+
+O bait exige **mais de um jogador**:
+
+```lua
+check("ghost.nao_so_local", snap.count > 1, "players=" .. tostring(snap.count))
+```
+
+O place tem **1** jogador (o local). Isso **não é defeito de produto nem da régua**: é uma checagem que
+precisa de um segundo jogador para poder passar — exatamente o cenário que a bancada cria injetando um 2º
+jogador (e que o baseline congelado descreve). Duas correções possíveis, ambas a escolher pelo dono:
+
+- a suíte cria/injeta um 2º jogador (como a bancada faz) antes do bloco do ACE; ou
+- o check vira `sk` com motivo medido quando `count < 2` (mudança de condição de gate — por isso eu **não**
+  apliquei sozinho, e sim declarei com o número).
+
+## 19. Estado desta rodada
+
+| item | antes | depois |
+|---|---|---|
+| `wave` | 37 pass / **3 fail** / 0 skip | 39 pass / **1 fail** / 0 skip |
+| causa dos 2 primeiros | `MARKET_FETCH_FAIL http=0` (hub derrubado antes do ACE) | **reparado** (hub reerguido, CODE=200) |
+| causa do último | — | `ghost.nao_so_local` exige >1 jogador; medido `players=1` |
+| `prod` | 1 (flake) | **0** (2 medições independentes) |
+| `verify-all` | 14/0/0 | **14 PASS / 0 FAIL / 0 SKIP** |
+
+**Distância residual: 2/6 = 33,3%** (sem mudança).

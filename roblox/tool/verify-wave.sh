@@ -246,6 +246,16 @@ if tasklist 2>/dev/null | grep -qi "RobloxPlayerBeta"; then
 fi
 
 if [ "$CLIENT_OK" = "1" ]; then
+  # v1.38: a secao do hub DERRUBA o servidor de proposito (check "hub derrubado (porta fechada)", ~l.221).
+  # O bloco do ACE usa `require("hv1://marketplace/...")` e rodava DEPOIS disso -> MARKET_FETCH_FAIL
+  # (http=0, bytes=0) e os 3 checks caiam juntos. Reerguer aqui (sem nova checagem: e' pre-condicao).
+  ( cd "$STAGE" && "$PY" -m http.server "$PORT" --bind 127.0.0.1 >>"$HV/v11-hub-server.log" 2>&1 & echo $! > "$HV/v11-hub.pid" )
+  for i in $(seq 1 40); do
+    CODE2=$(curl -s -m 2 -o /dev/null -w "%{http_code}" "${URL}top_waves.luau" 2>/dev/null)
+    [ "$CODE2" = "200" ] && break
+    sleep 0.25
+  done
+  echo "    hub reerguido para o bloco do ACE: CODE=$CODE2"
   OUT=$(HV1_MARKETPLACE_URL="$URL" "$HOST" --run "$ACE" --attach 2>&1)
   echo "$OUT" | grep -E "^ACE (PASS|FAIL)" | sed 's/^/    /'
   DONE=$(echo "$OUT" | sed -n 's/.*ACE DONE pass=\([0-9]*\) fail=\([0-9]*\).*/\1 \2/p' | head -1)
