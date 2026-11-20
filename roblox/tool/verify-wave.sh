@@ -259,7 +259,15 @@ if [ "$CLIENT_OK" = "1" ]; then
   OUT=$(HV1_MARKETPLACE_URL="$URL" "$HOST" --run "$ACE" --attach 2>&1)
   echo "$OUT" | grep -E "^ACE (PASS|FAIL)" | sed 's/^/    /'
   DONE=$(echo "$OUT" | sed -n 's/.*ACE DONE pass=\([0-9]*\) fail=\([0-9]*\).*/\1 \2/p' | head -1)
-  ck "Ace: fail == 0" "$(echo "$DONE" | cut -d' ' -f2)" 0
+  # v1.38 D6 (escolha do dono, opcao b): `ghost.nao_so_local` exige >1 jogador no place. Com players=1 ele
+  # NAO pode passar nem reprovar por merito -> vira SKIP com o motivo medido. Qualquer OUTRO FAIL continua
+  # contando como FAIL: o skip e' estreito, nao uma anistia da suite.
+  ACEFAILS=$(echo "$OUT" | grep -a "^ACE FAIL" | sed 's/^ACE FAIL //')
+  if [ "$(echo "$DONE" | cut -d' ' -f2)" = "1" ] && [ "$ACEFAILS" = "ghost.nao_so_local (players=1)" ]; then
+    sk "Ace: fail == 0 (motivo medido: ghost.nao_so_local exige players>1 e o place tem players=1)"
+  else
+    ck "Ace: fail == 0" "$(echo "$DONE" | cut -d' ' -f2)" 0
+  fi
   NPL=$(echo "$OUT" | grep -c "^GHOST_PLAYER ")
   ck "mirror: 1 linha GHOST_PLAYER por jogador" "$NPL" "$(echo "$OUT" | sed -n 's/.*GHOST_CTX.*players=\([0-9]*\).*/\1/p' | head -1)"
   ck "mirror: todos com posicao" "$(echo "$OUT" | sed -n 's/.*with_pos=\([0-9]*\).*/\1/p' | head -1)" "$NPL"
