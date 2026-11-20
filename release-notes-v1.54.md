@@ -68,3 +68,11 @@ bundle na outra, e a comparação não vale. Os dois controles ficaram no códig
 
 O canal de replicação da v1.53 **entrega o projeto do dono** e o efeito é medível e atribuível (21 nós, 1 ScreenGui,
 controle 0); o que falta é o veredito de `feature` do dono e o ESP (`GloryHighlight`), não a entrega.
+
+## Binarios medidos nesta rodada (hashes do disco, lidos agora)
+
+- `mo-rbx-host.exe` — `944181a1300ffea1629bf66cf41d05ab9b6a131901f98e52cc077873851962d8` (o build imprime o proprio sha256; igual ao pin da v1.46 = build deterministica)
+- `mo-rbx-ui.exe` — `a6397efadcd731bf7588d308ce2374e6e52b0f6ce9c3891c094eb32732d4a6c0` (binario reconstruido e conferido contra o que esta' em uso)
+- `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3` (inalterado)
+- `hv1_native.dll` — `1b9630707ac70761d9372bd218bb348daa495e3625b97f78f9b9e04015ee88c6`
+- `bridge_target.exe` — `aee8096798c3e1439d396a207c1a1012b970f4891323d5bcf58faf26bfbc766e` (reconstrucao NAO deterministica: no modo com build o gate compara presenca + pin documentado, e este pin so' vale ate' a proxima reconstrucao)
