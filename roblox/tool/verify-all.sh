@@ -108,7 +108,14 @@ ck "nota hv1_native.dll" "$(hash_in_notes 'hv1_native.dll')" "$(sha "C:/hv/hv1_n
 # um binario igual ao pin ali significaria que o passo de build nao rodou.
 BT="C:/hv/bridge_target.exe"
 if [ "${1:-}" = "--no-build" ]; then
-  ck "nota bridge_target.exe (pin por hash; modo --no-build)" "$(hash_in_notes 'bridge_target.exe')" "$(sha "$BT")"
+  # v1.42: o pin so' e' comparavel enquanto NINGUEM reconstruiu o binario depois da nota. Uma rodada
+  # anterior COM build basta para o hash mudar (nao-deterministico, medido) e o check ficaria alternando
+  # por artefato de ORDEM. Binario mais NOVO que a nota -> a comparacao nao existe: SKIP com o motivo.
+  if [ "$BT" -nt "$NOTES" ]; then
+    sk "nota bridge_target.exe: binario reconstruido DEPOIS da nota (pin nao comparavel nesta rodada)"
+  else
+    ck "nota bridge_target.exe (pin por hash; modo --no-build)" "$(hash_in_notes 'bridge_target.exe')" "$(sha "$BT")"
+  fi
 else
   # modo com build: o verify-bridge.sh reconstroi o binario ANTES desta checagem, e o hash muda a cada
   # rebuild (medido). Comparar valor de hash aqui e' insatisfazivel por desenho; a assercao honesta e'

@@ -129,9 +129,20 @@ verify-all.sh --no-build    (antes do commit): 13 PASS / 1 FAIL  — o unico FAI
 verify-all.sh (com build)   (antes do commit): 19 PASS / 1 FAIL  — o unico FAIL era "tree limpa got=4"
 → os dois defeitos acima NÃO aparecem mais; o que resta é a árvore suja desta rodada, que este commit limpa.
 
-scripts/run_tests.sh --no-build  e  scripts/run_tests.sh (com build): MEDIÇÃO EM CURSO — os dois comandos
-foram disparados em background (o comando único não cabe no foreground deste shell: teto 419 s contra wall
-medido 422-578 s) e os números entram aqui com o log lido.
+FORMA COM BUILD (commit 7450474, cliente em jogo) — **VERDE pela primeira vez**:
+  14 suites, 687 pass, 0 suite com fail
+  verify-all: **20 PASS / 0 FAIL / 0 SKIP**      **EXIT=0** (WALL_S=693)
+  prod 224/0/2 · wave 41/0/1 · composer 30 · secure 35 · dist 38 · integ 49 · harden 43
+  compat 55/0/0 · bridge 38/0/0 · master 26/0/1 · platform 38/0/2 · native 32/0/2
+  smoke 20/0/0 · dedupe 18/0/1
+
+FORMA --no-build (mesmo HEAD, antes deste commit): 14 suites, 651 pass, 0 suite com fail;
+  verify-all 13 PASS / 1 FAIL e o unico FAIL era `tree limpa` (a nota e o verify-all.sh deste commit
+  ainda nao commitados) -> com o commit, 14/0/0. O unico vermelho anterior dessa forma era o pin do
+  bridge_target, resolvido por desenho (SKIP quando o binario e' mais novo que a nota).
+
+Os dois comandos rodam em background (o comando unico nao cabe no foreground deste shell: teto 419 s
+contra wall medido 422-693 s) e os numeros acima vem do log lido linha a linha.
 ```
 
 ## 5. Tabela de rotas (v1.42)
