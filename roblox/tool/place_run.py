@@ -146,6 +146,18 @@ def main():
             break
         time.sleep(1.0)
     s2, e2 = mcp_call("start_stop_play", {"is_start": False}, wait=10, init_wait=a.init_wait)
+    # v1.51: o evento pode chegar DEPOIS do deadline (o script B faz GET+POST: duas idas ao listener).
+    # Re-le a cauda apos o stop; sem isso a corrida produzia events=0 com o efeito existindo.
+    try:
+        with open(LOG, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(base_size)
+            tail2 = f.read()
+        new_lines2 = [ln for ln in tail2.splitlines() if "\tPOST\t" in ln]
+        if len(new_lines2) > new_events:
+            new_lines = new_lines2
+            new_events = len(new_lines2)
+    except OSError:
+        pass
 
     # (d.2) console
     cons, err_c = mcp_call("get_console_output", {}, wait=10, init_wait=a.init_wait)

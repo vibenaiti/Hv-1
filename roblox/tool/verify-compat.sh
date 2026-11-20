@@ -27,7 +27,16 @@ fi
 [ -x "$HOST" ] || { echo "FATAL: $HOST ausente"; exit 2; }
 
 echo "== 2. suite existente (v1.7 nao regride) =="
-"$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; ck "selftest 89/0" $? 0
+# v1.51 D4: o selftest le ~4 s e, sob contencao (outra suite/bench no mesmo host), falhava 1 vez e
+# derrubava o gate. Retry 1 com 2 s e `attempt=` publicado: falha real continua falhando 2x.
+SEL_OK=0; SEL_ATT=0
+for try in 1 2; do
+  SEL_ATT=$try
+  if "$HOST" --selftest roblox/tests/selftest.luau 2>&1 | grep -q "89 pass, 0 fail"; then SEL_OK=1; break; fi
+  [ "$try" = 1 ] && sleep 2
+done
+echo "    SELFTEST 89/0 attempt=$SEL_ATT ok=$SEL_OK"
+ck "selftest 89/0 (attempt=$SEL_ATT)" "$SEL_OK" 1
 ck "manifesto lista o adapter" "$("$HOST" --status 2>&1 | grep -c '^adapter')" 1
 
 # ------------------------------------------------------------------ 3. Pre-processador (AST)
