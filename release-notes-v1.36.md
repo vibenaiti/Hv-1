@@ -288,3 +288,38 @@ número sem invariante. Fica nomeado como pendência, não como feito.
 ### Distância residual
 
 **0/6 = 100%.**
+
+## R3 complemento — chamadas indiretas: 2.204 em 51,8% do módulo (contagem declarada sem invariante)
+
+O que eu tinha deixado como pendência, agora medido:
+
+```
+paginas_legiveis=19549 de 37736 (51.8%)
+total_chamadas_indiretas=2204
+   call rax   857
+   call rdx   511
+   call rcx   318
+   call rsi   267
+   call rdi   251
+R3i VERDICT CONTAGEM=2204 (sem alvo resolvido: numero sem invariante, nao e veredito)
+```
+
+Leitura correta deste número — e ele é deliberadamente magro:
+
+- **2.204 chamadas indiretas** em 19.549 páginas legíveis (51,8% das 37.736 do módulo; o resto recusa leitura).
+- É **contagem, não veredito**: sem resolver o alvo de cada `call reg`, não sei qual delas chama a função de
+  erro. O número serve para dimensionar a lacuna do scanner (que só vê `e8` direto), não para concluir nada.
+- Comparação útil: **2 chamadores diretos** (medidos, com controle positivo) contra **2.204 indiretas** — se a
+  VM for acionada por ponteiro, o caminho direto que eu sigo é a minoria, e o caminho real provavelmente está
+  nessas 2.204.
+
+### O que isso muda no plano
+
+O scanner de R3 responde "quem chama a função de erro **diretamente**" (2, validado). Para responder "quem
+chama com um `lua_State`", seria preciso resolver os alvos indiretos — e a forma honesta de fazer isso sem
+executar nada é pelos **xrefs de dados** (`[rip+disp]` que carregam o ponteiro da função), que é uma classe
+ainda não tentada.
+
+### Distância residual
+
+**0/6 = 100%.**
