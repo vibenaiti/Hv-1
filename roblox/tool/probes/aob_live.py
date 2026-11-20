@@ -201,6 +201,100 @@ OFF_DM_GAMEID = 0x198
 OFF_DM_WORKSPACE = 0x168
 
 
+def _newest_player_log_place():
+    """v1.38 D1: fonte INDEPENDENTE de memoria — o log do proprio cliente. Devolve (placeid, universeid)."""
+    import glob
+    import os
+    import re as _re
+    logdir = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "logs")
+    logs = sorted(glob.glob(os.path.join(logdir, "*_Player_*_last.log")), key=os.path.getmtime, reverse=True)
+    if not logs:
+        return None, None
+    try:
+        with open(logs[0], "r", encoding="utf-8", errors="replace") as fh:
+            lines = [ln for ln in fh if "GameJoinLoadTime" in ln]
+    except OSError:
+        return None, None
+    if not lines:
+        return None, None
+    last = lines[-1]
+    mp = _re.search(r"placeid:(\d+)", last)
+    mu = _re.search(r"universeid:(\d+)", last)
+    return (int(mp.group(1)) if mp else None, int(mu.group(1)) if mu else None)
+
+
+def resolve_dm_anchored(h, place, game):
+    """v1.38 D1: resolve o DataModel por ANCORA — placeId e gameId vem de fora, e o Workspace e' validado
+    por CONTEUDO (nome "Workspace", via OFF_INST_NAME=0x68). Nao-circular: nada do esperado sai do acerto."""
+    import ctypes as _C
+    from ctypes import wintypes as _W
+
+    class _MBI(_C.Structure):
+        _fields_ = [("BaseAddress", _C.c_void_p), ("AllocationBase", _C.c_void_p),
+                    ("AllocationProtect", _W.DWORD), ("__a", _W.DWORD), ("RegionSize", _C.c_size_t),
+                    ("State", _W.DWORD), ("Protect", _W.DWORD), ("Type", _W.DWORD), ("__b", _W.DWORD)]
+
+    k32 = _C.WinDLL("kernel32", use_last_error=True)
+    k32.VirtualQueryEx.restype = _C.c_size_t
+    PAGE = 4096
+
+    def read(va, n):
+        buf = _C.create_string_buffer(n)
+        got = _C.c_size_t(0)
+        if not k32.ReadProcessMemory(h, _C.c_void_p(va), buf, n, _C.byref(got)) or got.value < n:
+            return None
+        return buf.raw
+
+    import struct as _st
+
+    def q(va):
+        b = read(va, 8)
+        return _st.unpack("<Q", b)[0] if b else 0
+
+    def name_of(inst):
+        p = q(inst + 0x68)
+        if not (0x10000 < p < 0x7FFFFFFFFFFF):
+            return None
+        b = read(p, 48)
+        if not b:
+            return None
+        n = _st.unpack_from("<I", b, 0)[0]
+        if 1 <= n <= 64 and all(32 <= c < 127 for c in b[4:4 + n] if c):
+            return b[4:4 + n].decode("latin1")
+        e = b.find(b"\x00")
+        if 0 < e <= 64 and all(32 <= c < 127 for c in b[:e]):
+            return b[:e].decode("latin1")
+        return None
+
+    addr, mbi, regs = 0, _MBI(), []
+    while k32.VirtualQueryEx(h, _C.c_void_p(addr), _C.byref(mbi), _C.sizeof(mbi)):
+        if (mbi.State == 0x1000 and mbi.Type == 0x20000 and mbi.RegionSize >= 0x1000
+                and mbi.Protect in (0x04, 0x40, 0x08)):
+            regs.append((mbi.BaseAddress or 0, mbi.RegionSize))
+        addr = (mbi.BaseAddress or 0) + mbi.RegionSize
+        if addr > 0x7FFFFFFFFFFF:
+            break
+
+    needle = _st.pack("<Q", place)
+    for rb, rs in regs:
+        off = 0
+        while off < rs:
+            b = read(rb + off, PAGE)
+            if not b:
+                off += PAGE
+                continue
+            j = b.find(needle)
+            while j != -1:
+                dm = rb + off + j - 0x1A0
+                if q(dm + 0x1A0) == place and q(dm + 0x198) == game:
+                    ws = q(dm + 0x168)
+                    if ws and name_of(ws) == "Workspace":
+                        return {"dm": dm, "workspace": ws, "workspace_name": "Workspace"}
+                j = b.find(needle, j + 1)
+            off += PAGE
+    return None
+
+
 def main(argv):
     ap = argparse.ArgumentParser()
     ap.add_argument("pid", type=int)
@@ -231,9 +325,33 @@ def main(argv):
     regs = regions(h, base, base + size)
 
     if args.cmd == "dm":
+        # v1.38 D1: caminho NOVO (ancorado, nao-circular). placeId+universeId vem do LOG do cliente (ou de
+        # HV_PLACEID/HV_GAMEID para a contraprova); a memoria apenas CONFIRMA, com o nome do Workspace.
+        import os
+        place = int(os.environ["HV_PLACEID"]) if os.environ.get("HV_PLACEID") else None
+        game = int(os.environ["HV_GAMEID"]) if os.environ.get("HV_GAMEID") else None
+        if place is None or game is None:
+            lp, lu = _newest_player_log_place()
+            place = place if place is not None else lp
+            game = game if game is not None else lu
+        path = "chain_old"
+        anchored = None
+        if place and game:
+            anchored = resolve_dm_anchored(h, place, game)
+            if anchored:
+                path = "anchored(log+studio)"
+        if anchored:
+            dm = anchored["dm"]
+            out = {"ok": True, "path": path, "module_base": base, "datamodel": dm,
+                   "place_id": place, "game_id": game, "workspace": anchored["workspace"],
+                   "workspace_name": anchored["workspace_name"],
+                   "regions": len(regs), "readable_bytes": sum(r[1] for r in regs)}
+            print(json.dumps(out))
+            return 0
         fake = read_q(h, base + OFF_FDM_PTR)
         dm = read_q(h, fake + OFF_FDM_REALDM) if fake else None
-        out = {"ok": bool(dm), "module_base": base, "fake_dm": fake, "datamodel": dm,
+        out = {"ok": bool(dm), "path": path, "module_base": base, "fake_dm": fake, "datamodel": dm,
+               "esp_lidos": {"place": place, "game": game},
                "regions": len(regs),
                "readable_bytes": sum(r[1] for r in regs)}
         if dm:

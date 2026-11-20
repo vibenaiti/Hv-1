@@ -107,3 +107,83 @@ agora ela é 1 porque o instrumento foi validado e o gate discrimina (rc=0 em jo
 - D3 completo (scripts/read/write) e D4 (E2 com sujeito observável): bloqueados pela propagação do resolvedor
   para o C++.
 - Bump: não feito.
+
+## D1 (v1.38, esta continuação) — régua FIADA no probe de leitura, com 3 controles
+
+`aob_live.py` ganhou o caminho ancorado: o placeId/universeId vêm do **log do próprio cliente**
+(`GameJoinLoadTime`) — ou de `HV_PLACEID`/`HV_GAMEID` para contraprova — e a memória apenas **confirma**, com
+o nome do Workspace lido por conteúdo (`OFF_INST_NAME = 0x68`). A saída diz **qual caminho decidiu**.
+
+### Controles (exigidos pelo dono)
+
+| controle | comando | resultado |
+|---|---|---|
+| positivo 3/3 | `aob_live.py 30500 dm` ×3 | `ok=true path="anchored(log+studio)" place_id=70436455086277 game_id=10774946977 workspace_name="Workspace" datamodel=2708484643520` **idêntico nas 3** |
+| contraprova A | `HV_PLACEID=12345` | `ok=false path="chain_old" datamodel=0` **PASSOU** |
+| contraprova B2 | `aob_live.py 21892 dm --module RobloxCrashHandler.exe` (valores certos, processo errado) | `ok=false fake_dm=null datamodel=null` **PASSOU** |
+
+**Contraprova descartada, declarada**: tentei usar o **Studio** (29920) como "processo sem o objeto" e ele
+devolveu `ok=true` — corretamente, porque o Studio tem **o mesmo place** aberto (mesmo placeId/universeId).
+Isso **não** é contraprova válida; troquei pelo crash handler, que não tem o dado.
+
+```
+gate com a régua fiada (3/3):
+  CLIENT_READY VERDICT jogando (pid=30500; decidiu por D1: log do cliente + memoria validada)
+  CLIENT_READY VERDICT jogando (pid=30500; decidiu por D1: log do cliente + memoria validada)
+  CLIENT_READY VERDICT jogando (pid=30500; decidiu por D1: log do cliente + memoria validada)
+```
+
+## D2–D6 — bloqueados por UMA peça, com a causa medida
+
+O read pelo CLI (`--attach --exec`) ainda falha (`workspace.Name` nil) porque o **host é C++** e resolve o
+DataModel pela cadeia morta:
+
+- `roblox/src/mo-client.cpp:186` (host) e `roblox/src/hv1_native.cpp:146` (módulo nativo) usam
+  `OFF_FDM_PTR = 0x8f8e968` → `+0x1F8`.
+
+E a cadeia **não pode ser atualizada por offset**, porque a forma dela desapareceu neste build (medido):
+
+```
+dm = 0x2769E43DAC0 (placeid/universeid confirmados)
+slots que guardam o dm                    = 236
+candidatos a "fake" (F tal que [F+0x1F8]==dm) = 236
+desses, apontados pelo MÓDULO              = 0     <-- o elo estático não existe mais
+```
+
+Portanto o caminho é **portar o resolvedor ancorado para o C++** (mesma lógica do `aob_live.py`: varredura de
+regiões RW privadas atrás do placeId, com validação por universeId + nome do Workspace). Isso é uma função
+nova no host, não um offset novo no header.
+
+## Tabela de rotas (v1.38 completa)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D1 régua no probe de leitura | **FECHADO** | 3/3 idênticas; A e B2 = 0 | **PASSEI** |
+| D2 read pelo CLI | **não mede** | `workspace.Name` nil | **FALHEI** (C++ na cadeia morta) |
+| D3 promover SKIP | não executado | verify-all segue 11/0/3 | — |
+| D4 F1 (verify-bridge --profile client) | não executado | — | — |
+| D5 F2-write | não executado | — | — |
+| D6 E2 com sujeito (Boot.client/WeaponController) | não iniciado | — | — |
+
+## Distância residual: **1/6 = 16,7%**
+
+Pré-condição 1 (cliente em jogo e legível) segue **verde**, agora com a régua fiada no probe de leitura *e*
+no gate, sustentada por: 3 execuções idênticas + 2 contraprovas que derrubam + o gate decidindo por ela.
+As outras 5 continuam 0 — e as 4 que dependem do read path (2, 4, 5, 6) estão presas na mesma peça de C++.
+
+## Pontos fracos numerados
+
+1. O caminho ancorado custa **~2–20 s** por chamada (varre até ~1,2 GB); o gate mediu 2 s com o cliente leve.
+   Não testei sob carga.
+2. Contraprova por "pid sem o objeto" é **frágil por natureza**: o Studio quase me deu um falso PASSOU
+   (`ok=true`) porque tem o mesmo place. Vale só com processo que comprovadamente não tem o dado.
+3. `datamodel` mudou de `0x2769DF113D8` (leitura anterior) para `0x2769E43DAC0` — **mesmo pid, endereço
+   diferente**: confirma a regra de redescobrir no instante do uso, e significa que nenhum VA pode ser
+   cacheado entre rodadas.
+4. O C++ continua cego: enquanto isso, qualquer gate que dependa de `--mode scripts` ou do read pelo CLI
+   mede errado (é o caso de D2–D6).
+
+## O que NÃO foi entregue
+
+- D2, D3, D4, D5, D6: todos presos na portabilidade do resolvedor para o C++.
+- Bump: não feito.
