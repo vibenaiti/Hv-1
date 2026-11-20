@@ -192,3 +192,57 @@ nenhum dos dois: números por extenso na tabela acima.
 **(b) manter o skip estreito em `players=1`** — recomendação mantida com a mesma razão: o canônico no modo
 do projeto (`--no-build`) fecha com o único SKIP sendo `ghost.nao_so_local` e `players=1` medido; (a) exige
 uma segunda conta sua no place e não move o vermelho (a VM).
+
+## 11. Adendo (mesma rodada): o cliente caiu por AFK no meio do 1o canônico — e o vermelho era isso
+
+O dono avisou: o cliente tinha caído por AFK. Medido, com o nome exato da checagem:
+
+```
+canonico COM O CLIENTE FORA (1a tentativa, f63ed0b):
+  verify-prod  TOTAL: 223 pass, 1 fail, 2 skip
+  FAIL  cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + Players; 752 na 0.747) (veio [0], esperado [1])
+
+canonico COM O CLIENTE DE VOLTA (cliente re-entrou: dm=0x276AE69DAC0 workspace=0x276ADFC18D0):
+  verify-prod  TOTAL: 224 pass, 0 fail, 2 skip
+```
+
+O unico FAIL de produto era o cliente fora do jogo: a derivacao ancorada do DataModel nao tem o que derivar
+quando o AFK derruba a sessao. Mesma versao do codigo nas duas rodadas — **nada do produto mudou**, o
+ambiente mudou. A 1a rodada foi **descartada** (matei o processo) em vez de virar número no laudo.
+
+### D3 re-medido com a sessao nova (3/3)
+
+```
+D4C HDR host_pid=30028 target_pid=30500 ws=Workspace (0x276ADFC18D0) banda=client
+D4C part1 class=SpawnLocation ref=0x276DC7B6800 banda=client host_heap=false orig=(86.5,-4.5,27.5) want=(186.5,195.5,327.5) write=true readback=true match=true restored=true readback_restore=true
+D4C part2 class=Part          ref=0x276BB9D3000 banda=client host_heap=false orig=(0.0,11.0,-10.0)  want=(-100.0,-189.0,-310.0) write=true readback=true match=true restored=true readback_restore=true
+D4C SUMMARY pid=30500 parts_ok=2/2 restaurados=2/2 host_heap_zero=true      (3/3 execucoes identicas)
+```
+
+SpawnLocation **estático** e Part **estático** (nenhum `MeshPart`/parte de personagem), com restore provado
+nas 3 execuções e o VA de cada Part mudando entre sessões (0x276DC7B0800/0x276DC7B1200 na sessão anterior)
+como o esperado — o bait redescobre, não guarda VA.
+
+### Canônico COMPLETO (com build) com o cliente em jogo — `b5fc303`
+
+```
+14 suites, 687 pass, 0 suite com fail
+  prod 224/0/2 · wave 41/0/1 · composer 30 · secure 35 · dist 38 · integ 49 · harden 43
+  compat 55/0/0 · bridge 38/0/0 · master 26/0/1 · platform 38/0/2 · native 32/0/2
+  smoke 20/0/0 · dedupe 18/0/1
+verify-all: 18 PASS / 2 FAIL / 0 SKIP        EXIT=1 (WALL_S=581)
+```
+
+Os **2 FAILs do `verify-all` são exatamente os dois declarados** na seção 5, e nenhum é do produto:
+
+```
+FAIL ui: hash == binario em uso  got=6ac662696c5f11148aad2c04fb0a2af4d7aab5e137e9db9502f1d9c5aa2d1652
+                                want=21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2   (UI travada em uso)
+FAIL nota bridge_target.exe     got=9f1fc40afeb2fa8abd1ddb172b8834a1479cd72cfbd4c9a10fe92df1f3b0b5c2
+                                want=6f58002a942bd3533dab4c81d69ded97b7b3a2f805d84e41fc330efde6d369f7   (o gate reconstruiu o binario)
+```
+
+E a não-determinismo do `bridge_target.exe` agora tem **3 amostras medidas**: `e1d1cba9` → `9f1fc40a` →
+`6f58002a` (uma por rebuild). A checagem "nota bridge_target.exe == hash real" compara um pin com um binário
+que **o próprio gate reconstrói** em cada rodada — insatisfazível no modo com build por construção; a
+correção é de desenho (pin por fonte, ou não reconstruir dentro do gate), não um número novo.
