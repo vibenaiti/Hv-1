@@ -234,3 +234,57 @@ Não caio para Track A e não chamo stub de entrega.
 ### Distância residual
 
 **0/6 = 100%.**
+
+## R3 — dívida fechada: o scanner de chamadores agora TEM controle positivo
+
+### Controle (alvo sintético com chamador conhecido)
+
+`synth_vm.c` ganhou o print do RVA da função sintética "idêntica por fora" (`synth_errorlike`), chamada de
+duas threads:
+
+```
+SYNTH pid=27192 erro_like_va=0x7FF669231430 erro_like_rva=0x1430 base=0x7FF669230000
+CALL pid=27192 rva=0x1430 alvo=0x7FF669231430 legivel=True
+CALL pid=27192 chamadores=1
+CALL pid=27192 VERDICT CHAMADORES=1 rcx_mem=0
+```
+
+O scanner achou **exatamente o chamador plantado**. **CONTROLE PASSOU** — logo, o resultado no cliente tem
+controle positivo, o que faltava na rodada anterior.
+
+### Cliente — e a varredura "de 147 MB" explica por que não chega a 147 MB
+
+```
+CALL pid=28696 base=0x7FF7C6BC0000 rva=0x2584460 alvo=0x7FF7C9144460 legivel=True
+CALL pid=28696 paginas_lidas=19601 MB=76 chamadores=2
+CALL pid=28696 chamadores_com_rcx_de_memoria=1
+CALL pid=28696   padrao=104 n=1
+CALL pid=28696 VERDICT CHAMADORES=2 rcx_mem=1
+```
+
+**19.601 páginas legíveis = 76 MB** de um módulo de 154 MB (0x9368000 = 39.488 páginas). O scanner pediu 160 MB
+e leu o que **é legível**: ~**50% do módulo recusa leitura** (as páginas cifradas). Isso conecta com a medição
+anterior deste projeto: no disco, `.text` tem **0 prólogos** em 105 MB; em memória, só parte das páginas é
+legível. Ou seja, "varrer o módulo inteiro" é uma meta que o ambiente não permite — e o limite é medido, não
+suposto.
+
+Resultado validado: **2 chamadores diretos** da função de erro, **1 deles carregando `rcx` de `[reg+0x68]`**.
+
+### O que NÃO foi feito nesta dívida
+
+Contagem de **chamadas indiretas** (`call rax`, `ff d0` / vtable): pedida na ordem, **não implementada**.
+Motivo declarado: sem saber o alvo de uma chamada indireta, "contar" não produz veredito — produziria um
+número sem invariante. Fica nomeado como pendência, não como feito.
+
+### Tabela de rotas consolidada
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| R1 pilha viva | `INSTRUMENTO_INVALIDO` | 558 quadros, 0 no caminho conhecido | **FALHEI** (3 causas) |
+| R2 validação cruzada | não executada | — | depende de R1 |
+| **R3 chamadores** | **2 chamadores, 1 via `+0x68`** | 19.601 páginas legíveis (76 MB de 154 MB) | **PASSEI** |
+| R4 ambiente | **bloqueada (dono)** | `--mode scripts` = 0 | — |
+
+### Distância residual
+
+**0/6 = 100%.**

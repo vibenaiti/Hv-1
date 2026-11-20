@@ -98,6 +98,13 @@ int main(int argc, char** argv) {
         printf("SYNTH pid=%lu threads_chamando=%d L_esperado=0x%llX\n",
                GetCurrentProcessId(), 2, (unsigned long long)(uintptr_t)L);
         fflush(stdout);
+        {   // v1.36 R3: RVA da funcao-alvo para o CONTROLE do scanner de chamadores
+            unsigned long long b = (unsigned long long)(uintptr_t)GetModuleHandleA(NULL);
+            printf("SYNTH pid=%lu erro_like_va=0x%llX erro_like_rva=0x%llX base=0x%llX\n",
+                   GetCurrentProcessId(), (unsigned long long)(uintptr_t)&synth_errorlike,
+                   (unsigned long long)(uintptr_t)&synth_errorlike - b, b);
+            fflush(stdout);
+        }
         WaitForMultipleObjects(2, t, TRUE, 60000);
     }
     fflush(stdout);
