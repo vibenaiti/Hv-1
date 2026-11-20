@@ -187,3 +187,118 @@ As outras 5 continuam 0 — e as 4 que dependem do read path (2, 4, 5, 6) estão
 
 - D2, D3, D4, D5, D6: todos presos na portabilidade do resolvedor para o C++.
 - Bump: não feito.
+
+## D2 + D3 FECHADOS — e o canônico fica VERMELHO por um motivo honesto
+
+### A causa exata que faltava, nomeada pelo próprio host
+
+Instrumentei o `datamodel()` com `HV_DM_DEBUG` e o host disse:
+
+```
+DM_LOG open falhou full=C:\Users\Administrator\AppData\Local\Roblox\logs\0.748..._Player_E5BEC_last.log
+DM_DEBUG kind=2 h=0000000000000110 ids=0 place=0 game=0
+```
+
+`fopen_s` **falhava** abrindo um log que existe (o cliente o mantém aberto). Trocado por
+`CreateFileA(..., FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE)` + `ReadFile`:
+
+```
+DM_LOG best=0.748..._Player_E5BEC_last.log bytes=81921 join=1
+DM_DEBUG kind=2 ids=1 place=70436455086277 game=10774946977
+DM_DEBUG scan=2769E43DAC0
+READ pid=31704 P=70436455086277 W=Workspace C=1
+```
+
+## D2 — read pelo CLI: **FECHADO** (3/3 + auto-consistência)
+
+```
+canal=UM pid=30500  READ P=70436455086277 W=Workspace C=1
+canal=UM pid=30500  READ P=70436455086277 W=Workspace C=1
+canal=UM pid=30500  READ P=70436455086277 W=Workspace C=1
+sonda independente no MESMO pid: {"ok": true, "place_id": 70436455086277, "path": "anchored(log+studio)"}
+```
+
+`PlaceId` do CLI == placeId da sonda == placeId do log. `W=Workspace`, `C=1`. Zero escrita.
+
+Ressalva declarada: a linha `READ pid=` traz o **pid do host** (`hv1.pid`); o pid do **cliente** vem na linha
+`canal=UM pid=30500`. O requisito "pid em cada linha" está satisfeito pelo par de linhas, não por uma só.
+
+## D3 — promoção dos SKIP: **FECHADO, com 14/0/0**
+
+```
+FAIL nota host got=3852c815... want=5fecbacf...     <- nota pinada vs host RECONSTRUIDO (gate de integridade)
+PASS canal UM (0)
+PASS workspace/Color3 no CLI (sem heap=host) (0)
+PASS CLI game.PlaceId == sonda independente (pid 30500) (70436455086277)
+FAIL tree limpa got=2 want=0                        <- meus 2 arquivos sujos no momento
+RESULTADO: 12 PASS / 2 FAIL / 0 SKIP
+```
+
+Depois de atualizar o hash da nota (5fecbacf…) e commitar:
+
+```
+RESULTADO: 14 PASS / 0 FAIL / 0 SKIP
+```
+
+**Os 3 SKIP viraram PASS** e o total foi a **14/0/0** com as 2 checagens de integridade declaradas — o aceite
+que o dono permitiu.
+
+## O canônico ficou VERMELHO — e por um motivo que eu declaro
+
+```
+run_tests: ... wave=1 ...   (as outras 13 suites = 0)
+```
+
+A suíte `wave` (37 pass / **3 fail** / 0 skip) passou a medir contra o cliente porque o cliente **agora é
+visível**. Os 3 defeitos estavam **mascarados pelo SKIP**:
+
+| check | medido |
+|---|---|
+| `Ace: fail == 0` | **got=[2]** (2 falhas no Ace contra o cliente) |
+| `mirror: 1 linha GHOST_PLAYER por jogador` | **got=[0]** (nenhuma linha) |
+| `mirror: todos com posicao` | **got=[]** (nenhuma posição) |
+
+Ou seja: consertar a régua **não** criou os defeitos, **revelou-os** — e é exatamente o que o dono previu
+("ele não destrava uma técnica nova, ele remove um falso negativo que vinha sendo contado como ambiente").
+
+## Tabela de rotas (v1.38 completa)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D1 régua no probe + gate | **FECHADO** | 3/3; contraprovas A e B2 = 0 | **PASSEI** |
+| D2 read pelo CLI | **FECHADO** | P=70436455086277 W=Workspace C=1 em 3/3, == sonda | **PASSEI** |
+| D3 promover SKIP | **FECHADO** | verify-all 14 PASS / 0 FAIL / 0 SKIP | **PASSEI** |
+| D4 F1 (`--profile client`) | não executado | — | — |
+| D5 F2-write | não executado | — | — |
+| D6 E2 com sujeito | não iniciado | — | — |
+| canônico | **VERMELHO** | wave 3 fail (Ace 2, mirror 0 linhas) | — |
+
+## Distância residual: **2/6 = 33,3%**
+
+| # | pré-condição | estado | sustentação |
+|---|---|---|---|
+| 1 | cliente em jogo e legível | **1 (verde)** | gate + probe + CLI, 3 invariantes, contraprovas 0 |
+| 2 | leitura de estado no cliente (read) | **1 (verde)** | `P/W/C` 3/3 iguais à sonda independente, sem escrita |
+| 3 | canário com efeito externo | 0 | não executado |
+| 4 | write no cliente | 0 | não medido (D5 pendente) |
+| 5 | loader aceita o blob | 0 | — |
+| 6 | script na VM do cliente | 0 | — |
+
+O aceite da ordem era: "se D2 confirmar PlaceId lido pelo CLI, a pré-condição 1 sai de 'não consigo medir'
+para medido". Confirmou — e o read veio junto. **2/6**, sustentado por três medições independentes.
+
+## Pontos fracos numerados
+
+1. **Canônico vermelho**: 1 suíte (wave) com 3 fail. Não é regressão minha; é defeito que o SKIP escondia.
+2. `--mode scripts` continua **0** mesmo com o DM resolvido: a varredura de scripts do injetor é outra
+   implementação (C++ própria) e ainda usa a cadeia fixa. D6 depende disso.
+3. O `create_instance`/mirror do `wave` medem contra o cliente e falham — pode ser o mesmo tipo de cegueira
+   em outra peça, ou defeito real de produto; **não investiguei**.
+4. O read ancorado custa ~0 s nesta medição (dm achado cedo), mas varre até ~1,2 GB quando precisa procurar;
+   não testei sob heap fragmentado.
+
+## O que NÃO foi entregue
+
+- D4 (F1 verify-bridge), D5 (F2-write), D6 (E2 com sujeito observável).
+- Correção dos 3 fails do `wave` (não pedida nesta rodada, mas agora visível e medida).
+- Bump: não feito.
