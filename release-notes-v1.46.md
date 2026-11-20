@@ -186,3 +186,39 @@ muda as strings embutidas, entao os binarios tem de ser recompilados — foi o q
    redirecionado para arquivo e' block-buffered (medido: 40 linhas de `echo`, arquivo com 0 bytes) e
    porque `fopen/fgets` nao liam o arquivo em escrita. Correcao: leitura por `CreateFileA` com
    `FILE_SHARE_*` completo + batimento `[canon] vivo HH:MM:SS` a cada 20 s escrito linha a linha.
+
+## 13. Canonico verde (medido, commit `d1c7397`)
+
+`hv2ctl canon` (detached, log em `C:\hv\hv2out\canon.log`), **EXIT=0**, WALL_S=581:
+
+| suite | resultado |
+|---|---|
+| prod | 224 pass / 0 fail / 2 skip |
+| wave | 41 / 0 / 1 |
+| composer | 30 / 0 / 0 |
+| secure | 35 / 0 / 0 |
+| dist | 38 / 0 / 0 |
+| integ | 49 / 0 / 0 |
+| harden | 43 / 0 / 0 |
+| compat | 55 / 0 / 0 |
+| bridge | 38 / 0 / 0 |
+| master | 26 / 0 / 1 |
+| platform | 38 / 0 / 2 |
+| native | 32 / 0 / 2 |
+| smoke | 20 / 0 / 0 |
+| dedupe | 18 / 0 / 1 |
+| **verify-all (canonica)** | **20 PASS / 0 FAIL / 0 SKIP** |
+
+Total: **687 checks de suite + 20 do verify-all = 707**, 0 fail, 9 skip (todos com motivo nomeado).
+Progresso transmitido em voo: `hv2ctl canon --status` devolveu
+`[canon] inicio 14:04:33`, `[canon] vivo 14:14:14`, `RESULTADO: 20 PASS / 0 FAIL / 0 SKIP`,
+`run_tests: version=1.46 prod=0 wave=0 ... all=0`, `EXIT=0` — sem esperar o fim da rodada.
+
+### Historico da rodada (o que mudou de numero)
+
+| rodada | verify-all | causa |
+|---|---|---|
+| 1a (arvore suja, versao trocada no meio) | 12 PASS / 8 FAIL | artefato: tree/HEAD + versao |
+| 2a (PATH herdado, handle de log) | 12 PASS / 8 FAIL | `sha256sum` vazio, `gen_canary.py` exit 1 |
+| 3a (env corrigido, binarios da 1.27) | 19 PASS / 1 FAIL | `ui: hash == binario em uso` (UI nao recompilada para 1.46) |
+| **4a (env + wrapper + 8 binarios reconstruidos)** | **20 PASS / 0 FAIL** | — |
