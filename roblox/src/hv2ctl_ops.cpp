@@ -1516,22 +1516,42 @@ static int cmd_canon(int argc, char** argv) {
         if (pid) { HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
                    if (hp) { alive = WaitForSingleObject(hp, 0) == WAIT_TIMEOUT; CloseHandle(hp); } }
         // ultima linha de progresso + presenca de EXIT=
+        // LEITURA DURANTE A ESCRITA: fopen/fgets devolvia vazio com o log sendo escrito pelo bash
+        // (progress:[] com o arquivo cheio). Aqui o open e' por CreateFileA com FILE_SHARE_* completo
+        // e a leitura e' um ReadFile unico — funciona com o escritor ativo. Medido 2026-11-20.
         std::vector<std::string> tail;
         bool has_exit = false; int exit_code = -1;
-        FILE* fl = NULL; fopen_s(&fl, logf, "rb");
-        if (fl) {
-            char line[4096];
-            while (fgets(line, sizeof(line), fl)) {
-                size_t l = strlen(line); while (l && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = 0;
-                if (!l) continue;
-                if (strstr(line, "EXIT=")) { has_exit = true; const char* e = strstr(line, "EXIT="); exit_code = atoi(e + 5); }
+        HANDLE hf = CreateFileA(logf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD tail_err = (hf == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+        unsigned long long tail_bytes = 0;
+        if (hf != INVALID_HANDLE_VALUE) {
+            LARGE_INTEGER sz; sz.QuadPart = 0;
+            GetFileSizeEx(hf, &sz);
+            tail_bytes = (unsigned long long)sz.QuadPart;
+            size_t want = (size_t)(sz.QuadPart > (1 << 20) ? (1 << 20) : sz.QuadPart);
+            std::string all(want, '\0');
+            DWORD rd = 0;
+            if (want && ReadFile(hf, &all[0], (DWORD)want, &rd, NULL)) all.resize(rd);
+            CloseHandle(hf);
+            size_t st = 0;
+            while (st < all.size()) {
+                size_t nl = all.find('\n', st);
+                if (nl == std::string::npos) nl = all.size();
+                std::string line = all.substr(st, nl - st);
+                st = nl + 1;
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+                if (line.find("EXIT=") != std::string::npos) {
+                    has_exit = true;
+                    exit_code = atoi(line.c_str() + line.find("EXIT=") + 5);
+                }
                 tail.push_back(line);
                 if (tail.size() > 4) tail.erase(tail.begin());
             }
-            fclose(fl);
         }
-        k.put(",\"pid\":%u,\"running\":%s,\"finished\":%s,\"suite_exit\":%d,\"progress\":[", pid,
-              alive ? "true" : "false", has_exit ? "true" : "false", exit_code);
+        k.put(",\"pid\":%u,\"running\":%s,\"finished\":%s,\"suite_exit\":%d,\"tail_err\":%lu,\"tail_bytes\":%llu,\"progress\":[", pid,
+              alive ? "true" : "false", has_exit ? "true" : "false", exit_code, tail_err, tail_bytes);
         for (size_t i = 0; i < tail.size(); i++) {
             std::string o; jesc(o, tail[i].c_str(), tail[i].size());
             k.put("%s\"%s\"", i ? "," : "", o.c_str());
@@ -1556,9 +1576,31 @@ static int cmd_canon(int argc, char** argv) {
     HANDLE hlog = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
     if (hlog == INVALID_HANDLE_VALUE) { printf("{\"ok\":false,\"verdict\":\"instrumento_invalido\",\"error\":\"NUL indisponivel\"}\n"); return V_BADINSTR; }
     DeleteFileA(logf);
+    // WRAPPER: o log e' escrito por ele mesmo (abre/fecha por linha -> visivel NA HORA) e ele publica um
+    // batimento a cada 20 s. Sem isso `--status` durante a rodada devolvia progress:[] porque o stdout de
+    // um bash redirecionado para arquivo e' block-buffered (medido: 40 linhas de echo com 0 bytes no arquivo).
+    char wrapper[MAX_PATH];
+    _snprintf_s(wrapper, sizeof(wrapper), _TRUNCATE, "%s\\canon-wrapper.sh", logdir);
+    {
+        FILE* w = NULL; fopen_s(&w, wrapper, "wb");
+        if (!w) { printf("{\"ok\":false,\"verdict\":\"instrumento_invalido\",\"error\":\"wrapper nao escrito\"}\n"); return V_BADINSTR; }
+        fputs("#!/usr/bin/env bash\n"
+              "# canon-wrapper.sh (gerado por hv2ctl canon). $1=log $2=script\n"
+              "LOG=\"$1\"; SCRIPT=\"$2\"; mkdir -p \"$(dirname \"$LOG\")\"\n"
+              ": > \"$LOG\"\n"
+              "logline() { printf '%s\\n' \"$*\" >> \"$LOG\"; }\n"
+              "logline \"[canon] inicio $(date +%H:%M:%S) script=$SCRIPT\"\n"
+              "( while :; do printf '[canon] vivo %s\\n' \"$(date +%H:%M:%S)\" >> \"$LOG\"; sleep 20; done ) &\n"
+              "HB=$!\n"
+              "bash \"$SCRIPT\" 2>&1 | while IFS= read -r L; do printf '%s\\n' \"$L\" >> \"$LOG\"; done\n"
+              "RC=${PIPESTATUS[0]}\n"
+              "kill $HB 2>/dev/null\n"
+              "logline \"EXIT=$RC\"\n", w);
+        fclose(w);
+    }
     char cmdline[2048];
     _snprintf_s(cmdline, sizeof(cmdline), _TRUNCATE,
-        "\"%s\" -c \"exec >>'%s' 2>&1; exec bash '%s'\"", bashp, logf, script);
+        "\"%s\" -c \"exec bash '%s' '%s' '%s'\"", bashp, wrapper, logf, script);
     // AMBIENTE: o filho herdava o PATH do chamador, que vindo de um processo nativo NAO tem
     // /usr/bin — e a suite usa sha256sum (verify-all "hash impresso == sha256sum") e chama
     // `["$PY"] gen_canary.py`, que falhava com exit 1. Medido 2026-11-20: canon com PATH herdado

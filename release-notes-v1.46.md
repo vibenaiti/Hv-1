@@ -159,18 +159,30 @@ pipe de stdout do chamador, e `hv2ctl canon | tail -1` (e o MCP) ficavam presos 
 
 ## 12. Pins desta build (hashes medidos, para o gate `verify-all`)
 
-sha256 dos binarios no momento desta entrega (`C:\hv`, medidos em 2026-11-20 13:4x):
+sha256 dos binarios instalados em `C:\hv` **reconstruidos nesta entrega** (a mudanca de versao para 1.46
+muda as strings embutidas, entao os binarios tem de ser recompilados — foi o que reprovou
+`ui: hash == binario em uso` na primeira rodada):
 
 - `mo-rbx-host.exe` — `944181a1300ffea1629bf66cf41d05ab9b6a131901f98e52cc077873851962d8` (build reprodutivel: 3 reconstrucoes -> hash identico)
-- `mo-rbx-ui.exe` — `6ac662696c5f11148aad2c04fb0a2af4d7aab5e137e9db9502f1d9c5aa2d1652`
+- `mo-rbx-ui.exe` — `a6397efadcd731bf7588d308ce2374e6e52b0f6ce9c3891c094eb32732d4a6c0` (build deterministica: 2 builds -> identico)
 - `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
 - `hv1_native.dll` — `1b9630707ac70761d9372bd218bb348daa495e3625b97f78f9b9e04015ee88c6`
-- `bridge_target.exe` — `a35d40fd9db73225398fa19f3a7448bf8f74e0e5e2b0d382c67e9db17d56608a` (reconstrucao NAO deterministica, ja' documentado em v1.42: no modo com build o gate compara presenca + pin documentado, nao o valor)
+- `bridge_target.exe` — `69490202484f6f6a5268ccefa6de7678ab31f3e302bef0d118fb03bf3837a371` (reconstrucao NAO deterministica, ja' documentado em v1.42: no modo com build o gate compara presenca + pin documentado)
+- `hv_dr.exe` — `16688226fbae254c1c1e1f29472a955d23db521f8cac1aa2a88407ae930ef816`
+- `rcm_selftest.exe` — `c5f6940ccfc0756b11e726f38120303f3e532dad99c8f296dd92af32030281e0`
+- `state_scanner.exe` — `f29c6eae179232e2618d38522d9eeaa0694a6b50ed5a8788aa11c63f96594e96`
 
-### Defeito de gate encontrado e corrigido nesta rodada
+### Defeitos de gate encontrados e corrigidos nesta rodada
 
-O `hv2ctl canon` passava ao filho o ambiente herdado de um processo NATIVO, cujo `PATH` nao tem o
-`/usr/bin` do Git para MSYS. Consequencia medida: `sha256sum` vazio e `gen_canary.py` com exit 1 ->
-`verify-all` dava **12 PASS / 8 FAIL** e `wave`/`composer`/`secure` reprovavam com `want=[]`
-(o hash esperado saia vazio). Correcao: bloco de ambiente explicito com
-`C:\Program Files\Git\usr\bin;C:\Program Files\Git\mingw64\bin` prefixado no `PATH`.
+1. **Ambiente do canon**: o filho herdava o `PATH` de um processo nativo, sem o `/usr/bin` do Git/MSYS.
+   Resultado medido: `sha256sum` vazio → `verify-all` **12 PASS / 8 FAIL** e `wave`/`composer`/`secure`
+   reprovando com `want=[]`. Correcao: bloco de ambiente explicito com
+   `C:\Program Files\Git\usr\bin;C:\Program Files\Git\mingw64\bin` na frente do `PATH`.
+2. **Handle de stdout do filho**: passar o arquivo de log como `hStdOutput` fazia todo `sha256sum` da
+   suite falhar com `failed to set file descriptor text/binary mode: Bad file descriptor` (o msys nao
+   consegue trocar text/binary num handle aberto pelo Win32). Correcao: o wrapper (gerado em
+   `C:\hv\hv2out\canon-wrapper.sh`) abre o log por conta propria; stdout/stderr do filho vao para `NUL`.
+3. **Progresso em voo**: `--status` devolvia `progress:[]` durante a rodada porque o stdout de um bash
+   redirecionado para arquivo e' block-buffered (medido: 40 linhas de `echo`, arquivo com 0 bytes) e
+   porque `fopen/fgets` nao liam o arquivo em escrita. Correcao: leitura por `CreateFileA` com
+   `FILE_SHARE_*` completo + batimento `[canon] vivo HH:MM:SS` a cada 20 s escrito linha a linha.
