@@ -49,6 +49,24 @@ int main(int argc, char** argv) {
            GetCurrentProcessId(),
            (unsigned long long)(uintptr_t)L, (unsigned long long)(uintptr_t)G,
            (unsigned long long)(uintptr_t)(s + 1), (unsigned long long)(uintptr_t)BUCKET);
+
+    // v1.35: Proto sintetico — controle positivo do vm_proto (k/sizek/code/sizecode/source)
+    unsigned char* PR = (unsigned char*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char* PK = (unsigned char*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char* PC = (unsigned char*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    unsigned char* PS = (unsigned char*)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(PR, 0, 0x1000); memset(PK, 0, 0x1000); memset(PC, 0, 0x1000); memset(PS, 0, 0x1000);
+    *(unsigned long long*)(PK + 0x00) = 0;                 // TValue 1: tag 0
+    *(unsigned long long*)(PK + 0x10) = 0;                 // TValue 2: tag 0
+    *(unsigned int*)(PR + 0x10) = 2;                       // sizek
+    *(unsigned long long*)(PR + 0x08) = (unsigned long long)PK;
+    *(unsigned long long*)(PR + 0x18) = (unsigned long long)PC;
+    *(unsigned int*)(PR + 0x20) = 2;                       // sizecode
+    *(unsigned long long*)(PR + 0x28) = (unsigned long long)PS;
+    memcpy(PS + 0x10, "@SynthScript", 12);                 // source imprimivel
+    printf("SYNTH pid=%lu proto=0x%llX source=\"@SynthScript\"\n",
+           GetCurrentProcessId(), (unsigned long long)(uintptr_t)PR);
+    fflush(stdout);
     fflush(stdout);
     Sleep((DWORD)secs * 1000);
     return 0;
