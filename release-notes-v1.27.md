@@ -87,7 +87,7 @@ estava 36 e virou 39 com as checagens novas — o proprio pin acusou (`got=[39] 
 
 ```
 mo-rbx-host.exe   87c47c80ea7b20839a3bf6543b35482121793955d8ee6749c14fd84ffce7fddb   (rebuilt 1.40: hv1.target_pid)
-mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
+mo-rbx-ui.exe     6ac662696c5f11148aad2c04fb0a2af4d7aab5e137e9db9502f1d9c5aa2d1652   (v1.42: redeployado depois da mudanca em rbx_bridge.cpp; o hash antigo 21e270db era de antes)
 hv1_native.dll    8e9cd6726d5cb4eb07cc880f150ba9235d124d90296f570a042cec52c9b57fd4 *  (rebuilt 1.40: rbx_anchored.h auto-suficiente; antes b3c5e0fb nao compilava neste build)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 injector_apc.exe  c3da27945d3eca319fc1b4f22ea09d4450f9a13de00b5d7c07b6e1d8ea66d7f6

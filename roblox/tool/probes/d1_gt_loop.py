@@ -149,7 +149,10 @@ def main():
         v0, v8 = struct.unpack_from("<Q", hdr, 0)[0], struct.unpack_from("<Q", hdr, 8)[0]
         if not (mlo <= v0 < mhi):          # [0] tem de apontar para a imagem (falso positivo de blob cai fora)
             return None
-        ln = struct.unpack_from("<I", hdr, 0x10)[0]
+        # v1.42: o LEN do TString e o u32 em +0x0C (o texto COMECA em +0x10; ler len em +0x10 lia os
+        # 4 primeiros bytes do texto e rejeitava TODO TString valido -> a ROTA A da v1.41 media com
+        # instrumento quebrado. Corrigido aqui e re-medido.)
+        ln = struct.unpack_from("<I", hdr, 0x0C)[0]
         if not (1 <= ln <= 32):
             return None
         txt = rd(ts + 0x10, ln)

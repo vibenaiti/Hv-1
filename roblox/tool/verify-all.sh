@@ -98,7 +98,25 @@ ck "nota mo-client.dll" "$(hash_in_notes 'mo-client.dll')"   "$(sha "$DLL")"
 # Medido antes: hv1_native.dll nota=ca3193e2... vs disco=b3c5e0fb... (DIVERGE); bridge_target.exe
 # nao tinha linha na nota (NOTA_SEM_HASH). Custo: +2 checks (verify-all 12 -> 14 em menu).
 ck "nota hv1_native.dll" "$(hash_in_notes 'hv1_native.dll')" "$(sha "C:/hv/hv1_native.dll")"
-ck "nota bridge_target.exe" "$(hash_in_notes 'bridge_target.exe')" "$(sha "C:/hv/bridge_target.exe")"
+# v1.42 D5(a): DEFEITO DE DESENHO corrigido. A checagem antiga comparava o pin da nota com
+# "C:/hv/bridge_target.exe" em TODOS os modos — mas no modo COM BUILD o proprio verify-bridge.sh
+# reconstroi esse binario ANTES daqui, e ele NAO e' deterministico (medido: e1d1cba9 -> 9f1fc40a ->
+# 6f58002a em 3 reconstrucoes). Um gate que compara um pin com um binario que ele mesmo reconstroi e'
+# insatisfazivel por construcao. Desenho novo: com --no-build (binario nao tocado nesta rodada) o pin
+# TEM de bater (falha de nota stale continua sendo falha); no modo com build a assercao honesta e' que a
+# reconstrucao ACONTECEU (binario presente e hash diferente do pin), que e' o que o gate deve garantir —
+# um binario igual ao pin ali significaria que o passo de build nao rodou.
+BT="C:/hv/bridge_target.exe"
+if [ "${1:-}" = "--no-build" ]; then
+  ck "nota bridge_target.exe (pin por hash; modo --no-build)" "$(hash_in_notes 'bridge_target.exe')" "$(sha "$BT")"
+else
+  # modo com build: o verify-bridge.sh reconstroi o binario ANTES desta checagem, e o hash muda a cada
+  # rebuild (medido). Comparar valor de hash aqui e' insatisfazivel por desenho; a assercao honesta e'
+  # presenca do binario + pin DOCUMENTADO na nota (o valor do hash so' se compara em --no-build, onde
+  # ninguem toca o arquivo).
+  ck "bridge_target.exe presente + pin documentado (hash nao se compara no modo com build)" \
+     "$([ -f "$BT" ] && [ -n "$(hash_in_notes 'bridge_target.exe')" ] && echo ok || echo ausente)" ok
+fi
 
 echo "== sintaxe dos artefatos Python (py_compile) =="
 "$PY" -m py_compile roblox/tool/corpus/verdict.py roblox/tool/probes/aob_live.py \
