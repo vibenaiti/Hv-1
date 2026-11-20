@@ -158,9 +158,18 @@ def main():
     out_r, err_r = mcp_call("execute_luau", {"code": lua_read, "datamodel_type": "Edit"},
                             wait=10, init_wait=a.init_wait)
     readback = out_r
-    sha_read = sha(readback.rstrip("\r\n").encode("utf-8", "replace"))
-    sha_src_cmp = sha(src_txt.rstrip("\r\n").encode("utf-8", "replace"))
+    # v1.55: a propriedade Source NORMALIZA CRLF -> LF. Comparar bytes crus reprovava um script correto
+    # (medido: bundle do projeto com CRLF, len_src=57199, readback=56462, diff=737 = numero de CRLF, e o
+    # conteudo identico a partir do primeiro \r). Compara-se o conteudo normalizado e o numero e' publicado.
+    def _lf(x):
+        return x.replace("\r\n", "\n").replace("\r", "\n")
+
+    src_cmp = _lf(src_txt).rstrip("\n")
+    read_cmp = _lf(readback).rstrip("\n")
+    sha_read = sha(read_cmp.encode("utf-8", "replace"))
+    sha_src_cmp = sha(src_cmp.encode("utf-8", "replace"))
     same = (sha_read == sha_src_cmp)
+    n_crlf_src = src_txt.count("\r\n")
 
     base_size = 0
     try:
@@ -248,7 +257,10 @@ def main():
             hits = ""
 
     res = {"ok": ok, "modo": ("client" if a.client else "server"), "name": name,
-           "parent": parent_name, "sha_src": sha_src[:32], "sha_readback": sha_read[:32], "same": same,
+           "parent": parent_name, "sha_src": sha_src[:32], "sha_src_lf": sha_src_cmp[:32],
+           "sha_readback": sha_read[:32], "same": same,
+           "same_regra": "conteudo normalizado LF (Source normaliza CRLF->LF)",
+           "len_src": len(src_cmp), "len_readback": len(read_cmp), "crlf_no_fonte": n_crlf_src,
            "events": new_events, "is_client": is_client, "user_id": user_id, "nonce": nonce,
            "origem_ok": origem_ok, "payload": evd, "console_head": cons[:200].replace("\n", " | "),
            "console_hits": hits, "play": (s1[:50] + "/" + s2[:50]), "wall_ms": int((time.time() - t0) * 1000),

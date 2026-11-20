@@ -171,6 +171,12 @@ echo "== ledger de veredito =="
   | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==38 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
 ck "ledger 38 scripts / FUNCIONA 0" $? 0
 
+echo "== v1.55: offsets REFUTED da build viva nao sao consumidos por modulo nenhum =="
+# D1 da ordem v1.55: o ledger de rejeicao so' serve se o codigo nao voltar na rota refutada. Este check
+# varre o repo atras dos NOMES refutados na build viva (ou com build_hash='*') e reprova se algum citar.
+"$PY" roblox/tool/refuted_scan.py; RC_REF=$?
+ck "nenhum modulo referencia offset REFUTED da build viva" $RC_REF 0
+
 echo "== repo =="
 ck "tree limpa" "$(git status --porcelain | wc -l)" 0
 ck "HEAD == origin/main" "$(git rev-parse HEAD)" "$(git rev-parse origin/main)"

@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // hv2mcp — servidor MCP local do HV-2 (executor Roblox sobre o hypervisor HV-1).
 // JSON-RPC 2.0 por stdio (uma mensagem JSON por linha), sem dependencias.
-// Toda operacao passa pelo hv2ctl.exe (canal HV) ou pelo pipe \\.\pipe\hv2-ctl (UI viva).
 //
-// 18 ferramentas: hv_status, hv_probe, hv_read, hv_write, hv_players, hv_radar, hv_scripts,
-// hv_instance, hv_modules, hv_exec, hv_exec_file, hv_exec_url, hv_log, hv_ui, hv_fs,
-// hv_build, hv_library, hv_test_run.
-
+// v2.4 (MCP): as primitivas forenses moram no hv2ctl.exe (C++, medido) e este servidor so' as expoe.
+//  - TODO retorno carrega {tool, exit, verdict, sess{base,build,sid,dm,ts,exe}}.
+//  - exit code nomeado propagado: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.
+//  - saida grande vai para arquivo: {truncated:true, log:"C:\\hv\\hv2out\\...", preview:"..."}.
+//  - hv_batch: N comandos numa chamada (o MCP gasta 1 round-trip por tool).
+require('./silent.js');   // SEMPRE primeiro: nenhum filho abre console (silent.js)
 'use strict';
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -18,7 +19,17 @@ const RBXCC = process.env.RBXCC || path.join(HV_ROOT, 'rbxcc.exe');
 const HOST = process.env.HV2HOST || path.join(HV_ROOT, 'mo-rbx-host.exe');
 const SCRIPTS = process.env.RBX_SCRIPTS || path.join(HV_ROOT, 'rbx-scripts');
 const FSROOT = process.env.RBX_FS || path.join(HV_ROOT, 'rbx-fs');
-const SERVER = { name: 'hv2', version: '2.3.0' };
+const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
+const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
+const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
+const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
+const SERVER = { name: 'hv2', version: '2.5.0' };
+const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
+const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
+const DOC = require('./doctor.js');    // v1.55 D3: hv_doctor em uma chamada
+const ST = require('./selftest.js');   // v1.55 D8: positivo/negativo por tool
+const BIG = 48 * 1024;          // acima disto: grava arquivo e devolve preview
+const CAP_DEFAULT = 64;
 
 // ---------------------------------------------------------------- transporte
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
@@ -28,150 +39,232 @@ function text(id, s, isError) { reply(id, { content: [{ type: 'text', text: s }]
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 // ---------------------------------------------------------------- ponte
-function ctl(args, timeout = 60000) {
+function parseOut(out) {
+  const lines = String(out || '').split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
+  if (!lines.length) return null;
+  try { return JSON.parse(lines[lines.length - 1]); } catch (e) { return null; }
+}
+
+// exit != 0 NAO e' falha de transporte: 3/4/5 sao vereditos. A saida JSON continua valida.
+function exec5(file, args, timeout, opts) {
+  const o = Object.assign({ encoding: 'utf8', windowsHide: true, timeout, maxBuffer: 1 << 26 }, opts || {});
   try {
-    const out = execFileSync(CTL, args, { encoding: 'utf8', timeout, windowsHide: true, maxBuffer: 1 << 24 });
-    const lines = out.split(/\r?\n/).filter((l) => l.trim().startsWith('{'));
-    if (!lines.length) return { ok: false, error: 'hv2ctl sem saida JSON', raw: out.slice(0, 2000) };
-    return JSON.parse(lines[lines.length - 1]);
+    const out = execFileSync(file, args, o);
+    return { json: parseOut(out), raw: out, exit: 0 };
   } catch (e) {
-    return { ok: false, error: `hv2ctl falhou: ${e.message}` };
+    const out = (e && e.stdout) ? String(e.stdout) : '';
+    const err = (e && e.stderr) ? String(e.stderr) : '';
+    const json = parseOut(out);
+    const code = (e && typeof e.status === 'number') ? e.status : (e && e.killed ? 124 : 1);
+    return { json, raw: out || err, exit: code, error: e && e.message };
   }
+}
+
+function ctl(args, timeout = 120000) {
+  const r = exec5(CTL, args, timeout);
+  if (r.json) { if (r.exit !== 0 && r.json.exit === undefined) r.json.exit = r.exit; return r.json; }
+  return { ok: false, verdict: 'instrumento_invalido', exit: r.exit || 1, error: r.error || 'hv2ctl sem saida JSON', raw: String(r.raw).slice(0, 2000) };
 }
 function ui(payload, timeout = 60000) { return ctl(['uis', JSON.stringify(payload)], timeout); }
 
+// ---------------------------------------------------------------- saida grande -> arquivo
+function spill(tool, tid, obj) {
+  const s = JSON.stringify(obj);
+  if (s.length <= BIG) return obj;
+  fs.mkdirSync(OUTDIR, { recursive: true });
+  const p = path.join(OUTDIR, `mcp-${tool}-${Date.now()}-${tid}.json`);
+  fs.writeFileSync(p, s);
+  const preview = s.slice(0, 4000);
+  return { ok: obj.ok !== false, truncated: true, bytes: s.length, log: p, tool, verdict: obj.verdict, exit: obj.exit, preview };
+}
+
+// cap numerico explicito em toda lista que o host controla
+function capOf(a, def) {
+  const v = Number.isFinite(a.max) ? a.max : (Number.isFinite(a.cap) ? a.cap : def);
+  return Math.max(1, Math.min(2000, Math.floor(v || def)));
+}
+
 // ---------------------------------------------------------------- ferramentas
+const T = (name, description, props, required) => ({
+  name, description,
+  inputSchema: { type: 'object', properties: props || {}, required: required || [], additionalProperties: false },
+});
+
 const TOOLS = [
-  { name: 'hv_status', description: 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  { name: 'hv_probe', description: 'Cadeia do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  {
-    name: 'hv_read',
-    description: 'Le memoria do processo alvo por VA (CR3-walk; falha explicita).',
-    inputSchema: { type: 'object', properties: { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false } }, required: ['va'], additionalProperties: false },
-  },
-  {
-    name: 'hv_write',
-    description: 'Escreve bytes (hex) no processo alvo e devolve readback.',
-    inputSchema: { type: 'object', properties: { va: { type: 'string' }, hex: { type: 'string' } }, required: ['va', 'hex'], additionalProperties: false },
-  },
-  { name: 'hv_players', description: 'Jogadores com posicao, distancia do local player, vida e UserId.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  {
-    name: 'hv_radar',
-    description: 'N ticks de radar (posicoes por tick).',
-    inputSchema: { type: 'object', properties: { ticks: { type: 'integer', default: 1 }, interval_ms: { type: 'integer', default: 500 } }, additionalProperties: false },
-  },
-  {
-    name: 'hv_scripts',
-    description: 'Walk de LocalScript/ModuleScript/Script (nome, VA, bytecode, hash).',
-    inputSchema: { type: 'object', properties: { root: { type: 'string' }, depth: { type: 'integer', default: 6 } }, additionalProperties: false },
-  },
-  {
-    name: 'hv_instance',
-    description: 'Instancia por VA: classe/nome/parent, filho por nome ou arvore ate N niveis.',
-    inputSchema: { type: 'object', properties: { va: { type: 'string' }, child: { type: 'string' }, depth: { type: 'integer', default: 0 } }, required: ['va'], additionalProperties: false },
-  },
-  { name: 'hv_modules', description: 'Manifesto de modulos (full/partial/absent + motivo).', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
-  {
-    name: 'hv_exec',
-    description: 'Executa Luau no cliente vivo (mesmo caminho do EXECUTE) e devolve o log.',
-    inputSchema: { type: 'object', properties: { code: { type: 'string' }, wait_ms: { type: 'integer', default: 1200 } }, required: ['code'], additionalProperties: false },
-  },
-  {
-    name: 'hv_exec_file',
-    description: 'Executa arquivo .lua/.luau local (empacota require quando necessario).',
-    inputSchema: { type: 'object', properties: { path: { type: 'string' }, wait_ms: { type: 'integer', default: 1500 } }, required: ['path'], additionalProperties: false },
-  },
-  {
-    name: 'hv_exec_url',
-    description: 'Baixa um script da web (game:HttpGet) e executa no cliente vivo.',
-    inputSchema: { type: 'object', properties: { url: { type: 'string' }, wait_ms: { type: 'integer', default: 2000 } }, required: ['url'], additionalProperties: false },
-  },
-  { name: 'hv_log', description: 'Ultimas linhas do log do executor.', inputSchema: { type: 'object', properties: { n: { type: 'integer', default: 60 } }, additionalProperties: false } },
-  {
-    name: 'hv_ui',
-    description: 'Controle da UI: overlay, painel, aba, WS alvo, lock, JP, hotkey, quit.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        overlay: { type: 'boolean' },
-        panel: { type: 'boolean' },
-        tab: { type: 'integer', description: '0=EXECUTOR, 1=SCRIPTS, 2=INFO' },
-        ws: { type: 'number' },
-        lock: { type: 'boolean' },
-        jp_index: { type: 'integer' },
-        vk: { type: 'integer' },
-        quit: { type: 'boolean' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'hv_fs',
-    description: 'Filesystem do sandbox (C:\\hv\\rbx-fs) e leitura de scripts sob C:\\hv.',
-    inputSchema: {
-      type: 'object',
-      properties: { op: { type: 'string', enum: ['read', 'write', 'list', 'delete'] }, path: { type: 'string' }, data: { type: 'string' } },
-      required: ['op', 'path'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'hv_build',
-    description: 'Compilador acoplado: downlevel, bundle, minify (darklua) ou check de sintaxe.',
-    inputSchema: {
-      type: 'object',
-      properties: { op: { type: 'string', enum: ['downlevel', 'bundle', 'minify', 'check'] }, input: { type: 'string' }, output: { type: 'string' } },
-      required: ['op', 'input'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'hv_library',
-    description: 'Biblioteca de scripts externos (estilo Wave): listar, salvar por URL, executar e marcar para autoload (roda a cada inject).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        op: { type: 'string', enum: ['list', 'fetch', 'run', 'autoload', 'remove'] },
-        name: { type: 'string', description: 'nome do arquivo na biblioteca' },
-        url: { type: 'string', description: 'URL para baixar (op=fetch)' },
-      },
-      required: ['op'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'hv_test_run',
-    description: 'Roda um teste no executor vivo e devolve so o log dele (base do ciclo de testes).',
-    inputSchema: {
-      type: 'object',
-      properties: { code: { type: 'string' }, path: { type: 'string' }, wait_ms: { type: 'integer', default: 4000 } },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'hv_compat_probe',
-    description: 'Audita QUALQUER script externo (URL ou arquivo) e classifica a compatibilidade: A roda, B roda com limitacao nomeada, C bloqueado. Mede bytes/hash/blobs/VM, instrumenta o ambiente real (getfenv(0)), lista capacidades chamadas, misses e falhas silenciosas.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        target: { type: 'string', description: 'URL ou caminho de arquivo' },
-        runner: { type: 'string', enum: ['live', 'host'], description: 'live = executor no painel; host = CLI offline (sem game)' },
-        strict: { type: 'boolean', description: 'instrumenta subchaves e nomeia ausencias' },
-        budget_s: { type: 'integer', description: 'teto de tempo da execucao (default 20)' },
-      },
-      required: ['target'],
-      additionalProperties: false,
-    },
-  },
+  // ---- estado / sessao
+  T('hv_status', 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.'),
+  T('hv_smap', 'MAPA DE SESSAO (barato, ~30 ms): base, build (PE TimeDateStamp+SizeOfImage), sid (FILETIME de criacao do processo), regioes, threads, MB commit/reserve/free, DataModel ja resolvido. Use ANTES de publicar qualquer numero: sid diferente = numero de outra sessao.'),
+  T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. Nao dispara a varredura ancorada de 199 s; diz "sem_premissa" quando a cadeia fixa esta morta.'),
+  T('hv_probe', 'Cadeia completa do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera (pode levar ~200 s na primeira vez: varredura ancorada).'),
+  // ---- memoria
+  T('hv_read', 'Le memoria do processo alvo por VA (CR3-walk; falha explicita).',
+    { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false } }, ['va']),
+  T('hv_write', 'Escreve bytes (hex) no processo alvo e devolve readback.',
+    { va: { type: 'string' }, hex: { type: 'string' } }, ['va', 'hex']),
+  T('hv_needle', 'AGULHA EM LOTE: varre a memoria viva em chunks de 1 MiB e devolve todos os slots (VA, regiao, protect, type) com coverage MB_varridos/MB_totais, reads_ok/falhas e ms. Cada hit e re-lido (reread_ok) para nao publicar falso positivo. ~470 MB/s medido.',
+    {
+      route_family: { type: 'string', description: 'v1.55: familia de rota; com 3 refutacoes a tentativa aborta ANTES de tocar o alvo (ERROR_NAO_HA_9A_CLASSE)' },
+      pattern: { type: 'string', description: 'qword hex (16 chars) | bytes hex | texto' },
+      type: { type: 'string', enum: ['qword', 'hex', 'str'], default: 'qword' },
+      max: { type: 'integer', description: 'cap de slots devolvidos (default 64, max 2000)' },
+      chunk: { type: 'integer', description: 'bytes por ReadProcessMemory (default 1048576)' },
+      max_bytes: { type: 'integer', description: 'teto de bytes varridos (default: tudo)' },
+      prot: { type: 'string', enum: ['rw', 'rx', 'any'] },
+      mem: { type: 'string', enum: ['private', 'image', 'any'] },
+      align: { type: 'integer', description: 'passo de comparacao (default 8 p/ qword)' },
+      tick_ms: { type: 'integer', description: 'mantem o cliente em tick durante a varredura' },
+    }, ['pattern']),
+  T('hv_chain', 'CADEIA DECLARATIVA: start (0xVA ou base+0xOFF) + hops ("+0x78" le qword e segue, "+0x78:u32" le e para, "+0x78:hex32" le bytes). Por salto devolve VA, protect/type, legivel? e hex. Toda rota de sessao era isso feito a mao.',
+    { start: { type: 'string' }, hops: { type: 'array', items: { type: 'string' } }, tick_ms: { type: 'integer' }, route_family: { type: 'string' } }, ['start']),
+  T('hv_valid', 'VALIDADOR PLUGAVEL (tstring|classname|proto|luatable|lua_state) com --plant: constroi o controle positivo E o negativo em memoria do alvo e devolve instrument_validated. Regra embutida: nunca devolve count=0 sem controle positivo (exit 5). tstring sabe as DUAS regras (len@0x0C e len@0x10) e diz qual fechou.',
+    {
+      validator: { type: 'string', enum: ['tstring', 'classname', 'proto', 'luatable', 'lua_state'] },
+      va: { type: 'string' }, plant: { type: 'boolean' },
+      k: { type: 'string' }, sizek: { type: 'string' }, code: { type: 'string' }, sizecode: { type: 'string' },
+    }, ['validator', 'va']),
+  T('hv_ts', 'Atalho de valid tstring: len, regra (0x0C ou 0x10), texto e hex em uma chamada.',
+    { va: { type: 'string' }, plant: { type: 'boolean' } }, ['va']),
+  T('hv_offsets', 'REGISTRO DE OFFSETS medidos por sessao/build. op=check lista nomes (OFF_TS_PTR,OFF_DM_SCRCTX,...): cada um volta live|dead + a evidencia que o matou. op=record grava NAME=VA em C:\\hv\\hv-offsets.jsonl. op=list devolve o registro.',
+    {
+      op: { type: 'string', enum: ['check', 'record', 'list', 'refute'] },
+      names: { type: 'string', description: 'op=check: lista separada por virgula' },
+      name: { type: 'string' }, va: { type: 'string' },
+      proof: { type: 'object', description: 'op=refute: {n, how, evidence} — sem isso a gravacao e recusada (LEDGER_SEM_PROVA)' },
+      build_hash: { type: 'string' }, max_age_ms: { type: 'integer' },
+    }, ['op']),
+  // ---- threads / mapa
+  T('hv_threads', 'CONTEXT_FULL de todas as threads com disciplina embutida: alinhamento 16, contraprova buffer+8 (tem de dar err=998), RIP por modulo e stack scan (validado por .pdata quando a tabela existe; senao rx_scan, declarado).',
+    { max: { type: 'integer', description: 'cap de threads devolvidas' }, stack_words: { type: 'integer', default: 256 }, tick_ms: { type: 'integer' } }),
+  T('hv_protmap', 'Mapa agregado por (State,Type,Protect) com MB e contagem; --free inclui as linhas MEM_FREE.',
+    { free: { type: 'boolean' }, min_mb: { type: 'integer' } }),
+  T('hv_tick', 'Mantem o cliente EM TICK durante a medicao (bait de CFrame no Primitive do HumanoidRootPart) e devolve iters + engine_overrides. Sem isso, amostrar "rajadas" de VM e loteria.',
+    { ms: { type: 'integer', default: 2000 }, dry: { type: 'boolean' } }),
+  // ---- diff / snapshot
+  T('hv_snap', 'Snapshot: mapa de regioes (default) ou CFrame/posicao dos Parts do personagem (parts=true) para arquivo JSON.',
+    { file: { type: 'string' }, parts: { type: 'boolean' }, max: { type: 'integer' } }),
+  T('hv_diff', 'Compara o mapa atual com um snapshot: new_rx_regions/new_rx_bytes (o criterio "0 paginas RX novas"), gone_pages, protect_changes + detalhe. Recusa comparar snapshot de outra sessao (exit 3).',
+    { file: { type: 'string' }, max_age_ms: { type: 'integer' } }),
+  T('hv_restore', 'Restaura posicao/rotacao dos Parts a partir de um snapshot --parts, conferindo nome+classe+primitive VA antes de escrever (nao escreve em objeto que mudou).',
+    { file: { type: 'string' }, dry: { type: 'boolean' }, max_age_ms: { type: 'integer' } }, ['file']),
+  // ---- jogo
+  T('hv_players', 'Jogadores com posicao, distancia do local player, vida e UserId.'),
+  T('hv_radar', 'N ticks de radar (posicoes por tick).',
+    { ticks: { type: 'integer', default: 1 }, interval_ms: { type: 'integer', default: 500 } }),
+  T('hv_scripts', 'Walk de LocalScript/ModuleScript/Script (nome, VA, bytecode, hash).',
+    { root: { type: 'string' }, depth: { type: 'integer', default: 6 } }),
+  T('hv_instance', 'Instancia por VA: classe/nome/parent, filho por nome ou arvore ate N niveis.',
+    { va: { type: 'string' }, child: { type: 'string' }, depth: { type: 'integer', default: 0 } }, ['va']),
+  T('hv_modules', 'Manifesto de modulos (full/partial/absent + motivo).'),
+  T('hv_exec', 'Executa Luau no cliente vivo (mesmo caminho do EXECUTE) e devolve o log.',
+    { code: { type: 'string' }, wait_ms: { type: 'integer', default: 1200 } }, ['code']),
+  T('hv_exec_file', 'Executa arquivo .lua/.luau local (empacota require quando necessario).',
+    { path: { type: 'string' }, wait_ms: { type: 'integer', default: 1500 } }, ['path']),
+  T('hv_exec_url', 'Baixa um script da web (game:HttpGet) e executa no cliente vivo.',
+    { url: { type: 'string' }, wait_ms: { type: 'integer', default: 2000 } }, ['url']),
+  T('hv_log', 'Ultimas linhas do log do executor.', { n: { type: 'integer', default: 60 } }),
+  T('hv_logs', 'Logs do Fishstrap e do cliente Roblox (join, place/universe, rede, erros, crash): resumo destilado + linhas filtradas.',
+    {
+      source: { type: 'string', enum: ['fishstrap', 'roblox', 'both'], default: 'both' },
+      tail: { type: 'integer' }, grep: { type: 'string' },
+      level: { type: 'string', enum: ['all', 'error', 'warn', 'info'], default: 'all' },
+      since_min: { type: 'integer' },
+    }),
+  T('hv_pstate', 'Estado de injecao medido: pids, modulos do alvo, bytes do entry de user32!PeekMessageW, prova, ultimas injecoes/escritas.',
+    { pid: { type: 'integer' } }),
+  T('hv_mem_read', 'Le memoria do alvo por VA (ou modulo!export). Somente leitura.',
+    { pid: { type: 'integer' }, va: { type: 'string' }, export: { type: 'string' }, n: { type: 'integer', default: 32 } }),
+  T('hv_mem_write', 'ESCRITA SEGURA: dry-run por padrao; confirm=true grava backup, aplica e verifica; entra no ledger com id para undo.',
+    { pid: { type: 'integer' }, va: { type: 'string' }, hex: { type: 'string' }, confirm: { type: 'boolean', default: false } }, ['va', 'hex']),
+  T('hv_mem_undo', 'Restaura bytes de um backup do ledger (id devolvido por hv_mem_write).', { id: { type: 'string' } }, ['id']),
+  T('hv_inject', 'Roda o injetor (load = mapa manual + bootstrap; patch = hot-patch simples), devolve saida parseada e a prova.',
+    { pid: { type: 'integer' }, which: { type: 'string', enum: ['load', 'patch'], default: 'load' }, dll: { type: 'string' }, export: { type: 'string' }, args: { type: 'array', items: { type: 'string' } }, timeout_ms: { type: 'integer' } }),
+  T('hv_events', 'Linha do tempo unificada com veredito: exit codes do watcher, nao-tratadas, minidumps, crashes e WER.',
+    { tail: { type: 'integer', default: 40 }, pid: { type: 'integer' } }),
+  T('hv_watch', 'Watcher do processo (exit code no instante da morte + stall do heartbeat). action=start|status|stop.',
+    { action: { type: 'string', enum: ['start', 'status', 'stop'], default: 'start' }, pid: { type: 'integer' }, stall_sec: { type: 'integer', default: 20 } }),
+  T('hv_crash', 'Forense rapida: minidumps, crashes do cliente e logs de CrashHandler.'),
+  T('hv_report', 'Relatorio unico: estado do cliente, engine de hook, ticks, ultima injecao, ultima escrita e crashes.'),
+  T('hv_ui', 'Controle da UI: overlay, painel, aba, WS alvo, lock, JP, hotkey, quit.',
+    { overlay: { type: 'boolean' }, panel: { type: 'boolean' }, tab: { type: 'integer' }, ws: { type: 'number' }, lock: { type: 'boolean' }, jp_index: { type: 'integer' }, vk: { type: 'integer' }, quit: { type: 'boolean' } }),
+  T('hv_fs', 'Filesystem do sandbox (C:\\hv\\rbx-fs) e leitura de scripts sob C:\\hv.',
+    { op: { type: 'string', enum: ['read', 'write', 'list', 'delete'] }, path: { type: 'string' }, data: { type: 'string' } }, ['op', 'path']),
+  T('hv_build', 'Compilador acoplado: downlevel, bundle, minify (darklua) ou check de sintaxe.',
+    { op: { type: 'string', enum: ['downlevel', 'bundle', 'minify', 'check'] }, input: { type: 'string' }, output: { type: 'string' } }, ['op', 'input']),
+  T('hv_library', 'Biblioteca de scripts externos: list, fetch (URL), run, autoload, remove.',
+    { op: { type: 'string', enum: ['list', 'fetch', 'run', 'autoload', 'remove'] }, name: { type: 'string' }, url: { type: 'string' } }, ['op']),
+  T('hv_test_run', 'Roda um teste no executor vivo e devolve so o log dele.',
+    { code: { type: 'string' }, path: { type: 'string' }, wait_ms: { type: 'integer', default: 4000 } }),
+  T('hv_compat_probe', 'Audita script externo (URL ou arquivo): A roda, B roda com limitacao nomeada, C bloqueado.',
+    { target: { type: 'string' }, runner: { type: 'string', enum: ['live', 'host'] }, strict: { type: 'boolean' }, budget_s: { type: 'integer' } }, ['target']),
+  // ---- higiene de sessao / lote / canonico / probes promovidos
+  T('hv_batch', 'N comandos numa chamada (economiza round-trip do MCP). Cada item {tool, args}; roda em sequencia com budget_ms total e devolve verdict/exit por item. Nao aceita exec/canon.',
+    {
+      calls: { type: 'array', items: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } }, required: ['tool'] } },
+      budget_ms: { type: 'integer', default: 60000 },
+    }, ['calls']),
+  T('hv_canon', 'Canonico DETACHED: action=start dispara scripts/run_tests.sh com log em arquivo e devolve pid+log (o agregado nao cabe no foreground de 420 s); action=status devolve a ultima linha de progresso e o EXIT= quando terminou.',
+    { action: { type: 'string', enum: ['start', 'status'], default: 'status' }, repo: { type: 'string' }, script: { type: 'string' } }),
+  T('hv_probes', 'Probes reaproveitados promovidos a tool (mesmo caminho de 6 rodadas): aob_info, aob_dm, aob_scan, aob_strings, client_ready, d2_l80, d4_ext_verify. Devolve stdout, ultima linha JSON e caminho do log.',
+    {
+      name: { type: 'string', enum: ['aob_info', 'aob_dm', 'aob_scan', 'aob_strings', 'client_ready', 'd2_l80', 'd4_ext_verify'] },
+      args: { type: 'array', items: { type: 'string' } },
+      timeout_ms: { type: 'integer', default: 180000 },
+    }, ['name']),
+  // ---- v1.55: memoria de prova, canal do lugar, diagnostico, aliases, selftest
+  T('hv_doctor', 'DIAGNOSTICO EM UMA CHAMADA (wall < 3 s): pode_medir, cliente{pid,base,build,place,job}, canal, offsets_ok, listener{port,life,health}, studio{mode,place}, tree_clean, proximo_passo. 4 estados distintos (cliente no menu, em jogo, Studio fechado, listener morto).'),
+  T('hv_route_ledger', 'LEDGER DE ROTAS. op=list devolve as familias refutadas; op=refute {family, proof{n,how,evidence}} grava REFUTED (sem prova -> LEDGER_SEM_PROVA); op=attempt testa a familia ANTES de tocar o alvo: com N=3 refutacoes da mesma familia devolve ERROR_NAO_HA_9A_CLASSE e target_touched=false.',
+    {
+      op: { type: 'string', enum: ['list', 'refute', 'attempt'], default: 'list' },
+      family: { type: 'string' },
+      build_hash: { type: 'string' },
+      proof: { type: 'object', description: '{n, how, evidence} - sem isso REFUTED nao grava' },
+    }, ['op']),
+  T('hv_place_run', 'Entrega pelo LUGAR via StudioMCP: autora Script (mode=server) ou LocalScript (mode=client) com o FONTE do arquivo, roda o play, coleta o evento do listener, poe sha_src==sha_readback e limpa. Recusa com ERROR_LISTENER_MORTO antes de rodar se o listener estiver morto (nunca events=0 por instrumento).',
+    {
+      script: { type: 'string', description: 'arquivo .lua a autorar' },
+      mode: { type: 'string', enum: ['server', 'client'], default: 'server' },
+      also_server: { type: 'string', description: 'segundo script (relay) em ServerScriptService' },
+      wait_s: { type: 'integer', default: 20 },
+      console_grep: { type: 'string' },
+      clean: { type: 'boolean', default: true },
+      name: { type: 'string' },
+      require_listener: { type: 'boolean', default: true },
+      timeout_ms: { type: 'integer' },
+    }, ['script']),
+  T('hv_place_clean', 'LEFTOVERS do lugar: lista (e com apply=true remove) Scripts de rodadas anteriores por prefixo (default HVPlace_,HVClient_,HVRelay_) em ServerScriptService/StarterPlayerScripts + HVRelay. Rodar ANTES de medir: leftover gera evento extra.',
+    { prefixes: { type: 'array', items: { type: 'string' } }, apply: { type: 'boolean', default: false }, timeout_ms: { type: 'integer' } }),
+  T('hv_listener', 'LISTENER do efeito fora do processo (e1_listener.py, C:/hv/e1_events.log). op=start sobe detached e faz health check (TCP + GET /health) em vez de espera cega; op=stop; op=health. Morto -> ERROR_LISTENER_MORTO com o que destrava.',
+    { op: { type: 'string', enum: ['start', 'stop', 'health'], default: 'health' }, port: { type: 'integer' }, life_s: { type: 'integer' } }, ['op']),
+  T('hv_ui_delta', 'DELTA de UI na VM DO CLIENTE em um comando: settle do PlayerGui + snapshot + delta por classe + new_guis + ret_type, e control=true roda o MESMO harness sem o projeto (controle negativo do instrumento). Publica por LocalScript + relay (HTTP e server-only).',
+    {
+      project: { type: 'string', description: 'arquivo .lua do projeto' },
+      control: { type: 'boolean', default: false },
+      also_server: { type: 'string' },
+      wait_s: { type: 'integer', default: 45 },
+      console_grep: { type: 'string' },
+      timeout_ms: { type: 'integer' },
+    }, ['project']),
+  T('hv_verify', 'CANONICO sem passar NOTES= a mao: deriva as notas do ULTIMO release-notes-v*.md do repo, roda verify-all.sh e devolve PASS/FAIL/SKIP + log. Recusa se nao houver nota.',
+    { no_build: { type: 'boolean', default: true }, notes_only: { type: 'boolean', default: false }, timeout_ms: { type: 'integer' } }),
+  T('hv_release', 'Monta a secao de binarios (sha256 REAL de cada binario do disco) para a nota da versao. tree suja -> RELEASE_TREE_SUJA com a lista; HEAD != origin/main -> RELEASE_HEAD_NAO_PUBLICADO. write=true grava na nota.',
+    { version: { type: 'string' }, notes: { type: 'string' }, write: { type: 'boolean', default: false } }),
+  T('hv_selftest', 'SELFTEST do servidor: positivo (declarada + schema + handler roteavel) e NEGATIVO por tool (chamada real recusada com erro nomeado; caso derivado do schema garante um negativo por tool). mode=schema (default, offline) ou live.',
+    { mode: { type: 'string', enum: ['schema', 'live'], default: 'schema' } }),
+  T('hv_where', 'ESTADO PARA COMECAR em UMA chamada (antes eram 3): sessao (pid/base/build/sid/dm/age_s) + cadeia do DataModel + offsets vivos/refutados da build + proximo_passo.'),
+  T('hv_see', 'Alias de leitura com texto por default: bytes de VA como string (n=64).', { va: { type: 'string' }, n: { type: 'integer', default: 64 }, as_text: { type: 'boolean', default: true } }, ['va']),
+  T('hv_look', 'Alias de mapa: protmap agregado por (State,Type,Protect) em MB.', { free: { type: 'boolean' }, min_mb: { type: 'integer' } }),
+  T('hv_poke', 'Alias de escrita: escreve bytes hex no alvo e devolve readback.', { va: { type: 'string' }, hex: { type: 'string' } }, ['va', 'hex']),
+  T('hv_run', 'Alias de execucao: roda Luau no cliente vivo (mesmo caminho do hv_exec).', { code: { type: 'string' }, wait_ms: { type: 'integer' } }, ['code']),
+  T('hv_grab', 'Alias de snapshot: mapa de regioes (ou parts=true) para arquivo JSON, com prova {pid,base,build,ts}.', { file: { type: 'string' }, parts: { type: 'boolean' }, max: { type: 'integer' } }),
+  T('hv_ps', 'Alias de jogadores: posicao, distancia do local player, vida e UserId.'),
 ];
 
 // ---------------------------------------------------------------- execucao
-// baixa uma URL usando https/http do proprio Node (segue ate 3 redirects)
 function httpGet(url, depth = 0) {
   return new Promise((resolve, reject) => {
     if (depth > 3) return reject(new Error('redirects demais'));
     const lib = url.startsWith('https:') ? require('node:https') : require('node:http');
-    const req = lib.get(url, { timeout: 15000, headers: { 'user-agent': 'hv2/2.3' } }, (res) => {
+    const req = lib.get(url, { timeout: 15000, headers: { 'user-agent': 'hv2/2.4' } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         return httpGet(new URL(res.headers.location, url).toString(), depth + 1).then(resolve, reject);
@@ -231,15 +324,344 @@ async function library(a) {
   return { ok: false, error: 'op desconhecida' };
 }
 
-async function callTool(name, a) {
+// v1.55 D2: consumidor de artefato declara a idade maxima aceita (default 2 s quando ha prova)
+function artifactStale(a) {
+  if (!a || !a.file) return null;
+  if (!require('node:fs').existsSync(String(a.file))) {
+    return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_ARTEFATO_AUSENTE', arquivo: a.file, target_touched: false,
+      destrava: 'gerar o snapshot com hv_grab/hv_snap antes de comparar/restaurar' };
+  }
+  const pf = String(a.file) + '.proof.json';
+  let pr = null;
+  try { pr = JSON.parse(require('node:fs').readFileSync(pf, 'utf8')); } catch (e) { pr = null; }
+  if (!pr) {
+    if (Number.isFinite(a.max_age_ms)) {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_SEM_TS', arquivo: a.file,
+        motivo: 'snapshot sem prova (<arquivo>.proof.json): anterior a v1.55', destrava: 'refazer o snapshot com hv_grab/hv_snap' };
+    }
+    return null;
+  }
+  const bad = L.staleCheck(pr, Number.isFinite(a.max_age_ms) ? a.max_age_ms : undefined);
+  if (bad) return Object.assign({ arquivo: a.file, prova: pr, target_touched: false }, bad);
+  return null;
+}
+
+// ------------------------------------------------ primitivas (delegam ao hv2ctl, sem reparse)
+const PRIM = {
+  hv_smap: (a) => ctl(['smap']),
+  hv_dm: () => ctl(['dm']),
+  hv_protmap: (a) => {
+    const args = ['protmap'];
+    if (a.free) args.push('--free');
+    if (Number.isFinite(a.min_mb)) args.push('--min-mb', String(a.min_mb));
+    return ctl(args);
+  },
+  hv_needle: (a) => {
+    const args = ['needle', String(a.pattern), '--type', a.type || 'qword', '--max', String(capOf(a, CAP_DEFAULT))];
+    if (Number.isFinite(a.chunk)) args.push('--chunk', String(a.chunk));
+    if (Number.isFinite(a.max_bytes)) args.push('--max-bytes', String(a.max_bytes));
+    if (a.prot && a.prot !== 'any') args.push('--prot', a.prot);
+    if (a.mem && a.mem !== 'any') args.push('--mem', a.mem);
+    if (Number.isFinite(a.align)) args.push('--align', String(a.align));
+    if (Number.isFinite(a.tick_ms)) args.push('--tick', String(a.tick_ms));
+    return ctl(args, 600000);
+  },
+  hv_chain: (a) => {
+    const hops = Array.isArray(a.hops) ? a.hops : [];
+    const args = ['chain', String(a.start), ...hops.map(String)];
+    if (Number.isFinite(a.tick_ms)) args.push('--tick', String(a.tick_ms));
+    return ctl(args);
+  },
+  hv_valid: (a) => {
+    const args = ['valid', String(a.validator), String(a.va)];
+    if (a.plant) args.push('--plant');
+    for (const k of ['k', 'sizek', 'code', 'sizecode']) if (a[k] !== undefined) args.push('--' + k, String(a[k]));
+    return ctl(args);
+  },
+  hv_ts: (a) => {
+    // tstring sem CONTROLE POSITIVO nao pode dizer "nao e'": o atalho ja' pede --plant por padrao
+    const args = ['ts', String(a.va)];
+    if (a.plant === false) { /* sem controle: o veredito vira instrumento_invalido, de proposito */ }
+    else args.push('--plant');
+    return ctl(args);
+  },
+  hv_offsets: (a) => {
+    if (a.op === 'refute') {
+      if (!a.name) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'NOME_OBRIGATORIO' };
+      return L.refuteOffset(a);
+    }
+    if (a.op === 'check') {
+      // D2: registro de ledger tambem tem idade; consumir medicao velha e' ERROR_PROVA_STALE
+      if (a.names) {
+        for (const nm of String(a.names).split(',')) {
+          const rec = L.stateOf(nm.trim(), (L.sess() || {}).build || 'desconhecida');
+          if (rec && Number.isFinite(a.max_age_ms)) {
+            const bad = L.staleCheck({ pid: rec.pid, base: rec.base, build: rec.build_hash, ts: rec.ts }, a.max_age_ms);
+            if (bad) return Object.assign({ offset: nm.trim(), registro: rec, target_touched: false }, bad);
+          }
+        }
+      }
+      if (!a.names) return { ok: false, verdict: 'instrumento_invalido', exit: 5, error: 'NAMES_OBRIGATORIO' };
+      return ctl(['offsets', 'check', String(a.names)]);
+    }
+    if (a.op === 'record') {
+      if (!a.name || !a.va) return { ok: false, verdict: 'instrumento_invalido', exit: 5, error: 'RECORD_NAME_VA_OBRIGATORIOS' };
+      const r = ctl(['offsets', 'record', `${a.name}=${a.va}`]);
+      const rec = L.recordOffset({ name: a.name, va: a.va });
+      return Object.assign({}, r, { ledger: rec, prova: L.proofOf(sessFast(), rec.ts) });
+    }
+    return ctl(['offsets', 'list']);
+  },
+  hv_threads: (a) => {
+    const args = ['threads', '--max', String(capOf(a, 400)), '--stack-words', String(Number.isFinite(a.stack_words) ? a.stack_words : 256)];
+    if (Number.isFinite(a.tick_ms)) args.push('--tick', String(a.tick_ms));
+    return ctl(args, 180000);
+  },
+  hv_tick: (a) => ctl(['tick', '--ms', String(Number.isFinite(a.ms) ? a.ms : 2000)].concat(a.dry ? ['--dry'] : [])),
+  hv_read_impl: (a) => {
+    const args = ['read', a.va, String(a.n ?? 32)];
+    if (a.as_text) args.push('--text');
+    return ctl(args);
+  },
+  hv_snap: (a) => {
+    const args = ['snap'];
+    if (a.file) args.push('--file', String(a.file));
+    if (a.parts) args.push('--parts');
+    if (Number.isFinite(a.max)) args.push('--max', String(a.max));
+    const r = ctl(args);
+    // v1.55 D2: a prova do artefato mora ao lado do snapshot (o hv2ctl nao escreve ts dentro do mapa)
+    if (a.file) {
+      const pr = L.proofOf(sessFast(), L.nowMs());
+      try { require('node:fs').writeFileSync(String(a.file) + '.proof.json', JSON.stringify(pr, null, 1)); } catch (e) { /* sem prova: consumidor acusa */ }
+      if (r && typeof r === 'object') r.proof = pr;
+    }
+    return r;
+  },
+  hv_diff: (a) => {
+    const st = artifactStale(a);
+    if (st) return st;
+    return ctl(a.file ? ['diff', '--file', String(a.file)] : ['diff']);
+  },
+  hv_restore: (a) => {
+    const st = artifactStale(a);
+    if (st) return st;
+    return ctl(['restore', '--file', String(a.file)].concat(a.dry ? ['--dry'] : []));
+  },
+  hv_canon: (a) => {
+    const args = ['canon'];
+    if ((a.action || 'status') === 'status') args.push('--status');
+    if (a.repo) args.push('--repo', String(a.repo));
+    if (a.script) args.push('--script', String(a.script));
+    return ctl(args, 30000);
+  },
+};
+
+// ------------------------------------------------ probes promovidos
+const PROBES = {
+  aob_info: { kind: 'py', script: 'roblox/tool/probes/aob_live.py', args: (a, pid) => [pid, 'info'] },
+  aob_dm: { kind: 'py', script: 'roblox/tool/probes/aob_live.py', args: (a, pid) => [pid, 'dm'] },
+  aob_scan: { kind: 'py', script: 'roblox/tool/probes/aob_live.py', args: (a, pid) => [pid, 'scan', ...(a || [])] },
+  aob_strings: { kind: 'py', script: 'roblox/tool/probes/aob_live.py', args: (a, pid) => [pid, 'strings', ...(a || [])] },
+  d2_l80: { kind: 'py', script: 'roblox/tool/probes/d2_l80.py', args: (a, pid) => [pid, ...(a || [])] },
+  d4_ext_verify: { kind: 'py', script: 'roblox/tool/probes/d4_ext_verify.py', args: (a, pid) => [pid, ...(a || [])] },
+  client_ready: { kind: 'sh', script: 'roblox/tool/probes/client_ready.sh', args: (a) => (a || []) },
+};
+
+function probePid() {
+  const s = ctl(['status']);
+  return s && (s.roblox_pid || s.pid) ? String(s.roblox_pid || s.pid) : null;
+}
+
+function runProbe(a) {
+  const spec = PROBES[a.name];
+  if (!spec) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'probe nao promovido: ' + a.name };
+  let pid = null;
+  if (spec.kind === 'py') {
+    pid = probePid();
+    if (!pid) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'cliente nao esta rodando (pid=0)' };
+  }
+  const args = spec.kind === 'py' ? spec.args(a.args, pid) : spec.args(a.args);
+  const file = spec.kind === 'py' ? HVPY : BASH;
+  const argv = spec.kind === 'py' ? [path.join(REPO, spec.script), ...args] : [spec.script, ...args];
+  const t0 = Date.now();
+  const r = exec5(file, argv, Number.isFinite(a.timeout_ms) ? a.timeout_ms : 180000, { cwd: REPO });
+  fs.mkdirSync(OUTDIR, { recursive: true });
+  const log = path.join(OUTDIR, `probe-${a.name}-${Date.now()}.log`);
+  fs.writeFileSync(log, String(r.raw || ''));
+  const lines = String(r.raw || '').trim().split(/\r?\n/);
+  return {
+    ok: r.exit === 0 || (r.json && r.json.ok !== false),
+    probe: a.name, pid, exit: r.exit, ms: Date.now() - t0, log,
+    last: lines[lines.length - 1] || '',
+    json: r.json || null,
+    stdout_tail: lines.slice(-12),
+  };
+}
+
+// ------------------------------------------------ lote
+const BATCH_ALLOW = new Set([...Object.keys(PRIM), 'hv_read', 'hv_players', 'hv_radar', 'hv_scripts', 'hv_instance',
+  'hv_modules', 'hv_status', 'hv_log', 'hv_pstate', 'hv_mem_read', 'hv_report', 'hv_probe']);
+const BATCH_FORBID = new Set(['hv_exec', 'hv_exec_file', 'hv_exec_url', 'hv_write', 'hv_mem_write', 'hv_inject', 'hv_canon', 'hv_batch', 'hv_test_run']);
+
+async function batch(a) {
+  const list = Array.isArray(a.calls) ? a.calls.slice(0, 32) : [];
+  if (!list.length) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'CALLS_VAZIO' };
+  const budget = Number.isFinite(a.budget_ms) ? a.budget_ms : 60000;
+  const t0 = Date.now();
+  const results = [];
+  let stopped = null;
+  for (const it of list) {
+    const tool = String(it.tool || '');
+    const args = it.args || {};
+    if (BATCH_FORBID.has(tool) || (!BATCH_ALLOW.has(tool) && !PROBES[tool.replace(/^hv_probes:/, '')])) {
+      results.push({ tool, ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'tool nao permitida em lote' });
+      continue;
+    }
+    if (Date.now() - t0 > budget) { stopped = 'budget_ms'; break; }
+    const t1 = Date.now();
+    let r;
+    try { r = await callTool(tool, args); } catch (e) { r = { ok: false, exit: 1, verdict: 'sem_premissa', error: String(e && e.message) }; }
+    // resumo enxuto por item: nao devolve listas inteiras dentro do lote
+    const brief = {
+      tool, ok: r && r.ok !== false, exit: (r && r.exit) || 0,
+      verdict: (r && r.verdict) || (((r && r.exit) || 0) === 0 ? 'ok' : 'sem_premissa'), ms: Date.now() - t1,
+    };
+    for (const kk of ['hits', 'coverage', 'io', 'count', 'returned', 'regions', 'threads', 'live', 'dead', 'unknown',
+      'new_rx_regions', 'new_rx_bytes', 'gone_pages', 'protect_changes', 'same_session', 'accepted',
+      'instrument_validated', 'dm_cheap', 'parts', 'verdicts']) {
+      if (r && r[kk] !== undefined) brief[kk] = r[kk];
+    }
+    if (r && r.sess) brief.sess = { sid: r.sess.sid, base: r.sess.base, build: r.sess.build };
+    if (r && r.error) brief.error = r.error;
+    if (r && r.log) brief.log = r.log;
+    results.push(brief);
+  }
+  const failed = results.filter((r) => r.ok === false || (r.exit && r.exit !== 0)).map((r) => r.tool);
+  const bad = failed.length;
+  return { ok: true, tool: 'hv_batch', verdict: bad ? 'sem_premissa' : 'ok', exit: bad ? 3 : 0, n: results.length, ms: Date.now() - t0, stopped, results, failed,
+    resumo: `${results.length - bad}/${results.length} ok` };
+}
+
+
+// ------------------------------------------------ v1.55: validacao de schema + guarda de prova
+const TIDX = new Map(TOOLS.map((t) => [t.name, t]));
+function validateArgs(name, a) {
+  const t = TIDX.get(name);
+  if (!t) return { ok: false, exit: 2, verdict: 'instrumento_invalido', error: 'ARG_TOOL_DESCONHECIDA: ' + name };
+  const props = t.inputSchema.properties || {};
+  const req = t.inputSchema.required || [];
+  for (const r of req) {
+    if (a[r] === undefined || a[r] === null || a[r] === '') {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ARG_OBRIGATORIO: ' + r, tool: name, esperado: req };
+    }
+  }
+  for (const k of Object.keys(a)) {
+    if (!props[k]) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ARG_NAO_DECLARADO: ' + k, tool: name };
+    const s = props[k];
+    if (s.enum && !s.enum.includes(a[k])) {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ARG_ENUM: ' + k + '=' + a[k], aceitos: s.enum, tool: name };
+    }
+    const ty = s.type;
+    const okType = !ty
+      || (ty === 'string' && typeof a[k] === 'string')
+      || (ty === 'integer' && Number.isInteger(a[k]))
+      || (ty === 'number' && Number.isFinite(a[k]))
+      || (ty === 'boolean' && typeof a[k] === 'boolean')
+      || (ty === 'object' && typeof a[k] === 'object' && !Array.isArray(a[k]))
+      || (ty === 'array' && Array.isArray(a[k]));
+    if (!okType) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ARG_TIPO: ' + k + ' esperado ' + ty, tool: name };
+  }
+  return null;
+}
+
+// prova de sessao: cache de 3 s (o hv2ctl responde smap em ~74 ms, mas 1 por chamada e' desperdicio)
+let PROOF_CACHE = null;
+function sessFast() {
+  if (PROOF_CACHE && Date.now() - PROOF_CACHE.at < 3000) return PROOF_CACHE.v;
+  const s = ctl(['smap']);
+  const v = s && s.sess ? { pid: s.sess.pid, base: s.sess.base, build: s.sess.build, exe: s.sess.exe } : null;
+  PROOF_CACHE = { at: Date.now(), v };
+  return v;
+}
+
+// v1.55 D7: alias e compostos (1 chamada no lugar de 3)
+async function whereNow() {
+  const t0 = Date.now();
+  const smap = ctl(['smap']);
+  const dm = ctl(['dm']);
+  const sess = (smap && smap.sess) || {};
+  const build = sess.build || 'desconhecida';
+  const all = L.readAll();
+  const vivos = all.filter((r) => r.kind === 'offset' && r.state === 'live' && r.build_hash === build).length;
+  const refut = all.filter((r) => r.kind === 'offset' && r.state === 'REFUTED' && (r.build_hash === build || r.build_hash === '*')).length;
+  const alive = !!(sess.pid && L.pidAlive(sess.pid));
+  return {
+    ok: alive, exit: alive ? 0 : 3, verdict: alive ? 'ok' : 'sem_premissa', tool: 'hv_where',
+    estado: alive ? 'pronto_para_medir' : 'SEM_CLIENTE',
+    sess: { pid: sess.pid || null, base: sess.base || null, build: sess.build || null, sid: sess.sid || null, dm: sess.dm || null, age_s: sess.age_s },
+    dm: { datamodel: (dm && dm.datamodel) || null, place_id: (dm && dm.place_id) || null, chain_live: !!(smap && smap.dm_chain_live), why: (dm && dm.why) || null },
+    offsets: { vivos, refutados_na_build: refut }, provas: 'offset REFUTED nunca volta como 0: devolve ERROR_OFFSET_REFUTADO com a prova',
+    proof: L.proofOf(sess, t0),
+    proximo_passo: alive ? (dm && dm.datamodel && dm.datamodel !== '0x0' ? 'hv_see/hv_needle com a sessao acima' : 'DataModel 0x0 (menu/loading): hv_probe uma vez ou entrar em jogo') : 'abrir o cliente',
+  };
+}
+
+const ALIAS = {
+  hv_where: () => whereNow(),
+  hv_see: (a) => PRIM.hv_read_impl(a),
+  hv_look: (a) => PRIM.hv_protmap(a),
+  hv_poke: (a) => ctl(['write', a.va, a.hex]),
+  hv_run: (a) => callTool('hv_exec', { code: a.code, wait_ms: a.wait_ms }),
+  hv_grab: (a) => PRIM.hv_snap(a),
+  hv_ps: () => ctl(['players']),
+};
+
+const NEW = {
+  hv_doctor: () => DOC.doctor(),
+  hv_route_ledger: (a) => {
+    if (a.op === 'refute') return L.refuteRoute(a);
+    if (a.op === 'attempt') return L.attemptRoute(String(a.family), (L.sess() || {}).build || 'desconhecida');
+    const all = L.readAll().filter((r) => r.kind === 'route');
+    const fam = {};
+    for (const r of all) fam[r.family] = (fam[r.family] || 0) + 1;
+    return { ok: true, exit: 0, verdict: 'ok', rotas: fam, n: all.length, sementes: 8, limite: L.N_ROTA, ledger: L.FILE };
+  },
+  hv_place_run: (a) => SST.placeRun(a),
+  hv_place_clean: (a) => SST.placeClean(a),
+  hv_listener: (a) => SST.listenerCall(a),
+  hv_ui_delta: (a) => SST.uiDelta(a),
+  hv_verify: (a) => SST.verify(a),
+  hv_release: (a) => SST.release(a),
+  hv_selftest: (a) => ST.run(a),
+};
+
+function resolveHandler(name) {
+  if (PRIM[name]) return PRIM[name];
+  if (NEW[name]) return NEW[name];
+  if (ALIAS[name]) return ALIAS[name];
+  if (TIDX.has(name)) return callTool;
+  return null;
+}
+
+function callTool(name, a) { return callToolImpl(name, a); }
+callTool.resolve = resolveHandler;
+callTool.bindTools = () => { ST.bind(TOOLS, callTool); };
+
+async function callToolImpl(name, a) {
+  a = a || {};
+  const bad = validateArgs(name, a);
+  if (bad) return bad;
+  const g = L.preGuard(name, a);
+  if (g) return g;
+  if (NEW[name]) return NEW[name](a);
+  if (ALIAS[name]) return ALIAS[name](a);
+  if (PRIM[name]) return PRIM[name](a);
+  if (name === 'hv_probes') return runProbe(a || {});
+  if (name === 'hv_batch') return batch(a || {});
   switch (name) {
     case 'hv_status': return ui({ cmd: 'status' });
-    case 'hv_probe': return ctl(['probe']);
-    case 'hv_read': {
-      const args = ['read', a.va, String(a.n ?? 32)];
-      if (a.as_text) args.push('--text');
-      return ctl(args);
-    }
+    case 'hv_probe': return ctl(['probe'], 400000);
+    case 'hv_read': return PRIM.hv_read_impl(a);
     case 'hv_write': return ctl(['write', a.va, a.hex]);
     case 'hv_players': return ctl(['players']);
     case 'hv_radar': return ctl(['radar', '--ticks', String(a.ticks ?? 1), '--interval', String(a.interval_ms ?? 500)]);
@@ -273,6 +695,25 @@ async function callTool(name, a) {
       const r = ui({ cmd: 'log', n: a.n ?? 60 });
       return { ok: r.ok, log: r.log ?? '', lines: r.lines };
     }
+    case 'hv_logs': {
+      const { collectLogs } = require('./logs.js');
+      return collectLogs({
+        source: a.source || 'both',
+        tail: a.tail ?? 60,
+        grep: a.grep,
+        level: a.level || 'all',
+        since_min: a.since_min,
+      });
+    }
+    case 'hv_pstate': return require('./state.js').pstate({ pid: a.pid });
+    case 'hv_mem_read': return require('./state.js').memRead(a);
+    case 'hv_mem_write': return require('./state.js').memWrite(a);
+    case 'hv_mem_undo': return require('./state.js').memUndo(a);
+    case 'hv_inject': return require('./state.js').inject(a);
+    case 'hv_crash': return require('./state.js').crashInfo();
+    case 'hv_events': return require('./state.js').events(a);
+    case 'hv_watch': return require('./state.js').watch(a);
+    case 'hv_report': return require('./state.js').report();
     case 'hv_ui': {
       const out = {};
       if (typeof a.overlay === 'boolean') out.overlay = ui({ cmd: 'overlay', on: a.overlay });
@@ -365,7 +806,7 @@ async function callTool(name, a) {
       return { ok: q.ok === true, queued: q, new_log: fresh, saw_exec_ok: after.lastIndexOf('[exec] ok') !== -1 };
     }
     default:
-      return { ok: false, error: 'ferramenta desconhecida: ' + name };
+      return { ok: false, verdict: 'instrumento_invalido', exit: 2, error: 'ferramenta desconhecida: ' + name };
   }
 }
 
@@ -377,7 +818,16 @@ async function handle(msg) {
       protocolVersion: '2024-11-05',
       capabilities: { tools: {} },
       serverInfo: SERVER,
-      instructions: 'Controlador do executor HV-2 (Roblox via hypervisor HV-1). Comece por hv_status e hv_probe. hv_library cuida de scripts externos (fetch/run/autoload); hv_exec roda codigo no cliente vivo.',
+      instructions:
+        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.55. Comece por hv_doctor (uma chamada: pode_medir, ' +
+        'cliente, canal, listener, studio, tree_clean, proximo_passo) ou hv_where (sessao + DataModel + offsets). ' +
+        'MEMORIA DE PROVA: hv_offsets op=refute exige prova{n,how,evidence}; consumir offset REFUTED na build viva ' +
+        'devolve ERROR_OFFSET_REFUTADO (nunca 0); hv_route_ledger op=attempt aborta com ERROR_NAO_HA_9A_CLASSE na 4a ' +
+        'tentativa de familia refutada, antes de tocar o alvo. Prova fresca: todo retorno traz proof{pid,base,build,ts,' +
+        'age_ms}; consumidor com max_age_ms recusa com ERROR_PROVA_STALE; pid morto -> ERROR_PID_MORTO. Canal do lugar: ' +
+        'hv_listener (start/stop/health) + hv_place_run + hv_place_clean + hv_ui_delta. Canonico: hv_verify; release: ' +
+        'hv_release. Verdito nomeado em exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. ' +
+        'hv_batch agrupa (results[] + failed[]).',
     });
     return;
   }
@@ -387,16 +837,30 @@ async function handle(msg) {
   if (method === 'tools/call') {
     const name = params && params.name;
     const args = (params && params.arguments) || {};
+    const t0 = Date.now();
     try {
-      const out = await callTool(name, args);
-      text(id, JSON.stringify(out, null, 1), out && out.ok === false);
+      const raw = await callTool(name, args);
+      const out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
+      // v1.55 D2: todo artefato carrega pid/base/build/mtime/age_ms da medicao desta chamada
+      if (!out.proof) out.proof = L.proofOf(sessFast(), t0);
+      out.proof.age_ms = Date.now() - (out.proof.ts || t0);
+      if (out.exit === undefined) out.exit = out.ok === false ? 1 : 0;
+      if (out.verdict === undefined) out.verdict = out.exit === 0 ? 'ok' : 'sem_premissa';
+      const body = spill(name, process.pid, out);
+      text(id, JSON.stringify(body, null, 1), (out.exit !== 0 && out.verdict !== 'sem_premissa' && out.verdict !== 'falso_positivo'));
     } catch (e) {
-      text(id, JSON.stringify({ ok: false, error: String((e && e.message) || e) }), true);
+      text(id, JSON.stringify({ tool: name, ok: false, exit: 1, verdict: 'instrumento_invalido', error: String((e && e.message) || e) }), true);
     }
     return;
   }
   if (id !== undefined) fail(id, -32601, `metodo nao suportado: ${method}`);
 }
+
+// v1.55: liga as dependencias (ledger<-hv2ctl, doctor<-ctl, selftest<-TOOLS/callTool) antes do loop
+L.seedIfEmpty();
+L.bindSession(sessFast);
+DOC.bindCtl(ctl);
+callTool.bindTools();
 
 let g_pending = 0;
 let buf = '';
@@ -417,7 +881,6 @@ process.stdin.on('data', (chunk) => {
   }
 });
 process.stdin.on('end', () => {
-  // espera as respostas pendentes antes de sair (stdin fechado por pipe/CLI)
   const t0 = Date.now();
   const timer = setInterval(() => {
     if (g_pending === 0 || Date.now() - t0 > 20000) { clearInterval(timer); process.exit(0); }

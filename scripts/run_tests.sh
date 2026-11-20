@@ -114,9 +114,16 @@ echo "== verify-dedupe (v1.14: dedupe de UI + reap de orfaos) =="
 bash roblox/tool/verify-dedupe.sh $NB > "$DEDUPE_OUT" 2>&1; DEDUPE=$?
 grep -E '^TOTAL' "$DEDUPE_OUT" || tail -3 "$DEDUPE_OUT"
 
+# v1.55: gate do servidor MCP (D1..D8) — ledger de rejeicao, prova fresca, doctor, place_run, ui_delta,
+# verify/release, aliases e selftest positivo/negativo por tool.
+MCP_OUT=${MCP_OUT:-C:/hv/run_tests_mcp.txt}
+echo "== verify-mcp (v1.55: ledger de rejeicao, prova fresca, doctor, place_run, ui_delta, selftest) =="
+bash roblox/tool/verify-mcp.sh $NB > "$MCP_OUT" 2>&1; MCP=$?
+grep -E '^TOTAL' "$MCP_OUT" || tail -3 "$MCP_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh $NB > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM native=$NATIVE smoke=$SMOKE dedupe=$DEDUPE all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$NATIVE" -eq 0 ] && [ "$SMOKE" -eq 0 ] && [ "$DEDUPE" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM native=$NATIVE smoke=$SMOKE dedupe=$DEDUPE mcp=$MCP all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$NATIVE" -eq 0 ] && [ "$SMOKE" -eq 0 ] && [ "$DEDUPE" -eq 0 ] && [ "$MCP" -eq 0 ] && [ "$ALL" -eq 0 ]
