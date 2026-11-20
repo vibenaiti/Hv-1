@@ -553,3 +553,67 @@ jogador (e que o baseline congelado descreve). Duas correções possíveis, amba
 | `verify-all` | 14/0/0 | **14 PASS / 0 FAIL / 0 SKIP** |
 
 **Distância residual: 2/6 = 33,3%** (sem mudança).
+
+## 20. D1 por `bc` (ponteiro de bytecode): 2 cadeias medidas, com força diferente declarada
+
+Probe novo: `roblox/tool/probes/bc_anchor.py` — **nenhum VA constante**: o censo é refeito a cada execução
+(`hv2ctl scripts --pid <pid>`), e os valores usados como âncora (`bc`, `inst`) vêm de fora da minha dedução.
+
+### Cadeias medidas (pid 30500, censo = 14 scripts)
+
+```
+BC 'Boot.client'      inst=0x276B9F56D90 bc=0x276A0D50E00
+   conteudo: 23/32 bytes nao-zero; primeiros16=f86db8cdf77f0000000ed5a076020000
+   slots_que_guardam_bc = 54
+   campo_no_modulo_dentro_do_bc = +0x0 = 0x7FF7CDB86DF8      <- CODIGO no modulo
+   inst_guarda_bc = +0x120                                    <- ELO inst->bc
+BC 'WeaponController' inst=0x276BA4A1C20 bc=0x276A182FE90
+   conteudo: 25/32 bytes nao-zero; primeiros16=40998615505f4b066fb349f134b78266
+   slots_que_guardam_bc = 6
+   campo_no_modulo_dentro_do_bc = nenhum                      <- layout diferente (hash no inicio)
+   inst_guarda_bc = +0x120                                    <- MESMO offset +0x120
+VERDICT CADEIAS=2
+```
+
+### Força real de cada uma (sem inflar)
+
+| cadeia | invariantes satisfeitas | quais |
+|---|---|---|
+| `Boot.client` | **2** | (a) `[inst+0x120] == bc` (âncora: valores do censo); (b) `[bc+0x0]` é ponteiro no **módulo** (`0x7FF7CDB86DF8`) |
+| `WeaponController` | **1** | (a) `[inst+0x120] == bc` — o objeto `bc` dele **não** tem ponteiro de módulo nos primeiros 0x40 |
+
+O critério do dono pede **2 cadeias × 3 invariantes**. Eu tenho **2 cadeias com 1–2**, então **D1 não está
+fechado** — e o que falta é nomeável: para `WeaponController`, o layout do objeto `bc` é diferente (primeiro
+qword = valor de hash, não ponteiro), então falta descobrir onde ele guarda o código.
+
+### O achado estrutural desta passada
+
+`inst_guarda_bc = +0x120` **nos dois scripts** — offset idêntico para instâncias diferentes. É uma
+regularidade de layout medida, e é o primeiro elo que liga, por **valor de censo**, um script do jogo à
+estrutura de bytecode dele.
+
+### Contraprova (obrigatória)
+
+```
+bc forjado (+1): slots_que_guardam_bc=0 · campo_no_modulo=nenhum · inst_guarda_bc=nao
+VERDICT SEM_CADEIA (fake)
+```
+
+Deslocar o `bc` em **1 byte** derruba **todas** as invariantes nos dois scripts. O scanner mede, não adivinha.
+
+## 21. Tabela de rotas (esta rodada)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D1 âncora por `bc` | **PARCIAL** | 2 cadeias (1 com 2 invariantes, 1 com 1) | **PASSEI** (fake → 0) |
+| D2 VMs por estado (temporal) | não executado | — | — |
+| D3 E3 data-only | não executado | — | — |
+| D4 F2-write | não executado | — | — |
+| D5 F1 `--profile client` | não executado | — | — |
+| D6 canônico verde | **aguarda decisão do dono** | `wave` 39/1 (ghost.nao_so_local, players=1) | — |
+
+## 22. Distância residual: **2/6 = 33,3%**
+
+Sem mudança: 1 (cliente em jogo e legível) e 2 (leitura de estado) verdes; canário, write, loader e
+script-na-VM por entrega nossa em zero. O `bc` me deu **âncora semântica por script** (nome real → estrutura
+de bytecode), que é pré-requisito de E2/E3, mas ainda não é entrega.
