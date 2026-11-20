@@ -9,7 +9,9 @@
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 PASS=0; FAIL=0; SKIP=0
-OUT=${MCP_OUT:-C:/hv/run_tests_mcp.txt}
+OUT=${HV_MCP_GATE_LOG:-C:/hv/verify_mcp_gate.txt}
+# O log do gate NAO pode ser o mesmo arquivo do stdout da suite: run_tests.sh redireciona a saida da suite
+# para MCP_OUT, e com o mesmo caminho o gate era truncado ("gate nao publicou RESULTADO-MCP (exit 0)").
 NODE=${NODE:-node}
 SRV=${HV2MCP_SERVER:-C:/hv/hv2mcp/server.js}
 GATE=roblox/mcp/mcpgate.js
