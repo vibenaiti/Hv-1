@@ -169,3 +169,68 @@ Três fatos medidos:
 
 **0/6 = 100%.** Números desta continuação: 2 chamadores diretos, 1 procedência de `rcx` identificada
 (`[reg+0x68]`), 76 MB varridos, RVA confirmado estável entre sessões.
+
+## R1 (pilha viva) — controle positivo FALHOU, e o número decisivo no cliente é 0/558
+
+### Controle positivo: 3 causas medidas em sequência
+
+1. **Enumerou 1 thread** quando os dois trabalhadores já tinham saído:
+   `STK pid=30712 threads=1 ... CONTROLE_FALHOU hits=0`. Causa: a função sintética rodava ~3 s; o scanner
+   chegou depois. → alarguei a janela para ~60 s.
+2. **Com 3 threads, 0 quadros**: eu passava `base = 0x140000000` fixo e o executável é **realocado por ASLR**
+   (base real medida: `0x7FF631310000`, tamanho `0x28000`). Base fixa = nenhum retorno dentro do módulo. →
+   passei a obter a base do próprio processo.
+3. **Com a base certa: 8 quadros válidos, 0 controle**: o slot de sombra `[rsp+8]` não continha o argumento, e
+   buscar o **valor** do argumento em 8 KB de pilha também não achou. Causa provável: o compilador mantém os
+   argumentos em **registradores** (`rsi`/`rbx`) sem derramar para a pilha — então "slot de sombra" e
+   "valor na pilha" **não são critérios garantidos** para uma função de 3 argumentos.
+
+**Pela regra da ordem, o veredito de R1 é `INSTRUMENTO_INVALIDO`** — não "0 candidatos". Registro assim.
+
+### Mesmo inválido, a medição no cliente (o número que a ordem pede)
+
+```
+STK pid=28696 threads=115 modulo=[0x7FF7C6BC0000,0x7FF7CFF28000)
+STK pid=28696 quadros_validos=558 shadow_para_heap=382
+STK pid=28696 VERDICT QUADROS=558
+retornos no caminho conhecido (0x2584460 erro / 0x25851A0 thunk): 0
+RVAs de retorno mais frequentes: 0x71EB31C (2x), 0x72F68C4, 0x71FE0DA, 0x6F551D, 0xD8BF
+```
+
+**558 quadros válidos em 115 threads, e ZERO retornos no caminho conhecido.** Nenhum RVA se repete mais de
+duas vezes — ou seja, não há pilha de VM em execução Lua neste estado (cliente parado no menu), coerente com
+tudo que medi antes: 0 protos, 0 scripts, threads com RIP em `ntdll`.
+
+### Rotas
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| R1 pilha viva | `INSTRUMENTO_INVALIDO` | 558 quadros, 371–382 slots, **0 no caminho** | **FALHEI** (3 causas medidas) |
+| R2 validação cruzada | não executada | — | depende de R1 |
+| R3 dívida do R3 | não executada nesta rodada | — | pendente |
+| R4 ambiente | **bloqueada (dono)** | `--mode scripts` = 0 | — |
+
+### Decisão que eu apresento ao dono (é o caso que a ordem define)
+
+A ordem diz: se R1 falhar em todas as threads, parar de perseguir E2 por varredura e declarar F3 inviável
+por data-only **neste estado de ambiente**, com o número. O número é: **0 quadros com retorno no caminho
+conhecido em 558 quadros e 115 threads**, com a ressalva de que o instrumento de R1 não passou no controle.
+
+Somando o que já foi medido nesta e nas rodadas anteriores:
+
+- 0 scripts (`--mode scripts`), 0 `Proto` com chunk name imprimível (46 MB, controle aprovado);
+- 0 donos para a tabela de nomes (68 MB, controle aprovado);
+- 12–15 "candidatos" estruturais **não confirmados** pelo teste temporal (14 de 15 imóveis em 2 s);
+- agora: 0/558 quadros no caminho de código conhecido.
+
+**Conclusão honesta**: por varredura data-only, neste estado (menu, sem place), a VM do cliente **não está
+exposta** aos caminhos que eu consigo medir. Isso não é "impossível em absoluto" — é "inviável com o
+ambiente como está", e o destravador é único: **entrar no place `97927337336367` (R4)**, que liga 4 das 6
+pré-condições de uma vez e torna mensurável a invariante "nome de script real" que nunca pôde nem ser
+tentada.
+
+Não caio para Track A e não chamo stub de entrega.
+
+### Distância residual
+
+**0/6 = 100%.**

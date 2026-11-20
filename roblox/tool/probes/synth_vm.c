@@ -9,6 +9,27 @@
 #include <stdio.h>
 #include <string.h>
 
+// v1.36 R1: funcao "identica por fora" a de erro do Luau — 3 argumentos, mesma convencao.
+// Volatile nos parametros + noinline para o compilador NAO dobrar os registradores.
+__declspec(noinline) unsigned long long synth_errorlike(unsigned char* estado, const char* fmt, unsigned long long extra) {
+    volatile unsigned char* e = estado;
+    volatile const char* f = fmt;
+    volatile unsigned long long x = extra;
+    unsigned long long acc = (unsigned long long)(uintptr_t)e + (unsigned long long)(uintptr_t)f + x;
+    for (int i = 0; i < 600; i++) {           // mantem o quadro vivo por ~60 s (janela do controle)
+        acc += (unsigned long long)(uintptr_t)e;
+        Sleep(100);
+    }
+    return acc;
+}
+
+static DWORD WINAPI synth_thread(LPVOID p) {
+    unsigned char* L = (unsigned char*)p;
+    volatile unsigned long long r = synth_errorlike(L, "stack overflow", 0x1234);
+    (void)r;
+    return 0;
+}
+
 int main(int argc, char** argv) {
     int secs = (argc > 1) ? atoi(argv[1]) : 120;
     // L e l_G em memoria RW nossa
@@ -67,6 +88,18 @@ int main(int argc, char** argv) {
     printf("SYNTH pid=%lu proto=0x%llX source=\"@SynthScript\"\n",
            GetCurrentProcessId(), (unsigned long long)(uintptr_t)PR);
     fflush(stdout);
+
+    // v1.36 R1: funcao "identica por fora" a de erro (3 args: estado, fmt, extra) chamada de 2 threads.
+    // Controle positivo do scanner de PILHA: o scanner tem de achar o 1o argumento (L) nos 2 quadros.
+    {
+        HANDLE t[2];
+        for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, synth_thread, L, 0, NULL);
+        Sleep(2500);
+        printf("SYNTH pid=%lu threads_chamando=%d L_esperado=0x%llX\n",
+               GetCurrentProcessId(), 2, (unsigned long long)(uintptr_t)L);
+        fflush(stdout);
+        WaitForMultipleObjects(2, t, TRUE, 60000);
+    }
     fflush(stdout);
     Sleep((DWORD)secs * 1000);
     return 0;
