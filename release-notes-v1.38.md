@@ -692,3 +692,94 @@ Zero: canário com efeito externo, write no cliente, loader aceita o blob, scrip
    diferente do `Boot.client`).
 2. D2/D3 (temporal e E3 data-only), D4 (write) e D5 (F1 `--profile client`): não executados.
 3. Bump: não feito (sem aceite de E3).
+
+## 27. D5 (F1) — **6/6 contra o cliente vivo**, com os números do bait
+
+```
+HV_BRIDGE_TARGET_PID=30500 bash roblox/tool/verify-bridge.sh --profile client --no-build
+PASS alvo externo vivo (1)
+PASS client: canal UM no pid do alvo (0)
+PASS client: 4/4 servicos no heap do alvo (sem heap=host) (0)
+PASS client: CFrame escrito e relido em Part criada pelo bait (0)
+PASS client: latency_samples >= 1 (sim)
+PASS client: delta_ms > 0 (origem = evento do alvo) (sim)
+TOTAL: 6 pass, 0 fail, 0 skip        rc=0
+```
+
+E os valores por trás dos checks (log do bait):
+
+```
+SERVICE pid=23604 name=Workspace         ok=true host_heap=false v=Workspace (0x2769E11A8D0)
+SERVICE pid=23604 name=ReplicatedStorage ok=true host_heap=false v=ReplicatedStorage (0x276AD672FF0)
+SERVICE pid=23604 name=RunService        ok=true host_heap=false v=Run Service (0x2769E4621F0)
+CFRAME  pid=23604 created=true write=true readback=true
+LATENCY pid=23604 origin=client_event playeradded=1 samples_after=1 delta_ms=0.305
+V131 CLIENTPROF pid=23604 services=4/4 cframe=true readback=true events=1 latency_samples=1 delta_ms=0.305
+```
+
+**F1 (bridge vivo) medido contra o cliente**: 4/4 serviços no heap **do cliente** (zero `heap=host`) e
+latência de **0,305 ms** de evento **emitido pelo alvo**. Sem spawn/kill do alvo (o cliente é o alvo).
+
+## 28. D4 (F2-write) — medido 3/3 e **reprovado no critério**, com a causa exata
+
+Bait novo: `roblox/tool/baits/d4_write2.luau` (2 Parts, CFrame com offset conhecido, readback comparado nos 3
+componentes, e o tag de heap exigido).
+
+```
+--- run 1 / 2 / 3 (identicos) ---
+WRITE pid=NNNNN ws=Workspace (0x2769E11A8D0)
+WRITE pid=NNNNN part1 ref=0x7FF702A83DD0 host_heap=true write=true readback=true want=(11,22,33)  match=true
+WRITE pid=NNNNN part2 ref=0x7FF702A84088 host_heap=true write=true readback=true want=(-44,55,66) match=true
+D4 SUMMARY pid=NNNNN parts_ok=0/2 host_heap_zero=false
+```
+
+Leitura honesta:
+
+- **O `Workspace` é o do cliente** (`0x2769E11A8D0`, o mesmo VA que a régua ancorada resolveu) — o roteador
+  está no heap certo.
+- **`write=true readback=true match=true` 3/3**: a escrita de CFrame e a leitura de volta conferem, exatamente,
+  nos três componentes.
+- **Mas as Parts criadas pelo bait nascem no HEAP DO HOST** (`0x7FF702A83DD0`, `host_heap=true`) — então
+  `host_heap_zero=false` e o critério do dono (**zero heap=host**) **reprova**. 3/3 reprovado.
+
+### Causa (medida) e correção nomeada
+
+`B.create_instance(...)` constrói o objeto no heap do host (comportamento já documentado desde a v1.31). Para
+escrever em **Parts que já existem no place** seria preciso um acessor que **envolva uma instância do cliente
+por VA** em Lua. A Ponte **não** tem isso hoje:
+
+- `__va` existe apenas nos **proxies de sinal** (`sig_proxy_connect` lê `__va` do próprio table);
+- `adopt` é **específico de PlayerGui** (reparenta para `PlayerGui`, não é um wrapper genérico);
+- não há `from_va`/`wrap`/`child` registrados na API da Ponte.
+
+Correção concreta (próximo passo, uma função): registrar `B.from_va(va)` que empurra um proxy para o VA dado
+(usando o mesmo caminho `push_instance`), e então o bait de D4 escreve em **duas Parts existentes** do place
+— aí o critério "zero heap=host" passa a ser testável de verdade.
+
+## 29. Tabela de rotas (esta rodada)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D5 F1 `--profile client` | **FECHADO** | **6/6**, `services=4/4`, `delta_ms=0.305` | **PASSEI** |
+| D4 F2-write | **REPROVADO no critério** | `match=true` 3/3, mas `host_heap=true` → `host_heap_zero=false` | **FALHEI** (com causa medida) |
+| — | canônico (HEAD anterior) | `EXIT=0`, 14 suítes, 651 pass, `verify-all 14/0/0` | — |
+
+## 30. Distância residual: **3/6 = 50%**
+
+| # | pré-condição | estado | sustentação |
+|---|---|---|---|
+| 1 | cliente em jogo e legível | **1** | gate + probe + CLI |
+| 2 | leitura de estado no cliente | **1** | P/W/C 3/3 == sonda; censo de 14 scripts; âncora por `bc` |
+| 3 | **bridge vivo no cliente (F1)** | **1** | 6/6, 4/4 serviços heap=client, latência 0,305 ms do alvo |
+| 4 | write no cliente (F2) | 0 | `match=true` mas em heap do host; falta `from_va` |
+| 5 | loader aceita o blob | 0 | — |
+| 6 | script na VM do cliente (entrega) | 0 | — |
+
+Primeiro **3/6**: a pré-condição 3 (F1) passa a estar sustentada por medição contra o cliente, não por bancada.
+
+## 31. O que NÃO foi entregue
+
+- D4 no critério (precisa do acessor `from_va`; a escrita em si já está provada 3/3).
+- D6/E3 (entrega data-only com efeito externo) e D5 temporal de E2.
+- Canônico re-rodado **depois** desta rodada de D5/D4: ainda não (a última execução verde foi no HEAD
+  anterior a estes dois baits novos).
