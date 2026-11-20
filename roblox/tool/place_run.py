@@ -75,6 +75,8 @@ def main():
     ap.add_argument("--wait", type=float, default=20.0)
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--console-pattern", default="")
+    ap.add_argument("--console-grep", default="",
+                    help="regex: devolve em console_hits as linhas do console que casam (limite 900 chars)")
     ap.add_argument("--out", default="C:/hv")
     ap.add_argument("--init-wait", type=float, default=6.0)
     ap.add_argument("--client", action="store_true",
@@ -192,15 +194,16 @@ def main():
     except OSError:
         pass
 
+    evd = None
     is_client = None
     user_id = None
     nonce = ""
     if new_lines:
         try:
-            ev = json.loads(new_lines[-1].split("\t")[-1])
-            is_client = ev.get("is_client")
-            user_id = ev.get("user_id")
-            nonce = ev.get("nonce", "")
+            evd = json.loads(new_lines[-1].split("\t")[-1])
+            is_client = evd.get("is_client")
+            user_id = evd.get("user_id")
+            nonce = evd.get("nonce", "")
         except Exception:
             pass
 
@@ -236,11 +239,19 @@ def main():
     else:
         code, errname = 4, "EFEITO_NAO_OBSERVADO"
 
+    hits = ""
+    if a.console_grep:
+        import re as _re
+        try:
+            hits = " | ".join(ln for ln in cons.splitlines() if _re.search(a.console_grep, ln))[:900]
+        except Exception:
+            hits = ""
+
     res = {"ok": ok, "modo": ("client" if a.client else "server"), "name": name,
            "parent": parent_name, "sha_src": sha_src[:32], "sha_readback": sha_read[:32], "same": same,
            "events": new_events, "is_client": is_client, "user_id": user_id, "nonce": nonce,
-           "origem_ok": origem_ok, "console_head": cons[:200].replace("\n", " | "),
-           "play": (s1[:50] + "/" + s2[:50]), "wall_ms": int((time.time() - t0) * 1000),
+           "origem_ok": origem_ok, "payload": evd, "console_head": cons[:200].replace("\n", " | "),
+           "console_hits": hits, "play": (s1[:50] + "/" + s2[:50]), "wall_ms": int((time.time() - t0) * 1000),
            "script": src_path, "exit": code, "error": errname}
     print(json.dumps(res, ensure_ascii=False))
     return code

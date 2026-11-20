@@ -79,3 +79,20 @@ C:\hv\hv2ctl-place-run.bat roblox/tool/baits/relay_client.lua --client     --als
 - Medido: cliente 3/3 (`is_client=true`, `user_id=4960247074`, `exit 0`) · servidor 1/1 (`is_client=false`,
   `user_id=0`, `exit 0`) · negativo de sintaxe `exit 3`.
 - **Limpe antes de medir**: scripts de rodadas anteriores geram eventos extras (o JSON traz o último evento).
+
+## v1.54 — o projeto do dono rodando na VM do cliente (medida com CONTROLE)
+
+```bash
+C:/hv/hv2ctl-place-run.bat roblox/tool/baits/owner_client.lua --client     --also-server roblox/tool/baits/owner_server.lua --wait 45 --clean     --console-grep "OWNER|Script Error|HVClient"
+C:/hv/hv2ctl-place-run.bat roblox/tool/baits/owner_control.lua --client     --also-server roblox/tool/baits/owner_server.lua --wait 45 --clean   # CONTROLE (sem o bundle)
+```
+- `owner_client.lua` e `owner_control.lua` sao gerados por `roblox/tool/gen_owner_v154.py` a partir do bundle
+  darklua do projeto (`Wave/Projects/123/src/_t.lua`, 54.102 B).
+- O harness espera o `PlayerGui` do lugar **assentar** (2 leituras iguais, 0,5 s de passo, teto 20 s), tira
+  snapshot, roda o corpo e reporta o **DELTA** por classe + `new_guis` + `ret_type`.
+- **O controle e' obrigatorio**: a UI do lugar nasce nos primeiros ~650 ms do spawn (medido: antes=2 -> depois=558,
+  `HUD_Unificada`/`Bag_Inventario`), entao um inventario global mede o jogo, nao o script.
+- Medido (place 70436455086277): projeto **delta 21 nos / 1 ScreenGui (`Glorybound_Refined_UI` enabled=true),
+  antes 558 -> depois 579, corpo 5.034 ms, ret=table**; controle **delta 0, 558 -> 558, 117 ms, ret=nil**.
+  Origem `is_client=true` / `user_id=4960247074` / `exit 0` nas duas.
+- Saida do JSON ganhou `payload` (relatorio do cliente) e `console_hits` (`--console-grep`).
