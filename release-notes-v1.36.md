@@ -376,3 +376,45 @@ dessa função. Ressalva declarada: 48% das páginas recusam leitura (cifradas) 
 **0/6 = 100%.** Três classes independentes de busca de código (chamador direto, contagem indireta, xref de
 dados) foram medidas nesta rodada; a única classe ainda não tentada é o heap para xref de dados, e o
 destravador de ambiente continua sendo o mesmo.
+
+## R3'' complemento — xref de dados no HEAP: 999.044 páginas, 0 ocorrências
+
+O gap que eu tinha declarado como não feito, medido:
+
+```
+PXR pid=28696 scope=heap alvo=0x7FF7C9144460 paginas=999044 ocorrencias=0
+PXR pid=28696 VERDICT SEM_XREF_DE_DADOS
+```
+
+**999.044 páginas ≈ 3,9 GB de heap RW privado varridos, e nenhuma ocorrência** do endereço da função de erro.
+Com isso a classe "xref de dados" está completa nos dois escopos:
+
+| escopo | páginas | ocorrências |
+|---|---|---|
+| módulo | 19.616 legíveis (de 37.736) | **0** |
+| heap RW privado | 999.044 | **0** |
+| **controle positivo (sintético)** | 40 | **2** (os plantados) |
+
+### Leitura (e ela é firme, porque tem controle)
+
+O endereço da função de erro **nunca é guardado como ponteiro** em nada legível — módulo nem heap. Ela só é
+alcançada por **`e8` relativo**, de 2 sítios. Isso fecha a hipótese "a VM aciona o erro por tabela/vtable" e
+reforça o que o R3 direto já dizia: o caminho existe, é curto (2 chamadores), e não passa por ponteiro
+armazenado.
+
+Consequência prática para E3 (entrega): não há tabela de funções da VM que eu possa reaproveitar como
+"slot de entrega" — o que elimina, com número, a variante "substituir um ponteiro de função numa vtable".
+
+### Todas as classes de busca de código da v1.36, medidas
+
+| classe | escopo | resultado | controle positivo |
+|---|---|---|---|
+| chamador direto (`e8`) | módulo, 19.601 páginas | **2** chamadores (1 via `[reg+0x68]`) | **PASSEI** |
+| chamada indireta (contagem) | módulo, 51,8% | **2.204** sites | sem alvo (declarado) |
+| xref de dados | módulo, 19.616 páginas | **0** | **PASSEI** |
+| xref de dados | heap, 999.044 páginas | **0** | **PASSEI** |
+| pilha viva | 115 threads, 558 quadros | **0** retornos no caminho conhecido | **FALHEI** (INSTRUMENTO_INVALIDO) |
+
+### Distância residual
+
+**0/6 = 100%.**
