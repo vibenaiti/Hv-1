@@ -23,6 +23,7 @@ __declspec(noinline) unsigned long long synth_errorlike(unsigned char* estado, c
     return acc;
 }
 
+static unsigned long long g_fnptr[2];
 static DWORD WINAPI synth_thread(LPVOID p) {
     unsigned char* L = (unsigned char*)p;
     volatile unsigned long long r = synth_errorlike(L, "stack overflow", 0x1234);
@@ -105,6 +106,12 @@ int main(int argc, char** argv) {
                    (unsigned long long)(uintptr_t)&synth_errorlike - b, b);
             fflush(stdout);
         }
+        // v1.36 R3': CONTROLE do scanner de XREF DE DADOS — guarda o ponteiro da funcao num array global
+        g_fnptr[0] = (unsigned long long)(uintptr_t)&synth_errorlike;
+        g_fnptr[1] = (unsigned long long)(uintptr_t)&synth_errorlike;
+        printf("SYNTH pid=%lu fnptr_array=0x%llX n=2\n",
+               GetCurrentProcessId(), (unsigned long long)(uintptr_t)g_fnptr);
+        fflush(stdout);
         WaitForMultipleObjects(2, t, TRUE, 60000);
     }
     fflush(stdout);

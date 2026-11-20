@@ -323,3 +323,56 @@ ainda não tentada.
 ### Distância residual
 
 **0/6 = 100%.**
+
+## R3'' — classe nova: XREF DE DADOS (quem guarda o ponteiro da função), com controle positivo
+
+Fechada também a lacuna que o "call rax" deixava: em vez de contar chamadas indiretas sem alvo, procuro o
+**valor** do endereço da função de erro (pointeiro em tabela/vtable) — que é como um caminho indireto é
+alcançável sem resolver o registrador.
+
+### Controle positivo (array global com o ponteiro plantado)
+
+`synth_vm.c` passou a guardar `&synth_errorlike` em `g_fnptr[2]`:
+
+```
+SYNTH pid=29448 erro_like_va=0x7FF792E61464 fnptr_array=0x7FF792E82B30 n=2
+PXR pid=29448 scope=module alvo=0x7FF792E61464 paginas_legiveis=40 de=96 ocorrencias=2
+PXR pid=29448   slot=0x7FF792E82B30 (offset_na_pagina=0xB30)
+PXR pid=29448   slot=0x7FF792E82B38 (offset_na_pagina=0xB38)
+PXR pid=29448 VERDICT XREF_DADOS_ENCONTRADO n=2
+```
+
+Encontrou **exatamente** as duas posições plantadas. **CONTROLE PASSOU.**
+
+### Cliente
+
+```
+PXR pid=28696 scope=module alvo=0x7FF7C9144460 paginas_legiveis=19616 de=37736 ocorrencias=0
+PXR pid=28696 VERDICT SEM_XREF_DE_DADOS
+```
+
+**Zero** ocorrências do endereço da função de erro nas **19.616 páginas legíveis** (de 37.736 = 52%). Leitura
+honesta: os 2 únicos chamadores são `e8` relativos, e **nenhuma tabela legível guarda o endereço absoluto**
+dessa função. Ressalva declarada: 48% das páginas recusam leitura (cifradas) — o ponteiro pode estar lá.
+
+### O que NÃO foi feito (declarado)
+
+- Varredura de **heap** para o mesmo ponteiro (3,9 GB, ~10 min): não executada nesta rodada. Sem ela, "0 xrefs
+  de dados" vale para o **módulo**, não para o processo.
+
+### Tabela de rotas consolidada (v1.36 completa)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| R1 pilha viva | `INSTRUMENTO_INVALIDO` | 558 quadros, **0** no caminho conhecido | **FALHEI** (3 causas) |
+| R2 validação cruzada | não executada | — | depende de R1 |
+| R3 chamadores diretos | 2 chamadores, 1 via `[reg+0x68]` | 19.601 páginas legíveis | **PASSEI** |
+| R3 indiretas (contagem) | 2.204 sites | 51,8% do módulo | sem alvo (declarado) |
+| **R3'' xref de dados** | **0 no módulo** | 19.616 páginas legíveis de 37.736 | **PASSEI** |
+| R4 ambiente | **bloqueada (dono)** | `--mode scripts` = 0 | — |
+
+### Distância residual
+
+**0/6 = 100%.** Três classes independentes de busca de código (chamador direto, contagem indireta, xref de
+dados) foram medidas nesta rodada; a única classe ainda não tentada é o heap para xref de dados, e o
+destravador de ambiente continua sendo o mesmo.
