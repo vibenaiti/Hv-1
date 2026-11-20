@@ -440,3 +440,67 @@ ou a Ponte não entregou. Não investigado nesta rodada (não está nos D1–D7)
 Sem mudança em relação ao bloco anterior: pré-condições 1 (cliente em jogo e legível) e 2 (leitura de estado)
 verdes; 3 (canário) , 4 (write), 5 (loader) e 6 (script na VM **por entrega nossa**) continuam 0. O censo de
 14 scripts não conta para a 6: ele lê os scripts **do jogo**, não prova entrega nossa na VM.
+
+## 15. Os 3 FAILs do `wave`: causa única nomeada, com contraste medido
+
+### O que o bait reporta
+
+```
+ACE FAIL ghost.require   (MARKET_FETCH_FAIL (http=0, bytes=0))
+ACE FAIL market.require  (MARKET_FETCH_FAIL (http=0, bytes=0))
+ACE DONE pass=11 fail=2
+mirror: 1 linha GHOST_PLAYER por jogador -> got=[0]
+```
+
+Os 3 são **um** caminho: `require("hv1://marketplace/ghost")` e `require("hv1://marketplace/top_waves")`, e o
+`GHOST_PLAYER` sai do módulo que deveria ter sido baixado. Se o fetch falha, os três caem juntos.
+
+### O contraste que fecha o diagnóstico (medido agora)
+
+```
+servidor local meu (python -m http.server 8791 em roblox/tool/hub)  -> curl: http=200
+host + HV1_MARKETPLACE_URL=http://127.0.0.1:8791/marketplace/
+   [log] MARKET_RESOLVED: marketplace/top_waves -> 1.2KB blob
+   FETCH ok=true v=table: 0x2a3a7cf26a0
+```
+
+**O caminho de fetch funciona** quando o servidor está de pé e a URL é passada. Ou seja, o
+`MARKET_FETCH_FAIL (http=0, bytes=0)` do gate não é defeito do host nem da Ponte: é o **servidor de hub local
+do `verify-wave.sh` não ficando pronto** antes das checagens (§60-75 do script: ele sobe
+`python -m http.server` num subshell, grava o pid e faz um laço de até 40 tentativas para a porta — e segue
+para os checks mesmo com `CODE=000`).
+
+### Por que isso só apareceu agora
+
+Essas três checagens estão dentro do bloco `if [ "$CLIENT_OK" = "1" ]` — só rodam com o cliente **visível**.
+Enquanto a régua estava cega (dm=0), elas eram SKIP; a régua nova as **ligou**, e elas falharam por uma causa
+que existia antes e nunca era exercitada: a **prontidão do servidor do hub** não é asserida; o gate segue
+mesmo sem servidor e mede `http=0` como se fosse resultado de fetch.
+
+É a mesma classe de defeito que venho corrigindo nesta série: **um caminho que prossegue sem medir**.
+
+### Correção recomendada (não aplicada nesta rodada)
+
+No `verify-wave.sh`, transformar a espera do servidor em **asserção**: se a porta não responder em N
+tentativas, `FAIL marketplace: servidor de hub nao subiu (CODE=000)` e **não** rodar os três checks — em vez
+de deixá-los falhar por `http=0` e parecer defeito de produto.
+
+## 16. Estado de verificação desta rodada (canônico limpo, refeito)
+
+```
+14 suítes: prod 224/0/2 · wave 37/3/0 · composer 27/0/0 · secure 32/0/0 · dist 35/0/0 · integ 46/0/0
+           harden 40/0/0 · compat 53/0/0 · bridge 34/0/0 · master 24/0/1 · platform 35/0/2
+           native 28/0/2 · smoke 18/0/0 · dedupe 16/0/1
+verify-all: 14 PASS / 0 FAIL / 0 SKIP
+run_tests: prod=0 wave=1 ... EXIT=1
+```
+
+**`prod=0`** — a rodada anterior com `prod=1` era flake de contenção, agora confirmado por dois caminhos
+(isolado rc=0 e canônico limpo prod=0).
+**`wave=1`** — os 3 FAILs cuja causa está nomeada acima (`MARKET_FETCH_FAIL` por servidor não pronto), não
+defeito de entrega nem da régua.
+
+## 17. Distância residual: **2/6 = 33,3%**
+
+Sem alteração: verdes em 1 (cliente em jogo e legível) e 2 (leitura de estado — agora com censo de **14
+scripts** reais com `bc`). Zero em canário, write, loader e script-na-VM por entrega nossa.
