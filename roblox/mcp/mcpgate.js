@@ -49,7 +49,14 @@ async function call(name, a, ms) {
   const txt = (r.result && r.result.content && r.result.content[0] && r.result.content[0].text) || '{}';
   try { return JSON.parse(txt); } catch (e) { return { __unparsed: txt }; }
 }
-const sha = (p) => { try { return crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'); } catch (e) { return null; } };
+// comparacao de deploy NORMALIZA line endings: o git converte LF->CRLF no checkout e o servidor implantado
+// fica em LF — comparar bytes crus daria divergencia por artefato de checkout, nao por codigo diferente.
+const sha = (p) => {
+  try {
+    const t = fs.readFileSync(p, 'utf8').split('\r\n').join('\n');
+    return crypto.createHash('sha256').update(t).digest('hex');
+  } catch (e) { return null; }
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
