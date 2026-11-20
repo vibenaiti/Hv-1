@@ -165,7 +165,12 @@ O `build-ui` produz `6ac662...` e o binário em uso é `21e270...` (a nota bate 
 FORMA COM BUILD (b5fc303, cliente em jogo):
   14 suites, 687 pass, 0 suite com fail
   verify-all: 18 PASS / 2 FAIL -> EXIT=1   (os 2 = os declarados acima)
-FORMA --no-build (este HEAD): ver seção 7 (números do run final desta rodada)
+FORMA --no-build (904cfd8, cliente em jogo, EXIT=0):
+  14 suites, 651 pass, 0 suite com fail
+  verify-all: 14 PASS / 0 FAIL / 0 SKIP        EXIT=0 (WALL_S=422)
+  prod 224/0/2 · wave 39/0/1 · composer 27 · secure 32 · dist 35 · integ 46 · harden 40
+  compat 53/0/0 · bridge 34/0/0 · master 24/0/1 · platform 35/0/2 · native 28/0/2
+  smoke 18/0/0 · dedupe 16/0/1
 ```
 
 ## 7. Tabela de rotas (v1.41)
