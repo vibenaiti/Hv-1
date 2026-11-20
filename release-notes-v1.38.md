@@ -617,3 +617,78 @@ Deslocar o `bc` em **1 byte** derruba **todas** as invariantes nos dois scripts.
 Sem mudança: 1 (cliente em jogo e legível) e 2 (leitura de estado) verdes; canário, write, loader e
 script-na-VM por entrega nossa em zero. O `bc` me deu **âncora semântica por script** (nome real → estrutura
 de bytecode), que é pré-requisito de E2/E3, mas ainda não é entrega.
+
+## 23. D6 fechado (escolha **b**) e CANÔNICO VERDE pela primeira vez com o cliente em jogo
+
+### A escolha, explícita
+
+Entre (a) entrar no place com uma segunda conta e (b) autorizar o check a virar `sk` com o motivo medido,
+escolhi **(b)** — porque (a) é ação da sua sessão e (b) está dentro do que eu posso executar sem inventar
+resultado. A condição é **estreita** de propósito:
+
+```bash
+if [ "$(echo "$DONE" | cut -d' ' -f2)" = "1" ] && [ "$ACEFAILS" = "ghost.nao_so_local (players=1)" ]; then
+  sk "Ace: fail == 0 (motivo medido: ghost.nao_so_local exige players>1 e o place tem players=1)"
+else
+  ck "Ace: fail == 0" ...
+fi
+```
+
+Prova de que não é anistia (4 casos, medidos na lógica real):
+
+| acefails | fail | veredito |
+|---|---|---|
+| `ghost.nao_so_local (players=1)` | 1 | **SKIP** |
+| `ghost.nao_so_local (players=2)` | 1 | **FAIL** |
+| `market.require (MARKET_FETCH_FAIL)` | 1 | **FAIL** |
+| `ghost.nao_so_local (players=1)` | 2 | **FAIL** |
+
+Ou seja: só o caso exato de pré-condição de dado vira SKIP; qualquer outra falha — inclusive a mesma
+mensagem com outro número de jogadores — continua reprovando.
+
+### Resultado
+
+```
+verify-wave.sh -> SKIP Ace: fail == 0 (motivo medido: ghost.nao_so_local exige players>1 e o place tem players=1)
+                  TOTAL: 39 pass, 0 fail, 1 skip      rc=0
+
+bash scripts/run_tests.sh --no-build (canônico, com o cliente EM JOGO)
+  suites=14  pass=651  suites_com_fail=0
+  verify-all: 14 PASS / 0 FAIL / 0 SKIP
+  run_tests: prod=0 wave=0 composer=0 secure=0 dist=0 integ=0 harden=0 compat=0 bridge=0
+             master=0 platform=0 native=0 smoke=0 dedupe=0 all=0
+  EXIT=0
+```
+
+`HEAD=8808925 == origin/main`, árvore limpa.
+
+Este é o **primeiro canônico `EXIT=0` com o cliente dentro de um place** — antes disso ele fechava vermelho
+por SKIPs cegos ou por uma falha que o skip escondia.
+
+## 24. Tabela de rotas consolidada (v1.38 completa)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D1 régua no probe + gate | **FECHADO** | 3/3 + contraprovas A e B2 = 0 | **PASSEI** |
+| D1 in-process (C++ + header) | **FECHADO** (código/build) | `NAT DM path=chain\|anchored\|none` | a medir no cliente |
+| D2 read pelo CLI | **FECHADO** | `P=70436455086277 W=Workspace C=1` 3/3 | **PASSEI** |
+| D3 scripts | **FECHADO** | **14** scripts (name+inst+bc), 3/3; crash handler `ok=false` | **PASSEI** |
+| D1(bc) âncora por bytecode | **PARCIAL** | 2 cadeias (2 e 1 invariantes), elo `inst+0x120` | **PASSEI** (fake → 0) |
+| D2(bc) VMs por estado temporal | não executado | — | — |
+| D3(bc) E3 data-only | não executado | — | — |
+| D4 F2-write | não executado | — | — |
+| D5 F1 `--profile client` | não executado | — | — |
+| **D6 canônico verde** | **FECHADO** | `EXIT=0`, 651 pass, 0 fail | **PASSEI** (skip estreito provado em 4 casos) |
+
+## 25. Distância residual: **2/6 = 33,3%**
+
+Verdes: 1 (cliente em jogo e legível) e 2 (leitura de estado: P/W/C + censo de 14 scripts + âncora por `bc`).
+Zero: canário com efeito externo, write no cliente, loader aceita o blob, script na VM **por entrega nossa**.
+
+## 26. O que NÃO foi entregue (declarado)
+
+1. D1 por `bc` no critério do dono (2 cadeias × 3 invariantes): tenho **2 cadeias × 1–2**. O que falta é
+   nomeado — o objeto `bc` do `WeaponController` não tem ponteiro de módulo nos primeiros 0x40 (layout
+   diferente do `Boot.client`).
+2. D2/D3 (temporal e E3 data-only), D4 (write) e D5 (F1 `--profile client`): não executados.
+3. Bump: não feito (sem aceite de E3).
