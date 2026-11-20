@@ -63,6 +63,9 @@ bool     read_classname(uint64_t inst, char* out, int maxn);
 // W2S via ViewMatrix do VisualEngine: 1 = dentro da tela; preenche sx/sy e o depth (w da view)
 bool     world_to_screen(float wx, float wy, float wz, float* sx, float* sy, float* depth);
 uint64_t datamodel();
+// v1.46: DataModel JA RESOLVIDO nesta sessao (0 se ainda nao). Nao dispara a varredura ancorada
+// de ~199 s: o envelope de sessao das primitivas usa este caminho barato.
+uint64_t datamodel_cached();
 
 // ---- log ----
 typedef void (*LogFn)(const char* line);

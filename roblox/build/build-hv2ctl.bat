@@ -17,6 +17,6 @@ set "SRC=%~dp0..\src"
 set "INC=/I"%SDK%\Include\%VER%\um" /I"%SDK%\Include\%VER%\shared" /I"%SDK%\Include\%VER%\ucrt" /I"%MSVC%\include""
 set "INC=%INC% /I"%HV_ROOT%\work-65e\src\products\mo_vanguard\inc" /I"%LUAU_ROOT%\VM\include" /I"%LUAU_ROOT%\Compiler\include" /I"%LUAU_ROOT%\Ast\include" /I"%LUAU_ROOT%\Common\include" /I"%LUAU_ROOT%\Bytecode\include" /I"%LUAU_ROOT%\Config\include" /I"%LUAU_ROOT%\Inliner\include" /I"%~dp0..\include""
 
-"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /std:c++17 /W3 /wd4996 /D_CRT_SECURE_NO_WARNINGS %INC% "%SRC%\hv2ctl.cpp" "%SRC%\rbx_core.cpp" "%SRC%\rbx_compiler.cpp" "%SRC%\\rbx_debugger.cpp" "%SRC%\\rbx_profiler.cpp" @%LUAU_OBJ%\objs.rsp /Fe"%OUT%" /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
+"%MSVC%\bin\Hostx64\x64\cl.exe" /nologo /O2 /MT /EHsc /std:c++17 /W3 /wd4996 /D_CRT_SECURE_NO_WARNINGS %INC% "%SRC%\hv2ctl.cpp" "%SRC%\hv2ctl_ops.cpp" "%SRC%\rbx_core.cpp" "%SRC%\rbx_compiler.cpp" "%SRC%\\rbx_debugger.cpp" "%SRC%\\rbx_profiler.cpp" @%LUAU_OBJ%\objs.rsp /Fe"%OUT%" /link /LIBPATH:"%SDKX64%\um\x64" /LIBPATH:"%SDKX64%\ucrt\x64" /LIBPATH:"%MSVC%\lib\x64" user32.lib
 if errorlevel 1 ( echo BUILD-FAIL & exit /b 1 )
 echo BUILD-OK %OUT%

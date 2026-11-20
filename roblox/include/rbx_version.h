@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.27"   // release do produto (v1.27 = "cands=0 era o Toolhelp + SEH registrado; DllMain roda e falta")
-#define RBX_CLI_VERSION      "1.27"
+#define RBX_EXECUTOR_VERSION "1.46"   // release do produto (v1.27 = "cands=0 era o Toolhelp + SEH registrado; DllMain roda e falta")
+#define RBX_CLI_VERSION      "1.46"

@@ -56,6 +56,8 @@ void log(const char* fmt, ...) {
     else       fprintf(stderr, "%s\n", line);
 }
 
+static uint64_t g_dm_cache = 0;   // v1.46: DataModel resolvido nesta sessao (cache explicito)
+
 bool     attached() { return ((g_kind == CHAN_HV || g_kind == CHAN_UM) && g_h != INVALID_HANDLE_VALUE && g_base != 0) || g_local_base != 0; }
 uint32_t pid()      { return g_pid ? g_pid : GetCurrentProcessId(); }
 uint64_t base()     { return g_base ? g_base : g_local_base; }
@@ -336,8 +338,7 @@ uint64_t datamodel() {
     // e a forma modulo->fake nao existe mais: 236 candidatos a fake, 0 apontados pelo modulo).
     // Fallback ANCORADO e nao-circular: placeId+universeId vem do LOG do proprio cliente, e o Workspace e'
     // validado por CONTEUDO (nome "Workspace"). Nada do esperado sai do proprio acerto.
-    static uint64_t cached = 0;
-    if (is_ptr(cached)) return cached;
+    if (is_ptr(g_dm_cache)) return g_dm_cache;
     uint64_t place = 0, game = 0;
     bool ids = hv_log_ids(&place, &game);
     if (getenv("HV_DM_DEBUG")) log("DM_DEBUG kind=%d h=%p ids=%d place=%llu game=%llu",
@@ -346,10 +347,13 @@ uint64_t datamodel() {
     if (ids) {
         uint64_t d = hv_dm_anchored(place, game);
         if (getenv("HV_DM_DEBUG")) log("DM_DEBUG scan=%llX", (unsigned long long)d);
-        if (is_ptr(d)) { cached = d; return d; }
+        if (is_ptr(d)) { g_dm_cache = d; return d; }
     }
     return 0;
 }
+
+// v1.46: leitura do cache sem disparar a varredura ancorada (envelope de sessao das primitivas).
+uint64_t datamodel_cached() { return is_ptr(g_dm_cache) ? g_dm_cache : 0; }
 
 // ---------------- execucao ----------------
 // Mensagem de erro de compilacao: quando o Parser consegue localizar, sai com linha (1-based) — e' o

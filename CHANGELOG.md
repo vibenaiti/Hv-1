@@ -48,6 +48,27 @@ Formato: versao, escopo, hashes medidos. Cada tag e' anotada; as notas longas vi
 
 
 
+## v1.46 - 2026-11-20 - "Primitivas forenses no MCP" (needle/chain/valid/offsets/threads/protmap/tick/diff + 16 tools)
+
+- `roblox/src/hv2ctl_ops.cpp` (novo): `needle` (chunk de 1 MiB, 470-524 MB/s, coverage + reread por hit),
+  `chain` (hops declarativos com protect/type por salto), `valid` (tstring/classname/proto/luatable/lua_state
+  + `--plant` com controle positivo E negativo), `offsets` (registro live|dead com a evidencia),
+  `threads` (CONTEXT_FULL, contraprova err=998, RIP por modulo, frame_mode pdata|rx_scan),
+  `protmap`, `tick` (bait de CFrame), `snap`/`diff`/`restore`, `smap`, `dm`, `ts`, `canon` (detached).
+- Envelope de sessao `{base, build, sid, dm, ts, exe}` em toda resposta; exit code nomeado
+  0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido; saida > 48 KiB vai para arquivo.
+- `rbx_core`: `datamodel_cached()` (leitura sem disparar a varredura ancorada de ~199 s).
+- `roblox/mcp/server.js` v2.4 (canonical; deploy em `C:\hv\hv2mcp\server.js`): 45 tools, `hv_batch`
+  (ate 32 comandos numa chamada), `hv_canon`, `hv_probes` (7 instrumentos promovidos), exit code propagado,
+  spill de saida grande para `C:\hv\hv2out`.
+- Achado: o Hyperion zera `DataDirectory[3]` (ExceptionTable) na imagem mapeada **e** no arquivo —
+  `.pdata` indisponivel por cabeca PE neste build; stack scan declara `frame_mode`.
+- Defeito corrigido: `canon` herdava o pipe de stdout do chamador e travava o comando ate' o fim da suite
+  (agora `STARTUPINFOEX` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`).
+- Medido nesta sessao (`sid=1DD78A64366A643`, cliente em menu): `protmap` 46 ms; `needle` 573 MB em 1219 ms
+  (0.951 de cobertura, 123 hits); `threads` 121 threads em 31 ms com `unaligned_err=998`; `snap` 5897 regioes
+  em 85 ms; `diff` 0 paginas RX novas / 0 protect_changes; MCP: 45 tools, bateria de 15 chamadas em 2,3 s.
+
 ## v1.11 - 2026-11-18 - "Wave Platform" (cloud delta sync, analytics dashboard, marketplace versionado)
 
 - Numeracao: pedido rotulado v2.0 pela terceira vez; a v2.0 do repo ja' existe (linha M/O 2.0) e o

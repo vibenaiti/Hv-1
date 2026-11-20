@@ -1,0 +1,158 @@
+# HV-2 / MCP v1.46 — primitivas forenses no `hv2ctl` e 16 novas tools no MCP (medido contra o cliente vivo)
+
+Escopo desta rodada: transformar em **instrumento** o que antes era probe solto. Tudo abaixo foi medido
+nesta sessao (`sid=1DD78A64366A643`, `build=pe-4F25C703-154566656`, `pid=30500`), com o cliente em
+**menu** (DataModel NAO resolvido) — e por isso varias primitivas devolvem `sem_premissa` de proposito em
+vez de 0 silencioso. Onde a premissa nao existe, o veredito diz qual e'.
+
+Local: `roblox/src/hv2ctl_ops.cpp` (novo, 1 arquivo), `roblox/src/hv2ctl.cpp` (dispatch),
+`roblox/src/rbx_core.cpp` (`datamodel_cached`), `roblox/mcp/server.js` (novo, canonical; o deploy e'
+`C:\hv\hv2mcp\server.js`).
+
+## 1. Contrato comum (vale para toda primitiva)
+
+| item | medido |
+|---|---|
+| envelope `sess` em 100% das respostas | `{base, build, sid, pid, dm, ts, age_s, exe}` |
+| `build` | PE `TimeDateStamp`+`SizeOfImage` = `pe-4F25C703-154566656` (o Fishstrap **nao** tem `Versions\version-<hash>`: derivar do caminho dava `WindowsPlayer`/`Local`, inutil como id) |
+| `sid` | FILETIME de criacao do processo — distingue rejoin (o erro caro: publicar numero de outra sessao) |
+| exit code nomeado | `0=ok` `3=sem_premissa` `4=falso_positivo` `5=instrumento_invalido` |
+| saida grande | > 48 KiB vai para `C:\hv\hv2out\*.json` e a linha traz `{truncated, bytes, log}` |
+| `--json` | todas as primitivas ja' sao JSON de uma linha; `--max`, `--max-bytes`, `--cap` explicitos |
+
+## 2. `hv_needle` — agulha em lote
+
+Varre regioes legitimas em chunks de **1 MiB** (`ReadProcessMemory` grande), conta cobertura e re-le cada hit.
+
+```
+hv2ctl needle 0000BCC6F77F0000 --type hex --max 5 --max-bytes 600000000
+  hits=123  coverage=573.2/602.8 MB (0.951)  reads_ok=539 reads_fail=200
+  chunk=1048576  ms=1219  -> 470 MB/s     (reread_ok=true em todos os 5 slots devolvidos)
+```
+
+Mesma varredura com teto de 300 MB: **287 MB em 547 ms = 524 MB/s**. Os slots vem com
+`{va, region, protect, type, reread_ok}`; `type=qword|hex|str`, `--prot rw|rx`, `--mem private|image`,
+`--align`, `--tick ms` (mantem o cliente em tick durante a varredura).
+
+## 3. `hv_chain` — cadeia declarativa
+
+```
+hv2ctl chain 0xA2B5BDA000 +0x18 +0x10      (PEB -> Ldr -> InLoadOrderModuleList)
+  hop0 va=0xA2B5BDA018 protect=RW type=private readable=true hex=C0C4D5B9FD7F0000
+  hop1 va=0x7FFDB9D5C4D0 protect=RW type=private readable=true hex=E036469175020000
+  final=0x275914636E0   verdict=ok   ms=23
+```
+
+Sufixos: `+0x78:u32` (le e para), `+0x78:hex32` (bytes). Salto ilegivel → `sem_premissa` com
+`failed_hop=N` (exit 3), nunca cadeia meio-lida passando por boa.
+
+## 4. `hv_valid` / `hv_ts` — validador plugavel com controle positivo
+
+```
+hv2ctl valid tstring 0xA2B5BDA000 --plant
+  accepted=false
+  control={plant_va:0x27A049A0000, positive_accepted:true, negative_rejected:true}
+  instrument_validated=true   verdict=sem_premissa   (exit 3)
+```
+
+Regra embutida: **sem controle positivo nao existe veredito negativo** — sem `--plant` o retorno e'
+`instrumento_invalido` (exit 5), que era exatamente o custo da ROTA A (len de TString em `+0x0C`, nao `+0x10`).
+O validador `tstring` testa **as duas regras** e diz qual fechou (`len@0x0C,data@0x10` ou
+`len@0x10,data@0x14`), alem de exigir NUL em `data+len`.
+
+Validadores: `tstring`, `classname`, `proto` (inv: `k<sizek`, `code` em pagina executavel, `0<sizecode<8 MiB`,
+offsets declarados por `--k/--sizek/--code/--sizecode`), `luatable`, `lua_state`.
+
+## 5. `hv_offsets` — registro de offsets medidos (live|dead + evidencia)
+
+```
+hv2ctl offsets check OFF_TS_PTR,OFF_DM_SCRCTX,OFF_DM_PLACEID,OFF_FDM_PTR    (ms=37)
+  OFF_TS_PTR    0x8F1E408  *(0x7FF7CFADE408)=0x3A588126B166A5CC  dead  "nao e' ponteiro"
+  OFF_DM_SCRCTX 0x440      va=0x0  unknown  "sem base (dm nao resolvido)"
+  OFF_DM_PLACEID 0x1A0     va=0x0  unknown  "sem base (dm nao resolvido)"
+  OFF_FDM_PTR   0x8F8E968  *(0x7FF7CFB4E968)=0xB158B90A51253D41  dead
+  live=0 dead=2 unknown=2  verdict=sem_premissa (exit 3)
+```
+
+`offsets record NAME=VA` grava em `C:\hv\hv-offsets.jsonl` com `{base, build, sid, ts}`;
+`offsets list` devolve o registro. Tabela embutida: TS_PTR/TS_MAXFPS/TS_JOBS_*/DM_*/FDM_*/VE_PTR/INST_*/SCR_*/PART_PRIM/PRIM_POS/HUM_WALKSPEED.
+
+## 6. `hv_threads` — CONTEXT_FULL com contraprova
+
+```
+hv2ctl threads --max 3 --stack-words 128     count=121 returned=3 ms=31
+  counterproof={unaligned_err:998, expected:998, ok:true}
+  pdata={entries:0, loaded:false, why:"dd3 ... rva=0x0 size=0"}
+```
+
+**Achado que muda o que se pode afirmar:** o Hyperion zera o `DataDirectory[3]` (ExceptionTable) **na
+imagem mapeada E no arquivo** (`base+0x1F0 = 00000000 00000000`; nenhuma secao chamada `.pdata`); a tabela
+`.pdata` nao esta' disponivel por cabeca PE. Por isso o stack scan declara `frame_mode`:
+`pdata` quando a tabela existe (validando cada candidato contra um `RUNTIME_FUNCTION`) e `rx_scan`
+quando nao existe (candidato = qword da pilha que cai em faixa RX de modulo). Numero de frames sem o
+`frame_mode` ao lado e' ambiguo — e era o que a sessao anterior publicava.
+
+## 7. `hv_protmap` / `hv_diff` / `hv_snap` / `hv_restore`
+
+```
+hv2ctl protmap --free --min-mb 64   ms=46
+  commit/private/RW 1709 MB (812 regioes) | commit/mapped/RW 407 MB | commit/image/RX 115 MB (108)
+  commit/image/R 86 MB (328) | reserve/private 60795 MB (543) | free 134153763 MB (199)
+
+hv2ctl snap --file s1.json    regions=5897  ms=85
+hv2ctl diff --file s1.json    same_session=true new_rx_regions=0 new_rx_bytes=0
+                              gone_pages=0 protect_changes=0   verdict=ok
+```
+
+`diff` recusa snapshot de outra sessao (`same_session=false` → exit 3). `snap --parts` guarda
+`{name, inst, prim, pos[3], rot[3]}` do personagem e `restore` **confere nome+classe+Primitive VA antes de
+escrever** (o footgun do `d4_existing2`, que deslocou 2 Parts, era escrever sem essa conferencia).
+
+## 8. `hv_tick` — cliente em tick durante a medicao
+
+Bait de CFrame no `Primitive` do HumanoidRootPart, 16 ms por iteracao:
+```
+hv2ctl tick --ms 800  ->  iters=27  ms=828  prim=0x0   (menu: sem Player.Character nao ha' bait)
+```
+
+## 9. `hv_canon` — canonico detached (o agregado nao cabe no foreground)
+
+```
+hv2ctl canon            -> {pid:28680, log:"C:\hv\hv2out\canon.log", cwd:"C:\Users\Administrator\work\hv-1"}
+hv2ctl canon --status   -> {running:true|false, suite_exit:N, progress:[ultimas 4 linhas]}
+```
+
+**Defeito encontrado e corrigido durante a rodada:** com `bInheritHandles=TRUE` o filho herdava tambem o
+pipe de stdout do chamador, e `hv2ctl canon | tail -1` (e o MCP) ficavam presos ate' a suite terminar
+(medido: 120 s de travamento com o log ja escrito). Correcao: `STARTUPINFOEX` +
+`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` com **apenas** o handle do log.
+
+## 10. MCP (`server.js` v2.4)
+
+| item | medido |
+|---|---|
+| tools | **45** (`tools/list`) |
+| novas | `hv_smap hv_dm hv_needle hv_chain hv_valid hv_ts hv_offsets hv_threads hv_protmap hv_tick hv_snap hv_diff hv_restore hv_batch hv_canon hv_probes` |
+| bateria de 15 chamadas numa conexao | **2,3 s** total (`hv_smap` 106 ms, `hv_needle` 570 ms, `hv_threads` 62 ms, `hv_diff` 68 ms, `hv_batch` 204 ms, ...) |
+| exit code | propagado como veio (3/4/5 nao viram "erro de transporte") |
+| saida grande | `{truncated, bytes, log, preview}` em vez de centenas de KB no contexto |
+| `hv_batch` | ate 32 comandos por chamada, `budget_ms`, veta `exec/write/inject/canon` |
+
+`hv_probes` promove os 7 instrumentos reaproveitados em 6 rodadas: `aob_info`, `aob_dm`, `aob_scan`,
+`aob_strings`, `client_ready`, `d2_l80`, `d4_ext_verify` (rodam com o python do Blender e devolvem
+`stdout_tail` + caminho do log). Medido: `aob_info` → `{ok:true, pid:30500, modules:118}` em 57 ms.
+
+## 11. Pontos fracos declarados
+
+1. **DataModel morto nesta sessao** (cliente em menu): `dm_cheap=0x0`. Tudo que depende de DM
+   (`hv_dm`, `snap --parts`, `offsets check` das linhas `dm`, bait do `tick`) devolve `sem_premissa`, nao 0.
+2. **`.pdata` ausente** (Hyperion) → `frame_mode=rx_scan` e' heuristica; nao e' unwinding tabela-a-tabela e
+   nao prova ausencia de frame por si so'.
+3. `hv_needle` respeita `--align` (default 8 para qword): agulha desalinhada exige `--align 1` (6x mais lento).
+4. `proto`/`luatable`/`lua_state` usam offsets **declarados** (defaults) — a invariante e' falsificavel, mas o
+   offset em si ainda nao foi medido nesta build; o controle plantado cobre `tstring` e `classname`.
+5. `hv_restore` restaura apenas Parts do personagem local (nao o DataModel inteiro).
+6. `hv_needle` corta a regiao no primeiro chunk parcialmente ilegivel (conta `reads_fail`) em vez de
+   re-tentar pagina a pagina: cobertura fica registrada (`ratio`) em vez de silenciosamente menor.
+7. `hv_probe` (cadeia completa) continua podendo levar ~200 s na primeira vez (varredura ancorada) — por
+   isso `hv_smap`/`hv_dm` existem separados.

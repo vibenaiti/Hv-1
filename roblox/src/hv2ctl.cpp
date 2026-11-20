@@ -407,7 +407,7 @@ static int pipe_call(const char* request, int raw) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 2) {
-        printf("{\"ok\":false,\"error\":\"uso: hv2ctl <status|probe|read|write|ws|jp|players|radar|scripts|child|class|tree|ui> ...\"}\n");
+        printf("{\"ok\":false,\"error\":\"uso: hv2ctl <status|probe|read|write|ws|jp|players|radar|scripts|child|class|tree|ui|smap|protmap|needle|chain|valid|offsets|threads|tick|snap|diff|restore|ts|dm> ...\"}\n");
         return 2;
     }
     const char* cmd = argv[1];
@@ -459,6 +459,13 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
+    }
+
+    // v1.46: primitivas forenses (needle/chain/valid/offsets/threads/protmap/tick/diff/snap/restore/smap/dm)
+    {
+        extern int hvops_dispatch(const char* cmd, int argc, char** argv);
+        int ops_rc = hvops_dispatch(cmd, argc, argv);
+        if (ops_rc != -1000000) { rbx::chan_close(); return ops_rc; }
     }
 
     int rc = 0;

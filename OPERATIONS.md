@@ -228,3 +228,41 @@ page-aligned:  chunks=3 head=0    misaligned=0 line_cross=0 faults=3  (1 fault p
 Interpretação: `faults=3` para 10 KB = exatamente as 3 páginas tocadas (mínimo possível); `line_cross=0`
 quando o bloco começa em fronteira de página significa que nenhum chunk começa/termina no meio de uma cache
 line de 64 B (sem false sharing nas bordas).
+
+## 11. Primitivas forenses do hv2ctl e tools do MCP (v1.46)
+
+Regra de ouro: **comece por `hv2ctl smap`** e so' publique numero de sessao cujo `sid` confere.
+
+```
+hv2ctl smap                                    # base, build, sid, dm, regioes, threads (~30 ms)
+hv2ctl dm                                      # DataModel minimo (sem varredura de 199 s)
+hv2ctl protmap --free --min-mb 64              # mapa por (State,Type,Protect)
+hv2ctl needle <qword|hex|texto> --type qword|hex|str --max 64 [--max-bytes B] [--tick ms]
+hv2ctl chain 0xVA +0x18 +0x10 [+0x78:u32]      # hops com protect/type/hex por salto
+hv2ctl valid tstring|classname|proto|luatable|lua_state 0xVA --plant
+hv2ctl ts 0xVA                                 # = valid tstring (com --plant)
+hv2ctl offsets check OFF_TS_PTR,OFF_DM_SCRCTX  # live|dead + evidencia
+hv2ctl offsets record OFF_X=0x7FF7...          # grava em C:\hv\hv-offsets.jsonl
+hv2ctl threads --max 400 --stack-words 256     # CONTEXT_FULL + contraprova err=998
+hv2ctl tick --ms 2000                          # bait de CFrame (cliente em tick)
+hv2ctl snap [--file X] [--parts]               # mapa de regioes ou CFrame dos Parts
+hv2ctl diff --file X                           # new_rx_regions (0 = criterio D4), gone, protect_changes
+hv2ctl restore --file X [--dry]                # confere nome/classe/primitive antes de escrever
+hv2ctl canon [--status]                        # canonico detached: pid + log + progresso + suite_exit
+```
+
+Exit code nomeado em todas: `0=ok`, `3=sem_premissa` (o dado nao existe *nesta* sessao — e' resposta,
+nao falha), `4=falso_positivo` (hit que nao re-le igual), `5=instrumento_invalido` (sem controle positivo).
+
+No MCP as mesmas primitivas sao as tools `hv_smap hv_dm hv_needle hv_chain hv_valid hv_ts hv_offsets
+hv_threads hv_protmap hv_tick hv_snap hv_diff hv_restore`, mais `hv_batch` (ate 32 comandos por chamada,
+com `budget_ms`), `hv_canon` e `hv_probes` (`aob_info`, `aob_dm`, `aob_scan`, `aob_strings`, `client_ready`,
+`d2_l80`, `d4_ext_verify`). Saida acima de 48 KiB nao volta no contexto: vem `{truncated, bytes, log}`.
+
+Verificacao do proprio MCP:
+
+```
+node roblox/mcp/mcptest.js              # lista as tools (45)
+node roblox/mcp/mcptest.js hv_smap '{}' # uma tool
+node roblox/mcp/mcpsuite.js             # bateria de 15 chamadas numa conexao
+```
