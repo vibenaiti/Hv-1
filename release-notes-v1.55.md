@@ -145,10 +145,10 @@ Resultado desta rodada: ver tabela abaixo (preenchida com o número medido; `--n
 
 | arquivo | sha256 |
 |---|---|
-| mo-rbx-host.exe | 944181a1300ffea1629bf66cf41d05ab9b6a131901f98e52cc077873851962d8 |
+| mo-rbx-host.exe | 96241be6f56a74e02e3666db1ff267759676bcb063bb745b91fa743143aa03bf |
 | mo-rbx-ui.exe | a6397efadcd731bf7588d308ce2374e6e52b0f6ce9c3891c094eb32732d4a6c0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 1b9630707ac70761d9372bd218bb348daa495e3625b97f78f9b9e04015ee88c6 |
-| bridge_target.exe | 5abe5c8d8d603877b0c7a5c62bd13010db2a8b58af92b32929c16d98401a6b76 |
+| bridge_target.exe | 37e279e54709226453f6bf4290241f85039e81baa08d71ddcddb9b54bdb01e01 |
 
-medido em 2026-11-20 · HEAD 161d63f (v1.54) · versao 1.55
+medido em 2026-11-20T22:56:30.187Z · HEAD e3440d4 · tree limpa · versao 1.55
