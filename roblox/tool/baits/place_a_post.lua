@@ -1,0 +1,7 @@
+local http = game:GetService("HttpService")
+local nonce = "A-" .. tostring(math.random(100000, 999999)) .. "-" .. tostring(math.floor(os.clock() * 1000))
+local body = http:JSONEncode({nonce = nonce, kind = "A", place = game.PlaceId})
+local ok, resp = pcall(function()
+	return http:PostAsync("http://127.0.0.1:8765/e1", body, Enum.HttpContentType.ApplicationJson)
+end)
+print("PLACE_A POST ok=" .. tostring(ok) .. " nonce=" .. nonce .. " resp=" .. tostring(resp))
