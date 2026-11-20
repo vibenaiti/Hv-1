@@ -24,6 +24,7 @@
 #include "rbx_bridge.h"
 #include "rbx_waves.h"
 #include "rbx_offsets.h"
+#include "rbx_anchored.h"      // v1.38 D1: resolvedor ancorado (in-process)
 #include "rbx_version.h"
 
 #include <windows.h>
@@ -144,13 +145,35 @@ static uint64_t discover_dm(int* ok) {
     *ok = 0;
     if (!base) return 0;
     uint64_t holder = base + (uint64_t)OFF_FDM_PTR;      // slot no modulo do hospedeiro
-    if (!readable(holder, 8)) return 0;
-    uint64_t fdm = in64(holder);
-    if (!valid_ptr(fdm)) return 0;
-    uint64_t dm = in64(fdm + OFF_FDM_REALDM);
-    if (!valid_ptr(dm)) return 0;
-    *ok = 1;
-    return dm;
+    if (readable(holder, 8)) {
+        uint64_t fdm = in64(holder);
+        if (valid_ptr(fdm)) {
+            uint64_t dm = in64(fdm + OFF_FDM_REALDM);
+            if (valid_ptr(dm)) {
+                *ok = 1;
+                printf("NAT DM path=chain dm=0x%llX\n", (unsigned long long)dm);   // v1.38: qual caminho decidiu
+                fflush(stdout);
+                return dm;
+            }
+        }
+    }
+    // v1.38 D1: cadeia fixa MORTA neste build -> fallback ANCORADO (placeId/universeId do log do cliente,
+    // Workspace validado por nome). Mesma logica validada em Python (aob_live.py).
+    unsigned long long place = 0, game = 0;
+    if (rbx_anchored_log_ids(&place, &game)) {
+        unsigned long long dm = rbx_anchored_scan_self(place, game, OFF_DM_PLACEID, OFF_DM_GAMEID,
+                                                       OFF_DM_WORKSPACE, OFF_INST_NAME);
+        if (valid_ptr(dm)) {
+            *ok = 1;
+            printf("NAT DM path=anchored dm=0x%llX place=%llu universe=%llu\n",
+                   (unsigned long long)dm, place, game);
+            fflush(stdout);
+            return dm;
+        }
+    }
+    printf("NAT DM path=none (cadeia morta e ancorado sem resultado)\n");
+    fflush(stdout);
+    return 0;
 }
 
 // ------------------------------------------------------------------ 4. drop box

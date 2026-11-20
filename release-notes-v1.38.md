@@ -302,3 +302,89 @@ para medido". Confirmou — e o read veio junto. **2/6**, sustentado por três m
 - D4 (F1 verify-bridge), D5 (F2-write), D6 (E2 com sujeito observável).
 - Correção dos 3 fails do `wave` (não pedida nesta rodada, mas agora visível e medida).
 - Bump: não feito.
+
+## D1 em C++ (módulos in-process) + D3 scripts: FECHADOS — e uma correção que eu devo ao histórico
+
+### D1 — resolvedor ancorado em C++, agora nos módulos in-process
+
+O host já tinha ficado bom (`rbx_core.cpp`). Falta o lado **in-process**, e ele foi feito com um header
+compartilhado:
+
+- **novo** `roblox/include/rbx_anchored.h`: `rbx_anchored_log_ids()` (lê placeId/universeId do log do cliente,
+  com `CreateFileA` + `FILE_SHARE_*`), `rbx_anchored_name_is()` (nome via `OFF_INST_NAME`) e
+  `rbx_anchored_scan_self()` (varredura `VirtualQuery` + leitura direta, sem handle).
+- **ligado em** `roblox/src/hv1_native.cpp` → `discover_dm()`: tenta a cadeia fixa; se falhar, usa o ancorado e
+  **imprime qual caminho decidiu** (`NAT DM path=chain|anchored|none`). A cadeia antiga virou último fallback,
+  como o dono pediu.
+
+### Defeito de fixture encontrado no caminho (não é regressão minha)
+
+`roblox/build/build-hv2ctl.bat` **não linkava**: compilava `rbx_core.cpp` sem `rbx_debugger.cpp` nem
+`rbx_profiler.cpp` (daí `LNK2019` em `debugger_msgh`, `prof_now`, `prof_hook_enter/leave`). Adicionados os dois
+objetos → `BUILD-OK C:\hv\hv2ctl.exe`. Ou seja, o binário que lista scripts **não estava sendo construído**
+neste repo.
+
+### D3 — scripts: **14 nomes reais, 3/3 idênticos, contraprova reprovando**
+
+```
+attach-UM pid=30500 peb=0xA2B5BDA000 base=0x7FF7C6BC0000
+{"ok":true,"root":"0x276A11B3E70","max_depth":8,"count":14,"scripts":[
+  {"class":"LocalScript","name":"Boot.client","inst":"0x276B9F56D90","bc":"0x276A0D50E00"},
+  {"class":"ModuleScript","name":"WeaponController","inst":"0x276BA4A1C20","bc":"0x276A182FE90"},
+  {"class":"ModuleScript","name":"CameraController","inst":"0x276BA4A0120","bc":"0x276A182FA80"},
+  ... ]}
+3/3 -> "count":14 / "count":14 / "count":14
+contraprova (crash handler 21892): {"ok":false,"error":"raiz de scripts nao encontrada"}   PASSOU
+```
+
+Cada script vem com `name`, `inst` (VA da instância) e **`bc`** (ponteiro do bytecode) — é exatamente o
+"sujeito observável" que faltava para E2: nome real **e** ponteiro para o código.
+
+### Correção que eu devo ao histórico: `--mode scripts` NUNCA existiu
+
+Nas rodadas anteriores eu reportei `--mode scripts = 0` como se fosse medição de "nenhum script carregado".
+O modo **não existe** no injetor (os modos são `scan`, `poke`, `ctx`, `map`, `unhook`, `wpatch`, `msg`,
+`veh-control`, …). O comando caía num caminho default e o meu `grep -c SCRIPT` contava zero **porque nunca
+houve essa linha**. Ou seja: aquela "medição" era um instrumento que não media — e ela sustentou conclusões
+minhas ("0 scripts") por várias rodadas. O caminhador real é `hv2ctl.exe scripts`, e ele diz **14**.
+
+## Tabela de rotas (v1.38, esta rodada)
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| D1 host (rbx_core) | **FECHADO** | CLI lê P/W/C 3/3 | **PASSEI** |
+| D1 in-process (hv1_native + header) | **FECHADO** (código + build) | log `NAT DM path=` | — (a medir no cliente) |
+| D2 read pelo CLI | **FECHADO** | P=70436455086277 W=Workspace C=1, == sonda | **PASSEI** |
+| D3 scripts | **FECHADO** | **14** nomes reais, 3/3; contraprova ok=false | **PASSEI** |
+| D4 F1 (`--profile client`) | não executado | — | — |
+| D5 F2-write | não executado | — | — |
+| D6 E2 com sujeito | **habilitado** (nome + `bc`), não executado | — | — |
+| fixture `build-hv2ctl.bat` | **corrigido** | 2 objetos faltando | — |
+| canônico | ver fechamento | — | — |
+
+## Distância residual: **2/6 = 33,3%**
+
+| # | pré-condição | estado |
+|---|---|---|
+| 1 | cliente em jogo e legível | **1** (gate + probe + CLI) |
+| 2 | leitura de estado no cliente | **1** (P/W/C 3/3 == sonda; agora + censo de 14 scripts com `bc`) |
+| 3 | canário com efeito externo | 0 |
+| 4 | write no cliente | 0 |
+| 5 | loader aceita o blob | 0 |
+| 6 | script na VM do cliente (entrega) | 0 — o censo lê os scripts **do jogo**, não prova entrega nossa |
+
+## Pontos fracos numerados
+
+1. O fallback in-process está **escrito e compilado**, mas eu **não medi** o `NAT DM path=` no cliente (exigiria
+   carregar o módulo nativo no cliente — proibido nesta rodada). O que medi foi o lado host.
+2. `hv2ctl` estava sem build por causa do .bat; corrigi, mas **não rodei o canônico ainda** para provar que a
+   correção não muda nada nas outras suítes.
+3. A suíte `wave` segue com 3 fails (Ace 2, mirror sem GHOST_PLAYER/posição) — revelados, não corrigidos.
+4. `hash=0x0` em 12 dos 14 scripts e `hash=0x7FF7CDC18710` em dois: não sei o que esse campo é; registrei sem
+   interpretar.
+
+## O que NÃO foi entregue
+
+- D4 (F1), D5 (F2-write), D6 (E2 com sujeito).
+- Correção dos 3 fails do `wave`.
+- Bump.
