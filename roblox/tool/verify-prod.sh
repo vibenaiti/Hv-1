@@ -520,7 +520,11 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
   UIDS="${HV_UID:-$(grep -oE 'userid:[0-9]+' "$CLOG" 2>/dev/null | tail -1 | cut -d: -f2)}"
   echo "    cliente pid=$RPID place=$PLACE user=$UIDS"
   if [ -n "${PLACE:-}" ] && [ -n "${UIDS:-}" ]; then
-    timeout 200 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
+    # v1.45: teto de 200 s era um sorteio — medido 199 s de wall para dm_derive.py nesta sessao (rc=0 por
+    # 1 s de margem; na rodada anterior estourou com rc=124 e derrubou o check "derivacao terminou"). 400 s
+    # da' ~2x de folga sobre a medicao. O DM_FUNCIONAL nao depende mais desta derivacao sozinha (v1.42:
+    # functional=1 testado tambem no DM do `hv2ctl probe`, que e' certificado por conteudo).
+    timeout 400 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
     DERR=$?
     grep -E 'cadeia:' C:/hv/derive.log | sed 's/^/    /'
     LOFF=$(grep -oE 'off_placeId=0x[0-9A-Fa-f]+' C:/hv/derive.log | head -1 | cut -d= -f2); LOFF=${LOFF:-0x368}

@@ -135,3 +135,24 @@ em foreground** (cada uma rc=0, soma 657 pass / 0 fail).
 ## 8. Decisão (uma linha)
 
 **(b) manter o skip estreito em `players=1`** — mantida.
+
+## 9. Adendo: 8o defeito de gate — o teto de 200 s do `dm_derive.py` era um sorteio
+
+A rodada `--no-build` do canônico depois do commit deu `EXIT=1` com **um** FAIL, e não era do produto:
+
+```
+FAIL derivacao da cadeia no cliente vivo terminou (exit 0) (veio [124], esperado [0])
+medicao do proprio passo: dm_derive.py 30500 70436455086277 4960247074 -> rc=0 com WALL=199 s
+```
+
+Isto é: o `timeout 200` do gate dava **1 segundo de margem** para um passo que mede **199 s** — sucesso ou
+`rc=124` era sorte. Corrigido com justificativa medida: `timeout 400` (≈2x de folga). E o mesmo passo, nesta
+sessão, devolveu `off_placeId=0x568` com `sc=0x276da94cdc0` — **outro** offset/objeto que os 0x58/0x1A0 já
+medidos, o que reforça que a derivação sozinha não certifica nada: a certificação vem do `functional=1` com o
+DM do `hv2ctl probe` (v1.42).
+
+```
+bash roblox/tool/verify-prod.sh --no-build
+  DM certificado por conteudo: 0x276AA809EC0 (fonte=hv2ctl-probe)
+  TOTAL: 224 pass, 0 fail, 2 skip        rc=0
+```
