@@ -64,3 +64,18 @@ wall_ms ≈ 118 s por execução (5 chamadas MCP, cada uma abre um processo Stud
   (o JSON traz `event_nonce` do último, não a lista).
 - **Não** entrega código na VM do cliente: isso está bloqueado por protetor e congelado como limite de produto
   (ver `release-notes-v1.45.md`…`v1.51.md`).
+
+## Modo `--client`: entrega na VM DO CLIENTE (replicação)
+
+```
+C:\hv\hv2ctl-place-run.bat roblox/tool/baits/relay_client.lua --client     --also-server roblox/tool/baits/relay_server.lua --wait 20
+```
+- `--client` autora um **LocalScript** em `StarterPlayer.StarterPlayerScripts` (roda na VM do cliente quando o
+  jogador spawna).
+- **HTTP é server-only** no Roblox (`Http requests can only be executed by game server` — medido): o cliente
+  **não** pode postar. Por isso o par `--also-server` (um `Script` com `RemoteEvent`) transporta o payload.
+- Prova de origem no JSON: `is_client` e `user_id` (o `--client` exige `is_client=true` **e** `user_id != 0`;
+  o modo servidor exige `is_client=false`).
+- Medido: cliente 3/3 (`is_client=true`, `user_id=4960247074`, `exit 0`) · servidor 1/1 (`is_client=false`,
+  `user_id=0`, `exit 0`) · negativo de sintaxe `exit 3`.
+- **Limpe antes de medir**: scripts de rodadas anteriores geram eventos extras (o JSON traz o último evento).
