@@ -92,7 +92,7 @@ hv1_native.dll    8e9cd6726d5cb4eb07cc880f150ba9235d124d90296f570a042cec52c9b57f
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 injector_apc.exe  c3da27945d3eca319fc1b4f22ea09d4450f9a13de00b5d7c07b6e1d8ea66d7f6
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
-bridge_target.exe 9f1fc40afeb2fa8abd1ddb172b8834a1479cd72cfbd4c9a10fe92df1f3b0b5c2   (MEDIDO 1.40: cada rebuild muda o hash - e1d1cba9 -> 9f1fc40a numa reconstrucao; a checagem 'nota bridge_target.exe' compara o hash pinado com um binario que o PROPRIO gate reconstroi no modo com build)
+bridge_target.exe 6f58002a942bd3533dab4c81d69ded97b7b3a2f805d84e41fc330efde6d369f7   (MEDIDO 1.40 em 3 rebuilds: e1d1cba9 -> 9f1fc40a -> 6f58002a; CADA REBUILD MUDA O HASH, e a checagem 'nota bridge_target.exe' compara este pin com um binario que o PROPRIO gate reconstroi no modo com build — insatisfazivel por construcao; com --no-build o binario e' o que esta' aqui)
 ```
 
 ## Pontos fracos auto-declarados
