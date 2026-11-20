@@ -1549,10 +1549,16 @@ static int cmd_canon(int argc, char** argv) {
     const char* bashp = flag(argc, argv, "--bash");
     if (!bashp) bashp = "C:\\Program Files\\Git\\bin\\bash.exe";
     SECURITY_ATTRIBUTES sa; sa.nLength = sizeof(sa); sa.lpSecurityDescriptor = NULL; sa.bInheritHandle = TRUE;
-    HANDLE hlog = CreateFileA(logf, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (hlog == INVALID_HANDLE_VALUE) { printf("{\"ok\":false,\"verdict\":\"instrumento_invalido\",\"error\":\"log nao aberto: %s\"}\n", jstr(logf).c_str()); return V_BADINSTR; }
-    char cmdline[1024];
-    _snprintf_s(cmdline, sizeof(cmdline), _TRUNCATE, "\"%s\" \"%s\"", bashp, script);
+    // O filho NAO recebe o arquivo de log como stdout: o msys precisa poder trocar text/binary mode no
+    // descritor, e isso falha com "Bad file descriptor" num handle aberto pelo Win32 — o que zerava
+    // todo `sha256sum` da suite (verify-all/wave/composer/secure com want=[]). Medido 2026-11-20.
+    // Desenho: stdout/stderr do filho vao para NUL e o PROPRIO bash abre o log via `exec >>`.
+    HANDLE hlog = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    if (hlog == INVALID_HANDLE_VALUE) { printf("{\"ok\":false,\"verdict\":\"instrumento_invalido\",\"error\":\"NUL indisponivel\"}\n"); return V_BADINSTR; }
+    DeleteFileA(logf);
+    char cmdline[2048];
+    _snprintf_s(cmdline, sizeof(cmdline), _TRUNCATE,
+        "\"%s\" -c \"exec >>'%s' 2>&1; exec bash '%s'\"", bashp, logf, script);
     // AMBIENTE: o filho herdava o PATH do chamador, que vindo de um processo nativo NAO tem
     // /usr/bin — e a suite usa sha256sum (verify-all "hash impresso == sha256sum") e chama
     // `["$PY"] gen_canary.py`, que falhava com exit 1. Medido 2026-11-20: canon com PATH herdado
@@ -1589,12 +1595,12 @@ static int cmd_canon(int argc, char** argv) {
     six.StartupInfo.hStdOutput = hlog; six.StartupInfo.hStdError = hlog;
     six.StartupInfo.hStdInput = (hnul != INVALID_HANDLE_VALUE) ? hnul : NULL;
     six.StartupInfo.wShowWindow = SW_HIDE;
-    HANDLE inh[1] = { hlog };
+    HANDLE inh[2] = { hlog, hnul };
     SIZE_T attrsz = 0;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &attrsz);
+    InitializeProcThreadAttributeList(NULL, 2, 0, &attrsz);
     LPPROC_THREAD_ATTRIBUTE_LIST al = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attrsz);
     BOOL ok = FALSE;
-    if (al && InitializeProcThreadAttributeList(al, 1, 0, &attrsz) &&
+    if (al && InitializeProcThreadAttributeList(al, 2, 0, &attrsz) &&
         UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inh, sizeof(inh), NULL, NULL)) {
         six.lpAttributeList = al;
         PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
