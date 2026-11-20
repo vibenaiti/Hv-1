@@ -121,7 +121,24 @@ O gate reprova o canônico se faltar caso ou se a expectativa não for um erro n
 ## Canônico
 
 `scripts/run_tests.sh` passou de 14 para **15 suítes** (nova: `roblox/tool/verify-mcp.sh` → `roblox/mcp/mcpgate.js`).
-Resultado desta rodada: ver tabela abaixo (preenchida com o número medido; `--no-build` e com build).
+Medido nesta rodada (`bash scripts/run_tests.sh`, com build, `EXIT=0`):
+
+```
+verify-prod     224 pass  0 fail  2 skip      verify-bridge    38 pass  0 fail  0 skip
+verify-wave      41 pass  0 fail  1 skip      verify-master    26 pass  0 fail  1 skip
+verify-composer  30 pass  0 fail  0 skip      verify-platform  38 pass  0 fail  2 skip
+verify-secure    35 pass  0 fail  0 skip      verify-native   32 pass  0 fail  2 skip
+verify-dist      38 pass  0 fail  0 skip      verify-smoke    20 pass  0 fail  0 skip
+verify-integ     49 pass  0 fail  0 skip      verify-dedupe   18 pass  0 fail  1 skip
+verify-harden    43 pass  0 fail  0 skip      verify-mcp      49 pass  0 fail  0 skip
+verify-compat    55 pass  0 fail  0 skip
+------------------------------------------------------------------------------
+15 suites: 736 pass / 0 fail / 9 skip      verify-all: 21 PASS / 0 FAIL / 0 SKIP
+```
+
+Os 9 SKIP são os mesmos por precondição de ambiente das rodadas anteriores (canal UM/heap, sessão de UI,
+binário travado por outra execução) — nenhum por falha nova. Antes desta ordem: 14 suítes 687/0/9 e
+verify-all 20/0/0.
 
 ## Pontos fracos declarados
 
@@ -140,6 +157,17 @@ Resultado desta rodada: ver tabela abaixo (preenchida com o número medido; `--n
 6. **`hv_offsets op=refute` de nome já REFUTED é bloqueado pelo guard** (para regravar, `op=record`).
 7. O `verify-all` compara hash de nota com disco: qualquer rebuild muda `mo-rbx-host.exe`/`mo-rbx-ui.exe` e a
    nota tem de ser regravada com `hv_release write=true` — o processo é manual por desenho (1 comando).
+8. **A identidade da versão mora em DOIS lugares** (`version.json` e `roblox/include/rbx_version.h`, que estava
+   em `1.46` desde a v1.46). A checagem do `verify-harden` ("produto se identifica com a versao do
+   version.json") pegou a divergência nesta rodada e reprovou 2 checks até eu subir as duas macros para `1.55`.
+   Não unifiquei as fontes: ficou a checagem como gate (barato) em vez de mexer no build.
+9. **O canonico e' sensivel a build concorrente**: na rodada #2 o `verify-dist` reprovou `selftest 89/0` porque
+   EU rodei `build-host.bat` a mao enquanto a suite executava o host (o linker reescreve o `.exe` em uso).
+   Sem concorrência (rodada #3) ficou verde com o mesmo binário (`96241be6`) — declarado como artefato de
+   operação, nao como produto.
+10. **`hv_ui_delta` nao foi executado DENTRO do canonico** (custa 296 s e exige Studio em Edit + play): o gate
+    cobre só o caso negativo (`PROJECT_NAO_ENCONTRADO`) e o schema; a medicao 21/0 foi feita a mao, com os
+    números publicados acima.
 
 ## Binarios (hashes medidos nesta entrega)
 
