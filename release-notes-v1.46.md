@@ -167,7 +167,7 @@ muda as strings embutidas, entao os binarios tem de ser recompilados — foi o q
 - `mo-rbx-ui.exe` — `a6397efadcd731bf7588d308ce2374e6e52b0f6ce9c3891c094eb32732d4a6c0` (build deterministica: 2 builds -> identico)
 - `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
 - `hv1_native.dll` — `1b9630707ac70761d9372bd218bb348daa495e3625b97f78f9b9e04015ee88c6`
-- `bridge_target.exe` — `69490202484f6f6a5268ccefa6de7678ab31f3e302bef0d118fb03bf3837a371` (reconstrucao NAO deterministica, ja' documentado em v1.42: no modo com build o gate compara presenca + pin documentado)
+- `bridge_target.exe` — `b03e473abe78525322680710c8ddbd2aada371e68364a5eca1b39c3f625ed001` (reconstruido pelo canoneo de 14:13; reconstrucao NAO deterministica — ja' documentado em v1.42: no modo com build o gate compara presenca + pin documentado, e este pin so' vale ate' a proxima reconstrucao)
 - `hv_dr.exe` — `16688226fbae254c1c1e1f29472a955d23db521f8cac1aa2a88407ae930ef816`
 - `rcm_selftest.exe` — `c5f6940ccfc0756b11e726f38120303f3e532dad99c8f296dd92af32030281e0`
 - `state_scanner.exe` — `f29c6eae179232e2618d38522d9eeaa0694a6b50ed5a8788aa11c63f96594e96`
