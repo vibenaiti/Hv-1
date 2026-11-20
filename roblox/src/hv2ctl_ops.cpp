@@ -1553,6 +1553,32 @@ static int cmd_canon(int argc, char** argv) {
     if (hlog == INVALID_HANDLE_VALUE) { printf("{\"ok\":false,\"verdict\":\"instrumento_invalido\",\"error\":\"log nao aberto: %s\"}\n", jstr(logf).c_str()); return V_BADINSTR; }
     char cmdline[1024];
     _snprintf_s(cmdline, sizeof(cmdline), _TRUNCATE, "\"%s\" \"%s\"", bashp, script);
+    // AMBIENTE: o filho herdava o PATH do chamador, que vindo de um processo nativo NAO tem
+    // /usr/bin — e a suite usa sha256sum (verify-all "hash impresso == sha256sum") e chama
+    // `["$PY"] gen_canary.py`, que falhava com exit 1. Medido 2026-11-20: canon com PATH herdado
+    // dava 4 FAIL artefatuais (3 por sha256sum vazio + canario), todos verdes com o PATH certo.
+    // Aqui o PATH do Git para MSYS e' prefixado explicitamente.
+    std::string envblk;
+    {
+        char* env = GetEnvironmentStringsA();
+        const char* prefix = "C:\\Program Files\\Git\\usr\\bin;C:\\Program Files\\Git\\mingw64\\bin;";
+        if (env) {
+            for (char* p = env; *p; p += strlen(p) + 1) {
+                if (_strnicmp(p, "PATH=", 5) == 0) {
+                    envblk += "PATH=";
+                    envblk += prefix;
+                    envblk += (p + 5);
+                    envblk += '\0';
+                } else {
+                    envblk += p;
+                    envblk += '\0';
+                }
+            }
+            FreeEnvironmentStringsA(env);
+        }
+        if (envblk.empty()) envblk = std::string("PATH=") + prefix + "C:\\Windows\\System32";
+        envblk += '\0';
+    }
     HANDLE hnul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
     // DETACHED + lista de handles EXPLICITA: sem PROC_THREAD_ATTRIBUTE_HANDLE_LIST o filho herda
     // tambem o pipe de stdout do chamador, e o `hv2ctl canon | tail` (e o MCP) ficam presos ate' a
@@ -1574,7 +1600,7 @@ static int cmd_canon(int argc, char** argv) {
         PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
         ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
                             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
-                            NULL, repo, &six.StartupInfo, &pi);
+                            (LPVOID)envblk.data(), repo, &six.StartupInfo, &pi);
         if (ok) {
             FILE* fp2 = NULL; fopen_s(&fp2, pidf, "wb");
             if (fp2) { fprintf(fp2, "%u", pi.dwProcessId); fclose(fp2); }

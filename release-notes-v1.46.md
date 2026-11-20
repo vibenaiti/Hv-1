@@ -156,3 +156,21 @@ pipe de stdout do chamador, e `hv2ctl canon | tail -1` (e o MCP) ficavam presos 
    re-tentar pagina a pagina: cobertura fica registrada (`ratio`) em vez de silenciosamente menor.
 7. `hv_probe` (cadeia completa) continua podendo levar ~200 s na primeira vez (varredura ancorada) — por
    isso `hv_smap`/`hv_dm` existem separados.
+
+## 12. Pins desta build (hashes medidos, para o gate `verify-all`)
+
+sha256 dos binarios no momento desta entrega (`C:\hv`, medidos em 2026-11-20 13:4x):
+
+- `mo-rbx-host.exe` — `944181a1300ffea1629bf66cf41d05ab9b6a131901f98e52cc077873851962d8` (build reprodutivel: 3 reconstrucoes -> hash identico)
+- `mo-rbx-ui.exe` — `6ac662696c5f11148aad2c04fb0a2af4d7aab5e137e9db9502f1d9c5aa2d1652`
+- `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
+- `hv1_native.dll` — `1b9630707ac70761d9372bd218bb348daa495e3625b97f78f9b9e04015ee88c6`
+- `bridge_target.exe` — `a35d40fd9db73225398fa19f3a7448bf8f74e0e5e2b0d382c67e9db17d56608a` (reconstrucao NAO deterministica, ja' documentado em v1.42: no modo com build o gate compara presenca + pin documentado, nao o valor)
+
+### Defeito de gate encontrado e corrigido nesta rodada
+
+O `hv2ctl canon` passava ao filho o ambiente herdado de um processo NATIVO, cujo `PATH` nao tem o
+`/usr/bin` do Git para MSYS. Consequencia medida: `sha256sum` vazio e `gen_canary.py` com exit 1 ->
+`verify-all` dava **12 PASS / 8 FAIL** e `wave`/`composer`/`secure` reprovavam com `want=[]`
+(o hash esperado saia vazio). Correcao: bloco de ambiente explicito com
+`C:\Program Files\Git\usr\bin;C:\Program Files\Git\mingw64\bin` prefixado no `PATH`.
