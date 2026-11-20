@@ -212,7 +212,9 @@ function staleCheck(proof, maxAgeMs) {
 
 // guard central: chamado por TODO tool que consome offset/rota antes de tocar o alvo.
 const OFFSET_ARG = ['va', 'start', 'offset', 'name'];
+const LEDGER_TOOLS = new Set(['hv_offsets', 'hv_route_ledger']);
 function preGuard(name, a) {
+  if (LEDGER_TOOLS.has(name)) return null;   // o ledger grava/consulta os proprios nomes
   const s = sess();
   const build = (s && s.build) || 'desconhecida';
   for (const k of OFFSET_ARG) {
