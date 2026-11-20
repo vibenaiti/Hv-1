@@ -54,7 +54,13 @@ def load_file(path):
 
 
 def main():
-    if "--file" in sys.argv:
+    if "--raw" in sys.argv:
+        # dump cru por RVA (dump_text.py): base 0, blob = arquivo inteiro (buraco = zeros)
+        path = sys.argv[sys.argv.index("--file") + 1]
+        blob = open(path, "rb").read()
+        base_va = 0
+        print(f"DER RAW file={path} bytes={len(blob)} (base 0: RVAs diretas)")
+    elif "--file" in sys.argv:
         path = sys.argv[sys.argv.index("--file") + 1]
         data, image_base, secs, size_code = load_file(path)
         print(f"DER file={path} image_base=0x{image_base:X} secoes={[(s[0], s[1], s[2]) for s in secs]}")
@@ -146,7 +152,7 @@ def main():
     aob = AOB_DEFAULT
     if "--aob" in sys.argv:
         aob = bytes.fromhex(sys.argv[sys.argv.index("--aob") + 1])
-    if "--file" in sys.argv:
+    if "--file" in sys.argv or "--raw" in sys.argv:
         hits = [i for i in range(len(blob)) if blob.startswith(aob, i)]
         hits_va = [base_va + i for i in hits]
     else:
@@ -166,7 +172,7 @@ def main():
 
     # chamadoras: E8 rel32 -> throw
     callers = []
-    if "--file" in sys.argv:
+    if "--file" in sys.argv or "--raw" in sys.argv:
         for i in range(len(blob) - 5):
             if blob[i] == 0xE8:
                 rel = struct.unpack_from("<i", blob, i + 1)[0]
@@ -187,8 +193,12 @@ def main():
     offs = Counter()
     ctx = Counter()
     total = 0
+    per_caller = []          # lista de (caller_va, set(offsets), {off: hex16})
+    COOC = [0x58, 0x78, 0x80, 0x68, 0x10, 0x14, 0x18, 0x20]
+    sites = {}
     for cva in callers:
-        if "--file" in sys.argv:
+        this_set = set()
+        if "--file" in sys.argv or "--raw" in sys.argv:
             lo = max(0, cva - base_va - 0x200)
             hi = min(len(blob), cva - base_va + 0x200)
             window = blob[lo:hi]
@@ -200,6 +210,7 @@ def main():
                     break
             if window is None:
                 continue
+            pass
         for i in range(len(window) - 8):
             # DUAS formas: com REX (48/4C/49/4D + op) e SEM REX (op direto) -- a segunda e' a que faltava:
             # `mov eax,[rcx+0x14]` (len u32 do TString) nao tem prefixo REX e era invisivel ao decodificador.
@@ -225,9 +236,32 @@ def main():
             else:
                 continue
             total += 1
-            offs[disp & 0xFFFFFFFF] += 1
-            ctx[disp & 0xFFFFFFFF] += 1
+            off_v = disp & 0xFFFFFFFF
+            offs[off_v] += 1
+            ctx[off_v] += 1
+            if off_v in COOC:
+                site_hex = window[max(0, i - 2):i + 10].hex()
+                sites.setdefault(off_v, []).append((cva, site_hex))
+                this_set.add(off_v)
+        if this_set:
+            per_caller.append((cva, this_set))
     print(f"DER acessos_lidos={total} offsets_distintos={len(offs)}")
+
+    # TABELA DE CO-OCORRENCIA (por chamadora, nao por contagem global)
+    print("DER CO-OCORRENCIA (chamadoras em que os dois offsets aparecem na MESMA funcao):")
+    cooc = {}
+    for i in range(len(COOC)):
+        for j in range(i + 1, len(COOC)):
+            a2, b2 = COOC[i], COOC[j]
+            n = sum(1 for _, st in per_caller if a2 in st and b2 in st)
+            cooc[(a2, b2)] = n
+    for a2 in COOC:
+        n = sum(1 for _, st in per_caller if a2 in st)
+        best = sorted(((k, v) for k, v in cooc.items() if a2 in k), key=lambda x: -x[1])[:3]
+        print(f"   +0x{a2:X}: chamadoras={n} | co-ocorrencias_top={[(hex(k[0])+'+'+hex(k[1]), v) for k, v in best]}")
+    for off_v in sorted(sites, key=lambda o: -len(sites[o]))[:6]:
+        print(f"   SITIOS +0x{off_v:X} ({len(sites[off_v])}): "
+              + " ".join(f"caller=0x{c:X}:{h}" for c, h in sites[off_v][:4]))
     print("DER TABELA (offset -> contagem, top 24):")
     for off, n in offs.most_common(24):
         print(f"   +0x{off:X}\t{n}")
