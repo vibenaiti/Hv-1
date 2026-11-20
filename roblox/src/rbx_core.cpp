@@ -236,12 +236,119 @@ bool read_classname(uint64_t inst, char* out, int maxn) {
     return read_str(cn, out, maxn);
 }
 
+// ---------------------------------------------------------------------------
+// v1.38 D1: resolvedor ANCORADO do DataModel. Duas fontes INDEPENDENTES da memoria do alvo:
+//   placeId/universeId <- log do proprio cliente; nome do Workspace <- conteudo lido do alvo.
+static bool hv_log_ids(uint64_t* place, uint64_t* game) {
+    const char* la = getenv("LOCALAPPDATA");
+    if (!la) return false;
+    char pat[MAX_PATH], dir[MAX_PATH];
+    _snprintf_s(dir, sizeof(dir), _TRUNCATE, "%s\\Roblox\\logs", la);
+    _snprintf_s(pat, sizeof(pat), _TRUNCATE, "%s\\*_Player_*_last.log", dir);
+    WIN32_FIND_DATAA fd; HANDLE hf = FindFirstFileA(pat, &fd);
+    if (hf == INVALID_HANDLE_VALUE) {
+        if (getenv("HV_DM_DEBUG")) log("DM_LOG find falhou pat=%s err=%lu", pat, GetLastError());
+        return false;
+    }
+    char best[MAX_PATH] = {0}; FILETIME newest = {0, 0};
+    do {
+        if (CompareFileTime(&fd.ftLastWriteTime, &newest) > 0) {
+            newest = fd.ftLastWriteTime;
+            strncpy_s(best, sizeof(best), fd.cFileName, _TRUNCATE);
+        }
+    } while (FindNextFileA(hf, &fd));
+    FindClose(hf);
+    if (!best[0]) return false;
+    char full[MAX_PATH];
+    _snprintf_s(full, sizeof(full), _TRUNCATE, "%s\\%s", dir, best);
+    HANDLE hlog = CreateFileA(full, GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hlog == INVALID_HANDLE_VALUE) {
+        if (getenv("HV_DM_DEBUG")) log("DM_LOG CreateFile falhou full=%s err=%lu", full, GetLastError());
+        return false;
+    }
+    static char buf[1 << 22];
+    DWORD n = 0;
+    BOOL rok = ReadFile(hlog, buf, (DWORD)sizeof(buf) - 1, &n, NULL);
+    CloseHandle(hlog);
+    if (!rok) {
+        if (getenv("HV_DM_DEBUG")) log("DM_LOG ReadFile falhou err=%lu", GetLastError());
+        return false;
+    }
+    buf[n] = 0;
+    char* last = NULL;
+    for (char* p = buf; (p = strstr(p, "GameJoinLoadTime")) != NULL; p++) last = p;
+    if (getenv("HV_DM_DEBUG")) log("DM_LOG best=%s bytes=%lu join=%d", best,
+                                   (unsigned long)n, (int)(last != NULL));
+    if (!last) return false;
+    char* pp = strstr(last, "placeid:");
+    char* pg = strstr(last, "universeid:");
+    if (!pp || !pg) return false;
+    *place = _strtoui64(pp + 8, NULL, 10);
+    *game = _strtoui64(pg + 11, NULL, 10);
+    return *place != 0 && *game != 0;
+}
+
+static bool hv_name_is(uint64_t inst, const char* want) {
+    char nm[64] = {0};
+    uint64_t p = r64(inst + OFF_INST_NAME);
+    if (is_ptr(p) && read_str(p, nm, sizeof(nm)) && _stricmp(nm, want) == 0) return true;
+    char nm2[64] = {0};
+    return read_str(inst + OFF_INST_NAME, nm2, sizeof(nm2)) && _stricmp(nm2, want) == 0;
+}
+
+static uint64_t hv_dm_anchored(uint64_t place, uint64_t game) {
+    if (g_kind != CHAN_UM || !g_h) return 0;          // varredura exige RPM
+    MEMORY_BASIC_INFORMATION mbi;
+    uint64_t addr = 0;
+    static unsigned char page[0x1000];
+    while (VirtualQueryEx(g_h, (LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi))) {
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.RegionSize >= 0x1000 &&
+            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE))) {
+            for (uint64_t off = 0; off + 0x1000 <= mbi.RegionSize; off += 0x1000) {
+                if (!mem_read(addr + off, page, 0x1000)) continue;
+                for (int i = 0; i + 8 <= 0x1000; i += 8) {
+                    if (*(uint64_t*)(page + i) != place) continue;
+                    uint64_t dm = addr + off + (uint64_t)i - OFF_DM_PLACEID;
+                    if (r64(dm + OFF_DM_PLACEID) != place) continue;
+                    if (r64(dm + OFF_DM_GAMEID) != game) continue;
+                    uint64_t ws = r64(dm + OFF_DM_WORKSPACE);
+                    if (is_ptr(ws) && hv_name_is(ws, "Workspace")) return dm;
+                }
+            }
+        }
+        addr = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (addr > 0x00007FFFFFFFFFFFULL) break;
+    }
+    return 0;
+}
+
 uint64_t datamodel() {
     uint64_t b = base();               // v1.12: canal OR image base do modo NATIVO
     if (!b) return 0;
     uint64_t fdm = r64(b + OFF_FDM_PTR);
-    if (!is_ptr(fdm)) return 0;
-    return r64(fdm + OFF_FDM_REALDM);
+    if (is_ptr(fdm)) {
+        uint64_t d = r64(fdm + OFF_FDM_REALDM);
+        if (is_ptr(d)) return d;
+    }
+    // v1.38 D1: a cadeia fixa esta MORTA neste build (medido: r64(base+0x8f8e968) = 0xB15E... implausivel,
+    // e a forma modulo->fake nao existe mais: 236 candidatos a fake, 0 apontados pelo modulo).
+    // Fallback ANCORADO e nao-circular: placeId+universeId vem do LOG do proprio cliente, e o Workspace e'
+    // validado por CONTEUDO (nome "Workspace"). Nada do esperado sai do proprio acerto.
+    static uint64_t cached = 0;
+    if (is_ptr(cached)) return cached;
+    uint64_t place = 0, game = 0;
+    bool ids = hv_log_ids(&place, &game);
+    if (getenv("HV_DM_DEBUG")) log("DM_DEBUG kind=%d h=%p ids=%d place=%llu game=%llu",
+                                   (int)g_kind, (void*)g_h, (int)ids,
+                                   (unsigned long long)place, (unsigned long long)game);
+    if (ids) {
+        uint64_t d = hv_dm_anchored(place, game);
+        if (getenv("HV_DM_DEBUG")) log("DM_DEBUG scan=%llX", (unsigned long long)d);
+        if (is_ptr(d)) { cached = d; return d; }
+    }
+    return 0;
 }
 
 // ---------------- execucao ----------------

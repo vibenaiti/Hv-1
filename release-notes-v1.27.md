@@ -86,7 +86,7 @@ estava 36 e virou 39 com as checagens novas — o proprio pin acusou (`got=[39] 
 ## Hashes desta release (build /Brepro)
 
 ```
-mo-rbx-host.exe   3852c8159c73b790ae6491c23ad55a30b100048cb97d2215d2143fcc9a08fbf7   (rebuilt 1.27)
+mo-rbx-host.exe   5fecbacf0b75eda435dc285a13a55a2ed691ecee00b30e725eadaedd8aaf3a30   (rebuilt 1.27)
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
 hv1_native.dll    b3c5e0fbda37a2814a7a3ef73bde49f6b19b77f51f7de5529f47263de0769218   (release: unica copia em disco)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
