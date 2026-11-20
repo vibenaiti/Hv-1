@@ -69,3 +69,53 @@ no place é ação da sua sessão Roblox. Concordo com sua avaliação e registr
 pré-condições, **4 dependem do Gate 0** (write no cliente, loader, script na VM, e a invariante
 "nome de script real"), e o `--mode scripts` já medido em **0** destrava no momento em que o cliente entrar.
 Enquanto isso, R2 e R3 são as duas que eu posso executar sem você — e são exatamente onde a cadeia quebrou.
+
+## R2 executado — 0 donos para a tabela de nomes em 68 MB (controle positivo PASSOU)
+
+Probe `roblox/tool/probes/vm_owners.py`. Caminho: ancora `__index` → objeto `TString` validado → slots da
+tabela → páginas da tabela → **quem aponta para essas páginas** (os donos) → em cada dono, testar bases
+`B = holder − k` (k = 0..0x100) contra `[B+0] = L` e `[L+0x80] == B`.
+
+### Controle positivo ANTES da corrida no cliente
+
+```
+SYNTH pid=13600 L=0x28A16860000 l_G=0x28A16870000
+OWN pid=13600 CONTROL base=0x28A16870000 -> lua_State=0x28A16860000   CONTROLE_PASSOU
+OWN pid=13600 CONTROL base=0x1            -> sem cadeia               CONTROLE_FALHOU (negativo, correto)
+```
+
+O `test_base` que uso no cliente é **o mesmo** que acha a cadeia no sintético. Sem isso, o zero abaixo não
+valeria.
+
+### Cliente (pid 28696, 17.586 páginas = 68 MB)
+
+```
+OWN pid=28696 objetos=1 ['0x1ef801df880']
+OWN pid=28696 slots=3 ['0x1ef80162718', '0x1ef801df8b0', '0x1ef801df8e8']
+OWN pid=28696 paginas_da_tabela=['0x1ef80162000', '0x1ef801df000']
+OWN pid=28696 holders=0
+OWN pid=28696 cadeias=0
+OWN pid=28696 VERDICT SEM_CADEIA_COMPLETA
+```
+
+**0 holders**: nenhum ponteiro em 68 MB entra nas páginas da tabela de nomes. Consequência lógica dura:
+se ninguém aponta para a tabela, então ou (a) a referência é a `base+deslocamento` (ponteiro desalinhado,
+que meu teste não busca), ou (b) o dono está fora da janela, ou (c) a referência é **RIP-relativa a partir
+de código** (endereço em `.data` do módulo), não um ponteiro de heap, ou (d) essa região é **alocação morta**
+(sem dono) — e nesse caso ela não leva a `lua_State` nenhum.
+
+Qual dessas é, eu **não sei** — e não vou escolher uma para parecer conclusivo.
+
+### Tabela de rotas atualizada
+
+| rota | resultado | número | controle positivo |
+|---|---|---|---|
+| R1 contexto de thread | 49 fracos / 0 fortes | 0 `TSTRING`, 0 autorreferente | **PASSEI** |
+| **R2 donos da tabela** | **0 holders, 0 cadeias** | 68 MB varridos, 1 objeto, 3 slots, 2 páginas | **PASSEI** |
+| R3 assinatura de código em memória | não executada | — | pendente |
+| R4 escapar do menu | bloqueada (dono) | `--mode scripts` = 0 | — |
+
+### Distância residual
+
+**0/6 = 100%** (inalterada). Números desta continuação: 49 rótulos fracos (0 fortes), 0 holders, 0 cadeias,
+2 controles positivos executados e aprovados (classificador de registrador e teste de base).
