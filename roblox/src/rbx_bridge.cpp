@@ -1641,6 +1641,13 @@ void bridge_register_api(lua_State* S) {
     lua_pushstring(S, "pid");
     lua_pushinteger(S, (lua_Integer)GetCurrentProcessId());
     lua_settable(S, -3);
+    // v1.39 D4: `hv1.pid` e' o pid DESTE host; numa medicao com --attach o pid que interessa e' o do
+    // ALVO. Publicar so' o do host deixa a linha "pid=30340" apontando para o processo errado (o dono
+    // pede "pid por linha"). `hv1.target_pid` = pid do alvo anexado (rbx::pid()), ou o proprio host
+    // quando nao ha' canal aberto — o par host/target e' explicito, sem inferencia.
+    lua_pushstring(S, "target_pid");
+    lua_pushinteger(S, (lua_Integer)pid());
+    lua_settable(S, -3);
     lua_pop(S, 1);
 }
 
