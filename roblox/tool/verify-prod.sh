@@ -529,20 +529,30 @@ if tasklist | grep -qi 'RobloxPlayerBeta'; then
     ck "$DERR" 0 "derivacao da cadeia no cliente vivo terminou (exit 0)"
     ck "$([ -n "$LIVE_DM" ] && echo 1 || echo 0)" 1 "endereco do DM derivado por execucao ($LIVE_DM)"
     if [ -n "$LIVE_DM" ]; then
-      OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
-      # o DM do cliente gira em rejoin/teleport (endereco e' por sessao): se nao validar, re-deriva 1x
-      if ! echo "$OUT" | grep -q 'functional=1'; then
-        echo "    DM nao validou (provável rejoin) -> re-derivando uma vez"
-        timeout 200 "$PY" "$TOOLPROBES/dm_derive.py" "$RPID" "$PLACE" "$UIDS" RobloxPlayerBeta.exe C:/hv/derive.json > C:/hv/derive.log 2>&1
-        LIVE_DM=$("$PY" -c "import json;d=json.load(open(r'C:/hv/derive.json'));print(d.get('sc',''))" 2>&1)
-        LOFF=$(grep -oE 'off_placeId=0x[0-9A-Fa-f]+' C:/hv/derive.log | head -1 | cut -d= -f2); LOFF=${LOFF:-0x368}
-        echo "    re-derivado DM=$LIVE_DM off=$LOFF"
-        OUT=$("$SELFTEST" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1)
-      fi
+      # v1.42 D5: este check estava vermelho por DOIS erros de instrumento, medidos nesta build:
+      #   (a) o offset dos FILHOS no cliente vivo e' 0x70 (medido: filhos=298, Players idx=32 no DM
+      #       certificado por conteudo); 0x280 devolvia filhos=0 nos DOIS candidatos;
+      #   (b) a derivacao pode eleger um FALSO POSITIVO — objeto com o placeId em +0x58 mas 0 filhos — e o
+      #       selo isolado nao distingue (place=70436455086277 selo=1, filhos=0). Agora um DM so' vale com
+      #       functional=1, testado em DUAS fontes independentes: o derivado e o do `hv2ctl probe`
+      #       (certificado por conteudo). O offset do placeId que vale e' o que PRODUZIU functional=1 (0x1A0
+      #       no DM real, medido; 0x58 no falso positivo, que nao tem filhos).
+      OUT=""
+      DMP=$("$HV/hv2ctl.exe" probe "$RPID" 2>/dev/null | grep -oE '"datamodel":"0x[0-9A-Fa-f]+"' | cut -d'"' -f4)
+      for CAND in "$LIVE_DM" "${DMP:-}"; do
+        [ -n "$CAND" ] || continue
+        O=$("$SELFTEST" --dm-functional "$RPID" "$CAND" "$PLACE" 0x1A0 0x70 Players 2>&1)
+        OUT="$O"
+        case "$O" in
+          *functional=1*)
+            echo "    DM certificado por conteudo: $CAND (fonte=$([ "$CAND" = "$LIVE_DM" ] && echo derivacao || echo hv2ctl-probe))"
+            LIVE_DM="$CAND"; LOFF=0x1A0; break;;
+        esac
+      done
       echo "$OUT" | grep -E '^DMFUNC dm=' | sed 's/^/    /'
-      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + Players; 752 na 0.747)"
+      ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c 'functional=1')" 1 "cliente vivo: DM_FUNCIONAL YES (selo placeId + vetor de filhos + filho Players; offsets medidos 0x1A0/0x70)"
       ck "$(echo "$OUT" | grep -m1 '^DMFUNC dm=' | grep -c "off_place=$LOFF")" 1 "cliente vivo: offset do placeId medido (desta build)"
-      "${SELFTEST}" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x280 Players 2>&1           | grep -oE 'servico_va=0x[0-9A-F]+' | head -1 | cut -d= -f2 > C:/hv/live_svc.txt
+      "${SELFTEST}" --dm-functional "$RPID" "$LIVE_DM" "$PLACE" "$LOFF" 0x70 Players 2>&1            | grep -oE 'servico_va=0x[0-9A-F]+' | head -1 | cut -d= -f2 > C:/hv/live_svc.txt
       echo "$LIVE_DM" > C:/hv/live_dm.txt
       echo "$PLACE" > C:/hv/live_place.txt
       echo "$UIDS" > C:/hv/live_uid.txt

@@ -175,3 +175,46 @@ medido 422-578 s) e os números entram aqui com o log lido.
 ## 8. Decisão (uma linha)
 
 **(b) manter o skip estreito em `players=1`** — mantida: (a) custa a sua sessão e não move o vermelho (a VM).
+
+## 9. ADENDO (mesma rodada): o 3o vermelho — `verify-prod` — era erro de INSTRUMENTO, e a v1.41 errou o diagnóstico
+
+Na v1.41 eu declarei o FAIL do `verify-prod` como "transitório de estado do cliente (AFK)". **Errado**, e a
+medição desta rodada refuta a minha própria conclusão:
+
+```
+FAIL  cliente vivo: DM_FUNCIONAL YES no DM derivado (selo placeId + filhos + Players) (veio [0], esperado [1])
+
+com o DM que a DERIVACAO elegeu (0x276C0CB6CD0, off_place=0x58):
+   DMFUNC dm=0x276C0CB6CD0 place=70436455086277 ... filhos=0 servico=- functional=0
+com o DM CERTIFICADO POR CONTEUDO (0x276AA800EC0 = o que aob_live/hv2ctl probe devolvem):
+   --dm-functional ... 0x58  0x280 Players -> place=0    filhos=0  functional=0
+   --dm-functional ... 0x368 0x280 Players -> place=4    filhos=0  functional=0
+   --dm-functional ... 0x58  0x70  Players -> place=0    filhos=298 servico=Players idx=32
+   --dm-functional ... 0x1A0 0x70  Players -> place=70436455086277 filhos=298 servico=Players idx=32 functional=1
+placeId no DM real: offsets medidos na janela 0x2000 = ['0x1a0']  (== OFF_DM_PLACEID do header)
+placeId no DM derivado: ['0x58']  -> e 0 filhos em 0x70: FALSO POSITIVO (o valor do place existe em outro objeto)
+```
+
+Duas causas independentes, as duas medidas:
+1. **O offset dos filhos no caminho do cliente vivo estava errado** (`0x280`): no DM real o vetor de filhos
+   está em **`0x70`** (298 filhos, `Players` no índice 32) — o mesmo `OFF_INST_CHILDREN` que o resto do repo
+   usa. Com `0x280` a contagem era 0 nos DOIS candidatos.
+2. **A derivação pode eleger um FALSO POSITIVO**: um objeto com o placeId colado em `+0x58` e **0 filhos**.
+   O selo isolado não distingue — é o mesmo padrão que o skill já registra ("nome presente não é instância
+   viva"). Correção: um DM só vale com `functional=1`, testado nas DUAS fontes (derivado e `hv2ctl probe`).
+
+Corrigido em `verify-prod.sh` (offsets `0x1A0`/`0x70` + certificação por conteúdo com fallback), e o próprio
+suite continua com as suas contraprovas (place errado → `selo=0`; serviço inexistente → `nao achei o filho`):
+
+```
+bash roblox/tool/verify-prod.sh --no-build
+    DM certificado por conteudo: 0x276AA800EC0 (fonte=hv2ctl-probe)
+    DMFUNC dm=0x276AA800EC0 place=70436455086277 esperado=70436455086277 off_place=0x1A0 off_children=0x70
+           filhos=298 servico=Players servico_va=0x276AA80A8D0 idx=32 functional=1
+TOTAL: 224 pass, 0 fail, 2 skip        rc=0
+```
+
+**Correção do meu próprio laudo:** o "transitório de estado do cliente" da v1.41 fica **refutado**; o FAIL
+era do instrumento (offset + falso positivo), e ele reaparecia de forma intermitente porque a derivação
+alterna entre o objeto certo e o falso positivo. É o TERCEIRO defeito de gate desta rodada — e, como os
+outros dois, só aparecia na forma **com build**/com o cliente vivo.
