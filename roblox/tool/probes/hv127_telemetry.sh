@@ -39,7 +39,8 @@ for i in $(seq 1 "$N"); do
   alive=$(grep -oE "alive_after=[01]" "$o" | head -1 | cut -d= -f2)
   ok=0
   # criterio = trabalho do mapper (estavel). `dllmain_ret_observado` e' TELEMETRIA do desfecho.
-  if [ "${imports:-0}" = "214" ] && [ "${relocs:-0}" -ge 1000 ] 2>/dev/null && \
+  # v1.40: 214 -> 216 (rbx_anchored.h entrou no modulo nativo: +FindFirstFileA/+CompareFileTime).
+  if [ "${imports:-0}" = "216" ] && [ "${relocs:-0}" -ge 1000 ] 2>/dev/null && \
      [ "${cands:-0}" -ge 1 ] 2>/dev/null && [ "${tls:-0}" -ge 1 ] && [ "${prot:-0}" -ge 5 ]; then
     ok=1; verdes=$((verdes+1))
   fi

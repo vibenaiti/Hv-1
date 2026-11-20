@@ -222,7 +222,9 @@ regravada) e **D3 re-medido no binário novo** (6/6) para não citar higiene de 
 | **D4** F2-write em Parts existentes | **FECHADO no critério** | `parts_ok=2/2 host_heap_zero=true` 3/3; restore 2/2 3/3; prova externa `pos=(11,22,33)`/`(-44,55,66)` | **PASSEI** |
 | **D5** E3 data-only | **NÃO entregue** (depende de D2) | — | — |
 
-## 8. Distância residual: **3/6 = 50%** (sem mudança de contagem, com a âncora agora fechada)
+## 8. Distância residual: **4/6 = 66,7%** — ERRATA v1.40: eu tinha escrito 3/6 (cabeçalho escrito antes
+de a tabela do item 4 fechar). Com D4 verde, a contagem correta é **4** verdes (1,2,3,4) e **2** vermelhos
+(5 loader, 6 script-na-VM). Corrigido aqui E declarado na nota v1.40.
 
 | # | pré-condição | estado | sustentação |
 |---|---|---|---|
@@ -249,7 +251,8 @@ O D4 passou de **0 → 1** com o critério do dono (zero `heap=host`), que era e
 ## 10. Decisão que o dono pediu (uma linha)
 
 **(b) manter o skip estreito em `players=1`** — e a razão é medida, não de conveniência: o canônico desta
-rodada fecha `EXIT=0` com **14 suítes / 651 pass / 0 fail** e o único SKIP é o `ghost.nao_so_local` com
+rodada fecha `EXIT=0` no modo `--no-build` (números reais na nota v1.40; o "651 pass" que eu havia
+escrito aqui era de uma rodada antiga, ERRATA) e o único SKIP é o `ghost.nao_so_local` com
 `players=1` (o place tem 1 jogador, medido); a opção (a) exige uma **segunda conta sua** entrar no place e
 não é ação que eu possa executar sem inventar resultado. Se você quiser (a), me diga e eu re-abro o
 canônico com `players=2` para o check voltar a ser FAIL/PASS real.

@@ -12,6 +12,15 @@
 //
 // Incluir depois de <windows.h>, <stdio.h>, <string.h>, <stdlib.h>.
 #pragma once
+// v1.40: o header passou a ser AUTO-SUFICIENTE. Medido: `build-native.bat` quebrava com C3861/C2065
+// (getenv, MAX_PATH, HANDLE, FindFirstFileA, _snprintf_s...) porque `hv1_native.cpp` inclui este header
+// ANTES de <windows.h>. Um header de include publico que depende da ORDEM de inclusao do chamador
+// quebra o gate inteiro em silencio (a suite native rodava verde porque o canonico ia com --no-build,
+// que pula justamente o passo de build). Inclua o que o header USA.
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 // Le placeid/universeid do log mais recente do cliente. Retorna 1 em sucesso.
 static int rbx_anchored_log_ids(unsigned long long* place, unsigned long long* game) {

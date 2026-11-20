@@ -213,7 +213,9 @@ MAPS=$(bash roblox/tool/probes/hv127_telemetry.sh 3 2>&1 | grep -E "HV127 MAP")
 echo "$MAPS" | sed 's/^/    /'
 ck "mapper verde 3/3 no caminho padrao (probe hv127_telemetry)" \
    "$(echo "$MAPS" | grep -oE 'verdes=[0-9]+' | tail -1 | cut -d= -f2)" 3
-ck "mapper: 214 imports em todas as rodadas" "$(echo "$MAPS" | grep -c 'imports=214')" 3
+# v1.40: 214 era o DLL ANTIGO (o build do nativo estava quebrado e nao substituia o binario em disco);
+# com rbx_anchored.h compilando, o modulo importa 216 em 3/3 rodadas (medido).
+ck "mapper: 216 imports em todas as rodadas" "$(echo "$MAPS" | grep -c 'imports=216')" 3
 ck "mapper: cands=4 em todas as rodadas" "$(echo "$MAPS" | grep -c 'cands=4')" 3
 
 # e, com --peb-register, o criterio e' cands permanecer > 0 (a base da ntdll vem do PEB, nao do Toolhelp)
@@ -230,7 +232,7 @@ ck "com --peb-register: Toolhelp quebrado mas PEB intacto (evidencia)" \
    "$(grep -qE "ntdll_toolhelp=0x0 ntdll_peb=0x7" <<<"$PEBR" && echo sim)" sim
 ck "SEH registrado no alvo (RtlAddFunctionTable)" "$(grep -oE 'SEH_REGISTERED table=0x[0-9A-F]+ count=[0-9]+ ret=0x[0-9A-F]+ ok=[01]' <<<"$PEBR" | grep -oE 'ok=[01]' | cut -d= -f2)" 1
 echo "    V127BENCH TELEMETRIA desfecho: $(grep -oE 'observado=[0-9-]+' <<<"$PEBR" | head -1) $(grep -oE 'alive_after=[01]' <<<"$PEBR" | head -1) $(grep -oE 'exit=0x[0-9A-F]+' <<<"$PEBR" | head -1) (nao e' criterio: instavel por thread escolhida)"
-ck "mapper fecha a IAT/relocs mesmo com --peb-register" "$(grep -cE 'imports=214' <<<"$PEBR")" 1
+ck "mapper fecha a IAT/relocs mesmo com --peb-register" "$(grep -cE 'imports=216' <<<"$PEBR")" 1
 taskkill.exe /F /IM win32k_bench.exe > /dev/null 2>&1
 
 RATE=$(bash roblox/tool/probes/hv126_death_rate.sh 1 40 2>&1 | grep -E "HV126 RATE (run|VERDICT)")
@@ -248,7 +250,13 @@ ck "probe de desfecho executou (instrumento presente)" "$(echo "$OUTC" | grep -c
 TOTAL=$((PASS+FAIL))
 # v1.26c: pino o TAMANHO da suite. Um teste removido por engano nao pode deixar verde com rotulo
 # mentiroso (o rotulo antigo no verify-compat dizia "checks=19" com 36 rodando).
-ck "suite com o tamanho esperado (38 antes desta checagem)" "$TOTAL" 38
+# v1.40: o TOTAL depende do RAMO. Com --no-build (modo do canonico anterior) sao 38 checagens antes
+# desta; sem --no-build o ramo de build acrescenta 3 (2 de "build <b> exit" + "build maptest.dll"),
+# logo 41. Medido: --no-build -> checks=39 pass=39 fail=0 (pin 38 OK); com build -> checks=42 e o pin
+# de 38 reprovava por MEDICAO ERRADA do gate, nao por defeito de produto.
+PINTOT=41
+[ "${1:-}" = "--no-build" ] && PINTOT=38
+ck "suite com o tamanho esperado (38 sem build / 41 com build)" "$TOTAL" "$PINTOT"
 TOTAL=$((PASS+FAIL))
 echo "V123BENCH RESULT checks=$TOTAL pass=$PASS fail=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -31,11 +31,11 @@ print(string.format("D4C HDR host_pid=%s target_pid=%s ws=%s banda=%s", tostring
 
 local cand, seen = {}, {}
 local function take(inst, depth)
-  if #cand >= 2 or depth > 3 then return end
+  if #cand >= 6 or depth > 3 then return end
   local ok, kids = pcall(function() return inst:GetChildren() end)
   if not ok or not kids then return end
   for _, k in ipairs(kids) do
-    if #cand >= 2 then return end
+    if #cand >= 6 then return end
     local cls, va = k.ClassName, refof(k)
     if va and not seen[va] then
       if cls == "Part" or cls == "MeshPart" or cls == "SpawnLocation" or cls == "TrussPart" then
@@ -48,6 +48,11 @@ local function take(inst, depth)
   end
 end
 take(ws, 1)
+-- v1.40: preferir Part ESTATICO (SpawnLocation/Part anchorado) e deixar MeshPart (parte de personagem,
+-- dirigida por fisica/animacao) por ultimo. Ordena estavel: nao-MeshPart antes de MeshPart.
+table.sort(cand, function(a, b)
+  return (a.cls ~= "MeshPart") and (b.cls == "MeshPart")
+end)
 
 local okN, restoredN = 0, 0
 for i = 1, 2 do

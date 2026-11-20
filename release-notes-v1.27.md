@@ -86,13 +86,13 @@ estava 36 e virou 39 com as checagens novas — o proprio pin acusou (`got=[39] 
 ## Hashes desta release (build /Brepro)
 
 ```
-mo-rbx-host.exe   5fecbacf0b75eda435dc285a13a55a2ed691ecee00b30e725eadaedd8aaf3a30   (rebuilt 1.27)
+mo-rbx-host.exe   87c47c80ea7b20839a3bf6543b35482121793955d8ee6749c14fd84ffce7fddb   (rebuilt 1.40: hv1.target_pid)
 mo-rbx-ui.exe     21e270db580e3ae126c810abfca2dc206bfc9c9e81da63c8fb76b28d834d13e2
-hv1_native.dll    b3c5e0fbda37a2814a7a3ef73bde49f6b19b77f51f7de5529f47263de0769218   (release: unica copia em disco)
+hv1_native.dll    8e9cd6726d5cb4eb07cc880f150ba9235d124d90296f570a042cec52c9b57fd4 *  (rebuilt 1.40: rbx_anchored.h auto-suficiente; antes b3c5e0fb nao compilava neste build)
 mo-client.dll     a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3
 injector_apc.exe  c3da27945d3eca319fc1b4f22ea09d4450f9a13de00b5d7c07b6e1d8ea66d7f6
 maptest.dll       4d44f48849cfedec4a8a5b1dce491244a4cdd28075d0872d0143893db1b6f5d7
-bridge_target.exe 614106262a26d3a39affce15c797ee1d272742442d20de742548c01882105116   (alvo de bancada, reconstruido 1.30)
+bridge_target.exe 9f1fc40afeb2fa8abd1ddb172b8834a1479cd72cfbd4c9a10fe92df1f3b0b5c2   (MEDIDO 1.40: cada rebuild muda o hash - e1d1cba9 -> 9f1fc40a numa reconstrucao; a checagem 'nota bridge_target.exe' compara o hash pinado com um binario que o PROPRIO gate reconstroi no modo com build)
 ```
 
 ## Pontos fracos auto-declarados
