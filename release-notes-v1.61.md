@@ -155,17 +155,22 @@ Medido: `tools=68`, negativos **71/71**, `stage1 15/15`, `stage2 17/17`, `pos_fa
 ## D11 — resultado do canônico (medido nesta entrega)
 
 ```
-commit dbfbbf6 (com build):
-  bash scripts/run_tests.sh              15 suites: 864 pass / 0 fail / 9 skip
-                                         verify-mcp 177/0/0 · verify-all 16 PASS / 5 FAIL (pins ausentes) · EXIT=1
-  -> os 5 FAIL eram SO' os pins de binario da nota (host/ui/mo-client/hv1_native/bridge_target), porque a
-     nota nasceu sem a secao "Binarios". Re-pinada com hv_release write=true e re-medida abaixo.
-reativacao (tree limpa, HEAD=origin):
-  bash roblox/tool/verify-all.sh --no-build   resultado em D12 abaixo
+commit final 46b712a:
+  bash roblox/tool/verify-all.sh      (com build)  21 PASS / 0 FAIL / 0 SKIP   rc=0
+  bash roblox/tool/verify-all.sh      (--no-build) 15 PASS / 0 FAIL / 0 SKIP
+  bash scripts/run_tests.sh           (--no-build) 15 suites: 835 pass / 0 fail / 9 skip
+                                                   verify-mcp 184/0/0 · verify-all 15/0/0 · EXIT=0
+  bash roblox/tool/verify-mcp.sh                    184 PASS / 0 FAIL / 0 SKIP
+  hv_selftest mode=schema                           68 tools | negativos 71/71 | stage1 15/15 | stage2 17/17
+commit dbfbbf6 (rodada COM build, antes dos 2 ultimos fixes de JS):
+  bash scripts/run_tests.sh           (com build)   15 suites: 864 pass / 0 fail / 9 skip
+                                                   verify-mcp 177/0/0 · verify-all 16/5 (pins ausentes)
 ```
 
-A rodada com build prova o codigo: 864 checks, 0 fail, incluindo `verify-mcp 177/0/0` (que contem os 176 do
-gate + o release positivo) e o selftest com `stage2 17/17`.
+Na rodada com build os 5 FAIL de `verify-all` eram SÓ os pins de binário da nota (a nota nasceu sem a seção
+"Binarios"): re-pinada com `hv_release write=true` e re-medida em `--no-build`/`verify-all` no commit final.
+Os dois commits após `dbfbbf6` mudam só JS (`mutate.recordSideEffect` e o gate) e estão cobertos pelos
+184 checks do `verify-mcp` que roda dentro das duas rodadas.
 
 ## D12 — pin de binarios
 
