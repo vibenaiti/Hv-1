@@ -1,0 +1,42 @@
+EVIDENCIA E2.0 — ISOLAMENTO DO INSTRUMENTO: chamada unica e' segura; o que mata e' ler o heap protegido
+
+[1] Run 1 — SO' VirtualQuery (uma variavel), cliente pid 21276, carrier do E1
+{"which":"vq","bytes_antes":"4c8bd1b806100000","export":"HvProbeVQ","stub_len":86,
+ "probe":{"calls":9099,"vq_result":48,"vq_state":"0x1000","vq_protect":"0x40"},
+ "restore_write":true,"bytes_depois":"4c8bd1b806100000","restaurado":true,
+ "processo_vivo":true,"vivo_no_fim":true}
+Leitura: 9.099 chamadas de VirtualQuery a partir do carrier, resultado correto (48 B, MEM_COMMIT,
+PAGE_EXECUTE_READWRITE na pagina que tornamos RWX), prologo restaurado, cliente vivo no fim (45 s).
+
+[2] Run 2 — SO' ReadProcessMemory self, 8 bytes (uma variavel), mesmo cliente
+{"which":"rpm","bytes_antes":"4c8bd1b806100000","export":"HvProbeRPM",
+ "probe":{"calls":1,"rpm_ok":1,"rpm_nread":8,"rpm_value":"0xCCCCCCCCCCCCCCCC"},
+ "restore_write":true,"bytes_depois":"4c8bd1b806100000","restaurado":true,
+ "processo_vivo":true,"vivo_no_fim":true}
+Leitura: UMA leitura por RPM dentro do proprio processo funciona (ok=1, 8 B = filler 0xCC do cave),
+prologo restaurado, vivo no fim do watch (45 s).
+RESSALVA MEDIDA: imediatamente apos o run o pid 21276 desapareceu e um novo cliente (20624) estava no ar
+— ou seja, "vivo_no_fim" cobre a janela do watch, nao o minuto seguinte. Nao atribuo a morte a este run
+sem re-medir; registro o fato.
+
+[3] O que fica REFUTADO
+- "qualquer chamada de API a partir do carrier e' fatal": refutado (VQ 9.099 chamadas + RPM 1, ambos vivos);
+- "a chamada de RPM e' o gatilho": nao isolado como fatal — a leitura unica passou;
+- "stack": ja' refutado no hvscan3;
+- "leitura invalida por deref": refutado no hvscan2 (RPM devolve erro) e o cliente morreu igual.
+O que diferencia os runs que MORRERAM (hvscan v1/v2/v3) deste que passou: os que morreram leram 1-4 MB
+VARRENDO MUITAS PAGINAS por chamada; os que passaram fizeram 1 leitura de 8 B ou so' VirtualQuery.
+Hipotese refinada (nao provada): a morte vem de LER PAGINAS PROTEGIDAS do heap (trap do guarda ao toque),
+nao da API nem do volume por si.
+
+[4] Consequencia para o E2.1
+Varredura cega do heap in-process e' a rota que mata: qualquer pagina armadilha no caminho derruba o
+processo, e nao ha como saber quais sao de fora. O caminho que sobra para o state e' ANCORADO, com
+poucas leituras em enderecos conhecidos e legiveis:
+DataModel (0x233DC537AC0 lido por fora) -> cadeia do ScriptContext -> globalState, com cada salto
+validado por estrutura e publicado. Isso troca "varrer GBs" por "dezenas de leituras em enderecos bons".
+
+[5] Estado
+Cliente: pid 20624 vivo. Studio 9960. Dumps de kernel: 4 (nenhum novo). Suite canonica iniciada as 14:28
+segue em voo (log /c/hv/run_tests_v165.log) — nao concluiu o verify-prod ate' este registro.
+Commits desta rodada: 52384ab (instrumento) + este.
