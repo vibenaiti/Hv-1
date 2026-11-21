@@ -168,7 +168,9 @@ function parseKd(txt) {
 
 function symOffset(symbol) {
   if (!symbol) return null;
-  const m = /\+0x([0-9a-f]+)$/i.exec(symbol);
+  // kd imprime offset HEX com ou sem prefixo 0x: "nt!MmAccessFault+0x400" e "nt!MiSystemFault+169c51".
+  // Exigir "0x" fazia o offset grande (1,48 MB) virar 0 e a confianca do modulo sair "medium" por engano.
+  const m = /\+0?x?([0-9a-f]+)$/i.exec(symbol);
   return m ? parseInt(m[1], 16) : 0;
 }
 

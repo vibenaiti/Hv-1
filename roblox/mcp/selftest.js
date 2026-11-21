@@ -208,6 +208,23 @@ async function stage1(a) {
       want: 'status in {ok,partial,unavailable}; code presente se analisou; route_touched=false' };
   });
 
+  // 8b. classificacao: offset de simbolo IMPLAUSIVEL derruba a confianca do modulo (nunca "medium" de graca)
+  add('crash_classify_offset_implausivel', () => {
+    const sig = {
+      code: '0x50', params: { p1: 'fffffa05bf32f5f0', p2: '0', p3: 'ffff9984dd9d1a6e', p4: '2' },
+      process: 'System', module_name: 'nt', image_name: 'ntkrnlmp.exe', symbol_name: 'nt!MiSystemFault+169c51',
+      stack: [{ addr: 'fffffa05`bffaf150', ret: 'ffff9984`dd9d1a6e', where: 'nt!KiPageFault+0x36d', module: 'nt', in_module: true },
+        { addr: 'fffffa05`bffaf2e0', ret: '00000000`00000069', where: '0xffff9984`dd9d1a6e', module: null, in_module: false }],
+      stack_modules: ['nt'],
+    };
+    const c = CA.classify(sig);
+    const has = (c.signals || []).some((s) => s.name === 'offset_de_simbolo_implausivel');
+    const hasIp = (c.signals || []).some((s) => s.name === 'ip_fora_de_modulo');
+    return { ok: has && hasIp && c.likely_cause === 'memory' && c.confidence === 'low' && c.route_touched === false,
+      got: `signals=${(c.signals || []).map((s) => s.name).join(',')} cause=${c.likely_cause} conf=${c.confidence}`,
+      want: 'offset_de_simbolo_implausivel + ip_fora_de_modulo, cause=memory, conf=low' };
+  });
+
   // 9. manifesto detecta MODULO NOVO nao versionado
   add('manifest_modulo_novo', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv2man-'));

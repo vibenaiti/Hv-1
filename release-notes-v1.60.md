@@ -98,11 +98,13 @@ Saída medida no dump `112126-15546-01.dmp` (`crash_40670ec5c425`, kd 4,6 s com 
 ```
 bugcheck   0x50 PAGE_FAULT_IN_NONPAGED_AREA  P1=fffffa05bf32f5f0 P2=0 P3=ffff9984dd9d1a6e P4=2
 process    System
-module     nt  (nt!MiSystemFault+0x169c51) — basis declara o offset IMPLAUSÍVEL (1,48 MB além da função)
+module     nt  (nt!MiSystemFault+169c51) — confidence=low: o basis diz que o offset e' IMPLAUSÍVEL (1,48 MB
+           além da função, símbolo impresso sem o prefixo 0x)
 stack      6 frames (KeBugCheckEx → MiSystemFault → MmAccessFault → KiPageFault → 0xffff9984`dd9d1a6e → 0x69)
 evidence   dump_path, kd_output_path=C:\hv\hv2out\kd-crash_40670ec5c425.txt, event:System/1001#158327
 classification  likely_cause=memory  confidence=low  action=investigate  applied=false  route_touched=false
-signals    acesso=execute (P4=2); p2_zero; ip_fora_de_modulo; offset_de_simbolo_implausivel
+signals    acesso=execute (P4=2); p2_zero; ip_fora_de_modulo; offset_de_simbolo_implausivel;
+           modulo_nt_por_simbolo_frouxo; casamento_dump_evento (delta 2 s)
 ```
 
 A leitura honesta: o IP de falha **não pertence a módulo nenhum** e P4=2 é execução — fluxo de controle
@@ -154,10 +156,11 @@ basename; strings cortadas em 200 chars; `proof` completo (com hash/signature) n
 `doctor_bugcheck_recente` (5 min→blocked, 2 h→degraded, 0→ok como controle), `doctor_cliente_fechado`,
 `doctor_listener_morto` (dead_for_ms=420000), `doctor_sem_evidencia_unknown`, `cache_stale`
 (2x=stale, 30x=expired, sem ts=unmeasured, refutado=invalid, build invalid/unmeasured),
-`crash_analyze` (contrato: code presente se analisou; route_touched=false), `manifest_modulo_novo`,
-`manifest_hash_divergente`, `manifest_cobertura_total`.
+`crash_analyze` (contrato: code presente se analisou; route_touched=false),
+`crash_classify_offset_implausivel` (símbolo `+169c51` sem `0x` → sinal de implausibilidade + confiança `low`),
+`manifest_modulo_novo`, `manifest_hash_divergente`, `manifest_cobertura_total`.
 
-Medido: `n_tools=66`, negativos **69/69**, `pos_fail=0`, `stage1 14/14`.
+Medido: `n_tools=66`, negativos **69/69**, `pos_fail=0`, `stage1 15/15`.
 
 ## D10 — gate
 
@@ -193,7 +196,9 @@ com build no commit final: as três últimas mudanças (target_id só com identi
 5. **doctor em 1,7–1,8 s** (orçamento 3 s). Numa máquina carregada pode estourar o gate — o custo é
    `driverquery` (0,5 s) + `Get-ProcessMitigation` (0,2 s) + `wevtutil` (0,1 s) + hash frio do exe (0,1 s).
 6. **A classificação de crash é conservadora e baseada em regras.** Para este dump ela diz `memory/low` e
-   **não** nomeia driver: o IP de falha está fora de módulo. Qualquer atribuição além disso seria invenção.
+   **não** nomeia driver: o IP de falha está fora de módulo. O `MODULE_NAME` do `!analyze` (`nt`) é mantido com
+   `confidence=low` porque o offset do símbolo é implausível; o parser lê esse offset como **hex** com ou sem
+   `0x` (convenção do kd) — um offset em decimal seria lido errado.
 7. **`n_third_party=78`** é lista de suspeitos por heurística (nome/caminho + "não-Microsoft"), não atribuição.
 8. **Minidumps/bugchecks limitados** (12 dumps, 20 eventos) — janela suficiente para o operador, não é índice completo.
 9. **`hv_manifest op=deploy` copia, não apaga.** Um `.js` órfão no destino faz o check falhar (por desenho) até

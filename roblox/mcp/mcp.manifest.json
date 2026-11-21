@@ -1,15 +1,15 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-21T18:42:49.237Z",
+ "generated_at": "2026-11-21T18:57:47.993Z",
  "root": "mcp",
  "server_version": "2.6.0",
  "count": 18,
  "files": [
   {
    "path": "crash_analyze.js",
-   "sha256": "7c1a6d0be74247848dcda90e7955999cc2be23b40854b089fd6826a378f15fcd",
-   "bytes": 22943,
+   "sha256": "07038c03ebf7968e64b4db0d06b320f732c64e2277c5ffdf3db4f5205e110283",
+   "bytes": 23156,
    "version": "2.6.0",
    "deps": [
     "./freshness.js",
@@ -157,8 +157,8 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "52dd374f4b3556e72a7b6f35324d773f509be3915562003767eae061f1db5ae5",
-   "bytes": 18415,
+   "sha256": "e875f03088fdd0287166796ba9e65c63787e4b425444a5863368e2dfcfaaff6a",
+   "bytes": 19637,
    "version": "2.6.0",
    "deps": [
     "./crash_analyze.js",
