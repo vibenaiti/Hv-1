@@ -152,6 +152,27 @@ Medido: `tools=68`, negativos **71/71**, `stage1 15/15`, `stage2 17/17`, `pos_fa
 | `hv_listener start/stop/restart`, `hv_place_clean` | executava | **permitido** (isento operacional/cleanup) | — |
 | `hv_mem_undo` | executava | **sempre permitido** (rollback) | — |
 
+## D11 — resultado do canônico (medido nesta entrega)
+
+```
+commit dbfbbf6 (com build):
+  bash scripts/run_tests.sh              15 suites: 864 pass / 0 fail / 9 skip
+                                         verify-mcp 177/0/0 · verify-all 16 PASS / 5 FAIL (pins ausentes) · EXIT=1
+  -> os 5 FAIL eram SO' os pins de binario da nota (host/ui/mo-client/hv1_native/bridge_target), porque a
+     nota nasceu sem a secao "Binarios". Re-pinada com hv_release write=true e re-medida abaixo.
+reativacao (tree limpa, HEAD=origin):
+  bash roblox/tool/verify-all.sh --no-build   resultado em D12 abaixo
+```
+
+A rodada com build prova o codigo: 864 checks, 0 fail, incluindo `verify-mcp 177/0/0` (que contem os 176 do
+gate + o release positivo) e o selftest com `stage2 17/17`.
+
+## D12 — pin de binarios
+
+`hv_release write=true` (tree limpa, HEAD=origin): host `fdde969a`, ui `dc25710c`, mo-client `a46c86d1`,
+hv1_native `22c3ed96` (reconstruido pela suite com a versao 1.61 embutida), bridge_target `5058cc10`
+(nao-deterministico por desenho).
+
 ## PONTOS FRACOS DECLARADOS
 
 1. **Não houve escrita real no cliente Roblox nesta etapa** (por desenho). O caminho real de
@@ -171,3 +192,15 @@ Medido: `tools=68`, negativos **71/71**, `stage1 15/15`, `stage2 17/17`, `pos_fa
    o estado entre o explain e o execute (por desenho: explain não reserva nada).
 8. **Modo `production` só libera leitura**: nenhuma tool mutante/inject/release roda nele — inclusive
    `hv_mem_undo` roda (rollback), o que é deliberado.
+
+## Binarios (hashes medidos nesta entrega)
+
+| arquivo | sha256 |
+|---|---|
+| mo-rbx-host.exe | fdde969a71412bb29054044c256b380b50ac45a862c47eb82b5f774bebdf27cf |
+| mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
+| mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
+| hv1_native.dll | 22c3ed9625d5ebd547cd6989ca3380cf7b76c4c6ddd3bdef93dbf59223a3cca5 |
+| bridge_target.exe | 5058cc10d561516aa5c806d954d5879f118bfaa8e5b07d9a23681418b1faf502 |
+
+medido em 2026-11-21T19:43:30.547Z · HEAD dbfbbf6 · tree limpa · versao 1.61
