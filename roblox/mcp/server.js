@@ -23,11 +23,17 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.5.0' };
+const SERVER = { name: 'hv2', version: '2.6.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
-const DOC = require('./doctor.js');    // v1.55 D3: hv_doctor em uma chamada
-const ST = require('./selftest.js');   // v1.55 D8: positivo/negativo por tool
+const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
+const ST = require('./selftest.js');   // v1.55 D8 + v1.60 E1: positivo/negativo + casos da fundacao
+const TG = require('./target.js');     // v1.60 E1: target_id imutavel + prova assinada
+const FR = require('./freshness.js');  // v1.60 E1: estado de cache com freshness explicita
+const SEC = require('./security.js');  // v1.60 E1: snapshot de seguranca + veredito
+const CA = require('./crash_analyze.js'); // v1.60 E1: hv_crash_analyze
+const TEL = require('./telemetry.js'); // v1.60 E1: eventos estruturados append-only
+const MAN = require('./manifest.js');  // v1.60 E1: manifesto/deploy completo
 const BIG = 48 * 1024;          // acima disto: grava arquivo e devolve preview
 const CAP_DEFAULT = 64;
 
@@ -211,7 +217,7 @@ const TOOLS = [
       timeout_ms: { type: 'integer', default: 180000 },
     }, ['name']),
   // ---- v1.55: memoria de prova, canal do lugar, diagnostico, aliases, selftest
-  T('hv_doctor', 'DIAGNOSTICO EM UMA CHAMADA (wall < 3 s): pode_medir, cliente{pid,base,build,place,job}, canal, offsets_ok, listener{port,life,health}, studio{mode,place}, tree_clean, proximo_passo. 4 estados distintos (cliente no menu, em jogo, Studio fechado, listener morto).'),
+  T('hv_doctor', 'DIAGNOSTICO EM UMA CHAMADA (wall < 3 s): verdict ok|degraded|blocked|unknown (funcao pura dos fatos medidos; NUNCA ok com bugcheck recente, cliente fechado ou listener morto), pode_medir, cliente{pid,base,build,place,job,ready}, canal, offsets_ok{build,build_state}, listener{state,dead_for_ms,restart_allowed}, studio{mode,mode_is_current,freshness}, security{hvci,vbs,kdnet,mitigations,boot,uptime,drivers,bugchecks,minidumps,active_suites,locks}, actions{memory_read,memory_write,inject,place_run}, warnings[], proximo_passo.'),
   T('hv_route_ledger', 'LEDGER DE ROTAS. op=list devolve as familias refutadas; op=refute {family, proof{n,how,evidence}} grava REFUTED (sem prova -> LEDGER_SEM_PROVA); op=attempt testa a familia ANTES de tocar o alvo: com N=3 refutacoes da mesma familia devolve ERROR_NAO_HA_9A_CLASSE e target_touched=false.',
     {
       op: { type: 'string', enum: ['list', 'refute', 'attempt'], default: 'list' },
@@ -257,7 +263,26 @@ const TOOLS = [
   T('hv_run', 'Alias de execucao: roda Luau no cliente vivo (mesmo caminho do hv_exec).', { code: { type: 'string' }, wait_ms: { type: 'integer' } }, ['code']),
   T('hv_grab', 'Alias de snapshot: mapa de regioes (ou parts=true) para arquivo JSON, com prova {pid,base,build,ts}.', { file: { type: 'string' }, parts: { type: 'boolean' }, max: { type: 'integer' } }),
   T('hv_ps', 'Alias de jogadores: posicao, distancia do local player, vida e UserId.'),
+  // ---- v1.60 E1: fundacao de confianca (identidade do alvo, crash estruturado, listener, manifesto)
+  T('hv_target', 'IDENTIDADE IMUTAVEL DO ALVO: target_id=tgt_<sha256> derivado de machine_id+boot_id+pid+base+build+sha256(exe)+session_id, com evidence{fonte,valor,precision} por componente e identity_complete. Sem alvo -> target_present:false (nunca um alvo inventado). Informe target_id em qualquer tool para exigir que ela rode no MESMO alvo (ERROR_TARGET_MISMATCH).'),
+  T('hv_crash_analyze', 'ANALISE ESTRUTURADA DE CRASH: bugcheck{code,name,parameters}, process, faulting_module, stack_summary, modulos da pilha, evidence{dump_path,kd_output_path,event_log_refs} e classification{likely_cause,confidence,action}. Fonte: dump (kd -z "!analyze -v") e/ou evento 1001 do log System. Sem kd -> analysis_status:"unavailable" com os dados brutos preservados. Resultado entra no ledger como kind=crash_analysis e NAO refuta rota sozinho.',
+    { dump: { type: 'string', description: 'caminho do .dmp (opcional)' }, crash_id: { type: 'string', description: 'crash_... devolvido por hv_crash_analyze/hv_crash' },
+      since_min: { type: 'integer', description: 'janela para escolher o crash mais recente (default 10080 = 7 dias)' },
+      kd_timeout_ms: { type: 'integer', description: 'timeout do kd (default 120000)' }, skip_kd: { type: 'boolean' }, refresh: { type: 'boolean' } }),
+  T('hv_listener_restart', "RESTART EXPLICITO do listener (stop + start + health check). Nunca automatico: o doctor sugere quando e' seguro; esta tool so faz quando chamada. Devolve previous{pid,state,dead_for_ms}.",
+    { port: { type: 'integer' }, life_s: { type: 'integer' } }),
+  T('hv_manifest', 'MANIFESTO/Deploy: op=check compara repo x manifesto x servidor implantado (hash sha256 normalizado LF; modulo fora do manifesto -> MODULO_FORA_DO_MANIFESTO); op=write regenera mcp.manifest.json; op=deploy copia todos os modulos e verifica o destino.',
+    { op: { type: 'string', enum: ['check', 'write', 'deploy'], default: 'check' }, dir: { type: 'string' }, to: { type: 'string' }, deployed: { type: 'string' } }),
+  T('hv_telemetry', 'TELEMETRIA append-only (JSONL): ultimos eventos estruturados (tool_invocation, policy_decision, proof_validation, target_mismatch, crash_analysis, cache_staleness, listener_lifecycle, manifest_verify), correlacionaveis por request_id. Conteudo de memoria/hex/payload e caminhos completos sao redigidos na origem.',
+    { tail: { type: 'integer', default: 50 }, kind: { type: 'string' }, full: { type: 'boolean', default: false } }),
 ];
+
+// v1.60 E1: TODA tool aceita target_id opcional (e todo retorno traz target_id/target_present).
+// Injetado no schema para nao quebrar a validacao ARG_NAO_DECLARADO.
+for (const t of TOOLS) {
+  t.inputSchema.properties.target_id = { type: 'string',
+    description: 'opcional: exige que a tool rode NESTE alvo (tgt_...); divergencia -> ERROR_TARGET_MISMATCH' };
+}
 
 // ---------------------------------------------------------------- execucao
 function httpGet(url, depth = 0) {
@@ -391,17 +416,26 @@ const PRIM = {
       return L.refuteOffset(a);
     }
     if (a.op === 'check') {
-      // D2: registro de ledger tambem tem idade; consumir medicao velha e' ERROR_PROVA_STALE
-      if (a.names) {
+      // D2: registro de ledger tambem tem idade; consumir medicao velha e' ERROR_PROVA_STALE.
+      // E1: o registro do ledger e' append-only (confiavel por construcao) e NAO carrega assinatura —
+      // a checagem aqui e' de IDADE/PID do registro, nao de prova de artefato.
+      if (!a.names) return { ok: false, verdict: 'instrumento_invalido', exit: 5, error: 'NAMES_OBRIGATORIO' };
+      if (Number.isFinite(a.max_age_ms)) {
         for (const nm of String(a.names).split(',')) {
           const rec = L.stateOf(nm.trim(), (L.sess() || {}).build || 'desconhecida');
-          if (rec && Number.isFinite(a.max_age_ms)) {
-            const bad = L.staleCheck({ pid: rec.pid, base: rec.base, build: rec.build_hash, ts: rec.ts }, a.max_age_ms);
-            if (bad) return Object.assign({ offset: nm.trim(), registro: rec, target_touched: false }, bad);
+          if (!rec) continue;
+          const age = L.nowMs() - Number(rec.ts);
+          if (age > a.max_age_ms) {
+            return { ok: false, exit: 3, verdict: 'prova_stale', error: 'ERROR_PROVA_STALE', offset: nm.trim(),
+              registro: rec, age_ms: age, max_age_ms: a.max_age_ms, target_id: rec.target_id || null, target_touched: false,
+              destrava: 'remedir o offset nesta build (op=record) antes de consumir' };
+          }
+          if (rec.pid && !L.pidAlive(rec.pid)) {
+            return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_PID_MORTO', offset: nm.trim(),
+              pid: rec.pid, age_ms: age, target_touched: false };
           }
         }
       }
-      if (!a.names) return { ok: false, verdict: 'instrumento_invalido', exit: 5, error: 'NAMES_OBRIGATORIO' };
       return ctl(['offsets', 'check', String(a.names)]);
     }
     if (a.op === 'record') {
@@ -574,14 +608,23 @@ function validateArgs(name, a) {
   return null;
 }
 
-// prova de sessao: cache de 3 s (o hv2ctl responde smap em ~74 ms, mas 1 por chamada e' desperdicio)
+// prova de sessao: cache de 3 s (o hv2ctl responde smap em ~74 ms, mas 1 por chamada e' desperdicio).
+// v1.60 E1: a MESMA medicao resolve o target_id (machine/boot/exe ficam em cache de processo).
 let PROOF_CACHE = null;
 function sessFast() {
   if (PROOF_CACHE && Date.now() - PROOF_CACHE.at < 3000) return PROOF_CACHE.v;
   const s = ctl(['smap']);
-  const v = s && s.sess ? { pid: s.sess.pid, base: s.sess.base, build: s.sess.build, exe: s.sess.exe } : null;
+  const raw = s && s.sess ? { pid: s.sess.pid, base: s.sess.base, build: s.sess.build, exe: s.sess.exe, sid: s.sess.sid } : null;
+  let v = null;
+  if (raw) {
+    try { v = Object.assign({}, raw, { target: TG.targetFor(raw) }); } catch (e) { v = raw; }
+  }
   PROOF_CACHE = { at: Date.now(), v };
   return v;
+}
+function currentTargetCached() {
+  const s = sessFast();
+  return (s && s.target) || null;
 }
 
 // v1.55 D7: alias e compostos (1 chamada no lugar de 3)
@@ -598,6 +641,7 @@ async function whereNow() {
   return {
     ok: alive, exit: alive ? 0 : 3, verdict: alive ? 'ok' : 'sem_premissa', tool: 'hv_where',
     estado: alive ? 'pronto_para_medir' : 'SEM_CLIENTE',
+    target_id: (sess.target && sess.target.target_id) || null, target_present: !!(sess.target && sess.target.target_present),
     sess: { pid: sess.pid || null, base: sess.base || null, build: sess.build || null, sid: sess.sid || null, dm: sess.dm || null, age_s: sess.age_s },
     dm: { datamodel: (dm && dm.datamodel) || null, place_id: (dm && dm.place_id) || null, chain_live: !!(smap && smap.dm_chain_live), why: (dm && dm.why) || null },
     offsets: { vivos, refutados_na_build: refut }, provas: 'offset REFUTED nunca volta como 0: devolve ERROR_OFFSET_REFUTADO com a prova',
@@ -617,7 +661,7 @@ const ALIAS = {
 };
 
 const NEW = {
-  hv_doctor: () => DOC.doctor(),
+  hv_doctor: (a) => DOC.doctor(a),
   hv_route_ledger: (a) => {
     if (a.op === 'refute') return L.refuteRoute(a);
     if (a.op === 'attempt') return L.attemptRoute(String(a.family), (L.sess() || {}).build || 'desconhecida');
@@ -629,11 +673,63 @@ const NEW = {
   hv_place_run: (a) => SST.placeRun(a),
   hv_place_clean: (a) => SST.placeClean(a),
   hv_listener: (a) => SST.listenerCall(a),
+  hv_listener_restart: (a) => SST.listenerRestart(a),
   hv_ui_delta: (a) => SST.uiDelta(a),
   hv_verify: (a) => SST.verify(a),
   hv_release: (a) => SST.release(a),
   hv_selftest: (a) => ST.run(a),
+  hv_target: () => targetNow(),
+  hv_crash_analyze: (a) => CA.analyze(a),
+  hv_manifest: (a) => manifestOp(a),
+  hv_telemetry: (a) => telemetryView(a),
 };
+
+// ---------------------------------------------------------------- v1.60 E1: identidade do alvo
+function targetNow() {
+  const s = sessFast();
+  const t = s && s.target ? s.target : null;
+  if (!s || !t) {
+    return { ok: false, exit: 3, verdict: 'sem_premissa', tool: 'hv_target', error: 'ERROR_TARGET_AUSENTE',
+      target_present: false, target_id: null,
+      why: 'nenhuma sessao medida agora (cliente fechado ou hv2ctl sem smap)',
+      destrava: 'abrir o cliente (Fishstrap) e medir com hv_smap; sem alvo nao existe target_id' };
+  }
+  return {
+    ok: true, exit: 0, verdict: t.target_present ? 'ok' : 'sem_premissa', tool: 'hv_target',
+    target_present: !!t.target_present, target_id: t.target_id || null, target_hash: t.target_hash || null,
+    identity_complete: !!t.identity_complete, missing: t.missing || [], why: t.why || null,
+    session_id: (t.components || {}).session_id || null,
+    components: t.components || {}, canonical: t.canonical || null, schema: TG.SCHEMA,
+    evidence: t.evidence || null,
+    proof: L.proofOf(s, L.nowMs()),
+    nota: 'target_id deriva de machine+boot+pid+base+build+exe_sha256+session_id: qualquer troca de processo/binario/boot muda o id e invalida provas antigas',
+  };
+}
+
+// ---------------------------------------------------------------- v1.60 E1: manifesto/deploy
+// visao de telemetria com teto de tamanho: o MCP devolve < 48 KB inline (acima disso vira spill sem
+// events[], o que ja' custou um falso negativo no gate). O arquivo continua completo.
+function telemetryView(a) {
+  const arg = a || {};
+  const t = TEL.tail(arg.tail, arg.kind || null, { full: arg.full === true });
+  if (!t.events) return t;
+  let evs = t.events;
+  while (evs.length > 1 && JSON.stringify(evs).length > 40000) evs = evs.slice(-Math.ceil(evs.length / 2));
+  return Object.assign({}, t, { events: evs, n_returned: evs.length, truncated: evs.length < t.n });
+}
+function manifestOp(a) {
+  const dir = a.dir ? path.resolve(a.dir) : path.join(REPO, 'roblox/mcp');
+  let r;
+  if (a.op === 'write') r = MAN.write(dir);
+  else if (a.op === 'deploy') r = MAN.deploy({ dir, to: a.to || __dirname });
+  else r = MAN.check({ dir, deployed: a.deployed ? path.resolve(a.deployed) : __dirname });
+  const ok = r.ok !== false;
+  TEL.emit('manifest_verify', { op: a.op || 'check', ok, n_manifest: (r.checks && r.checks.n_manifest) || r.count || null,
+    n_disk: (r.checks && r.checks.n_disk) || null, n_deployed: (r.checks && r.checks.n_deployed) || null,
+    errors: (r.errors || []).slice(0, 10).map((e) => e.code + ':' + e.path), dir });
+  return Object.assign({ tool: 'hv_manifest', ok, exit: ok ? 0 : 4, verdict: ok ? 'ok' : 'falso_positivo' }, r,
+    ok ? {} : { error: (r.errors[0] || {}).code || 'MANIFESTO_FALHOU', n_errors: (r.errors || []).length });
+}
 
 function resolveHandler(name) {
   if (PRIM[name]) return PRIM[name];
@@ -651,6 +747,25 @@ async function callToolImpl(name, a) {
   a = a || {};
   const bad = validateArgs(name, a);
   if (bad) return bad;
+  // v1.60 E1: target_id informado tem de ser o alvo resolvido AGORA (antes de qualquer leitura/escrita)
+  if (a.target_id !== undefined && a.target_id !== null && a.target_id !== '') {
+    const cur = currentTargetCached();
+    if (!cur || !cur.target_id) {
+      TEL.emit('target_mismatch', { tool: name, requested: a.target_id, current: null, reason: 'sem alvo' });
+      return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_AUSENTE', tool: name,
+        requested_target_id: a.target_id, target_present: false, target_touched: false,
+        destrava: 'abrir o cliente e medir; target_id de uma sessao morta nao vale para a atual' };
+    }
+    if (a.target_id !== cur.target_id) {
+      TEL.emit('target_mismatch', { tool: name, requested: a.target_id, current: cur.target_id, reason: 'target_id divergente' });
+      return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_MISMATCH', tool: name,
+        requested_target_id: a.target_id, target_id: cur.target_id, target_present: true, target_touched: false,
+        atual: { pid: (cur.components || {}).pid, base: (cur.components || {}).base, build: (cur.components || {}).build,
+          boot_id: (cur.components || {}).boot_id, exe_sha256: (cur.components || {}).exe_sha256 },
+        motivo: 'o alvo mudou desde que o target_id foi obtido (pid/boot/binario/sessao): a acao nao roda em outro alvo',
+        destrava: 'reobter com hv_target e repetir no alvo atual' };
+    }
+  }
   const g = L.preGuard(name, a);
   if (g) return g;
   if (NEW[name]) return NEW[name](a);
@@ -710,7 +825,17 @@ async function callToolImpl(name, a) {
     case 'hv_mem_write': return require('./state.js').memWrite(a);
     case 'hv_mem_undo': return require('./state.js').memUndo(a);
     case 'hv_inject': return require('./state.js').inject(a);
-    case 'hv_crash': return require('./state.js').crashInfo();
+    case 'hv_crash': {
+      // v1.60 E1: alem dos arquivos, o resumo PARSEADO dos bugchecks (1001). O detalhe estruturado
+      // (bugcheck+!analyze+classification) fica em hv_crash_analyze.
+      const ci = require('./state.js').crashInfo();
+      const b = await SEC.collectBugchecks(Date.now(), SEC.RECENT_BUGCHECK_MS);
+      return Object.assign({}, ci, {
+        bugchecks: { ok: b.ok, n_recent: b.n_recent, latest_age_ms: b.latest_age_ms, latest: b.latest,
+          events: b.events.slice(0, 5), error: b.error || null },
+        analyze_hint: 'hv_crash_analyze {since_min} (ou {dump}) para bugcheck + !analyze estruturado',
+      });
+    }
     case 'hv_events': return require('./state.js').events(a);
     case 'hv_watch': return require('./state.js').watch(a);
     case 'hv_report': return require('./state.js').report();
@@ -819,14 +944,22 @@ async function handle(msg) {
       capabilities: { tools: {} },
       serverInfo: SERVER,
       instructions:
-        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.55. Comece por hv_doctor (uma chamada: pode_medir, ' +
-        'cliente, canal, listener, studio, tree_clean, proximo_passo) ou hv_where (sessao + DataModel + offsets). ' +
-        'MEMORIA DE PROVA: hv_offsets op=refute exige prova{n,how,evidence}; consumir offset REFUTED na build viva ' +
-        'devolve ERROR_OFFSET_REFUTADO (nunca 0); hv_route_ledger op=attempt aborta com ERROR_NAO_HA_9A_CLASSE na 4a ' +
-        'tentativa de familia refutada, antes de tocar o alvo. Prova fresca: todo retorno traz proof{pid,base,build,ts,' +
-        'age_ms}; consumidor com max_age_ms recusa com ERROR_PROVA_STALE; pid morto -> ERROR_PID_MORTO. Canal do lugar: ' +
-        'hv_listener (start/stop/health) + hv_place_run + hv_place_clean + hv_ui_delta. Canonico: hv_verify; release: ' +
-        'hv_release. Verdito nomeado em exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. ' +
+        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.60 E1. Comece por hv_doctor (uma chamada: verdict ' +
+        'ok|degraded|blocked|unknown + security snapshot + listener lifecycle + freshness + proximo_passo) ou hv_where. ' +
+        'IDENTIDADE DO ALVO: hv_target devolve target_id=tgt_<sha256> de machine+boot+pid+base+build+sha256(exe)+session_id; ' +
+        'TODA tool aceita target_id opcional e devolve target_id/target_present; alvo divergente -> ERROR_TARGET_MISMATCH. ' +
+        'Toda prova traz {target_id,pid,base,build,boot_id,exe_sha256,session_id,ts,age_ms,fresh,signature}: prova sem ' +
+        'target_id -> ERROR_PROVA_SEM_TARGET; assinatura adulterada -> ERROR_PROVA_ASSINATURA_INVALIDA; prova de outro ' +
+        'pid/boot/binario -> ERROR_TARGET_MISMATCH; velha -> ERROR_PROVA_STALE; pid morto -> ERROR_PID_MORTO. ' +
+        'CRASH: hv_crash_analyze {since_min|dump|crash_id} devolve bugcheck{code,name,parameters}, process, ' +
+        'faulting_module, stack_summary, evidence e classification (analysis_status=unavailable quando falta kd). ' +
+        'CACHE: todo valor em cache expoe captured_at/age_ms/ttl_ms/freshness (fresh|stale|expired|unknown); ' +
+        'offset build tem build_state unmeasured|invalid|unknown. LISTENER: state/dead_for_ms/restart_allowed; ' +
+        'hv_listener_restart e EXPLICITO (nunca automatico). DEPLOY: hv_manifest op=check|write|deploy (manifesto cobre ' +
+        'TODOS os .js; modulo fora -> MODULO_FORA_DO_MANIFESTO). TELEMETRIA: hv_telemetry + JSONL append-only com request_id. ' +
+        'MEMORIA DE PROVA: hv_offsets op=refute exige prova{n,how,evidence}; hv_route_ledger op=attempt aborta com ' +
+        'ERROR_NAO_HA_9A_CLASSE na 4a tentativa. Canal do lugar: hv_listener + hv_place_run + hv_place_clean + hv_ui_delta. ' +
+        'Canonico: hv_verify; release: hv_release. Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. ' +
         'hv_batch agrupa (results[] + failed[]).',
     });
     return;
@@ -838,19 +971,42 @@ async function handle(msg) {
     const name = params && params.name;
     const args = (params && params.arguments) || {};
     const t0 = Date.now();
+    const rid = TEL.newRequestId();
+    let out = null;
+    let status = 'ok', error_code = null, crash = null;
     try {
       const raw = await callTool(name, args);
-      const out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
+      out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
       // v1.55 D2: todo artefato carrega pid/base/build/mtime/age_ms da medicao desta chamada
+      // v1.60 E1: e agora tambem target_id/boot_id/exe_sha256/session_id/signature
       if (!out.proof) out.proof = L.proofOf(sessFast(), t0);
       out.proof.age_ms = Date.now() - (out.proof.ts || t0);
       if (out.exit === undefined) out.exit = out.ok === false ? 1 : 0;
       if (out.verdict === undefined) out.verdict = out.exit === 0 ? 'ok' : 'sem_premissa';
-      const body = spill(name, process.pid, out);
-      text(id, JSON.stringify(body, null, 1), (out.exit !== 0 && out.verdict !== 'sem_premissa' && out.verdict !== 'falso_positivo'));
     } catch (e) {
-      text(id, JSON.stringify({ tool: name, ok: false, exit: 1, verdict: 'instrumento_invalido', error: String((e && e.message) || e) }), true);
+      crash = String((e && e.message) || e);
+      out = { tool: name, ok: false, exit: 1, verdict: 'instrumento_invalido', error: crash, ms: Date.now() - t0 };
     }
+    // E1: target_id em TODO retorno. Quando o corpo ja' tem prova, a prova manda (foi medida na mesma
+    // sessao que a tool usou); senao, o alvo resolvido agora.
+    const tg = currentTargetCached();
+    const bound = (out.proof && out.proof.target_id) || out.target_id || (tg && tg.target_id) || null;
+    out.target_id = bound || null;
+    out.target_present = !!(out.target_present || (tg && tg.target_present) || (out.proof && out.proof.target_present));
+    out.request_id = rid;
+    status = out.exit === 0 ? 'ok' : (out.exit === 3 ? 'denied' : 'error');
+    error_code = out.error ? String(out.error).split(':')[0] : null;
+    TEL.emit('tool_invocation', {
+      request_id: rid, tool: name, status, duration_ms: Date.now() - t0, error_code,
+      target_id: bound, target_present: out.target_present, exit: out.exit, verdict: out.verdict,
+      proof: out.proof ? { fresh: !!out.proof.fresh, target_bound: !!out.proof.target_bound,
+        boot_bound: !!out.proof.boot_bound, exe_bound: !!out.proof.exe_bound, age_ms: out.proof.age_ms } : null,
+      args_keys: Object.keys(args).filter((k) => k !== 'target_id').slice(0, 12),
+      crash: crash ? crash.slice(0, 160) : null,
+    });
+    const body = spill(name, process.pid, out);
+    if (body !== out) { body.target_id = out.target_id; body.target_present = out.target_present; body.request_id = rid; }
+    text(id, JSON.stringify(body, null, 1), (out.exit !== 0 && out.verdict !== 'sem_premissa' && out.verdict !== 'falso_positivo'));
     return;
   }
   if (id !== undefined) fail(id, -32601, `metodo nao suportado: ${method}`);
@@ -859,6 +1015,8 @@ async function handle(msg) {
 // v1.55: liga as dependencias (ledger<-hv2ctl, doctor<-ctl, selftest<-TOOLS/callTool) antes do loop
 L.seedIfEmpty();
 L.bindSession(sessFast);
+L.bindTarget(currentTargetCached);   // v1.60 E1: prova e consumidores comparam contra o alvo atual
+require('./state.js').bindTarget(currentTargetCached);   // escrita/injecao: pid pedido tem de ser o do alvo
 DOC.bindCtl(ctl);
 callTool.bindTools();
 

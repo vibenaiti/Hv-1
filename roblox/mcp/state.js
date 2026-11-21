@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { execFileSync, spawn } = require('node:child_process');
+const TG = require('./target.js');   // v1.60 E1: identidade do alvo (a prova tem de ser do MESMO pid)
 
 const HV_ROOT = process.env.HV_ROOT || 'C:\\hv';
 const MEM = path.join(HV_ROOT, 'hv_mem.exe');
@@ -46,6 +47,33 @@ function pickPid(pid) {
   if (ps.length === 1) return ps[0];
   if (!ps.length) return 0;
   return ps.sort((a, b) => b - a)[0];   // mais recente
+}
+
+// v1.60 E1: o alvo do MCP e' a sessao medida pelo hv2ctl (pid/base/build/sid/exe). Escrever num pid
+// DIFERENTE nao tem prova vinculada — era exatamente o defeito "hv_mem_write pid 8360, proof pid 3976".
+// Sem alvo conhecido (bind ausente) o comportamento antigo e' preservado para nao quebrar teste isolado.
+let STATE_TARGET = null;
+function bindTarget(fn) { STATE_TARGET = fn; }
+function curTarget() { try { return STATE_TARGET ? (STATE_TARGET() || null) : null; } catch (e) { return null; } }
+function targetPid() { const t = curTarget(); return t && t.components ? t.components.pid : null; }
+function targetErr(tool, pid) {
+  const t = curTarget();
+  if (!t || !t.target_id) {
+    return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_AUSENTE', tool, pid,
+      target_present: false, target_touched: false,
+      destrava: 'medir a sessao com hv_smap (cliente aberto): sem alvo nao existe prova vinculada' };
+  }
+  return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_MISMATCH', tool, pid,
+    target_pid: t.components.pid, target_id: t.target_id, target_present: !!t.target_present, target_touched: false,
+    motivo: 'pid pedido != pid do alvo medido: a prova seria de outro processo (o defeito que a E1 fecha)',
+    destrava: 'usar o pid do alvo (hv_target) ou reabrir a sessao no cliente desejado' };
+}
+function resolvePid(opts, tool) {
+  const pid = pickPid(opts.pid);
+  if (!pid) return { err: { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_AUSENTE', tool, target_touched: false, destrava: 'abrir o cliente (Fishstrap)' } };
+  const tp = targetPid();
+  if (tp && Number(pid) !== Number(tp)) return { err: targetErr(tool, pid) };
+  return { pid };
 }
 
 function parseProof() {
@@ -94,9 +122,11 @@ function crashInfo() {
 }
 
 function pstate(opts = {}) {
-  const pid = pickPid(opts.pid);
-  const r = { ok: true, hv_root: HV_ROOT, clients: clientPids(), pid };
-  if (!pid) { r.ok = false; r.error = 'nenhum RobloxPlayerBeta.exe vivo'; r.crash = crashInfo(); return r; }
+  const pr = resolvePid(opts, 'hv_pstate');
+  if (pr.err) return Object.assign({ hv_root: HV_ROOT, clients: clientPids(), pid: 0, crash: crashInfo() }, pr.err);
+  const pid = pr.pid;
+  const tg = curTarget();
+  const r = { ok: true, hv_root: HV_ROOT, clients: clientPids(), pid, target_id: (tg && tg.target_id) || null, target_present: !!(tg && tg.target_present) };
   r.modules = run(MEM, ['modules', pid]);
   r.entry = run(MEM, ['peek', pid, 'user32.dll!PeekMessageW']);
   r.proof = parseProof();
@@ -119,22 +149,26 @@ function pstate(opts = {}) {
 }
 
 function memRead(opts) {
-  const pid = pickPid(opts.pid);
-  if (!pid) return { ok: false, error: 'sem cliente' };
-  if (opts.export) return run(MEM, ['peek', pid, opts.export]);
+  const pr = resolvePid(opts, 'hv_mem_read');
+  if (pr.err) return pr.err;
+  const pid = pr.pid;
+  if (opts.export) return Object.assign({ target_id: (curTarget() || {}).target_id || null }, run(MEM, ['peek', pid, opts.export]));
   if (!opts.va) return { ok: false, error: 'informe va ou export' };
-  return run(MEM, ['read', pid, opts.va, opts.n || 32]);
+  return Object.assign({ target_id: (curTarget() || {}).target_id || null }, run(MEM, ['read', pid, opts.va, opts.n || 32]));
 }
 
 // escrita segura: dry-run por padrao; backup+verify+ledger quando confirm=true
 function memWrite(opts) {
-  const pid = pickPid(opts.pid);
-  if (!pid) return { ok: false, error: 'sem cliente' };
+  const pr = resolvePid(opts, 'hv_mem_write');
+  if (pr.err) return pr.err;
+  const pid = pr.pid;
   if (!opts.va || !opts.hex) return { ok: false, error: 'informe va e hex' };
   const args = ['write', pid, opts.va, String(opts.hex).replace(/\s+/g, '')];
   if (opts.confirm === true) args.push('--confirm');
   const r = run(MEM, args);
   r.dry_run = opts.confirm !== true;
+  r.target_id = (curTarget() || {}).target_id || null;
+  r.target_pid = pid;
   return r;
 }
 
@@ -166,8 +200,10 @@ function parseHuman(out) {
 }
 
 function inject(opts) {
-  const pid = pickPid(opts.pid);
-  if (!pid) return { ok: false, error: 'sem cliente' };
+  const pr = resolvePid(opts, 'hv_inject');
+  if (pr.err) return pr.err;
+  const pid = pr.pid;
+  const tg = curTarget();
   const which = opts.which || 'load';
   const extra = Array.isArray(opts.args) ? opts.args.map(String) : [];
   let r;
@@ -181,12 +217,14 @@ function inject(opts) {
   raw = r.raw || '';
   const parsed = parseHuman(raw);
   const ok = r.ok !== false && !parsed.fail;
-  const rec = { at: new Date().toISOString(), pid, which, args: extra, ok, parsed, error: r.error, raw: raw.slice(0, 4000) };
+  const rec = { at: new Date().toISOString(), pid, which, args: extra, ok, parsed, error: r.error, raw: raw.slice(0, 4000),
+    target_id: (tg && tg.target_id) || null, target_present: !!(tg && tg.target_present) };
   try {
     fs.appendFileSync(INJLOG, JSON.stringify(rec) + '\n');
   } catch { }
   const proof = parseProof();
-  return { ok, parsed, injector_error: r.error, proof, entry_after: run(MEM, ['peek', pid, 'user32.dll!PeekMessageW']) };
+  return { ok, parsed, injector_error: r.error, proof, target_id: (tg && tg.target_id) || null,
+    entry_after: run(MEM, ['peek', pid, 'user32.dll!PeekMessageW']) };
 }
 
 function report() {
@@ -205,7 +243,7 @@ function report() {
   };
 }
 
-module.exports = { pstate, memRead, memWrite, memUndo, inject, report, crashInfo, parseProof, pickPid, clientPids };
+module.exports = { pstate, memRead, memWrite, memUndo, inject, report, crashInfo, parseProof, pickPid, clientPids, bindTarget };
 
 // ---------------- linha do tempo unificada ----------------
 // Junta: eventos do watcher (exit/stall), registros de crash do payload (exc-*.json),

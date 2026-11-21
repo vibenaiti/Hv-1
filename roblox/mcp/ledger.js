@@ -10,9 +10,17 @@
 //
 // D2: toda prova e' {pid, base, build, ts, age_ms}. Consumidor declara quanto aceita (max_age_ms, default
 // 2000 ms) -> ERROR_PROVA_STALE. pid morto -> ERROR_PID_MORTO (nunca "0 candidatos").
+//
+// v1.60 E1: a prova passou a ser BINDADA ao alvo. proof = {target_id, pid, base, build, exe_sha256,
+// boot_id, session_id, ts, age_ms, fresh, signature}. Prova sem target_id -> ERROR_PROVA_SEM_TARGET;
+// prova de outro pid/boot/binario -> ERROR_TARGET_MISMATCH; assinatura adulterada ->
+// ERROR_PROVA_ASSINATURA_INVALIDA. Os campos antigos (pid/base/build/ts/age_ms/exe_mtime) continuam
+// presentes para compatibilidade de leitura.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const TG = require('./target.js');
+const TEL = require('./telemetry.js');
 
 const ROOT = process.env.HV_ROOT || 'C:\\hv';
 const FILE = process.env.HV2_LEDGER || path.join(ROOT, 'hv-ledger.jsonl');
@@ -60,10 +68,12 @@ function proofOk(p) {
 function recordOffset(a) {
   const s = sess();
   const build = String(a.build_hash || (s && s.build) || 'desconhecida');
+  const tg = currentTarget();
   const rec = {
     kind: 'offset', name: String(a.name), state: 'live',
     va: a.va ? String(a.va) : null,
     build_hash: build, base: (s && s.base) || null, pid: (s && s.pid) || null,
+    target_id: (tg && tg.target_id) || null,
     ts: nowMs(), source: a.source || 'record',
   };
   return append(rec);
@@ -75,10 +85,12 @@ function refuteOffset(a) {
     return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'LEDGER_SEM_PROVA', motivo: bad, gravado: false };
   }
   const s = sess();
+  const tg = currentTarget();
   const rec = {
     kind: 'offset', name: String(a.name), state: 'REFUTED',
     build_hash: String(a.build_hash || (s && s.build) || ANY_BUILD),
     base: (s && s.base) || null, pid: (s && s.pid) || null,
+    target_id: (tg && tg.target_id) || null,
     prova: { n: Number(a.proof.n), how: String(a.proof.how), evidence: String(a.proof.evidence), ts: nowMs() },
     ts: nowMs(),
   };
@@ -142,9 +154,11 @@ function refuteRoute(a) {
   const bad = proofOk(a.proof);
   if (bad) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'LEDGER_SEM_PROVA', motivo: bad, gravado: false };
   const s = sess();
+  const tg = currentTarget();
   const rec = append({
     kind: 'route', family: String(a.family), state: 'REFUTED',
     build_hash: String(a.build_hash || (s && s.build) || ANY_BUILD),
+    target_id: (tg && tg.target_id) || null,
     prova: { n: Number(a.proof.n), how: String(a.proof.how), evidence: String(a.proof.evidence), ts: nowMs() },
     ts: nowMs(),
   });
@@ -170,44 +184,136 @@ function attemptRoute(family, build) {
   return { ok: true, exit: 0, verdict: 'ok', family, n_refutacoes: hit.length, target_touched: false, permitido: true };
 }
 
-// ---------------------------------------------------------------- provas (D2)
+// ---------------------------------------------------------------- provas (D2 + E1)
 function pidAlive(pid) {
   const p = Number(pid);
   if (!Number.isFinite(p) || p <= 0) return false;
   try { process.kill(p, 0); return true; } catch (e) { return !!e && e.code === 'EPERM'; }
 }
 
+// alvo resolvido: o server injeta a versao cacheada (3 s); em teste isolado resolve na hora.
+let TARGET = null;   // () => targetFor() | null
+function bindTarget(fn) { TARGET = fn; }
+function currentTarget(explicit) {
+  if (explicit) return explicit;
+  try { return TARGET ? (TARGET() || null) : TG.targetFor(sess() || {}); } catch (e) { return null; }
+}
+
 // prova de uma leitura feita AGORA (age_ms pequeno por construcao) ou de um artefato (ts dele).
-function proofOf(sessObj, ts) {
+// E1: a prova carrega a IDENTIDADE do alvo e vai ASSINADA. Prova de outro pid/boot/binario nao vale.
+function proofOf(sessObj, ts, opts) {
   const s = sessObj || sess() || {};
   const t = Number.isFinite(ts) ? ts : nowMs();
-  return {
-    pid: s.pid || null, base: s.base || null, build: s.build || null,
-    ts: t, age_ms: Math.max(0, nowMs() - t),
+  const o = opts || {};
+  // a identidade vem da MESMA sessao que a prova descreve (quando ela traz pid): assim proof.pid e
+  // target_id nao podem divergir por cache. Sem pid, cai no alvo resolvido agora.
+  let target = o.target || null;
+  if (!target) {
+    try { target = s.pid ? TG.targetFor(s) : currentTarget(); } catch (e) { target = null; }
+  }
+  target = target || {};
+  const comp = target.components || {};
+  const p = {
+    // identidade (E1)
+    target_id: target.target_id || null,
+    target_hash: target.target_hash || null,
+    boot_id: comp.boot_id || null,
+    exe_sha256: comp.exe_sha256 || null,
+    session_id: comp.session_id || null,
+    // compatibilidade (v1.55): estes campos NAO mudam de nome nem de tipo
+    pid: s.pid || comp.pid || null,
+    base: s.base || comp.base || null,
+    build: s.build || comp.build || null,
+    ts: t,
+    age_ms: Math.max(0, nowMs() - t),
     exe_mtime: s.exe ? exeMtime(s.exe) : null,
+    // diagnostico do vinculo (o consumidor ve' POR QUE aceita ou recusa)
+    target_present: !!target.target_present,
+    identity_complete: !!target.identity_complete,
+    target_bound: !!(target.target_id && target.identity_complete),
+    boot_bound: !!comp.boot_id,
+    exe_bound: !!comp.exe_sha256,
+    missing: target.missing || [],
   };
+  p.fresh = !!(p.target_bound && p.boot_bound && p.age_ms <= DEFAULT_MAX_AGE);
+  p.signature = p.target_id ? TG.signProof(p) : null;
+  return p;
 }
 function exeMtime(p) {
   try { return fs.statSync(p).mtime.toISOString(); } catch (e) { return null; }
 }
 
 // 'stale' se a prova nao serve; devolve erro NOMEADO ou null.
-function staleCheck(proof, maxAgeMs) {
+// Ordem: ts -> target_id -> assinatura -> vinculo com o alvo -> pid vivo -> idade.
+// Cada recusa emite proof_validation na telemetria (com request_id do chamador quando houver).
+function staleCheck(proof, maxAgeMs, opts) {
+  const o = opts || {};
   const max = Number.isFinite(maxAgeMs) ? maxAgeMs : DEFAULT_MAX_AGE;
+  const rid = o.request_id || TEL.newRequestId();
+  const done = (err, info) => {
+    TEL.emit('proof_validation', Object.assign({
+      request_id: rid, ok: !err, error_code: err ? err.error : null, max_age_ms: max,
+      age_ms: proof && Number.isFinite(Number(proof.ts)) ? nowMs() - Number(proof.ts) : null,
+      proof_target_id: (proof && proof.target_id) || null, target_bound: !!(proof && proof.target_id),
+      fresh: !err, tool: o.tool || null,
+    }, info || {}));
+    return err;
+  };
   if (!proof || !Number.isFinite(Number(proof.ts))) {
-    return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_SEM_TS', motivo: 'artefato sem prova{ts,pid,base,build}' };
+    return done({ ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_SEM_TS',
+      motivo: 'artefato sem prova{ts,pid,base,build,target_id,signature}' });
+  }
+  if (!proof.target_id) {
+    return done({ ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_SEM_TARGET',
+      motivo: 'prova sem target_id: anterior a v1.60 ou gerada por engano — nao vincula alvo nenhum',
+      destrava: 'refazer a medicao/artefato com o servidor v1.60+ (hv_grab/hv_snap/hv_read)' });
+  }
+  const sig = TG.verifySignature(proof);
+  if (!sig.ok) {
+    return done({ ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_ASSINATURA_INVALIDA',
+      motivo: sig.reason, key_source: sig.key_source,
+      destrava: 'refazer a prova (campos assinados: target/pid/base/build/boot/exe/sid/ts)' });
+  }
+  // E1: prova com identidade incompleta nao e' prova. Faltar boot_id ou um componente do alvo = nao sei
+  // de quem e' a prova -> recusa (sem dado NAO e' dado seguro).
+  const missing = [];
+  if (!proof.boot_id) missing.push('boot_id');
+  if (!proof.exe_sha256) missing.push('exe_sha256');
+  if (proof.target_bound === false) missing.push('target_bound');
+  if (missing.length) {
+    return done({ ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ERROR_PROVA_INCOMPLETA',
+      missing, motivo: 'prova sem vinculo completo com o alvo: ' + missing.join(', '),
+      destrava: 'refazer a prova com o cliente aberto (exe legivel e boot medido)' });
+  }
+  const target = currentTarget(o.target);
+  if (!target || !target.target_id) {
+    return done({ ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_AUSENTE',
+      motivo: (target && target.why) || 'nenhum alvo resolvido agora (cliente fechado?)',
+      destrava: 'abrir o cliente e medir de novo; prova de alvo ausente nao valida acao' });
+  }
+  const diffs = TG.bindCheck(proof, target);
+  if (diffs.length) {
+    TEL.emit('target_mismatch', { request_id: rid, tool: o.tool || null, proof_target_id: proof.target_id,
+      current_target_id: target.target_id, diffs: diffs.slice(0, 6), n_diffs: diffs.length });
+    return done({ ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_MISMATCH',
+      field: diffs[0].field, want: diffs[0].want, got: diffs[0].got, diffs: diffs.slice(0, 6),
+      proof_target_id: proof.target_id, target_id: target.target_id, target_touched: false,
+      motivo: 'prova de OUTRO alvo (pid/boot/binario/sessao diferente): nao vale para o alvo atual',
+      destrava: 'refazer a prova no alvo atual (a prova nunca e reaproveitada entre alvos)' }, { n_diffs: diffs.length });
   }
   if (proof.pid && !pidAlive(proof.pid)) {
-    return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_PID_MORTO', pid: proof.pid, age_ms: nowMs() - Number(proof.ts) };
+    return done({ ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_PID_MORTO', pid: proof.pid,
+      age_ms: nowMs() - Number(proof.ts) });
   }
   const age = nowMs() - Number(proof.ts);
   if (age > max) {
-    return {
+    return done({
       ok: false, exit: 3, verdict: 'prova_stale', error: 'ERROR_PROVA_STALE',
       age_ms: age, max_age_ms: max, pid: proof.pid, base: proof.base, build: proof.build, ts: proof.ts,
-    };
+      target_id: proof.target_id,
+    });
   }
-  return null;
+  return done(null);
 }
 
 // guard central: chamado por TODO tool que consome offset/rota antes de tocar o alvo.
@@ -238,8 +344,8 @@ function preGuard(name, a) {
 }
 
 module.exports = {
-  FAMILIA_VM, FILE, DEFAULT_MAX_AGE, N_ROTA, bindSession, sess, nowMs, readAll,
+  FAMILIA_VM, FILE, DEFAULT_MAX_AGE, N_ROTA, bindSession, bindTarget, sess, nowMs, readAll, append,
   recordOffset, refuteOffset, stateOf, refutedHit, preGuard,
   seedIfEmpty, refuteRoute, routeRefutations, attemptRoute,
-  proofOf, staleCheck, pidAlive, proofOk,
+  proofOf, staleCheck, pidAlive, proofOk, currentTarget,
 };

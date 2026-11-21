@@ -16,16 +16,37 @@ NODE=${NODE:-node}
 SRV=${HV2MCP_SERVER:-C:/hv/hv2mcp/server.js}
 GATE=roblox/mcp/mcpgate.js
 
-echo "== premissa: node + gate + servidor =="
+echo "== premissa: node + gate + servidor + MANIFESTO =="
 if ! command -v "$NODE" >/dev/null 2>&1; then
   echo "verify-mcp: FAIL node ausente no PATH"; exit 1
 fi
-for f in "$GATE" roblox/mcp/ledger.js roblox/mcp/studio.js roblox/mcp/doctor.js roblox/mcp/selftest.js; do
+# v1.60 E1: a lista fixa de 6 modulos foi substituida pelo MANIFESTO gerado. Nenhum .js pode ficar
+# fora da verificacao: se o manifesto nao existir, o gate nao roda (e o motivo e' impresso).
+MANIFEST=roblox/mcp/mcp.manifest.json
+if [ ! -f "$MANIFEST" ]; then
+  echo "verify-mcp: FAIL manifesto ausente: $MANIFEST (node roblox/mcp/manifest.js --write)"; exit 1
+fi
+for f in "$GATE" roblox/mcp/manifest.js "$MANIFEST"; do
   if [ ! -f "$f" ]; then echo "verify-mcp: FAIL artefato ausente: $f"; exit 1; fi
 done
 if [ ! -f "$SRV" ]; then echo "verify-mcp: FAIL servidor implantado ausente: $SRV"; exit 1; fi
 
-echo "== gate (D1..D8) =="
+echo "== manifesto x diretorio x deploy (hash LF; modulo novo nao passa) =="
+MAN_OUT=${HV_MCP_MANIFEST_LOG:-C:/hv/verify_mcp_manifest.txt}
+"$NODE" roblox/mcp/manifest.js --check --deployed "$(dirname "$SRV")" > "$MAN_OUT" 2>&1
+MAN_RC=$?
+grep -E '^manifest:|^FAIL |^RESULTADO-MANIFEST' "$MAN_OUT" || true
+MAN_LINE=$(grep -E '^RESULTADO-MANIFEST: ' "$MAN_OUT" | tail -1)
+if [ -z "$MAN_LINE" ]; then
+  echo "verify-mcp: FAIL manifesto nao publicou resultado (exit $MAN_RC)"; tail -10 "$MAN_OUT"; exit 1
+fi
+if [ "$MAN_RC" -eq 0 ]; then
+  PASS=$((PASS+1)); echo "PASS manifesto cobre todos os .js e o deploy (${MAN_LINE#RESULTADO-MANIFEST: })"
+else
+  FAIL=$((FAIL+1)); echo "FAIL manifesto/deploy: $MAN_LINE (rode: node roblox/mcp/manifest.js --deploy)"
+fi
+
+echo "== gate (E1 + D1..D8) =="
 "$NODE" "$GATE" --server "$SRV" > "$OUT" 2>&1
 RC=$?
 cat "$OUT" | grep -E '^(PASS|FAIL|SKIP|==)' || true

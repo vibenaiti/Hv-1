@@ -1,5 +1,9 @@
-// mcpgate.js — v1.55: gate do MCP (roda DENTRO do canonico, via verify-mcp.sh).
-// Cada criterio de aceite da ordem v1.55 e' um check com numero medido; exit != 0 se qualquer um falhar.
+// mcpgate.js — v1.60 E1: gate do MCP (roda DENTRO do canonico, via verify-mcp.sh).
+//
+// Cada criterio de aceite e' um check com numero medido; exit != 0 se qualquer um falhar.
+// v1.60 E1 acrescenta: deploy pelo MANIFESTO completo (nao lista de 6), prova BINDADA ao alvo,
+// doctor com seguranca/veredito, hv_crash_analyze estruturado, listener com dead_for_ms, telemetria.
+//
 // Uso: node mcpgate.js [--server C:/hv/hv2mcp/server.js]
 'use strict';
 const { spawn } = require('node:child_process');
@@ -11,9 +15,13 @@ const args = process.argv.slice(2);
 const si = args.indexOf('--server');
 const SERVER = si >= 0 ? args[si + 1] : (process.env.HV2MCP_SERVER || 'C:/hv/hv2mcp/server.js');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
+const MCPDIR = path.join(REPO, 'roblox/mcp');
 const OUT = process.env.HV2OUT || 'C:\\hv\\hv2out';
 const FIX = path.join(OUT, 'gate');
 const LEDGER = process.env.HV2_LEDGER || 'C:/hv/hv-ledger.jsonl';
+const TELEMETRY = process.env.HV2_TELEMETRY || 'C:/hv/hv2mcp-telemetry.jsonl';
+const MAN = require(path.join(MCPDIR, 'manifest.js'));
+const TG = require(path.join(MCPDIR, 'target.js'));
 
 let P = 0, F = 0, S = 0;
 function ck(name, got, want) {
@@ -59,31 +67,72 @@ const sha = (p) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// fixture de prova ASSINADA (mesma chave do servidor) para exercitar o binding sem inventar formato
+function proofOf(components, ts) {
+  const T = TG.deriveTarget(components);
+  const p = { target_id: T.target_id, target_hash: T.target_hash, pid: components.pid, base: components.base, build: components.build,
+    boot_id: components.boot_id, exe_sha256: components.exe_sha256, session_id: components.session_id, ts,
+    target_bound: true, boot_bound: true, exe_bound: true };
+  p.signature = TG.signProof(p);
+  return Object.assign(p, { _target: T });
+}
+
 (async () => {
   await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   const list = (await rpc('tools/list', {})).result.tools;
   const names = list.map((t) => t.name);
+  const schemaOf = (n) => (list.find((t) => t.name === n) || {}).inputSchema || { properties: {} };
 
-  console.log('== deploy ==');
-  const MODS = ['server.js', 'ledger.js', 'studio.js', 'doctor.js', 'selftest.js', 'mcpgate.js'];
-  const difs = MODS.filter((f) => (sha(path.join(REPO, 'roblox/mcp', f)) || 'x') !== (sha(path.join(path.dirname(SERVER), f)) || 'y'));
-  ck('modulos do repo == servidor implantado (sha256 dos 6)', difs.length === 0 ? 'iguais' : 'divergem: ' + difs.join(','), 'iguais');
-  ck('server.js do repo == servidor implantado (sha8)', (sha(path.join(REPO, 'roblox/mcp/server.js')) || 'ausente').slice(0, 8),
+  console.log('== deploy: MANIFESTO completo (nao lista fixa) ==');
+  const man = MAN.readManifest(MCPDIR);
+  const diskJs = MAN.jsFiles(MCPDIR);
+  const depDir = path.dirname(SERVER);
+  ck('mcp.manifest.json existe', !!man, true);
+  ck('manifesto cobre TODO .js do diretorio', `${man ? man.count : 0}/${diskJs.length}`, `${diskJs.length}/${diskJs.length}`);
+  ck('manifesto sem modulo fora (.js no dir sem entrada)', (man ? diskJs.filter((f) => !man.files.some((x) => x.path === f)) : diskJs).length, 0);
+  const repoCheck = MAN.check({ dir: MCPDIR });
+  ck('manifesto x repo: hash de todos os modulos', repoCheck.ok ? 'ok' : (repoCheck.errors[0] || {}).code, 'ok');
+  const depCheck = MAN.check({ dir: MCPDIR, deployed: depDir });
+  ck('deploy == manifesto (todos os ' + diskJs.length + ' modulos, hash LF)', depCheck.ok ? 'ok' : (depCheck.errors[0] || {}).code + ':' + (depCheck.errors[0] || {}).path, 'ok');
+  ck('deploy sem .js extra', depCheck.checks.n_deployed, diskJs.length);
+  ck('server.js do repo == servidor implantado (sha8)', (sha(path.join(MCPDIR, 'server.js')) || 'ausente').slice(0, 8),
     (sha(SERVER) || 'ausente').slice(0, 8));
+  // a tool hv_manifest faz a MESMA checagem por dentro do servidor (e emite manifest_verify na telemetria)
+  const hm = await call('hv_manifest', { op: 'check' });
+  ck('hv_manifest op=check dentro do servidor: ok', hm.ok, true);
+  ck('hv_manifest op=check: cobre todos os modulos', String(hm.checks && hm.checks.n_manifest), String(diskJs.length));
   for (const n of ['hv_doctor', 'hv_route_ledger', 'hv_place_run', 'hv_place_clean', 'hv_listener', 'hv_ui_delta',
-    'hv_verify', 'hv_release', 'hv_selftest', 'hv_where', 'hv_see', 'hv_look', 'hv_poke', 'hv_run', 'hv_grab', 'hv_ps']) {
+    'hv_verify', 'hv_release', 'hv_selftest', 'hv_where', 'hv_see', 'hv_look', 'hv_poke', 'hv_run', 'hv_grab', 'hv_ps',
+    'hv_target', 'hv_crash_analyze', 'hv_listener_restart', 'hv_manifest', 'hv_telemetry']) {
     if (!names.includes(n)) { F++; console.log('FAIL tool ausente: ' + n); }
   }
-  ck('tools/list >= 61', names.length >= 61, true);
+  ck('tools/list >= 66', names.length >= 66, true);
+  ck('toda tool declara target_id no schema', list.filter((t) => !(t.inputSchema.properties || {}).target_id).length, 0);
 
-  console.log('== D8 selftest (positivo + negativo por tool) ==');
-  const st = await call('hv_selftest', { mode: 'schema' });
+  // negativo do manifesto: modulo novo e hash divergente (fixtures em temp dir)
+  const tmpMan = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'hv2gate-'));
+  try {
+    for (const f of diskJs) fs.copyFileSync(path.join(MCPDIR, f), path.join(tmpMan, f));
+    MAN.write(tmpMan);
+    fs.writeFileSync(path.join(tmpMan, 'modulo_novo_nao_versionado.js'), "'use strict';\n");
+    const c1 = MAN.check({ dir: tmpMan });
+    ck('manifesto detecta modulo novo nao versionado', (c1.errors.find((e) => e.code === 'MODULO_FORA_DO_MANIFESTO') || {}).path, 'modulo_novo_nao_versionado.js');
+    fs.rmSync(path.join(tmpMan, 'modulo_novo_nao_versionado.js'), { force: true });
+    fs.appendFileSync(path.join(tmpMan, 'ledger.js'), '\n// hash diverge\n');
+    const c2 = MAN.check({ dir: tmpMan });
+    ck('manifesto detecta hash divergente', (c2.errors.find((e) => e.code === 'MANIFESTO_HASH_DIVERGE') || {}).path, 'ledger.js');
+  } finally { fs.rmSync(tmpMan, { recursive: true, force: true }); }
+
+  console.log('== D8 selftest (positivo + negativo por tool + STAGE1) ==');
+  const st = await call('hv_selftest', { mode: 'schema' }, 600000);
   ck('selftest ok', st.ok, true);
   ck('selftest: negativo por tool, sem falha', `${st.neg_ok}/${st.n_casos_negativos} fail=${(st.neg_fail || []).length}`, `${st.n_casos_negativos}/${st.n_casos_negativos} fail=0`);
   ck('selftest: tool sem caso negativo', (st.sem_caso_negativo || []).length, 0);
   ck('selftest: positivo (declarada+schema+handler) falhas', (st.pos_fail || []).length, 0);
-  ck('selftest: n_casos >= n_tools', st.n_casos_negativos >= st.n_tools, true);
+  ck('selftest: stage1 ok', st.stage1 && st.stage1.ok, true);
+  ck('selftest: stage1 >= 11 casos (10 obrigatorios + controles)', (st.stage1 && st.stage1.n) >= 11, true);
+  ck('selftest: stage1 falhas', ((st.stage1 && st.stage1.fail) || []).length, 0);
 
   console.log('== D1 ledger de rejeicao ==');
   const before = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split('\n').length : 0;
@@ -110,33 +159,104 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ck('(c) 4a tentativa nao tocou o alvo', r4.target_touched, false);
   ck('(c) 4a tentativa cita as 3 refutacoes', r4.n_refutacoes >= 3, true);
 
-  console.log('== D2 prova fresca ==');
+  console.log('== D2 prova BINDADA ao alvo (E1) ==');
   fs.mkdirSync(FIX, { recursive: true });
-  const doc = await call('hv_doctor', {});
-  const pid = (doc.cliente && doc.cliente.pid) || null;
+  const doc = await call('hv_doctor', {}, 120000);
+  const tgt = await call('hv_target', {});
+  const components = (tgt && tgt.components) || null;
+  const hasTarget = !!(components && components.pid && components.boot_id && components.exe_sha256);
+  ck('hv_target: target_id no formato tgt_<sha256 truncado>', /^tgt_[0-9a-f]{24}$/.test(String(tgt.target_id || '')), true);
+  ck('hv_target: identidade completa (machine+boot+pid+base+build+exe+sid)', tgt.identity_complete, true);
+  ck('hv_target: prova devolvida ja vinculada', !!(tgt.proof && tgt.proof.target_id === tgt.target_id && tgt.proof.signature), true);
   const snap = path.join(FIX, 'snap_gate.json');
   fs.writeFileSync(snap, '{"fake":"snapshot de fixture para exercitar o guard de idade"}');
-  fs.writeFileSync(snap + '.proof.json', JSON.stringify({ pid, base: '0x0', build: 'fixture', ts: Date.now() - 10000, age_ms: 10000 }));
-  const d1 = await call('hv_diff', { file: snap });
-  const d2 = await call('hv_restore', { file: snap });
-  ck('prova de 10 s recusada pela 1a tool (hv_diff)', d1.error, 'ERROR_PROVA_STALE');
-  ck('prova de 10 s recusada pela 2a tool (hv_restore)', d2.error, 'ERROR_PROVA_STALE');
-  ck('idade medida no erro', d1.age_ms >= 10000, true);
+
+  if (hasTarget) {
+    // 1) prova SEM target_id (formato v1.55) -> ERROR_PROVA_SEM_TARGET
+    fs.writeFileSync(snap + '.proof.json', JSON.stringify({ pid: components.pid, base: components.base, build: components.build, ts: Date.now(), age_ms: 0 }));
+    const d0 = await call('hv_diff', { file: snap });
+    ck('prova sem target_id recusada (E1)', d0.error, 'ERROR_PROVA_SEM_TARGET');
+
+    // 2) prova assinada e BINDADA ao alvo, mas de 10 s atras -> ERROR_PROVA_STALE
+    const old = proofOf(components, Date.now() - 10000);
+    delete old._target;
+    fs.writeFileSync(snap + '.proof.json', JSON.stringify(old));
+    const d1 = await call('hv_diff', { file: snap });
+    ck('prova de 10 s (assinada, mesmo alvo) recusada por idade', d1.error, 'ERROR_PROVA_STALE');
+    ck('idade medida no erro', d1.age_ms >= 10000, true);
+
+    // 3) prova assinada para OUTRO pid -> ERROR_TARGET_MISMATCH
+    const other = proofOf(Object.assign({}, components, { pid: components.pid + 4242 }), Date.now());
+    delete other._target;
+    fs.writeFileSync(snap + '.proof.json', JSON.stringify(other));
+    const d2 = await call('hv_diff', { file: snap });
+    ck('prova de outro PID recusada como mismatch de alvo', d2.error, 'ERROR_TARGET_MISMATCH');
+    ck('mismatch cita o campo pid', (d2.diffs || []).some((x) => x.field === 'pid'), true);
+    ck('mismatch nao tocou o alvo', d2.target_touched, false);
+
+    // 4) prova do alvo com pid ADULTERADO (sem reassinar) -> assinatura invalida
+    const tam = proofOf(components, Date.now());
+    delete tam._target;
+    tam.pid = components.pid + 1;
+    fs.writeFileSync(snap + '.proof.json', JSON.stringify(tam));
+    const d3 = await call('hv_diff', { file: snap });
+    ck('prova adulterada recusada pela assinatura', d3.error, 'ERROR_PROVA_ASSINATURA_INVALIDA');
+
+    // 5) prova fresca e correta: o guard NAO pode recusar por prova
+    const good = proofOf(components, Date.now());
+    delete good._target;
+    fs.writeFileSync(snap + '.proof.json', JSON.stringify(good));
+    const d4 = await call('hv_diff', { file: snap });
+    ck('prova fresca e vinculada passa pelo guard (erro nao e de prova)', /PROVA|TARGET|ASSINATURA/.test(String(d4.error || '')), false);
+
+    // 6) target_id divergente na tool -> ERROR_TARGET_MISMATCH antes de tocar
+    const m1 = await call('hv_smap', { target_id: 'tgt_000000000000000000000000' });
+    ck('target_id divergente na tool: ERROR_TARGET_MISMATCH', m1.error, 'ERROR_TARGET_MISMATCH');
+    ck('target_id divergente nao toca o alvo', m1.target_touched, false);
+    const m2 = await call('hv_smap', { target_id: tgt.target_id });
+    ck('target_id correto passa', m2.error === undefined || !/TARGET/.test(String(m2.error)), true);
+    ck('toda resposta traz target_id', m2.target_id, tgt.target_id);
+  } else {
+    sk('prova binding: sem alvo vivo (components=' + JSON.stringify(components) + ') — os 6 casos exigem cliente aberto');
+  }
+
+  const tgtAbs = await call('hv_where', {});
+  ck('hv_where: target_id presente', /^tgt_/.test(String(tgtAbs.target_id || '')), hasTarget);
+  ck('hv_where: target_present coerente', tgtAbs.target_present, hasTarget);
+
   const reco = await call('hv_offsets', { op: 'record', name: 'OFF_GATE_FRESCO', va: '0xDEADBEEF' });
   await sleep(120);
-  const d3 = await call('hv_offsets', { op: 'check', names: 'OFF_GATE_FRESCO', max_age_ms: 50 });
-  ck('prova stale recusada pela 3a tool (hv_offsets check)', d3.error, 'ERROR_PROVA_STALE');
+  const d5 = await call('hv_offsets', { op: 'check', names: 'OFF_GATE_FRESCO', max_age_ms: 50 });
+  ck('registro stale recusado pela 3a tool (hv_offsets check)', d5.error, 'ERROR_PROVA_STALE');
   const fresh = await call('hv_offsets', { op: 'check', names: 'OFF_GATE_FRESCO', max_age_ms: 60000 });
-  ck('prova fresca aceita (sem PROVA_STALE)', /PROVA_STALE/.test(JSON.stringify(fresh)), false);
-  fs.writeFileSync(snap + '.proof.json', JSON.stringify({ pid: 999999, base: '0x0', build: 'fixture', ts: Date.now() }));
-  const dead = await call('hv_diff', { file: snap });
-  ck('pid morto -> erro nomeado (nunca "0 candidatos")', dead.error, 'ERROR_PID_MORTO');
+  ck('registro fresco aceito (sem PROVA_STALE)', /PROVA_STALE/.test(JSON.stringify(fresh)), false);
 
-  console.log('== D3 hv_doctor ==');
+  console.log('== D3 hv_doctor: seguranca + veredito de 4 estados ==');
   ck('doctor: wall < 3000 ms', doc.wall_ms < 3000, true);
-  const campos = ['pode_medir', 'cliente', 'canal', 'offsets_ok', 'listener', 'studio', 'tree_clean', 'proximo_passo'];
+  const campos = ['pode_medir', 'cliente', 'canal', 'offsets_ok', 'listener', 'studio', 'tree_clean', 'proximo_passo', 'security', 'actions', 'warnings', 'verdict'];
   ck('doctor: campos pedidos', campos.filter((k) => doc[k] !== undefined).length, campos.length);
-  const { diagnose } = require(path.join(REPO, 'roblox/mcp/doctor.js'));
+  ck('doctor: verdict em {ok,degraded,blocked,unknown}', ['ok', 'degraded', 'blocked', 'unknown'].includes(doc.verdict), true);
+  const nb = (doc.security && doc.security.bugchecks && doc.security.bugchecks.n_recent) || 0;
+  if (nb > 0) ck('doctor: bugcheck recente (' + nb + ') IMPEDE ok', doc.verdict !== 'ok', true);
+  else sk('doctor: sem bugcheck recente nesta maquina (regra coberta pelo stage1)');
+  if (doc.cliente.pid) ck('doctor: cliente aberto nao retorna unknown', doc.verdict !== 'unknown', true);
+  const secFields = ['hvci', 'kdnet', 'mitigations', 'drivers', 'bugchecks', 'minidumps', 'active_suites', 'listener', 'locks', 'boot'];
+  ck('doctor.security: campos coletados', secFields.filter((k) => doc.security && doc.security[k] !== undefined).length, secFields.length);
+  ck('doctor.security: cada campo com source/captured_at/freshness',
+    secFields.filter((k) => { const f = doc.security[k] || {}; return f.source && f.captured_at && f.freshness; }).length, secFields.length);
+  ck('doctor.security.boot: boot_id medido', /^boot_/.test(String(doc.security.boot.id || '')), true);
+  ck('doctor.security.bugchecks: ok quando o log foi lido', doc.security.bugchecks.ok, true);
+  ck('doctor.security.drivers: n_running medido', typeof doc.security.drivers.n_running, 'number');
+  ck('doctor.security.mitigations: DEP/ASLR lidos do processo alvo', !!(doc.security.mitigations.ok && doc.security.mitigations.summary), !!doc.cliente.pid);
+  ck('doctor.listener: ciclo de vida exposto', ['running', 'dead', 'starting', 'unknown'].includes(doc.listener.state), true);
+  ck('doctor.listener: ttl + restart_command', !!(doc.listener.ttl_ms && doc.listener.restart_command), true);
+  ck('doctor.studio: freshness exposta (nunca "estado atual" sem prova)', ['fresh', 'stale', 'expired', 'unknown'].includes(doc.studio.mode_freshness), true);
+  ck('doctor.studio: mode_is_current booleano', typeof doc.studio.mode_is_current, 'boolean');
+  ck('doctor.offsets_ok.build_state em {measured,unmeasured,invalid,unknown}',
+    ['measured', 'unmeasured', 'invalid', 'unknown'].includes(doc.offsets_ok.build_state), true);
+  ck('doctor.actions: 4 acoes com estado', ['memory_read', 'memory_write', 'inject', 'place_run'].filter((k) => doc.actions && ['ok', 'degraded', 'blocked', 'unknown'].includes(doc.actions[k].state)).length, 4);
+
+  const { diagnose } = require(path.join(MCPDIR, 'doctor.js'));
   const v = [
     diagnose({ cpid: null, studio_running: false }),
     diagnose({ cpid: null, studio_running: true }),
@@ -158,6 +278,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const pr = await call('hv_place_run', { script: 'roblox/tool/baits/place_a_post.lua', wait_s: 2 });
   ck('place_run com listener morto: erro nomeado (nao events=0)', pr.error, 'ERROR_LISTENER_MORTO');
   ck('place_run com listener morto: nao tocou o alvo', pr.target_touched, false);
+  // E1: doctor COM listener morto informa ha' quanto tempo
+  const docDead = await call('hv_doctor', {}, 120000);
+  ck('doctor com listener morto: state=dead', docDead.listener.state, 'dead');
+  ck("doctor com listener morto: dead_for_ms e' numero", typeof docDead.listener.dead_for_ms, 'number');
+  ck('doctor com listener morto: veredito NUNCA ok', docDead.verdict !== 'ok', true);
+  ck('doctor com listener morto: restart_allowed=true e comando explicito',
+    `${docDead.listener.restart_allowed}/${docDead.listener.restart_command}`, 'true/hv_listener --restart');
+  ck('place_run morto: erro cita dead_for_ms/restart', !!(pr.listener && (pr.listener.dead_for_ms !== undefined || pr.listener.restart_command)), true);
+  const rst = await call('hv_listener_restart', {}, 120000);
+  ck('hv_listener_restart: sobe e responde', `${rst.restarted}/${rst.health && rst.health.status}`, 'true/200');
   await call('hv_listener', { op: 'start', life_s: 1800 });
   const clean = await call('hv_place_clean', { apply: false }, 240000);
   if (clean.studio === 'Edit') ck('place_clean lista leftovers (found_n medido)', typeof clean.found_n, 'number');
@@ -166,7 +296,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   console.log('== D5 hv_ui_delta ==');
   const ud = await call('hv_ui_delta', { project: 'nao/existe.lua' }, 120000);
   ck('ui_delta: project ausente -> erro nomeado', ud.error, 'PROJECT_NAO_ENCONTRADO');
-  ck('ui_delta: modo control existe no schema', list.find((t) => t.name === 'hv_ui_delta').inputSchema.properties.control !== undefined, true);
+  ck('ui_delta: modo control existe no schema', schemaOf('hv_ui_delta').properties.control !== undefined, true);
 
   console.log('== D6 hv_verify / hv_release ==');
   const ver = await call('hv_verify', { notes_only: true });
@@ -193,6 +323,49 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ck('batch: results[] com 3 itens (falha parcial nao aborta)', (b.results || []).length, 3);
   ck('batch: failed[] nomeia a tool proibida', (b.failed || []).includes('hv_exec'), true);
   ck('batch: veredito de lote com falha = sem_premissa', b.verdict, 'sem_premissa');
+
+  console.log('== E1 hv_crash_analyze ==');
+  const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);
+  ck('crash_analyze: analysis_status em {ok,partial,unavailable}', ['ok', 'partial', 'unavailable'].includes(cr.analysis_status), true);
+  if (cr.analysis_status !== 'unavailable') {
+    ck('crash_analyze: bugcheck.code presente', /^0x[0-9a-f]+$/.test(String(cr.bugcheck && cr.bugcheck.code)), true);
+    ck('crash_analyze: bugcheck.name resolvido', !!(cr.bugcheck && cr.bugcheck.name), true);
+    ck('crash_analyze: parametros p1..p4 expostos', ['p1', 'p2', 'p3', 'p4'].filter((k) => cr.bugcheck.parameters[k] !== undefined).length, 4);
+    ck('crash_analyze: evidence.dump_path presente', !!(cr.evidence && cr.evidence.dump_path), true);
+    ck('crash_analyze: classification com os 3 campos', !!(cr.classification && cr.classification.likely_cause && cr.classification.confidence && cr.classification.action), true);
+    ck('crash_analyze: NAO refutou rota sozinho', `${cr.classification.applied}/${cr.classification.route_touched}`, 'false/false');
+  } else {
+    sk('crash_analyze: unavailable (' + JSON.stringify((cr.evidence || {}).kd_error || cr.analysis_notes) + ')');
+  }
+  const ledCrash = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/).filter((l) => l.includes('"kind":"crash_analysis"')).length : 0;
+  ck('crash_analyze: evento crash_analysis no ledger', ledCrash > 0, true);
+  const crBad = await call('hv_crash', {});
+  ck('hv_crash: resumo de bugchecks parseado (n_recent medido)', typeof crBad.bugchecks.n_recent, 'number');
+
+  console.log('== E1 telemetria ==');
+  // consulta POR KIND: a janela "ultimos N" pode nao conter um evento antigo (manifest_verify do inicio
+  // da rodada) — perguntar por tipo e' deterministico e pequeno o bastante para nao virar spill.
+  const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision'];
+  const byKind = {};
+  for (const k of wantKinds) {
+    const r = await call('hv_telemetry', { kind: k, tail: 20 });
+    byKind[k] = (r && r.events) || [];
+    ck('telemetria: evento ' + k + ' gravado', byKind[k].length > 0, true);
+  }
+  const evs = byKind.tool_invocation;
+  ck('telemetria: todo evento tem request_id', Object.values(byKind).flat().filter((e) => !e.request_id).length, 0);
+  const tiv = evs;
+  ck('telemetria: tool_invocation traz status/duration_ms/target_id', tiv.filter((e) => e.status && e.duration_ms !== undefined && e.target_id !== undefined).length, tiv.length);
+  const pv = byKind.proof_validation;
+  ck('telemetria: proof_validation traz error_code e target_bound', pv.filter((e) => e.error_code !== undefined && e.target_bound !== undefined).length, pv.length);
+  ck('telemetria: target_mismatch traz requested/current', byKind.target_mismatch.filter((e) => e.requested !== undefined && e.current !== undefined).length > 0, true);
+  // redacao: o ARQUIVO (nao a visao compacta) nao pode ter hex/payload/caminho completo
+  const rawLines = fs.existsSync(TELEMETRY) ? fs.readFileSync(TELEMETRY, 'utf8').split(/\r?\n/).filter(Boolean).slice(-400) : [];
+  const rawEvs = rawLines.map((l) => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean);
+  ck('telemetria: arquivo JSONL existe e tem eventos', rawEvs.length > 0, true);
+  ck('telemetria: nenhum evento com hex cru (conteudo de memoria)', rawEvs.filter((e) => typeof e.hex === 'string').length, 0);
+  ck('telemetria: nenhum evento com caminho completo', rawEvs.filter((e) => typeof e.path === 'string' && /[\\/]/.test(e.path)).length, 0);
+  ck('telemetria: nenhum evento com payload/raw', rawEvs.filter((e) => (e.payload && typeof e.payload === 'string') || (e.raw && typeof e.raw === 'string')).length, 0);
 
   console.log('== D1 check no repo: nenhum modulo referencia offset REFUTED da build viva ==');
   const ledgerLines = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/).filter(Boolean) : [];
