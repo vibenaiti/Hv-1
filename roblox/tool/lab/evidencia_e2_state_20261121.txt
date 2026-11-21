@@ -24,6 +24,19 @@ Tres testes independentes no MESMO ponteiro, todos por conteudo:
 Sobreviventes por etapa publicados. Se T1..T3 fecharem em um unico ponteiro, o tt value deixa de ser
 pre-requisito e a cadeia segue para o encoder.
 
+[3b] EXECUTADO (findstate3.py, read-only) — e o resultado MUDA o caminho
+bytes varridos (MEM_PRIVATE legivel): 68.632.576 B em 308 regioes, 1,6 s
+T1 candidatos (qword == va+0x90): 557
+T2 sobreviventes (*(global+0x1E0) == L): 0
+calibracao do campo mainthread: para os 200 primeiros candidatos, ZERO qwords apontando de volta
+para L em 0x400 B a partir de L+0x90  -> histograma vazio: os 557 sao falso-positivo, nao ha bloco LG
+no que o RPM alcanca.
+
+Leitura: nesta build o heap do Luau NAO esta visivel por ReadProcessMemory de fora — so' 68,6 MB
+legiveis de um heap privado de varios GB (a doc VM-P1 media 2,65 GiB num cliente sem essa protecao).
+Consequencia: o scan de state tem de rodar DENTRO do processo, com o carrier provado no E1 (payload
+compilado em .data), nao por leitura externa. Esse e' o proximo passo; nenhuma escrita foi feita aqui.
+
 [4] O que ja' esta eliminado
 - ler typenames por RVA herdada (findstate) — reprovado por medicao nesta build;
 - achar o array por ponteiros para o literal C no legivel — 0/6 hits;
