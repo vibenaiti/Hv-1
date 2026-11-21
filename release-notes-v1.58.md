@@ -12,7 +12,7 @@
 (o `ModuleScript` irmão carrega o fonte do `script.luau`; `require` compila e cacheia).
 
 ```
-D0 run=true ret=table ms=71
+D0 run=true ret=table ms=74        (2 execucoes com binarios diferentes: 71 e 74 ms)
 [INFO] 🚀 Features amarradas aos elementos nativos da UI.      <- log do PROPRIO projeto (Controller.Initialize)
 HOST slots=76 classes=[Folder=3,Frame=7,LocalScript=1,ModuleScript=1,ScreenGui=2,ScrollingFrame=6,
                        TextButton=7,TextLabel=3,UICorner=25,UIGridLayout=1,UIListLayout=6,UIPadding=5,UIStroke=9]
@@ -53,12 +53,21 @@ O `mo-rbx-ui` desenha o **próprio painel** (GDI), não a árvore de slots do ho
 Sem isso não existe "janela visível sobre o jogo" no cliente real: o que há hoje é a árvore no heap do host,
 medida por classe acima, e o teste de clique do **Studio** (v1.57, bench-only).
 
-## D3 — Drawing/ESP: NÃO entregue nesta rodada (declarado)
+## D3 — Drawing/ESP: NÃO entregue; dois gaps nomeados e medidos
 
-Não há `Drawing` no host (API de executor; a ordem proíbe emular). O que existe no core: `Camera.FieldOfView` em
-graus, `ViewportSize`, `WorldToViewportPoint`, e a validação por projeção de 2 pontos medida na v1.56
-(`box_proj=111,5 px` contra `169,1 px` da fórmula `tan(fov/2)` → **1,51x**, não usar cega). Desenhar a caixa
-depende do overlay do D2.
+Medido com `roblox/tool/probes/p_v158_d3_drawing.lua` no cliente real (pid 20060):
+
+```
+cam=Camera (0x18B2003C4F0) | FieldOfView=70.0 (GRAUS) | ViewportSize=2560x1017 | alvo=TrainingDummy dist=19.8
+WorldToViewportPoint -> 0,0 z=0        <- GAP 1: o host devolve 0,0 (o aceite exige "não visível", nunca 0,0)
+box_proj=0.0 vs box_tan=183.3          <- consequência do gap 1
+Drawing=nil                            <- GAP 2: Drawing é registrado por mo-rbx-ui.cpp (processo do OVERLAY), não pelo CLI host
+```
+
+`Drawing` **existe no produto** (`--status`: `drawing partial 4 funcs — overlay GDI; Text/Square/Line`), mas vive no
+`mo-rbx-ui.exe`, que é quem cria a janela `g_esp` (WS_EX_LAYERED|TRANSPARENT|TOPMOST) e pinta por GDI. Ou seja: D3 é
+trabalho no overlay, não no CLI; e a caixa depende de consertar o `WorldToViewportPoint` do host (gap 1) e usar
+projeção de 2 pontos — a fórmula `tan(fov/2)` mediu **1,51x** acima na v1.56.
 
 ## D4 — segundo externo: NÃO executado (declarado)
 
@@ -89,10 +98,12 @@ própria. A classificação por identidade já está medida em texto: `roblox/to
 
 ## Binários (hashes medidos nesta entrega)
 
-- `mo-rbx-host.exe` — `b3b0dd1b25c6a1c2f7f04064b953e5b8b2fbb732a93bfb75c4379d126758c935`
-- `mo-rbx-ui.exe` — `84ba7d4190449b0796df38fe9c50f44f54e0108e78b3f6f8fde7ad127cb7868c`
+- `mo-rbx-host.exe` — `f1b34994f2cadb3cc97107e8ad3228fd64a86587cc87c48a358ce7de589d78ab`
+- `mo-rbx-ui.exe` — `9bb59ce06b5af791c36343eb8933d696157ed46d036d0329988858d0bbe7bc00`
 - `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
-- `hv1_native.dll` — `99768c6d5bbcf5d9c167cc3a3a46bade4b43e682e104071f435611e173bda488`
-- `bridge_target.exe` — `250a34a561ee04bd40d747e30a9481d2cb6794d6abf0d198f4c2a471584f666d`
+- `hv1_native.dll` — `dc484c144676933a8d2b5b2ac686d2ff6123d03fffae0fb11139a116fc5b0889`
+- `bridge_target.exe` — `bc864774bea924a4ba3f85e8acaab831b5e0ca184c8adf4cdefdb5b2d2541966`
 
 `version.json` = **1.58** e `roblox/include/rbx_version.h` (`RBX_EXECUTOR_VERSION`/`RBX_CLI_VERSION`) = **1.58**.
+Hashes medidos DEPOIS do ultimo build (regra: nota escrita depois do build; o pin do `hv1_native.dll` mudou
+de `99768c6d` para `dc484c14` quando o `build-native.bat` rodou).

@@ -98,6 +98,7 @@ static int br_sig_connect(lua_State* S, int once) {
     luaL_getmetatable(S, "RBX.BridgeConn");
     lua_setmetatable(S, -2);
     g_ev_calls++;
+    g_sig_connects++;   // v1.58: mesma contagem do dispatcher (o gate v1.16 le sig_connects)
     return 1;
 }
 
@@ -113,6 +114,8 @@ static int sig_index(lua_State* S) {
     if (!strcmp(k, "Connect")) { lua_pushcfunction(S, sig_connect); return 1; }
     if (!strcmp(k, "Once"))    { lua_pushcfunction(S, sig_once);    return 1; }
     if (!strcmp(k, "Wait"))    { lua_pushcfunction(S, sig_wait);    return 1; }
+    if (!strcmp(k, "__type")) { lua_pushstring(S, "RBXScriptSignal"); return 1; }
+    if (!strcmp(k, "__va"))   { BrSignal* sg2 = (BrSignal*)luaL_checkudata(S, 1, "RBX.BridgeSignal"); lua_pushnumber(S, (lua_Number)sg2->key); return 1; }
     if (!strcmp(k, "EventName")) {
         BrSignal* sg = (BrSignal*)luaL_checkudata(S, 1, "RBX.BridgeSignal");
         lua_pushstring(S, sg->ev);
