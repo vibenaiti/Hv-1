@@ -113,6 +113,11 @@ function exeSha256(file) {
   const key = file.toLowerCase() + '|' + st.size + '|' + Math.round(st.mtimeMs);
   const hit = CACHE.exe.get(key);
   if (hit) return Object.assign({}, hit, { cached: true });
+  return hashExe(file, st);
+}
+
+function hashExe(file, st) {
+  const key = file.toLowerCase() + '|' + st.size + '|' + Math.round(st.mtimeMs);
   const t0 = nowMs();
   try {
     const h = crypto.createHash('sha256');
@@ -122,14 +127,31 @@ function exeSha256(file) {
     try {
       while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
     } finally { fs.closeSync(fd); }
-    const rec = { value: h.digest('hex'), available: true, bytes: st.size, mtime: st.mtime.toISOString(), ms: nowMs() - t0, why: null };
+    const rec = { value: h.digest('hex'), available: true, bytes: st.size, mtime: st.mtime.toISOString(), ms: nowMs() - t0, why: null, hashed_ts: nowMs() };
     CACHE.exe.set(key, rec);
-    // cache limitado: no maximo 8 binarios (um por versao do cliente vista na sessao)
     if (CACHE.exe.size > 8) CACHE.exe.delete(CACHE.exe.keys().next().value);
     return rec;
   } catch (e) {
     return { value: null, available: false, why: 'sha256 falhou: ' + String((e && e.message) || e).slice(0, 120), ms: nowMs() - t0 };
   }
+}
+
+// E2: para MUTACAO o cache (path,size,mtime) nao autoriza. Se o hash em cache tem mais de max_age_ms,
+// RE-HASHEIA o binario. Devolve {value, source, age_ms, rehashed} — a politica compara com o proof.
+function exeSha256Fresh(file, opts) {
+  const o = opts || {};
+  const maxAge = Number.isFinite(o.max_age_ms) ? Number(o.max_age_ms) : 60000;
+  if (!file) return { value: null, source: null, age_ms: null, rehashed: false, why: 'sem caminho de exe no alvo' };
+  let st;
+  try { st = fs.statSync(file); } catch (e) { return { value: null, source: null, age_ms: null, rehashed: false, why: 'exe inacessivel: ' + file }; }
+  const key = file.toLowerCase() + '|' + st.size + '|' + Math.round(st.mtimeMs);
+  const hit = CACHE.exe.get(key);
+  const age = hit && hit.hashed_ts ? nowMs() - hit.hashed_ts : null;
+  if (hit && age !== null && age <= maxAge) {
+    return { value: hit.value, source: 'cache_recente', age_ms: age, rehashed: false, bytes: hit.bytes, mtime: hit.mtime };
+  }
+  const rec = hashExe(file, st);
+  return { value: rec.value, source: hit ? 'rehash (cache velho)' : 'rehash (primeiro)', age_ms: 0, rehashed: true, bytes: rec.bytes, mtime: rec.mtime, ms: rec.ms, why: rec.why };
 }
 
 // ---------------------------------------------------------------- derivacao (PURA)
@@ -207,6 +229,7 @@ function targetFor(sess, opts) {
   const out = Object.assign({}, d, {
     target_present: alive,
     alive,
+    exe_path: s.exe || null,   // caminho do binario (fora do canonico: nao entra no target_id)
     why: why.length ? why.join('; ') : null,
     evidence: {
       machine: { value: m.value, source: m.source, stable: m.stable },
@@ -300,6 +323,6 @@ function bindCheck(proof, target) {
 }
 
 module.exports = {
-  SCHEMA, KEY_FILE, machineId, bootId, exeSha256, deriveTarget, targetFor, normBase,
+  SCHEMA, KEY_FILE, machineId, bootId, exeSha256, exeSha256Fresh, deriveTarget, targetFor, normBase,
   pidAlive, signProof, verifySignature, proofMaterial, bindCheck, proofKey,
 };

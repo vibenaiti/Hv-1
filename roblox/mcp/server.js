@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.6.0' };
+const SERVER = { name: 'hv2', version: '2.7.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -34,6 +34,9 @@ const SEC = require('./security.js');  // v1.60 E1: snapshot de seguranca + vere
 const CA = require('./crash_analyze.js'); // v1.60 E1: hv_crash_analyze
 const TEL = require('./telemetry.js'); // v1.60 E1: eventos estruturados append-only
 const MAN = require('./manifest.js');  // v1.60 E1: manifesto/deploy completo
+const POL = require('./policy.js');    // v1.61 E2: taxonomia de risco + decide() antes de executar
+const LK = require('./locks.js');      // v1.61 E2: locks por recurso (target/build/listener/ledger/...)
+const MUT = require('./mutate.js');    // v1.61 E2: dry-run -> backup -> escrita -> side effect -> undo
 const BIG = 48 * 1024;          // acima disto: grava arquivo e devolve preview
 const CAP_DEFAULT = 64;
 
@@ -273,15 +276,46 @@ const TOOLS = [
     { port: { type: 'integer' }, life_s: { type: 'integer' } }),
   T('hv_manifest', 'MANIFESTO/Deploy: op=check compara repo x manifesto x servidor implantado (hash sha256 normalizado LF; modulo fora do manifesto -> MODULO_FORA_DO_MANIFESTO); op=write regenera mcp.manifest.json; op=deploy copia todos os modulos e verifica o destino.',
     { op: { type: 'string', enum: ['check', 'write', 'deploy'], default: 'check' }, dir: { type: 'string' }, to: { type: 'string' }, deployed: { type: 'string' } }),
-  T('hv_telemetry', 'TELEMETRIA append-only (JSONL): ultimos eventos estruturados (tool_invocation, policy_decision, proof_validation, target_mismatch, crash_analysis, cache_staleness, listener_lifecycle, manifest_verify), correlacionaveis por request_id. Conteudo de memoria/hex/payload e caminhos completos sao redigidos na origem.',
+  T('hv_telemetry', 'TELEMETRIA append-only (JSONL): ultimos eventos estruturados (tool_invocation, policy_decision, proof_validation, target_mismatch, crash_analysis, cache_staleness, listener_lifecycle, manifest_verify, lock_*, side_effect, dry_run, undo, backup, binary_hash, crash_quarantine), correlacionaveis por request_id. Conteudo de memoria/hex/payload e caminhos completos sao redigidos na origem.',
     { tail: { type: 'integer', default: 50 }, kind: { type: 'string' }, full: { type: 'boolean', default: false } }),
+  // ---- v1.61 E2: politica e locks
+  T('hv_policy', 'POLITICA DE EXECUCAO: op=list devolve o contrato das 68 tools (risk, capabilities, requires, modes, dry_run padrao, rate limit, rollback, lock); op=explain SIMULA decide() para {tool,args,mode} SEM executar (nao pega lock nem consome rate); op=quarantine_list lista quarentenas 1-strike; op=quarantine_release {attempt_id, justification} libera (exige bench+justificativa >=10 chars).',
+    { op: { type: 'string', enum: ['list', 'explain', 'quarantine_list', 'quarantine_release'], default: 'list' },
+      tool: { type: 'string' }, args: { type: 'object' }, mode: { type: 'string', enum: ['lab', 'bench', 'production'] },
+      attempt_id: { type: 'string' }, justification: { type: 'string' } }),
+  T('hv_locks', 'LOCKS POR RECURSO: op=list devolve locks ativos (owner, pid, TTL, remaining_ms, state). op=release so libera lock do PROPRIO request_id (outro owner -> LOCK_OWNER_MISMATCH); admin=true exige justificativa. op=renew renova o proprio lock (heartbeat de operacao longa).',
+    { op: { type: 'string', enum: ['list', 'release', 'renew'], default: 'list' },
+      resource: { type: 'string' }, owner: { type: 'string' }, ttl_ms: { type: 'integer' },
+      admin: { type: 'boolean', default: false }, justification: { type: 'string' } }),
 ];
 
 // v1.60 E1: TODA tool aceita target_id opcional (e todo retorno traz target_id/target_present).
-// Injetado no schema para nao quebrar a validacao ARG_NAO_DECLARADO.
+// v1.61 E2: TODA tool aceita mode (lab|bench|production) e as mutantes aceitam dry_run/irreversible_ack.
+// Injetado no schema para nao quebrar a validacao ARG_NAO_DECLARADO. Excecao: tool que JA' tem `mode`
+// com outro significado (hv_selftest: schema|live) mantem o seu — o modo operacional vem do ambiente.
+const MODE_ARG_TOOLS = new Set();
 for (const t of TOOLS) {
   t.inputSchema.properties.target_id = { type: 'string',
     description: 'opcional: exige que a tool rode NESTE alvo (tgt_...); divergencia -> ERROR_TARGET_MISMATCH' };
+  const own = t.inputSchema.properties.mode;
+  if (own && Array.isArray(own.enum) && !own.enum.includes('lab')) continue;   // mode proprio (hv_selftest)
+  t.inputSchema.properties.mode = { type: 'string', enum: ['lab', 'bench', 'production'],
+    description: 'opcional: modo de operacao DESTA chamada (sobrepoe sessao/env/config). Sem modo explicito, o servidor usa sessao > HV2_MODE > policy.config.json (default lab = dry-run em mutacao)' };
+  MODE_ARG_TOOLS.add(t.name);
+}
+for (const [name, extra] of Object.entries({
+  hv_mem_write: ['dry_run'], hv_place_run: ['dry_run'], hv_ui_delta: ['dry_run'], hv_restore: ['dry_run'],
+  hv_inject: ['dry_run', 'irreversible_ack'], hv_write: ['dry_run', 'irreversible_ack'], hv_poke: ['dry_run', 'irreversible_ack'],
+  hv_exec: ['dry_run', 'irreversible_ack'], hv_run: ['dry_run', 'irreversible_ack'], hv_exec_file: ['dry_run', 'irreversible_ack'],
+  hv_exec_url: ['dry_run', 'irreversible_ack'], hv_test_run: ['dry_run', 'irreversible_ack'],
+})) {
+  const t = TOOLS.find((x) => x.name === name);
+  if (!t) continue;
+  if (extra.includes('dry_run')) t.inputSchema.properties.dry_run = { type: 'boolean',
+    description: 'default true em lab (plano sem tocar o alvo). Execucao real exige dry_run=false + confirm (quando aplicavel) + mode=bench' };
+  if (extra.includes('irreversible_ack')) t.inputSchema.properties.irreversible_ack = { type: 'boolean', default: false,
+    description: 'acao IRREVERSIVEL: sem true a politica devolve require_approval (POLICY_APPROVAL_REQUIRED)' };
+  if (name === 'hv_mem_write' && !t.inputSchema.properties.confirm) t.inputSchema.properties.confirm = { type: 'boolean', default: false };
 }
 
 // ---------------------------------------------------------------- execucao
@@ -682,7 +716,94 @@ const NEW = {
   hv_crash_analyze: (a) => CA.analyze(a),
   hv_manifest: (a) => manifestOp(a),
   hv_telemetry: (a) => telemetryView(a),
+  hv_policy: (a) => policyTool(a),
+  hv_locks: (a) => locksTool(a),
 };
+
+// ---------------------------------------------------------------- v1.61 E2: hv_policy / hv_locks
+async function policyTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'list';
+  const rid = (TEL.context() && TEL.context().request_id) || null;
+  if (op === 'list') {
+    const cfg = POL._internals.CFG_CACHE() || null;
+    const cfgNow = cfg || { exists: false };
+    const sess = (() => { try { return JSON.parse(require('node:fs').readFileSync(POL.SESSION_FILE, 'utf8')); } catch (e) { return null; } })();
+    const rm = POL.resolveMode({});
+    return {
+      ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op,
+      policy_version: POL.POLICY_VERSION, risk_levels: POL.RISK_LEVELS, modes: POL.MODES,
+      mode_caps: POL.MODE_CAPS,
+      resolved: { mode: rm.mode, source: rm.source, preview_only: true, mode_used_by_this_call: arg.mode || null },
+      config: { file: POL.CONFIG_FILE, exists: !!cfgNow.exists, mode: cfgNow.mode || null, revoke: cfgNow.revoke || {} },
+      session: { file: POL.SESSION_FILE, exists: !!sess, mode: sess ? sess.mode : null },
+      env: { HV2_MODE: process.env.HV2_MODE || null },
+      n_tools: POL.describeAll().length,
+      tools: POL.describeAll(),
+      note: 'a decisao REAL de uma chamada esta em policy.decision/audit_ref da resposta dela; aqui e o contrato declarado',
+    };
+  }
+  if (op === 'explain') {
+    if (!arg.tool) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'TOOL_OBRIGATORIO' };
+    const target = currentTargetCached();
+    const simArgs = Object.assign({}, arg.args || {});
+    const dec = await POL.decide({ tool: arg.tool, args: simArgs, mode: arg.mode || simArgs.mode, target,
+      proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
+      ctl, tasklist_rows: tasklistRowsCached() });
+    POL.audit(dec, { simulate: true, executed: false });
+    return Object.assign({ ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op, simulated: true, executed: false,
+      target_touched: false, note: 'SIMULACAO: nada foi executado, nenhum lock foi pego, nenhuma cota consumida' }, dec);
+  }
+  if (op === 'quarantine_list') {
+    const q = POL.quarantineState();
+    return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op, file: POL.QUAR_FILE, n: q.length,
+      active: q.filter((x) => x.active).length, quarantines: q };
+  }
+  if (op === 'quarantine_release') {
+    const mode = arg.mode || (TEL.context() && null) || POL.resolveMode({}).mode;
+    if (mode !== 'bench') {
+      return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_MODE_FORBIDDEN',
+        motivo: 'liberar quarentena exige mode=bench explicito', mode };
+    }
+    const r = POL.releaseQuarantine(arg.attempt_id, arg.justification, 'operador:' + (rid || 'sem-request'));
+    TEL.emit('crash_quarantine', { action: 'release', attempt_id: arg.attempt_id, ok: !!r.ok, code: r.code || null });
+    return Object.assign({ ok: !!r.ok, exit: r.ok ? 0 : 3, verdict: r.ok ? 'ok' : 'sem_premissa',
+      error: r.code || null, tool: 'hv_policy', op }, r);
+  }
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'OP_DESCONHECIDA', op };
+}
+
+function locksTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'list';
+  const rid = (TEL.context() && TEL.context().request_id) || null;
+  if (op === 'list') {
+    const r = LK.list();
+    return Object.assign({ tool: 'hv_locks', op, exit: 0, verdict: 'ok' }, r);
+  }
+  if (op === 'release') {
+    if (!arg.resource) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'RESOURCE_OBRIGATORIO', tool: 'hv_locks' };
+    const owner = arg.owner || rid;
+    if (arg.admin === true && (!arg.justification || String(arg.justification).trim().length < 10)) {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'JUSTIFICATIVA_OBRIGATORIA',
+        motivo: 'admin=true exige justification >= 10 chars (fica auditado)' };
+    }
+    const r = LK.release(arg.resource, owner, { admin: arg.admin === true });
+    TEL.emit('lock_release', { resource: arg.resource, owner, admin: arg.admin === true, ok: !!r.ok,
+      code: r.code || null, was_owner: r.was_owner || null });
+    return Object.assign({ ok: !!r.ok, exit: r.ok ? 0 : 3, verdict: r.ok ? 'ok' : 'sem_premissa',
+      tool: 'hv_locks', op, error: r.ok ? undefined : (r.code || 'LOCK_NAO_LIBERADO'), denied_code: r.ok ? undefined : r.code }, r);
+  }
+  if (op === 'renew') {
+    if (!arg.resource) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'RESOURCE_OBRIGATORIO', tool: 'hv_locks' };
+    const owner = arg.owner || rid;
+    const r = LK.renew(arg.resource, owner, arg.ttl_ms);
+    TEL.emit('lock_acquire', { resource: arg.resource, owner, action: 'renew', ok: !!r.ok });
+    return Object.assign({ ok: !!r.ok, exit: r.ok ? 0 : 3, verdict: r.ok ? 'ok' : 'sem_premissa',
+      tool: 'hv_locks', op, error: r.ok ? undefined : r.code }, r);
+  }
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'OP_DESCONHECIDA', op };
+}
 
 // ---------------------------------------------------------------- v1.60 E1: identidade do alvo
 function targetNow() {
@@ -743,6 +864,97 @@ function callTool(name, a) { return callToolImpl(name, a); }
 callTool.resolve = resolveHandler;
 callTool.bindTools = () => { ST.bind(TOOLS, callTool); };
 
+// ---------------------------------------------------------------- v1.61 E2: politica na frente de TUDO
+function policySummary(dec) {
+  if (!dec) return null;
+  return { decision: dec.decision, reason: dec.reason || null, policy_version: dec.policy_version,
+    mode: dec.mode, mode_source: dec.mode_source, risk: dec.risk, audit_ref: dec.audit_ref,
+    attempt_id: dec.attempt_id || null, required_actions: dec.required_actions || [],
+    lock: dec.lock ? dec.lock.resource : null, dry_run: dec.dry_run === true };
+}
+
+// Falha de politica NUNCA vira excecao generica: volta com codigo nomeado + referencia de auditoria.
+function policyFailure(dec) {
+  if (!dec || dec.decision === 'allow' || dec.decision === 'dry_run') return null;
+  const out = {
+    ok: false, exit: dec.denial_code === 'POLICY_TOOL_DESCONHECIDA' ? 5 : 3,
+    verdict: dec.decision === 'require_approval' ? 'requer_aprovacao' : 'sem_premissa',
+    error: dec.denial_code || 'POLICY_DENIED', denial_code: dec.denial_code || null,
+    decision: dec.decision, reason: dec.reason || null, policy_version: dec.policy_version,
+    tool: dec.tool, risk: dec.risk, mode: dec.mode, mode_source: dec.mode_source,
+    target_id: dec.target_id || null, required_actions: dec.required_actions || [],
+    audit_ref: dec.audit_ref, target_touched: false,
+  };
+  for (const k of ['retry_after_ms', 'limit', 'window_ms', 'used', 'resource', 'holder', 'remaining_ms', 'ttl_ms',
+    'since', 'missing', 'irreversible_reason', 'quarantined', 'attempt_id', 'quarantine_ts', 'release_hint', 'modes', 'aceitos',
+    'listener', 'detail', 'plan_blockers']) {
+    if (dec[k] !== undefined && dec[k] !== null) out[k] = dec[k];
+  }
+  return out;
+}
+
+// plano estatico: descreve o que seria feito, sem executar nada
+function staticPlan(name, a, dec, target) {
+  const decl = POL.declOf(name);
+  return {
+    ok: true, exit: 0, verdict: 'ok', tool: name, dry_run: true, applied: false, target_touched: false,
+    target_id: dec.target_id || null,
+    would_run: { tool: name, risk: dec.risk, args_keys: Object.keys(a || {}).filter((k) => !['mode', 'target_id', 'target_touched'].includes(k)),
+      va: a.va || null, hex_bytes: MUT.isHex(a.hex) ? MUT.normHex(a.hex).length / 2 : null,
+      script: a.script || null, project: a.project || null, path: a.path || null, url: a.url || null, code_bytes: typeof a.code === 'string' ? a.code.length : null },
+    requires: decl ? decl.requires : [], rollback: decl ? decl.rollback : null,
+    reversible: decl ? decl.reversible : null,
+    steps: ['dry-run: NADA foi executado', 'executar exige dry_run=false' + (dec.mode === 'lab' ? ' e mode=bench' : '')],
+    policy: policySummary(dec),
+  };
+}
+// precheck do PLANO: o dry-run nao pode dizer "ok" para artefato/script que nao existe
+function planPrecheck(name, a) {
+  const fsx = require('node:fs');
+  if (name === 'hv_restore') {
+    if (!a.file || !fsx.existsSync(String(a.file))) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_ARTEFATO_AUSENTE', arquivo: a.file || null,
+      destrava: 'gerar o snapshot com hv_grab/hv_snap antes de restaurar' };
+    return null;
+  }
+  if (name === 'hv_place_run' || name === 'hv_ui_delta') {
+    const rel = name === 'hv_place_run' ? a.script : a.project;
+    const p = path.resolve(REPO, String(rel || ''));
+    if (!rel || !fsx.existsSync(p)) {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido',
+        error: name === 'hv_place_run' ? 'SCRIPT_NAO_ENCONTRADO' : 'PROJECT_NAO_ENCONTRADO', path: p };
+    }
+    return null;
+  }
+  return null;
+}
+function dryRunPlan(name, a, dec, target) {
+  const pre = planPrecheck(name, a);
+  if (pre) return Object.assign({ tool: name, dry_run: true, applied: false, target_touched: false,
+    target_id: dec.target_id || null, policy: policySummary(dec) }, pre);
+  if (name === 'hv_mem_write') {
+    const p = MUT.planMemoryWrite({ args: a, target, decision: dec });
+    p.policy = policySummary(dec);
+    return p;
+  }
+  return staticPlan(name, a, dec, target);
+}
+
+// tasklist com cache de 5 s: o check de suite em voo nao pode custar 100 ms por mutacao
+let ROWS_CACHE = { at: 0, rows: [] };
+function tasklistRowsCached() {
+  if (Date.now() - ROWS_CACHE.at < 5000) return ROWS_CACHE.rows;
+  try {
+    const out = execFileSync('tasklist', ['/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true, timeout: 15000, maxBuffer: 1 << 24 });
+    const rows = [];
+    for (const line of String(out).split(/\r?\n/)) {
+      const m = /^"([^"]+)","([0-9]+)"/.exec(line.trim());
+      if (m) rows.push({ image: m[1].toLowerCase(), pid: Number(m[2]) });
+    }
+    ROWS_CACHE = { at: Date.now(), rows };
+  } catch (e) { ROWS_CACHE = { at: Date.now(), rows: [] }; }
+  return ROWS_CACHE.rows;
+}
+
 async function callToolImpl(name, a) {
   a = a || {};
   const bad = validateArgs(name, a);
@@ -765,6 +977,63 @@ async function callToolImpl(name, a) {
         motivo: 'o alvo mudou desde que o target_id foi obtido (pid/boot/binario/sessao): a acao nao roda em outro alvo',
         destrava: 'reobter com hv_target e repetir no alvo atual' };
     }
+  }
+  // E2: DECISAO DE POLITICA antes de qualquer efeito. allow -> executa; dry_run -> plano; resto -> erro nomeado.
+  const target = currentTargetCached();
+  const reqId = (TEL.context() && TEL.context().request_id) || null;
+  let dec;
+  try {
+    dec = await POL.decide({ tool: name, args: a, mode: MODE_ARG_TOOLS.has(name) ? a.mode : undefined, target,
+      proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null,
+      request_id: reqId, ctl, tasklist_rows: tasklistRowsCached() });
+  } catch (e) {
+    return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'POLICY_ENGINE_ERROR',
+      motivo: String((e && e.message) || e).slice(0, 200), tool: name, target_touched: false };
+  }
+  POL.audit(dec, { tool: name });
+  const fail = policyFailure(dec);
+  if (fail) return fail;
+  if (dec.decision === 'dry_run') {
+    const plan = dryRunPlan(name, a, dec, target);
+    TEL.emit('dry_run', { tool: name, risk: dec.risk, mode: dec.mode, audit_ref: dec.audit_ref,
+      backup_created: plan.backup_created === undefined ? null : plan.backup_created,
+      target_touched: false, plan_ok: plan.ok !== false });
+    return plan;
+  }
+  const decl = POL.declOf(name);
+  if (dec.attempt_id && decl && decl.exempt !== 'ledger_metadata') {
+    MUT.recordAttempt({ tool: name, attempt_id: dec.attempt_id, target_id: dec.target_id, request_id: reqId,
+      effect: decl && decl.side_effect, mode: dec.mode });
+  }
+  try {
+    const out = await dispatchTool(name, a, dec);
+    // side effect para tool com efeito declarado que nao registrou o proprio (mem_write/undo registram)
+    if (decl && decl.side_effect && out && out.ok !== false && out.side_effect_registered !== true) {
+      const se = MUT.genericSideEffect({ tool: name, decl, args: a, target, decision: dec, result: out, request_id: reqId });
+      if (out && typeof out === 'object') { out.side_effect_ref = (se && se.ref) || null; out.side_effect_registered = true; }
+    }
+    if (out && typeof out === 'object') out.policy = policySummary(dec);
+    return out;
+  } finally {
+    if (dec.lock && dec.lock.acquired) {
+      const rel = LK.release(dec.lock.resource, dec.lock.owner);
+      TEL.emit('lock_release', { resource: dec.lock.resource, owner: dec.lock.owner, ok: !!rel.ok,
+        held_for_ms: rel.held_for_ms === undefined ? null : rel.held_for_ms });
+    }
+  }
+}
+
+async function dispatchTool(name, a, dec) {
+  // v1.61 E2: escrita/undo de memoria passam pelo pipeline (backup+verify+side_effect), nunca pelo primitivo cru
+  if (name === 'hv_mem_write') {
+    const r = MUT.executeMemoryWrite({ args: a, target: currentTargetCached(), decision: dec, request_id: dec.request_id });
+    r.side_effect_registered = true;
+    return r;
+  }
+  if (name === 'hv_mem_undo') {
+    const r = MUT.undoMemoryWrite({ args: a, target: currentTargetCached(), decision: dec, request_id: dec.request_id });
+    r.side_effect_registered = true;
+    return r;
   }
   const g = L.preGuard(name, a);
   if (g) return g;
@@ -822,8 +1091,7 @@ async function callToolImpl(name, a) {
     }
     case 'hv_pstate': return require('./state.js').pstate({ pid: a.pid });
     case 'hv_mem_read': return require('./state.js').memRead(a);
-    case 'hv_mem_write': return require('./state.js').memWrite(a);
-    case 'hv_mem_undo': return require('./state.js').memUndo(a);
+    // hv_mem_write / hv_mem_undo sao interceptados no dispatchTool (pipeline com backup/side_effect)
     case 'hv_inject': return require('./state.js').inject(a);
     case 'hv_crash': {
       // v1.60 E1: alem dos arquivos, o resumo PARSEADO dos bugchecks (1001). O detalhe estruturado
@@ -944,23 +1212,23 @@ async function handle(msg) {
       capabilities: { tools: {} },
       serverInfo: SERVER,
       instructions:
-        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.60 E1. Comece por hv_doctor (uma chamada: verdict ' +
-        'ok|degraded|blocked|unknown + security snapshot + listener lifecycle + freshness + proximo_passo) ou hv_where. ' +
-        'IDENTIDADE DO ALVO: hv_target devolve target_id=tgt_<sha256> de machine+boot+pid+base+build+sha256(exe)+session_id; ' +
-        'TODA tool aceita target_id opcional e devolve target_id/target_present; alvo divergente -> ERROR_TARGET_MISMATCH. ' +
-        'Toda prova traz {target_id,pid,base,build,boot_id,exe_sha256,session_id,ts,age_ms,fresh,signature}: prova sem ' +
-        'target_id -> ERROR_PROVA_SEM_TARGET; assinatura adulterada -> ERROR_PROVA_ASSINATURA_INVALIDA; prova de outro ' +
-        'pid/boot/binario -> ERROR_TARGET_MISMATCH; velha -> ERROR_PROVA_STALE; pid morto -> ERROR_PID_MORTO. ' +
-        'CRASH: hv_crash_analyze {since_min|dump|crash_id} devolve bugcheck{code,name,parameters}, process, ' +
-        'faulting_module, stack_summary, evidence e classification (analysis_status=unavailable quando falta kd). ' +
-        'CACHE: todo valor em cache expoe captured_at/age_ms/ttl_ms/freshness (fresh|stale|expired|unknown); ' +
-        'offset build tem build_state unmeasured|invalid|unknown. LISTENER: state/dead_for_ms/restart_allowed; ' +
-        'hv_listener_restart e EXPLICITO (nunca automatico). DEPLOY: hv_manifest op=check|write|deploy (manifesto cobre ' +
-        'TODOS os .js; modulo fora -> MODULO_FORA_DO_MANIFESTO). TELEMETRIA: hv_telemetry + JSONL append-only com request_id. ' +
-        'MEMORIA DE PROVA: hv_offsets op=refute exige prova{n,how,evidence}; hv_route_ledger op=attempt aborta com ' +
-        'ERROR_NAO_HA_9A_CLASSE na 4a tentativa. Canal do lugar: hv_listener + hv_place_run + hv_place_clean + hv_ui_delta. ' +
-        'Canonico: hv_verify; release: hv_release. Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. ' +
-        'hv_batch agrupa (results[] + failed[]).',
+        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.61 E2. Comece por hv_doctor (verdict ' +
+        'ok|degraded|blocked|unknown + security snapshot + listener lifecycle + freshness) ou hv_where. ' +
+        'POLITICA (E2): TODA chamada passa por policy.decide() antes de executar. Modos lab|bench|production ' +
+        '(arg mode= > sessao C:/hv/hv2mcp-session.json > env HV2_MODE > policy.config.json > lab). Em lab a mutacao ' +
+        'e DRY-RUN por padrao (plano, nada toca o alvo); executar exige mode=bench + dry_run=false (+ confirm=true). ' +
+        'Falha de politica volta com codigo nomeado (POLICY_MODE_FORBIDDEN, POLICY_PROOF_STALE, POLICY_TARGET_MISMATCH, ' +
+        'POLICY_LOCK_HELD, POLICY_RATE_LIMITED, POLICY_CRASH_RECENT, POLICY_BACKUP_MISSING, POLICY_DRY_RUN_REQUIRED, ...) ' +
+        '+ audit_ref. hv_mem_write: plano -> backup OBRIGATORIO com undo_token -> leitura pos-escrita -> side_effect no ' +
+        'ledger -> hv_mem_undo restaura pelo token. hv_policy op=list|explain simula sem executar; hv_policy ' +
+        'op=quarantine_list|quarantine_release (bugcheck associado a tentativa = 1-strike). hv_locks op=list|release|renew ' +
+        '(release so do proprio owner). IDENTIDADE DO ALVO: hv_target devolve target_id=tgt_<sha256>; toda tool aceita ' +
+        'target_id e devolve target_id/target_present; alvo divergente -> ERROR_TARGET_MISMATCH. Toda prova traz ' +
+        '{target_id,pid,base,build,boot_id,exe_sha256,session_id,ts,age_ms,fresh,signature}; sem target_id -> ' +
+        'ERROR_PROVA_SEM_TARGET; assinatura adulterada -> ERROR_PROVA_ASSINATURA_INVALIDA; velha -> ERROR_PROVA_STALE. ' +
+        'CRASH: hv_crash_analyze {since_min|dump|crash_id}. CACHE: captured_at/age_ms/ttl_ms/freshness em todo estado. ' +
+        'DEPLOY: hv_manifest op=check|write|deploy. TELEMETRIA: hv_telemetry + JSONL com request_id herdado. ' +
+        'Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. hv_batch agrupa (results[] + failed[]).',
     });
     return;
   }

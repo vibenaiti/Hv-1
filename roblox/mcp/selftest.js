@@ -14,6 +14,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
+const HV_ROOT_PADRAO = process.env.HV_ROOT || 'C:\\hv';
+
 let TOOLS = null;
 let callTool = null;
 function bind(tools, call) { TOOLS = tools; callTool = call; }
@@ -275,6 +277,275 @@ async function stage1(a) {
   return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length, fail, cases: out };
 }
 
+// ================================================================ STAGE2 (v1.61 E2)
+// Casos da EXECUCAO SEGURA. Cada um compara codigo/efeito observavel, nunca "nao crashou".
+// Tudo roda com alvo SINTETICO (exe = node.exe) e, quando precisa de memoria real, usa um processo
+// DESCARTAVEL (python) — o cliente Roblox nunca e' alvo de escrita nesta etapa.
+function stage2Lib() {
+  return { POL: require('./policy.js'), LK: require('./locks.js'), MUT: require('./mutate.js'), ST: require('./state.js') };
+}
+function sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+async function stage2(a) {
+  const opt = a || {};
+  const { L, TG } = stage1Lib();
+  const { POL, LK, MUT, ST } = stage2Lib();
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const { spawn } = require('node:child_process');
+  const PY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
+  const cases = [];
+  const add = (id, fn) => cases.push({ id, fn });
+
+  // alvo sintetico COMPLETO (identidade real, exe = node.exe). pid vivo = deste processo.
+  const target = TG.targetFor({ pid: process.pid, base: '0x7FF000000000', build: 'pe-TESTE-E2', exe: process.execPath, sid: 'SID_E2' },
+    { pid_alive: true });
+  const INJ = { suites: { n: 0, active: [] }, bugcheck: { ok: true, n_recent: 0, latest_age_ms: null } };
+  // decide + audit (o caller audita; e' o contrato de producao)
+  const dec = async (ctx) => {
+    const c = Object.assign({ target, request_id: 'req_stage2', proof: { age_ms: 10 }, simulate: true }, ctx || {});
+    c.injected = Object.assign({}, INJ, (ctx && ctx.injected) || {});
+    const d = await POL.decide(c);
+    POL.audit(d, { tool: d.tool, source: 'selftest_stage2' });
+    return d;
+  };
+
+  // 1. mutacao sem prova fresca -> POLICY_PROOF_STALE
+  add('policy_proof_stale', async () => {
+    const d = await dec({ tool: 'hv_mem_write', args: { va: '0x1000', hex: '90', dry_run: false }, mode: 'bench', proof: null });
+    return { ok: d.denial_code === 'POLICY_PROOF_STALE', got: d.denial_code || d.decision, want: 'POLICY_PROOF_STALE' };
+  });
+
+  // 2. target mismatch -> POLICY_TARGET_MISMATCH
+  add('policy_target_mismatch', async () => {
+    const d = await dec({ tool: 'hv_mem_write', args: { va: '0x1000', hex: '90', dry_run: false, target_id: 'tgt_000000000000000000000000' }, mode: 'bench' });
+    return { ok: d.denial_code === 'POLICY_TARGET_MISMATCH', got: d.denial_code || d.decision, want: 'POLICY_TARGET_MISMATCH' };
+  });
+
+  // 3. modo proibido (inject em production) -> POLICY_MODE_FORBIDDEN
+  add('policy_modo_proibido', async () => {
+    const d = await dec({ tool: 'hv_inject', args: { irreversible_ack: true }, mode: 'production' });
+    return { ok: d.denial_code === 'POLICY_MODE_FORBIDDEN', got: d.denial_code || d.decision, want: 'POLICY_MODE_FORBIDDEN' };
+  });
+
+  // 4. capability revogada na sessao -> POLICY_CAPABILITY_MISSING (autorizacao explicita, nao multiusuario)
+  add('policy_capability_missing', async () => {
+    const f = POL.SESSION_FILE;
+    let prev = null, had = false;
+    try { prev = fs.readFileSync(f, 'utf8'); had = true; } catch (e) { had = false; }
+    try {
+      fs.writeFileSync(f, JSON.stringify({ schema: 1, mode: 'bench', revoke: { inject: true }, note: 'fixture do selftest' }));
+      POL._internals.resetCfg();
+      const d = await dec({ tool: 'hv_inject', args: { irreversible_ack: true }, mode: 'bench' });
+      return { ok: d.denial_code === 'POLICY_CAPABILITY_MISSING' && (d.missing || []).includes('inject'),
+        got: d.denial_code + ' missing=' + JSON.stringify(d.missing || []), want: 'POLICY_CAPABILITY_MISSING missing=[inject]' };
+    } finally {
+      try { if (had) fs.writeFileSync(f, prev); else fs.rmSync(f, { force: true }); } catch (e) { /* restaura */ }
+      POL._internals.resetCfg();
+    }
+  });
+
+  // 5. dry-run NAO toca o alvo (le o mesmo endereco antes/depois e confere backup zero)
+  add('policy_dry_run_nao_toca', async () => {
+    const tg = (() => { try { return POL.describeAll && L && TG; } catch (e) { return null; } })();
+    const t = callTool && callTool.resolve ? null : null;
+    const cur = (function () { try { const s = L.sess && L.sess(); return s && s.target ? s.target : null; } catch (e) { return null; } })();
+    if (!cur || !cur.target_id) return { ok: false, skipped: true, got: 'sem alvo vivo para o dry-run', want: 'alvo com identidade' };
+    const va = '0x' + (BigInt(cur.components.base) + 0x1000n).toString(16).toUpperCase();
+    const before = await callTool('hv_mem_read', { va, n: 1 });
+    const r = await callTool('hv_mem_write', { va, hex: '90' });   // modo default (lab) -> dry_run
+    const after = await callTool('hv_mem_read', { va, n: 1 });
+    const okAll = r.dry_run === true && r.applied !== true && r.target_touched === false && r.backup_created === false
+      && r.plan_valid === true && before.hex === after.hex && r.readback && r.readback.before === before.hex;
+    return { ok: !!okAll, got: `dry_run=${r.dry_run} applied=${r.applied} touched=${r.target_touched} backup=${r.backup_created} plan=${r.plan_valid} mem=${before.hex}->${after.hex} readback=${r.readback && r.readback.before}`,
+      want: 'dry_run=true applied!=true touched=false backup=false plan=true mem igual readback==before' };
+  });
+
+  // 6. execucao real SEM backup -> POLICY_BACKUP_MISSING (io injetado: nao escreve em processo nenhum)
+  add('policy_real_sem_backup_negado', async () => {
+    const r = MUT.executeMemoryWrite({ args: { va: '0x1000', hex: '90', confirm: true }, target,
+      decision: { decision: 'allow', target_id: target.target_id, attempt_id: 'att_test', mode: 'bench', audit_ref: 'evt_test' },
+      request_id: 'req_test',
+      io: { read: () => ({ ok: true, hex: '00' }), write: () => ({ ok: true, verified: true, after: '90' }) } });
+    return { ok: r.error === 'POLICY_BACKUP_MISSING' && r.reversible === false && r.applied === true && !r.undo_token,
+      got: `${r.error} reversible=${r.reversible} applied=${r.applied} undo=${r.undo_token}`, want: 'POLICY_BACKUP_MISSING reversible=false applied=true undo=null' };
+  });
+
+  // 7. PIPELINE REAL num processo descartavel: escrita -> backup/undo_token -> side_effect -> undo restaura
+  //    O transport aqui e' o hv_mem.exe CRU (o fixture nao e' o alvo do MCP, entao o guard de pid do
+  //    state.js recusaria — de proposito). O pipeline testado e' o de producao (backup/verify/side_effect).
+  add('undo_restaura_e_side_effect', async () => {
+    const { execFileSync } = require('node:child_process');
+    const MEM = path.join(HV_ROOT_PADRAO, 'hv_mem.exe');
+    const rawMem = (args) => {
+      try {
+        const out = execFileSync(MEM, args.map(String), { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+        return JSON.parse(out.split(/\r?\n/).filter((l) => l.trim().startsWith('{')).pop());
+      } catch (e) {
+        const out = String((e && e.stdout) || '');
+        try { return JSON.parse(out.split(/\r?\n/).filter((l) => l.trim().startsWith('{')).pop()); } catch (x) { return { ok: false, error: String((e && e.message) || e) }; }
+      }
+    };
+    const script = path.join(os.tmpdir(), 'hv2_undo_fixture_' + process.pid + '.py');
+    fs.writeFileSync(script, ['import ctypes, os, time', 'buf = ctypes.create_string_buffer(b"HV2E2\\x00", 64)',
+      'print("PID=%d ADDR=0x%X" % (os.getpid(), ctypes.addressof(buf)), flush=True)', 'time.sleep(120)'].join('\n'));
+    const ch = spawn(PY, [script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let out = '';
+    ch.stdout.on('data', (d) => { out += d.toString(); });
+    const wait = async (re, ms) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const m = re.exec(out); if (m) return m; await sleepMs(50); } return null; };
+    try {
+      const m = await wait(/PID=(\d+) ADDR=(0x[0-9A-Fa-f]+)/, 15000);
+      if (!m) return { ok: false, got: 'fixture python nao subiu: ' + out.slice(0, 120), want: 'PID/ADDR' };
+      const fpid = Number(m[1]);
+      const va = '0x' + (BigInt(m[2]) + 8n).toString(16).toUpperCase();
+      const ft = TG.targetFor({ pid: fpid, base: '0x1000', build: 'pe-FIXTURE', exe: process.execPath, sid: 'SID_FIX' }, { pid_alive: true });
+      const before = rawMem(['read', fpid, va, 8]);
+      const w = MUT.executeMemoryWrite({ args: { va, hex: 'A1A2A3A4A5A6A7A8', confirm: true }, target: ft,
+        decision: { decision: 'allow', target_id: ft.target_id, attempt_id: 'att_fixture', mode: 'bench', audit_ref: 'evt_fixture' },
+        request_id: 'req_fixture',
+        io: { read: (o) => rawMem(['read', o.pid, o.va, o.n]), write: (o) => rawMem(['write', o.pid, o.va, o.hex, '--confirm']) } });
+      if (!w.ok) return { ok: false, got: 'write falhou: ' + JSON.stringify({ e: w.error, w: w.write }).slice(0, 200), want: 'write ok' };
+      const after = rawMem(['read', fpid, va, 8]);
+      const undo = await callTool('hv_mem_undo', { id: w.undo_token });
+      const restored = rawMem(['read', fpid, va, 8]);
+      const se = L.readAll().filter((r) => r.kind === 'side_effect' && r.undo_token === w.undo_token && r.tool === 'hv_mem_write');
+      const okAll = w.post_read_ok && after.hex.toLowerCase() === 'a1a2a3a4a5a6a7a8' && undo.ok && undo.restored
+        && restored.hex.toLowerCase() === before.hex.toLowerCase() && se.length === 1 && !!se[0].before_sha256 && !!se[0].after_sha256;
+      return { ok: !!okAll, got: `post=${w.post_read_ok} after=${after.hex} undo=${undo.ok}/${undo.restored} restored=${restored.hex} before=${before.hex} se=${se.length} hashes=${!!(se[0] && se[0].before_sha256 && se[0].after_sha256)}`,
+        want: 'post=true after=a1a2a3a4a5a6a7a8 undo=true/true restored=before se=1 hashes=true' };
+    } finally {
+      try { ch.kill(); } catch (e) { /* ja' morreu */ }
+      try { fs.rmSync(script, { force: true }); } catch (e) { /* lixo */ }
+    }
+  });
+
+  // 8. lock impede a SEGUNDA escrita concorrente no mesmo alvo
+  add('lock_segunda_escrita', async () => {
+    const res = 'target:' + target.target_id;
+    const got = LK.acquire(res, { owner: 'req_dono', ttl_ms: 5000, meta: { tool: 'selftest' } });
+    try {
+      const d = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: '90', dry_run: false }, mode: 'bench',
+        target, request_id: 'req_outro', proof: { age_ms: 10 }, injected: INJ, simulate: false });
+      return { ok: got.ok && d.denial_code === 'POLICY_LOCK_HELD' && d.holder === 'req_dono' && d.remaining_ms > 0,
+        got: `lock=${got.ok} ${d.denial_code} holder=${d.holder} rem=${d.remaining_ms}`, want: 'lock=true POLICY_LOCK_HELD holder=req_dono rem>0' };
+    } finally { LK.release(res, 'req_dono'); }
+  });
+
+  // 9. lock EXPIRA e e' liberado com seguranca (roubo atomico)
+  add('lock_expira_e_libera', async () => {
+    const res = 'target:ttl_' + Date.now();
+    const a1 = LK.acquire(res, { owner: 'req_ttl', ttl_ms: 120 });
+    await sleepMs(220);
+    const a2 = LK.acquire(res, { owner: 'req_ttl2', ttl_ms: 5000 });
+    LK.release(res, 'req_ttl2');
+    return { ok: a1.ok && a2.ok && a2.owner === 'req_ttl2', got: `first=${a1.ok} after_ttl=${a2.ok} owner=${a2.owner}`, want: 'first=true after_ttl=true owner=req_ttl2' };
+  });
+
+  // 10. rate limit por tool/alvo/janela -> POLICY_RATE_LIMITED com retry/limit/window/used
+  add('rate_limit', async () => {
+    const key = 'tgt_rl_' + Date.now();
+    const decl = { rate: { per_target_per_minute: 2 } };
+    const a1 = POL.checkRate('hv_selftest_rl', 'mutate', key, decl, { owner: 'req_rl' });
+    const a2 = POL.checkRate('hv_selftest_rl', 'mutate', key, decl, { owner: 'req_rl' });
+    const a3 = POL.checkRate('hv_selftest_rl', 'mutate', key, decl, { owner: 'req_rl' });
+    const ok = !a1 && !a2 && !!a3 && a3.error_code === 'POLICY_RATE_LIMITED' && a3.limit === 2 && a3.window_ms === 60000
+      && a3.used === 2 && a3.retry_after_ms > 0;
+    return { ok, got: `1=${!!a1} 2=${!!a2} 3=${a3 && a3.error_code} limit=${a3 && a3.limit} used=${a3 && a3.used} retry=${a3 && a3.retry_after_ms}`,
+      want: '1=null 2=null 3=POLICY_RATE_LIMITED limit=2 used=2 retry>0' };
+  });
+
+  // 11. hash do binario divergente -> POLICY_BINARY_HASH_MISMATCH
+  add('policy_binary_hash_mismatch', async () => {
+    const d = await dec({ tool: 'hv_mem_write', args: { va: '0x1000', hex: '90', dry_run: false }, mode: 'bench',
+      injected: { binary: { value: 'deadbeefdeadbeef', source: 'teste' } } });
+    return { ok: d.denial_code === 'POLICY_BINARY_HASH_MISMATCH', got: d.denial_code || d.decision, want: 'POLICY_BINARY_HASH_MISMATCH' };
+  });
+
+  // 12. bugcheck recente bloqueia inject (5 min < limite de 15 min)
+  add('crash_recente_bloqueia_inject', async () => {
+    const d = await dec({ tool: 'hv_inject', args: { irreversible_ack: true }, mode: 'bench',
+      injected: { bugcheck: { ok: true, n_recent: 1, latest_age_ms: 5 * 60 * 1000, latest: { code: '0x50' } } } });
+    return { ok: d.denial_code === 'POLICY_CRASH_RECENT', got: d.denial_code || d.decision, want: 'POLICY_CRASH_RECENT' };
+  });
+
+  // 12b. quarentena ativa bloqueia a primitiva associada
+  add('quarentena_bloqueia_primitiva', async () => {
+    const att = 'att_q_' + Date.now();
+    const info = { kind: 'quarantine', attempt_id: att, tool: 'hv_inject', target_id: target.target_id, bugcheck: { code: '0x50' },
+      association: 'temporal', ts: new Date().toISOString() };
+    const fsx = fs;
+    fsx.mkdirSync(path.dirname(POL.QUAR_FILE), { recursive: true });
+    fsx.appendFileSync(POL.QUAR_FILE, JSON.stringify(info) + '\n');
+    try {
+      const d = await dec({ tool: 'hv_inject', args: { irreversible_ack: true }, mode: 'bench' });
+      const hit = d.denial_code === 'POLICY_CRASH_RECENT' && d.quarantined === true && d.attempt_id === att;
+      return { ok: hit, got: `${d.denial_code} quarantined=${d.quarantined} attempt=${d.attempt_id}`, want: 'POLICY_CRASH_RECENT quarantined=true attempt=att_q_*' };
+    } finally {
+      // libera a quarentena de teste com justificativa (nao deixa lixo ativo)
+      try { POL.releaseQuarantine(att, 'quarentena de fixture do selftest, removida apos o caso', 'selftest'); } catch (e) { /* ok */ }
+    }
+  });
+
+  // 13. politica auditada: todo decide gera registro com policy_version + audit_ref + codigo
+  add('politica_auditada', async () => {
+    const lines = fs.existsSync(POL.AUDIT_FILE) ? fs.readFileSync(POL.AUDIT_FILE, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+    const recs = lines.slice(-80).map((l) => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean);
+    const codes = new Set(recs.map((r) => r.denial_code).filter(Boolean));
+    const okAll = recs.length >= 5 && recs.every((r) => r.policy_version === '1' && r.audit_ref && r.decision
+      && r.mode && r.mode_source) && codes.has('POLICY_PROOF_STALE') && codes.has('POLICY_MODE_FORBIDDEN')
+      && codes.has('POLICY_BINARY_HASH_MISMATCH');
+    return { ok: okAll, got: `n=${recs.length} codes=${[...codes].slice(0, 6).join(',')}`, want: 'n>=5 todos com version/audit_ref/mode_source e 3 codigos' };
+  });
+
+  // 14. hv_policy op=explain NAO executa (sem lock, sem side effect, executed:false)
+  add('hv_policy_nao_executa', async () => {
+    const cur = (function () { try { const s = L.sess && L.sess(); return s && s.target ? s.target : null; } catch (e) { return null; } })();
+    if (!cur || !cur.target_id) return { ok: false, skipped: true, got: 'sem alvo vivo', want: 'alvo' };
+    const res = 'target:' + cur.target_id;
+    const beforeLock = LK.list().locks.filter((l) => l.resource === res).length;
+    const beforeSe = L.readAll().filter((r) => r.kind === 'side_effect').length;
+    const va = '0x' + (BigInt(cur.components.base) + 0x1000n).toString(16).toUpperCase();
+    const r = await callTool('hv_policy', { op: 'explain', tool: 'hv_mem_write', args: { va, hex: '90', dry_run: false }, mode: 'bench' });
+    const afterLock = LK.list().locks.filter((l) => l.resource === res).length;
+    const afterSe = L.readAll().filter((r) => r.kind === 'side_effect').length;
+    const okAll = r.executed === false && r.simulated === true && r.decision === 'allow' && r.target_touched === false
+      && afterLock === beforeLock && afterSe === beforeSe;
+    return { ok: !!okAll, got: `executed=${r.executed} simulated=${r.simulated} decision=${r.decision} locks=${beforeLock}->${afterLock} se=${beforeSe}->${afterSe}`,
+      want: 'executed=false simulated=true decision=allow locks iguais se iguais' };
+  });
+
+  // 15. hv_locks NAO libera lock de outro owner
+  add('hv_locks_nao_libera_de_outro', async () => {
+    const res = 'target:gate_owner_' + Date.now();
+    const got = LK.acquire(res, { owner: 'req_dono_A', ttl_ms: 5000 });
+    try {
+      const r1 = await callTool('hv_locks', { op: 'release', resource: res, owner: 'req_outro' });
+      const still = LK.list().locks.find((l) => l.resource === res);
+      const r2 = await callTool('hv_locks', { op: 'release', resource: res, owner: 'req_dono_A' });
+      const after = LK.list().locks.find((l) => l.resource === res);
+      const okAll = got.ok && r1.error === 'LOCK_OWNER_MISMATCH' && !!still && r2.ok && !after;
+      return { ok: !!okAll, got: `acquire=${got.ok} outro=${r1.error} still=${!!still} dono=${r2.ok} after=${!!after}`,
+        want: 'acquire=true outro=LOCK_OWNER_MISMATCH still=true dono=true after=false' };
+    } finally { LK.release(res, 'req_dono_A'); }
+  });
+
+  // 16. rollback SEMPRE permitido (producao nao bloqueia undo)
+  add('rollback_sempre_permitido', async () => {
+    const d = await dec({ tool: 'hv_mem_undo', args: { id: 'algum_token' }, mode: 'production' });
+    return { ok: d.decision === 'allow', got: d.decision + ' ' + (d.denial_code || ''), want: 'allow' };
+  });
+
+  const out = [];
+  for (const c of cases) {
+    let r;
+    try { r = await c.fn(); } catch (e) { r = { ok: false, got: 'EXCEPTION: ' + String((e && e.message) || e), want: 'sem exception + contrato' }; }
+    out.push({ id: c.id, ok: !!r.ok, skipped: !!r.skipped, got: r.got, want: r.want });
+  }
+  const fail = out.filter((x) => !x.ok && !x.skipped);
+  const skipped = out.filter((x) => x.skipped);
+  return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out };
+}
+
 async function run(a) {
   const opt = a || {};
   if (!TOOLS || !callTool) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'SELFTEST_SEM_BIND' };
@@ -308,17 +579,23 @@ async function run(a) {
   // v1.60 E1: stage1 SEMPRE roda (cache do kd faz a segunda rodada ser barata). opt.crash=false permite
   // ao chamador pular SO' a analise de dump, declarando isso no retorno.
   let s1;
-  if (opt.crash === false) s1 = { ok: true, skipped: 'crash=false declarado pelo chamador', n: 0, pass: 0, fail: [] };
+  if (opt.crash === false) s1 = { ok: true, skipped: 'crash=false declarado pelo chamador', n: 0, pass: 0, fail: [], skipped: [] };
   else s1 = await stage1(opt);
-  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok;
+  // v1.61 E2: stage2 SEMPRE roda (execucao segura e' gate, nao opcao)
+  let s2;
+  try { s2 = await stage2(opt); } catch (e) {
+    s2 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage2_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
+  }
+  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok;
   return {
     ok, exit: ok ? 0 : 4, verdict: ok ? 'ok' : 'falso_positivo', tool: 'hv_selftest',
     n_tools: TOOLS.length, n_casos_negativos: cases.length, n_curados: cases.filter((c) => c.how === 'curado').length,
     pos_ok: TOOLS.length - posFail.length, pos_fail: posFail,
     neg_ok: negOk, neg_fail: negFail, sem_caso_negativo: semCaso,
     stage1: { ok: s1.ok, n: s1.n, pass: s1.pass, fail: s1.fail, skipped: s1.skipped || null },
-    versao: '2.6.0',
+    stage2: { ok: s2.ok, n: s2.n, pass: s2.pass, fail: s2.fail, skipped: (s2.skipped || []).map((x) => x.id) },
+    versao: '2.7.0',
   };
 }
 
-module.exports = { bind, run, stage1, CURADOS, derived, fakeTarget, proofFor };
+module.exports = { bind, run, stage1, stage2, CURADOS, derived, fakeTarget, proofFor };

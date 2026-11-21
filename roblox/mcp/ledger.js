@@ -21,6 +21,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const TG = require('./target.js');
 const TEL = require('./telemetry.js');
+const LK = require('./locks.js');
 
 const ROOT = process.env.HV_ROOT || 'C:\\hv';
 const FILE = process.env.HV2_LEDGER || path.join(ROOT, 'hv-ledger.jsonl');
@@ -48,6 +49,21 @@ function append(rec) {
   fs.mkdirSync(path.dirname(FILE), { recursive: true });
   fs.appendFileSync(FILE, JSON.stringify(rec) + '\n');
   return rec;
+}
+
+// v1.61 E2: escrita no ledger sob LOCK (o ledger e' recurso compartilhado entre MCP, gate e suites).
+// Se o lock nao vier em 2 s, grava assim mesmo: perder auditoria e' pior que registrar fora de ordem.
+function appendLocked(rec, opts) {
+  const o = opts || {};
+  const owner = o.owner || ('ledger-' + process.pid);
+  const got = LK.acquire('ledger', { owner, ttl_ms: 5000, wait_ms: 2000, meta: { kind: rec && rec.kind } });
+  try {
+    const out = append(rec);
+    if (!got.ok) TEL.emit('ledger_lock_bypass', { owner, kind: rec && rec.kind, holder: got.owner, remaining_ms: got.remaining_ms });
+    return out;
+  } finally {
+    if (got.ok) { try { LK.release('ledger', owner); } catch (e) { /* lock some sozinho pelo TTL */ } }
+  }
 }
 function lastWhere(pred) {
   const all = readAll();
@@ -344,7 +360,7 @@ function preGuard(name, a) {
 }
 
 module.exports = {
-  FAMILIA_VM, FILE, DEFAULT_MAX_AGE, N_ROTA, bindSession, bindTarget, sess, nowMs, readAll, append,
+  FAMILIA_VM, FILE, DEFAULT_MAX_AGE, N_ROTA, bindSession, bindTarget, sess, nowMs, readAll, append, appendLocked,
   recordOffset, refuteOffset, stateOf, refutedHit, preGuard,
   seedIfEmpty, refuteRoute, routeRefutations, attemptRoute,
   proofOf, staleCheck, pidAlive, proofOk, currentTarget,

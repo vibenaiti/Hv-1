@@ -22,6 +22,7 @@ const path = require('node:path');
 
 const SCHEMA = 1;
 const MANIFEST = 'mcp.manifest.json';
+const EXTRA_FILES = ['policy.config.json'];
 const DEFAULT_DEPLOYED = process.env.HV2MCP_DEPLOYED || 'C:\\hv\\hv2mcp';
 
 function shaFile(p) {
@@ -162,6 +163,10 @@ function deploy(o) {
   }
   // o manifesto VAI junto: o servidor implantado precisa poder se auto-verificar (hv_manifest op=check)
   try { fs.copyFileSync(path.join(d, MANIFEST), path.join(to, MANIFEST)); } catch (e) { /* manifesto ausente ja' falhou acima */ }
+  // configs versionadas que o runtime le (nao sao modulos .js, mas sem elas o deploy muda de comportamento)
+  for (const extra of EXTRA_FILES) {
+    try { if (fs.existsSync(path.join(d, extra))) fs.copyFileSync(path.join(d, extra), path.join(to, extra)); } catch (e) { /* opcional */ }
+  }
   const c = check({ dir: d, deployed: to, manifest: man });
   return { ok: c.ok, to, copiados, n: copiados.length, errors: c.errors, checks: c.checks };
 }

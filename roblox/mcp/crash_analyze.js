@@ -379,6 +379,18 @@ async function analyze(a) {
     wall_ms: Date.now() - t0,
   };
 
+  // v1.61 E2: 1-STRIKE — associa o crash a ultima tentativa registrada (janela temporal, sem atribuir causa)
+  let quar = null;
+  try {
+    const POL = require('./policy.js');
+    quar = POL.associate({ crash_ts: entry.mtime_ms, crash_id: out.crash_id, bugcheck: out.bugcheck,
+      evidence: out.evidence.event_log_refs });
+    out.quarantine = quar;
+    if (quar && quar.associated) TEL.emit('crash_quarantine', { action: 'associate', attempt_id: quar.quarantine.attempt_id,
+      tool: quar.quarantine.tool, target_id: quar.quarantine.target_id, crash_id: out.crash_id,
+      bugcheck: out.bugcheck && out.bugcheck.code, delta_ms: quar.quarantine.delta_ms });
+  } catch (e) { out.quarantine = { ok: false, error: String((e && e.message) || e).slice(0, 120) }; }
+
   // ledger: evento crash_analysis (nunca REFUTED de rota)
   try {
     const rec = L.append({ kind: 'crash_analysis', crash_id: out.crash_id, analysis_status: status,

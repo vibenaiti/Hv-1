@@ -22,6 +22,7 @@ const LEDGER = process.env.HV2_LEDGER || 'C:/hv/hv-ledger.jsonl';
 const TELEMETRY = process.env.HV2_TELEMETRY || 'C:/hv/hv2mcp-telemetry.jsonl';
 const MAN = require(path.join(MCPDIR, 'manifest.js'));
 const TG = require(path.join(MCPDIR, 'target.js'));
+const LK = require(path.join(MCPDIR, 'locks.js'));
 
 let P = 0, F = 0, S = 0;
 function ck(name, got, want) {
@@ -30,7 +31,10 @@ function ck(name, got, want) {
 }
 function sk(msg) { S++; console.log(`SKIP ${msg}`); }
 
-const child = spawn(process.execPath, [SERVER], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+// O gate roda o servidor em BENCH: e' a bancada (mutacao real de listener/place/release liberada).
+// Os casos que precisam de LAB passam mode:'lab' explicito na chamada.
+const child = spawn(process.execPath, [SERVER], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  env: Object.assign({}, process.env, { HV2_MODE: 'bench' }) });
 let buf = '', id = 0;
 const waiters = new Map();
 child.stdout.on('data', (d) => {
@@ -133,6 +137,10 @@ function proofOf(components, ts) {
   ck('selftest: stage1 ok', st.stage1 && st.stage1.ok, true);
   ck('selftest: stage1 >= 11 casos (10 obrigatorios + controles)', (st.stage1 && st.stage1.n) >= 11, true);
   ck('selftest: stage1 falhas', ((st.stage1 && st.stage1.fail) || []).length, 0);
+  ck('selftest: stage2 ok (execucao segura)', st.stage2 && st.stage2.ok, true);
+  ck('selftest: stage2 >= 15 casos obrigatorios', (st.stage2 && st.stage2.n) >= 15, true);
+  ck('selftest: stage2 falhas', ((st.stage2 && st.stage2.fail) || []).length, 0);
+  ck('selftest: stage2 sem skip (alvo + fixture vivos)', ((st.stage2 && st.stage2.skipped) || []).length, 0);
 
   console.log('== D1 ledger de rejeicao ==');
   const before = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split('\n').length : 0;
@@ -275,8 +283,8 @@ function proofOf(components, ts) {
   ck('listener start idempotente', (await call('hv_listener', { op: 'start', life_s: 1800 })).ja_rodando, true);
   const stop = await call('hv_listener', { op: 'stop' });
   ck('listener stop: porta fechada', stop.parado, true);
-  const pr = await call('hv_place_run', { script: 'roblox/tool/baits/place_a_post.lua', wait_s: 2 });
-  ck('place_run com listener morto: erro nomeado (nao events=0)', pr.error, 'ERROR_LISTENER_MORTO');
+  const pr = await call('hv_place_run', { script: 'roblox/tool/baits/place_a_post.lua', wait_s: 2, dry_run: false });
+  ck('place_run com listener morto: erro nomeado (nao events=0)', pr.error, 'POLICY_LISTENER_MORTO');
   ck('place_run com listener morto: nao tocou o alvo', pr.target_touched, false);
   // E1: doctor COM listener morto informa ha' quanto tempo
   const docDead = await call('hv_doctor', {}, 120000);
@@ -324,6 +332,91 @@ function proofOf(components, ts) {
   ck('batch: failed[] nomeia a tool proibida', (b.failed || []).includes('hv_exec'), true);
   ck('batch: veredito de lote com falha = sem_premissa', b.verdict, 'sem_premissa');
 
+  console.log('== E2 politica de execucao (contrato + dry-run + locks) ==');
+  const polList = await call('hv_policy', { op: 'list' });
+  ck('hv_policy: contrato de TODAS as tools', polList.n_tools, names.length);
+  const noDecl = names.filter((n) => !(polList.tools || []).some((t) => t.tool === n));
+  ck('politica: tool sem declaracao', noDecl.length, 0);
+  const polRisks = [...new Set((polList.tools || []).map((t) => t.risk))].sort();
+  ck('politica: niveis de risco usados', polRisks.join(','), 'inject,mutate,observe,read,release');
+  ck('politica: taxonomia declara os 6 niveis', (polList.risk_levels || []).length, 6);
+  ck('politica: modo resolvido com fonte auditavel', !!(polList.resolved && polList.resolved.mode && polList.resolved.source), true);
+  const mwDecl = (polList.tools || []).find((t) => t.tool === 'hv_mem_write') || {};
+  ck('hv_mem_write: risk/modes/dry_run/rollback', `${mwDecl.risk}/${(mwDecl.modes || []).join('|')}/${mwDecl.default_dry_run}/${mwDecl.rollback}`,
+    'mutate/lab|bench/true/hv_mem_undo');
+  ck('hv_mem_write: requires backup + undo_token', ['backup', 'undo_token'].filter((r) => (mwDecl.requires || []).includes(r)).length, 2);
+  ck('hv_mem_write: rate limit 10/min por alvo', mwDecl.rate_limit && mwDecl.rate_limit.per_target_per_minute, 10);
+  ck('hv_mem_write: lock por target', mwDecl.lock, 'target');
+  const injDecl = (polList.tools || []).find((t) => t.tool === 'hv_inject') || {};
+  ck('hv_inject: modos (bench only) + irreversivel declarado', `${(injDecl.modes || []).join('|')}/${injDecl.reversible}`, 'bench/false');
+  // locks obrigatorios por RECURSO (target/build/ledger/listener/manifest/driver) — funcao pura do modulo
+  const POLM = require(path.join(MCPDIR, 'policy.js'));
+  const lockOf = (t, args) => POLM.lockResourceFor(t, POLM.riskOf(t, args || {}) || 'read', 'TGT', args || {});
+  ck('locks: build para build/canon/release/verify',
+    ['hv_build', 'hv_canon', 'hv_release', 'hv_verify'].map((t) => lockOf(t)).join(','), 'build,build,build,build');
+  ck('locks: listener para place_run/ui_delta/place_clean/listener_restart',
+    ['hv_place_run', 'hv_ui_delta', 'hv_place_clean', 'hv_listener_restart'].map((t) => lockOf(t)).join(','), 'listener,listener,listener,listener');
+  ck('locks: ledger para offsets/route_ledger',
+    ['hv_offsets', 'hv_route_ledger'].map((t) => lockOf(t)).join(','), 'ledger,ledger');
+  ck('locks: manifest para hv_manifest', lockOf('hv_manifest'), 'manifest');
+  ck('locks: target:<id> para mutacao de alvo',
+    ['hv_mem_write', 'hv_inject', 'hv_restore', 'hv_write'].map((t) => lockOf(t, {})).join(','), 'target:TGT,target:TGT,target:TGT,target:TGT');
+  ck('locks: undo por token (nao por alvo)', lockOf('hv_mem_undo', { id: 'tok1' }), 'undo:tok1');
+  ck('taxonomia: risco driver declarado e sem tool hoje', POLM.RISK_LEVELS.includes('driver') && POLM.describeAll().filter((t) => t.risk === 'driver').length, 0);
+  // rate limits por tool/alvo (declarados)
+  const rlOf = (t) => ((polList.tools || []).find((x) => x.tool === t) || {}).rate_limit || {};
+  ck('rate: mem_write 10/min por alvo', rlOf('hv_mem_write').per_target_per_minute, 10);
+  ck('rate: inject 3/min por alvo', rlOf('hv_inject').per_target_per_minute, 3);
+  ck('rate: place_run 5/min por listener', rlOf('hv_place_run').per_listener_per_minute, 5);
+  ck('rate: leitura tem limite (nao e ilimitado)', rlOf('hv_read').per_minute > 0, true);
+
+  const pbase = (tgt.components || {}).base;
+  const pva = pbase ? '0x' + (BigInt(pbase) + 0x1000n).toString(16).toUpperCase() : null;
+  if (pva) {
+    const dr = await call('hv_mem_write', { va: pva, hex: '90' });
+    ck('lab: hv_mem_write devolve PLANO (dry_run=true)', dr.dry_run, true);
+    ck('lab: plano nao aplica nem toca o alvo', `${dr.applied === true}/${dr.target_touched}`, 'false/false');
+    ck('lab: dry-run NAO criou backup', dr.backup_created, false);
+    ck('lab: plano validado pelo binario (before/after/protect)', dr.plan_valid, true);
+    ck('lab: plano traz policy.audit_ref', !!(dr.policy && dr.policy.audit_ref), true);
+    const drReal = await call('hv_mem_write', { va: pva, hex: '90', dry_run: false, mode: 'lab' });
+    ck('lab: execucao real negada (POLICY_DRY_RUN_REQUIRED)', drReal.error, 'POLICY_DRY_RUN_REQUIRED');
+    ck('lab: negacao auditavel (audit_ref + policy_version)', `${!!drReal.audit_ref}/${drReal.policy_version}`, 'true/1');
+    const drProd = await call('hv_mem_write', { va: pva, hex: '90', mode: 'production' });
+    ck('production: mutacao negada (POLICY_MODE_FORBIDDEN)', drProd.error, 'POLICY_MODE_FORBIDDEN');
+    const injLab = await call('hv_inject', { dll: 'x.dll', mode: 'lab' });
+    ck('lab: inject negado por modo (inject so roda em bench)', injLab.error, 'POLICY_MODE_FORBIDDEN');
+    const tickLab = await call('hv_tick', { ms: 100, mode: 'lab' });
+    ck('lab: tool sem dry-run nativo negada (POLICY_DRY_RUN_REQUIRED)', tickLab.error, 'POLICY_DRY_RUN_REQUIRED');
+    const injBench = await call('hv_inject', { dll: 'x.dll', mode: 'bench' });
+    ck('bench: inject sem irreversible_ack -> require_approval', injBench.error, 'POLICY_APPROVAL_REQUIRED');
+    ck('bench: decisao require_approval + verdict', `${injBench.decision}/${injBench.verdict}`, 'require_approval/requer_aprovacao');
+    ck('bench: negacao NAO tocou o alvo', injBench.target_touched, false);
+    const ex = await call('hv_policy', { op: 'explain', tool: 'hv_mem_write', args: { va: pva, hex: '90', dry_run: false }, mode: 'bench' });
+    ck('hv_policy explain: nao executa (executed/simulated)', `${ex.executed}/${ex.simulated}`, 'false/true');
+    ck('hv_policy explain: devolve decisao simulada', ['allow', 'deny', 'dry_run', 'require_approval'].includes(ex.decision), true);
+    ck('hv_policy explain: target_touched=false', ex.target_touched, false);
+  } else {
+    sk('politica: sem alvo vivo para os casos de dry-run/explain');
+  }
+
+  // locks cross-process: o gate adquire, o servidor recusa liberar de outro owner
+  const lres = 'target:' + (tgt.target_id || 'sem-alvo');
+  const lk1 = LK.acquire(lres, { owner: 'gate_owner', ttl_ms: 5000, meta: { tool: 'mcpgate' } });
+  ck('lock: acquire no processo do gate (cross-process)', lk1.ok, true);
+  const lkList = await call('hv_locks', { op: 'list' });
+  ck('hv_locks list: ve o lock do gate', (lkList.locks || []).filter((l) => l.resource === lres && l.owner === 'gate_owner').length, 1);
+  ck('hv_locks list: expoe TTL/remaining/owner_alive', (lkList.locks || []).filter((l) => l.resource === lres && l.ttl_ms > 0 && l.remaining_ms >= 0 && l.owner_alive === true).length, 1);
+  const lkBad = await call('hv_locks', { op: 'release', resource: lres, owner: 'outro_owner' });
+  ck('hv_locks release de OUTRO owner: LOCK_OWNER_MISMATCH', lkBad.error, 'LOCK_OWNER_MISMATCH');
+  const lkStill = await call('hv_locks', { op: 'list' });
+  ck('hv_locks: lock continua apos negativa', (lkStill.locks || []).filter((l) => l.resource === lres).length, 1);
+  const lkOk = await call('hv_locks', { op: 'release', resource: lres, owner: 'gate_owner' });
+  ck('hv_locks release do dono: libera', lkOk.ok, true);
+  LK.release(lres, 'gate_owner');
+  const ql = await call('hv_policy', { op: 'quarantine_list' });
+  ck('hv_policy quarantine_list: responde com estado', typeof ql.active, 'number');
+
   console.log('== E1 hv_crash_analyze ==');
   const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);
   ck('crash_analyze: analysis_status em {ok,partial,unavailable}', ['ok', 'partial', 'unavailable'].includes(cr.analysis_status), true);
@@ -345,7 +438,8 @@ function proofOf(components, ts) {
   console.log('== E1 telemetria ==');
   // consulta POR KIND: a janela "ultimos N" pode nao conter um evento antigo (manifest_verify do inicio
   // da rodada) — perguntar por tipo e' deterministico e pequeno o bastante para nao virar spill.
-  const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision', 'cache_staleness'];
+  const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision', 'cache_staleness',
+    'dry_run', 'lock_acquire', 'lock_release', 'side_effect', 'undo', 'binary_hash', 'rate_limit', 'crash_quarantine'];
   const byKind = {};
   for (const k of wantKinds) {
     const r = await call('hv_telemetry', { kind: k, tail: 20 });
