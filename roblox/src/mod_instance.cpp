@@ -3,7 +3,8 @@
 // aberto, e a UI tinha a unica copia). Regra do projeto: um dono por nome global -> este modulo.
 #include "rbx_core.h"
 #include "rbx_offsets.h"
-#include "rbx_bridge.h"      // v1.13: a escrita de CFrame do objeto vivo tem UM dono (a Ponte)
+#include "rbx_bridge.h"
+#include "rbx_bridge_api.h"      // v1.13: a escrita de CFrame do objeto vivo tem UM dono (a Ponte)
 #include <windows.h>
 #include <wininet.h>
 #include <stdio.h>
@@ -750,6 +751,9 @@ static int inst_index(lua_State* S) {
     {   char cls_here[64] = {0};
         if (classname_of(r->va, cls_here, sizeof(cls_here)) &&
             rbx_bridge_signal_proxy(S, r->va, cls_here, k)) return 1;
+        // v1.58: nao estava na lista de sinais da Ponte -> evento generico (MessageOut, InputBegan...,
+        // com Connect/Once/Disconnect). Medido: LogService.MessageOut era nil em objeto vivo.
+        if (bridge_event_signal(S, r->va, k)) return 1;
     }
     { int si = sig_index_of(k); if (si >= 0) return sig_push(S, r->va, SIG_NAMES[si]); }
     if (!strcmp(k, "GetPropertyChangedSignal")) { lua_pushcfunction(S, inst_getpropchanged); return 1; }
@@ -1359,9 +1363,25 @@ static int g_tag_warned = 0;
 static void tag_warn_once(void) {
     if (!g_tag_warned) { g_tag_warned = 1; rbx::log("[gap] CollectionService: registro LOCAL (tags do jogo nao sao visiveis daqui)"); }
 }
+// v1.57: identidade de QUALQUER instancia — viva (RBX.Instance) ou criada pela Ponte (RBX.BridgeInst).
+// luaL_testudata nao existe nesta Luau: mesma semantica com getmetatable + rawequal.
+static void* testudata_named(lua_State* S, int i, const char* tname) {
+    if (!lua_getmetatable(S, i)) { lua_pop(S, 1); return NULL; }
+    luaL_getmetatable(S, tname);
+    int eq = lua_rawequal(S, -1, -2);
+    lua_pop(S, 2);
+    return eq ? lua_touserdata(S, i) : NULL;
+}
+static uint64_t any_ref(lua_State* S, int i) {
+    uint64_t v = 0;
+    if (bridge_ref_of(S, i, &v)) return v;
+    void* u = testudata_named(S, i, "RBX.Instance");
+    return u ? ((RInst*)u)->va : 0;
+}
+
 static int cs_addtag(lua_State* S) {              // self, inst, tag
     tag_warn_once();
-    uint64_t i = instance_va(S, 2);
+    uint64_t i = any_ref(S, 2);
     const char* t = luaL_checkstring(S, 3);
     for (int k = 0; k < g_ntags; k++)
         if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) { lua_pushboolean(S, 1); return 1; }
@@ -1388,7 +1408,7 @@ static int cs_gettagged(lua_State* S) {           // self, tag -> {inst...}
 }
 static int cs_removetag(lua_State* S) {           // self, inst, tag
     tag_warn_once();
-    uint64_t i = instance_va(S, 2);
+    uint64_t i = any_ref(S, 2);
     const char* t = luaL_checkstring(S, 3);
     for (int k = 0; k < g_ntags; k++)
         if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) {
@@ -1400,7 +1420,7 @@ static int cs_removetag(lua_State* S) {           // self, inst, tag
 }
 static int cs_gettags(lua_State* S) {             // self, inst -> {tag...}
     tag_warn_once();
-    uint64_t i = instance_va(S, 2);
+    uint64_t i = any_ref(S, 2);
     lua_newtable(S);
     int idx = 1;
     for (int k = 0; k < g_ntags; k++)
@@ -1413,7 +1433,7 @@ static int cs_gettags(lua_State* S) {             // self, inst -> {tag...}
 }
 static int cs_hastag(lua_State* S) {              // self, inst, tag -> bool
     tag_warn_once();
-    uint64_t i = instance_va(S, 2);
+    uint64_t i = any_ref(S, 2);
     const char* t = luaL_checkstring(S, 3);
     for (int k = 0; k < g_ntags; k++)
         if (g_tags[k].inst == i && !strcmp(g_tags[k].tag, t)) { lua_pushboolean(S, 1); return 1; }

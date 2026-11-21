@@ -20,6 +20,7 @@
 //    factory — as duas coisas, sem mentir em nenhuma.
 #include "rbx_core.h"
 #include "rbx_bridge.h"
+#include "rbx_bridge_api.h"
 #include "rbx_waves.h"
 #include "rbx_offsets.h"
 #include "rbx_instance.h"
@@ -399,6 +400,16 @@ static int br_create(lua_State* S, const char* cls, uint64_t parent_ref) {
     }
     br_push(S, idx);
     return 1;
+}
+
+// v1.57: identidade canonica de um objeto criado pela Ponte (usada pela camada de instancia).
+bool bridge_ref_of(lua_State* S, int idx, uint64_t* out) {
+    if (!S || !out) return false;
+    if (!is_meta(S, idx, "RBX.BridgeInst")) return false;
+    BrSlot* s = slotof(toprox(S, idx)->idx);
+    if (!s) return false;
+    *out = s->remote_ref ? s->remote_ref : (0x8000000000000000ULL | (uint64_t)(s - g_slot + 1));
+    return true;
 }
 
 static int l_br_create_instance(lua_State* S) {
@@ -1019,12 +1030,17 @@ static int l_br_stats(lua_State* S) {
 }
 
 // ---------------- BridgeInst: metamodelo ----------------
+#include "rbx_bridge_events.inc"   // v1.58: eventos host-side
+
 static int br_index(lua_State* S) {
     api_tick();
     BrProxy* p = toprox(S, 1);
     BrSlot*  s = slotof(p->idx);
     const char* k = luaL_checkstring(S, 2);
     if (!s) { lua_pushnil(S); return 1; }
+    // v1.58: EVENTO antes de qualquer leitura de propriedade. Medido: em objeto LIVE (servico do
+    // cliente) o caminho de leitura devolve nil e nao cai no fallback (LogService.MessageOut=nil).
+    if (bridge_event_signal(S, br_key_of(S, 1), k)) return 1;   // v1.58: InputBegan/MouseButton1Click/... 
     if (!strcmp(k, "ClassName")) { lua_pushstring(S, s->cls);  return 1; }
     if (!strcmp(k, "Name"))      { lua_pushstring(S, s->name); return 1; }
     if (!strcmp(k, "Enabled"))   { uint32_t v = 0; br_rd((uint64_t)(uintptr_t)&s->enabled, 0, &v, 4); lua_pushboolean(S, v); return 1; }
@@ -1079,6 +1095,10 @@ static int br_index(lua_State* S) {
     if (!strcmp(k, "IsA"))            { lua_pushcfunction(S, br_isa); return 1; }
     if (!strcmp(k, "Destroy"))        { lua_pushcfunction(S, br_destroy); return 1; }
     if (!strcmp(k, "GetFullName"))    { lua_pushcfunction(S, br_getfullname); return 1; }
+    if (!strcmp(k, "WaitForChild"))          { lua_pushcfunction(S, br_waitforchild);        return 1; }
+    if (!strcmp(k, "FindFirstChildOfClass")) { lua_pushcfunction(S, br_findchildofclass);    return 1; }
+    if (!strcmp(k, "GetDescendants"))        { lua_pushcfunction(S, br_getdescendants);      return 1; }
+    if (!strcmp(k, "GetPropertyChangedSignal")) { lua_pushcfunction(S, br_getpropchanged); return 1; }   // v1.58
     lua_pushnil(S);
     return 1;
 }
@@ -1592,6 +1612,14 @@ static void bridge_tick_void() { bridge_tick_impl(g_L); }
 // bridge_register_api: SO' as tabelas + metatable. Os waves rodam em lua_State PROPRIO e precisam da
 // API; mas eles nao podem assumir o g_L nem o tick hook do host (um wave nao dirige o tick do host).
 void bridge_register_api(lua_State* S) {
+    luaL_newmetatable(S, "RBX.BridgeSignal");
+    lua_pushcfunction(S, sig_index);   lua_setfield(S, -2, "__index");
+    lua_pushstring(S, "RBXScriptSignal"); lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
+    luaL_newmetatable(S, "RBX.BridgeConn");
+    lua_pushcfunction(S, conn_index);  lua_setfield(S, -2, "__index");
+    lua_pushstring(S, "RBXScriptConnection"); lua_setfield(S, -2, "__type");
+    lua_pop(S, 1);
     luaL_newmetatable(S, "RBX.BridgeInst");
     lua_pushcfunction(S, br_index);
     lua_setfield(S, -2, "__index");
@@ -1628,6 +1656,9 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "adopt",           l_br_adopt);
     RBX_REG(S, "playergui",       l_br_playergui);
     RBX_REG(S, "sig_connect",     l_br_sig_connect);
+    RBX_REG(S, "fire_event",      l_br_fire_event);      // v1.58
+    RBX_REG(S, "slots",           l_br_slots);           // v1.58: inventario autoritativo
+    RBX_REG(S, "events_stats",    l_br_events_stats);    // v1.58
     lua_setfield(S, -2, "bridge");
     // v1.17: hv1.signal.set_interval(ms) / hv1.signal.stats() — o DONO do dispatcher e' a Ponte, entao a
     // configuracao mora aqui (mesmo motivo do factory/slots: um dono so' para o mesmo estado).
