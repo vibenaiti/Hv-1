@@ -172,3 +172,15 @@ redação na origem e teto de 40 KB; nada de dump/payload/memória bruta no log.
 6. **`ignore_run_ids`** é necessário porque o experimento também é um run; um operador que rode dois experimentos
    no mesmo alvo verá `POLICY_SUITE_IN_FLIGHT` no segundo (correto: não há isolamento multi-tenant).
 7. **Plano tem TTL 10 min**: experimento planejado e executado depois disso exige `op=plan` de novo (por desenho).
+
+## Binarios (hashes medidos nesta entrega)
+
+| arquivo | sha256 |
+|---|---|
+| mo-rbx-host.exe | 90c5676368e0f803c160c4f90b23f28b7648e4205ce644ae0dc8d9b7ef7afca8 |
+| mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
+| mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
+| hv1_native.dll | 30808eda88b74cddcd3971c4b5466f75d4badf1d3a74519943aed63133274317 |
+| bridge_target.exe | 94afa32d87c50013736020dfa005594768616433cc92183db37c2cd7e1e994e6 |
+
+medido em 2026-11-21T22:04:26.477Z · HEAD 92c4191 · tree limpa · versao 1.62
