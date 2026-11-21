@@ -56,9 +56,9 @@ C:/Users/Administrator/AppData/Local/Roblox/logs/crashes/reports/4a350ab2-5c67-4
 (attachments de Studio_10654). Corrigido para `sub rsp,0x20` e re-provado no controle ([6]).
 Licao: pilha scratch tem de entrar 16-alinhada e o `call` deixa a entrada em 8 mod 16.
 
-[8] Estado do cliente no fim da janela (12:51)
-tasklist: RobloxPlayerBeta e RobloxStudioBeta ausentes. Log do player termina em heartbeat
+[8] Estado do cliente no fim da janela (12:51) - CAUSA CONFIRMADA PELO OPERADOR
+tasklist 12:51: RobloxPlayerBeta e RobloxStudioBeta ausentes. Log do player termina em heartbeat
 2026-11-21T15:51:00.959Z sem linha de shutdown; CrashHandler registra fim de sessao 12:51:14.
-Nenhum dump de Player em logs/crashes (so o de Studio do item 7). Causa da saida do cliente
-NAO atribuida: pode ser kill do guarda apos o hijack (janela ~2 min) ou fechamento do operador.
-Medir de novo antes de afirmar.
+Nenhum dump de Player em logs/crashes (so o de Studio do item [7]). O operador confirmou que as
+MINHAS ACOES mataram os dois processos. Nao isolado qual das tres acoes (NtCreateThreadEx,
+ctx_probe, hijack2) disparou o kill do cliente; as tres rodaram entre 12:48 e 12:50.

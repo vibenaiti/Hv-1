@@ -99,8 +99,21 @@ sao `PsGetContextThread`/`PsSetContextThread` (0x90B4E0/0x90B500).
   (`mo-client.dll`/VM-only) -> chamar `HvBoot` por um segundo hijack. O loader esta provado
   em controle; falta no cliente, que fechou as 12:51.
 
-## 6. Ponto aberto (declarado, nao atribuido)
+## 6. Causa da morte desta janela (confirmada pelo operador)
 
-O cliente saiu as 12:51:00 (ultimo heartbeat) / 12:51:14 (fim de sessao do CrashHandler), ~2 min
-apos o hijack bem-sucedido, **sem dump de Player** e sem linha de shutdown. Duas hipoteses
-abertas: kill do guarda apos deteccao, ou fechamento pelo operador. Re-medir antes de afirmar.
+O operador confirmou: **as minhas acoes mataram o Studio e o cliente**. Studio: stub com pilha
+desalinhada (item 3) -> dump Crashpad `4a350ab2-…`. Cliente: morreu as 12:51:00.959 (ultimo
+heartbeat) / 12:51:14 (fim de sessao do CrashHandler), ~2 min depois do hijack bem-sucedido,
+**sem dump de Player, sem linha de shutdown e sem excecao no log** — assinatura de
+`TerminateProcess` (guard/kill), nao de crash.
+
+O que **nao** esta isolado, e nao vou atribuir sem medir: qual das tres acoes da janela disparou
+o kill — (a) duas tentativas de `NtCreateThreadEx` (threads mortas com `0xC000071C`),
+(b) `ctx_probe` (suspend + SetThreadContext identico em 4 threads), (c) `hijack2` (Rip -> pagina
+nossa em `tid 1288`). As tres foram feitas em sequencia entre 12:48 e 12:50.
+
+Consequencia de projeto (derivada, nao suposta): a primitiva executa, mas **nao sobrevive** como
+esta. A proxima classe a testar e' a que **nao muda contexto de thread nem cria thread** — hook
+image-backed (patch de 14 B numa pagina de imagem com `VirtualProtectEx`, Rip nunca sai de um
+modulo), que e' o P1 da ORDEM v1.62. Antes disso, isolar o gatilho custa reinicio do cliente por
+teste; nao repetir as tres acoes juntas.
