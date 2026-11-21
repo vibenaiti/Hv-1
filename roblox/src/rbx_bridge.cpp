@@ -21,6 +21,7 @@
 #include "rbx_core.h"
 #include "rbx_bridge.h"
 #include "rbx_bridge_api.h"
+#include "rbx_slots_render.h"
 #include "rbx_waves.h"
 #include "rbx_offsets.h"
 #include "rbx_instance.h"
@@ -77,6 +78,9 @@ struct BrSlot {
     uint8_t  nprot;                 // chaves bloqueadas p/ ESCRITA de outro lua_State
     uint32_t prot_owner;            // dono que registrou as chaves protegidas
     char     prot_keys[4][24];
+    // ---- v1.59: o que o RENDERER desenha (fonte de verdade: o slot) ----
+    float    posx, posy, scale_x, scale_y, textsize;
+    uint32_t bgcol, txtcol, stroke_col; float corner_radius;
 };
 
 static BrSlot     g_slot[BR_MAX];
@@ -1032,6 +1036,48 @@ static int l_br_stats(lua_State* S) {
 // ---------------- BridgeInst: metamodelo ----------------
 #include "rbx_bridge_events.inc"   // v1.58: eventos host-side
 
+// ---------------- v1.59: retrato para o RENDERER + render de teste ----------------
+int bridge_ui_snapshot(BridgeUiSlot* out, int max) {
+    if (!out || max <= 0) return -1;
+    int n = 0;
+    for (int i = 0; i < g_nslot && n < max; i++) {
+        BrSlot* s = &g_slot[i];
+        if (s->magic != BR_MAGIC || !s->is_ui) continue;
+        BridgeUiSlot& d = out[n++];
+        memset(&d, 0, sizeof(d));
+        d.ref = s->remote_ref ? s->remote_ref : (0x8000000000000000ULL | (uint64_t)(i + 1));
+        d.parent = s->parent_ref;
+        strncpy_s(d.cls, sizeof(d.cls), s->cls, _TRUNCATE);
+        strncpy_s(d.name, sizeof(d.name), s->name, _TRUNCATE);
+        strncpy_s(d.text, sizeof(d.text), s->text, _TRUNCATE);
+        d.x = s->posx; d.y = s->posy; d.w = s->sizex; d.h = s->sizey;
+        d.scale_x = s->scale_x; d.scale_y = s->scale_y;
+        d.textsize = s->textsize;
+        d.visible = s->visible;
+        d.bgcol = s->bgcol; d.txtcol = s->txtcol; d.stroke_col = s->stroke_col;
+    }
+    return n;
+}
+// hv1.bridge.slots_render(w, h) -> {nodes, classes, skipped, us, w, h}: desenha num DC de memoria.
+static int l_br_slots_render(lua_State* S) {
+    int w = (int)luaL_optinteger(S, 1, 1280), h = (int)luaL_optinteger(S, 2, 720);
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    RenderStats st = {0};
+    int n = slots_render(mem, w, h, &st);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(NULL, screen);
+    lua_newtable(S);
+    lua_pushinteger(S, n);              lua_setfield(S, -2, "nodes");
+    lua_pushinteger(S, st.classes);     lua_setfield(S, -2, "classes");
+    lua_pushinteger(S, st.skipped);     lua_setfield(S, -2, "skipped");
+    lua_pushnumber(S, st.us);           lua_setfield(S, -2, "us");
+    lua_pushinteger(S, st.w);           lua_setfield(S, -2, "w");
+    lua_pushinteger(S, st.h);           lua_setfield(S, -2, "h");
+    return 1;
+}
+
 static int br_index(lua_State* S) {
     api_tick();
     BrProxy* p = toprox(S, 1);
@@ -1658,6 +1704,7 @@ void bridge_register_api(lua_State* S) {
     RBX_REG(S, "sig_connect",     l_br_sig_connect);
     RBX_REG(S, "fire_event",      l_br_fire_event);      // v1.58
     RBX_REG(S, "slots",           l_br_slots);           // v1.58: inventario autoritativo
+    RBX_REG(S, "slots_render",    l_br_slots_render);    // v1.59: desenha num DC de memoria
     RBX_REG(S, "events_stats",    l_br_events_stats);    // v1.58
     lua_setfield(S, -2, "bridge");
     // v1.17: hv1.signal.set_interval(ms) / hv1.signal.stats() — o DONO do dispatcher e' a Ponte, entao a

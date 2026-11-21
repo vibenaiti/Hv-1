@@ -1372,6 +1372,22 @@ static void* testudata_named(lua_State* S, int i, const char* tname) {
     lua_pop(S, 2);
     return eq ? lua_touserdata(S, i) : NULL;
 }
+// v1.59: leitura de UDim2/Color3 SEM estourar quando o valor nao e
+// do tipo (o renderer pergunta por varios campos em objetos de UI).
+bool rbx_udim2_parts(lua_State* S, int i, float* sx, float* ox, float* sy, float* oy) {
+    UD2* u = (UD2*)testudata_named(S, i, "RBX.UDim2");
+    if (!u) return false;
+    *sx = u->x.s; *ox = u->x.o; *sy = u->y.s; *oy = u->y.o;
+    return true;
+}
+bool rbx_color3_parts(lua_State* S, int i, float* r, float* g, float* b) {
+    void* u = testudata_named(S, i, "RBX.Color3");
+    if (!u) return false;
+    C3* c = (C3*)u;
+    *r = c->r; *g = c->g; *b = c->b;
+    return true;
+}
+
 static uint64_t any_ref(lua_State* S, int i) {
     uint64_t v = 0;
     if (bridge_ref_of(S, i, &v)) return v;
