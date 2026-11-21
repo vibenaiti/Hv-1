@@ -33,4 +33,6 @@ struct BridgeUiSlot {
 };
 // Copia ate' `max` slots de UI vivos; devolve quantos copiou (-1 = erro).
 int bridge_ui_snapshot(BridgeUiSlot* out, int max);
+// v1.59: quem linka o renderer GDI registra aqui (o DLL nativo nao linka GDI).
+void bridge_set_slot_render(int (*fn)(void*, int, int, void*));
 } // namespace rbx

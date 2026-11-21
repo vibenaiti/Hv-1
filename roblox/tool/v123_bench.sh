@@ -214,7 +214,9 @@ echo "$MAPS" | sed 's/^/    /'
 ck "mapper verde 3/3 no caminho padrao (probe hv127_telemetry)" \
    "$(echo "$MAPS" | grep -oE 'verdes=[0-9]+' | tail -1 | cut -d= -f2)" 3
 # v1.40: 214 era o DLL ANTIGO (o build do nativo estava quebrado e nao substituia o binario em disco);
-# com rbx_anchored.h compilando, o modulo importa 216 em 3/3 rodadas (medido).
+# com rbx_anchored.h compilando, o modulo importava 216 em 3/3 rodadas (medido).
+# v1.59: o renderer (GDI) NAO entra no DLL — medido: com ele linkado o mapper caiu (verde=0, host_alive=0)
+# e imports ia a 219; com o renderer registrado por ponteiro (so' host/UI), o DLL volta a 216 e verde=1.
 ck "mapper: 216 imports em todas as rodadas" "$(echo "$MAPS" | grep -c 'imports=216')" 3
 # v1.51 D4: pin exato ("3 de 3") era flaky sob contencao (o probe do mapper roda 3 processos e um deles
 # perde a corrida). Aceita 2 de 3 e PUBLICA qual rodada faltou -- gate que pisca ensina a ignorar vermelho.

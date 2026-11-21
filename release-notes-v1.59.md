@@ -28,7 +28,7 @@ PAR run=true ret=table                     (o par do dono roda; Initialize execu
 SLOTS 65  [Folder=2 Frame=6 LocalScript=1 ModuleScript=1 ScreenGui=1 ScrollingFrame=5 TextButton=6
            TextLabel=2 UICorner=24 UIListLayout=5 UIPadding=4 UIStroke=8]
 RENDER nodes=17 classes=5 skipped=3        (1280x720, DC de memória)
-RENDER100 p50=526,3 us  p95=773,5 us  min=455,2  max=1419,5
+RENDER100 p50=477,6 us  p95=608,2 us  min=446,9  max=846,1     (3a medicao, binario final)
 primeiro passe (frio, cria fontes) = 4.272-10.530 us
 CONTROLE (factory desligado, sem bundle): SLOTS 0 -> RENDER nodes=0 classes=0 us=6,5
 ```
@@ -70,13 +70,17 @@ gate: ver `scripts/run_tests.sh` desta rodada (15 suítes) + `verify-all`.
 3. **17 de 65 slots desenhados**: `visible` nasce 0 no slot criado pela Ponte (ajuste conhecido).
 4. **Widgets de CoreGui** do jogo não são nossos.
 5. **D2/D3/D4/D5 não entregues** — os aceites de input, ESP, latência e corpus seguem abertos.
-6. **Dedupe de UI** (v1.14) pode fundir nós de mesmo (classe,nome,pai): `TextLabel=2` num projeto com 7 toggles é
+6. **Regressao encontrada e corrigida na propria rodada**: linkar o renderer DENTRO do `hv1_native.dll` fez o
+   mapper cair (medido: `verde=0`, `host_alive=0`, `imports=219`); o renderer passou a ser registrado por
+   ponteiro (`bridge_set_slot_render`), so' no host e na UI, e o DLL voltou a `imports=216 / verde=1`.
+   **Falta a linha de registro no `mo-rbx-ui`** (1 linha) — declarada.
+7. **Dedupe de UI** (v1.14) pode fundir nós de mesmo (classe,nome,pai): `TextLabel=2` num projeto com 7 toggles é
    suspeito e precisa de medição própria antes de virar conclusão.
 
 ## Binários (hashes medidos nesta entrega)
 
-- `mo-rbx-host.exe` — `a52c80e602a5dcfd60edc0a89a0b912eb62245151d16ff9c2f8e926a636f4b63`
+- `mo-rbx-host.exe` — `fa5a6d6a572870cefa0c84dfb5a1b272767fd3ec40386dbf7de2adeb975f2294`
 - `mo-rbx-ui.exe` — `ab5e3bbaa0775cfd3993afb9c76a5d18f655150c10777b6ed3ed5c13948e7bd1`
 - `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
-- `hv1_native.dll` — `c3ad01c42a8fdfbbb0c38330c5685a629365c99f30374adefd3ffe2eacff348f`
-- `bridge_target.exe` — `76f990890c3641a473d30ffe0100e54d024f1950871c294bd8db80feb40ffdad`
+- `hv1_native.dll` — `dd900aa02edeb561b9d9e8830dacdcfdff06de1d8910af54b7cccb28b4ae38a0`
+- `bridge_target.exe` — `07c3c0d6f25aa25956615ff15ba32a1e23e957ec009d0029278014dd2df13d4f`

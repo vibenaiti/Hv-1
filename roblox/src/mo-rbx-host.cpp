@@ -11,6 +11,8 @@
 //   mo-rbx-host.exe --integrity                        veredito do Integrity Verifier (v1.3)
 //   mo-rbx-host.exe --write-baseline [path]            grava o baseline da build (usado pelo build)
 #include "rbx_core.h"
+#include "rbx_bridge_api.h"
+#include "rbx_slots_render.h"
 #include "rbx_modules.h"
 #include "rbx_update.h"
 
@@ -292,6 +294,8 @@ int main(int argc, char** argv) {
     if (!L) { printf("FAIL: luaL_newstate\n"); return 2; }
     luaL_openlibs(L);
     rbx::register_all(L);
+    // v1.59: o renderer GDI e' registrado AQUI (o DLL nativo nao linka GDI).
+    rbx::bridge_set_slot_render((int (*)(void*, int, int, void*))&slots_render);
 
     if (strcmp(mode, "selftest") == 0) {
         rbx::chan_open(rbx::CHAN_NULL, 0);       // offline: leitura de jogo falha por desenho

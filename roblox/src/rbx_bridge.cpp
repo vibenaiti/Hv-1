@@ -21,7 +21,6 @@
 #include "rbx_core.h"
 #include "rbx_bridge.h"
 #include "rbx_bridge_api.h"
-#include "rbx_slots_render.h"
 #include "rbx_waves.h"
 #include "rbx_offsets.h"
 #include "rbx_instance.h"
@@ -1058,6 +1057,11 @@ int bridge_ui_snapshot(BridgeUiSlot* out, int max) {
     }
     return n;
 }
+// v1.59: o renderer (GDI) so' e' linkado no host e na UI — o DLL nativo NAO importa GDI.
+// Quem linka registra a funcao; sem registro a tool falha NOMEADA.
+static int (*g_slot_render_fn)(void*, int, int, void*) = 0;
+void bridge_set_slot_render(int (*fn)(void*, int, int, void*)) { g_slot_render_fn = fn; }
+
 // hv1.bridge.slots_render(w, h) -> {nodes, classes, skipped, us, w, h}: desenha num DC de memoria.
 static int l_br_slots_render(lua_State* S) {
     int w = (int)luaL_optinteger(S, 1, 1280), h = (int)luaL_optinteger(S, 2, 720);
@@ -1065,8 +1069,10 @@ static int l_br_slots_render(lua_State* S) {
     HDC mem = CreateCompatibleDC(screen);
     HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
     HGDIOBJ old = SelectObject(mem, bmp);
-    RenderStats st = {0};
-    int n = slots_render(mem, w, h, &st);
+    struct { int nodes, classes, skipped; double us; int w, h; } st = {0,0,0,0.0,0,0};
+    if (!g_slot_render_fn) { DeleteDC(mem); ReleaseDC(NULL, screen);
+        return (luaL_error(S, "RENDERER_NAO_LIGADO: este binario nao tem o renderer host-side"), 0); }
+    int n = g_slot_render_fn(mem, w, h, &st);
     SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); ReleaseDC(NULL, screen);
     lua_newtable(S);
     lua_pushinteger(S, n);              lua_setfield(S, -2, "nodes");
