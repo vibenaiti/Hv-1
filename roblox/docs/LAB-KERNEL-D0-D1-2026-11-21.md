@@ -1089,3 +1089,21 @@ s
 - `roblox/tool/lab/HvLabExec.ps1` — modos `alive|alloc|thread|read` (assistência user-mode para o D1).
 - Build do modulo one-shot: `roblox/tool/lab/build_lab_exec.sh`.
 - Driver mapeado: `C:\hv\HvCoreLab.sys` (binário fora do repo por política: `*.sys` é ignorado).
+
+## D1 - 3a rodada: canario discrimina (pagina intacta, thread nunca rodou)
+
+Canario `0xCAFEBABE` gravado em `+0x28` ANTES da criacao do thread; relidos 12 B
+(marker/valor/canario) depois do wait. Log bruto: `roblox/tool/lab/evidencia_hvlab_exec_3.txt`.
+Modulo: `C:\hv\lab\hvlab_exec2.sys` (mesma fonte + 3 linhas).
+
+```
+create thread = 0x0 (STATUS_SUCCESS)   wait = 0x0
+marker @+0x20 = 0x0   valor @+0x24 = 0x0   canario @+0x28 = 0xCAFEBABE  <- INTACTO
+VEREDITO: NAO EXECUTOU (pagina INTACTA -> thread nunca rodou)
+```
+
+Falhas da MESMA CLASSE (thread remoto dentro do cliente): (1) `CreateRemoteThread` user-mode ->
+`0xC000071C`; (2) e (3) `RtlCreateUserThread` de dentro do kernel -> status `0x0` e nenhuma
+instrucao executada. Pela regra das 3 falhas, a proxima primitiva e' `KeInitializeApc` +
+`KeInsertQueueApc` (APC de usuario) num thread EXISTENTE do alvo, enumerado por
+`PsGetNextProcessThread`, com rundown routine para liberar a estrutura.
