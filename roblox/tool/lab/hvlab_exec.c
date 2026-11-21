@@ -183,7 +183,7 @@ static VOID HvlabRun(VOID)
     HANDLE hProc = NULL, hThread = NULL;
     PFN_RTL_CREATE_USER_THREAD pCreate;
     UCHAR readback[32];
-    ULONG64 marker = 0, value = 0, exitWait = 0;
+    ULONG64 marker = 0, value = 0, canary = 0, exitWait = 0;
 
     HvlabLogWrite("== hvlab_exec (D1 one-shot, carga por map) ==\r\n");
 
@@ -204,6 +204,7 @@ static VOID HvlabRun(VOID)
     if (NT_SUCCESS(st) && base) {
         RtlCopyMemory(base, (PVOID)g_Stub, sizeof(g_Stub));
         RtlZeroMemory((PUCHAR)base + 0x20, 16);
+        *(volatile ULONG *)((PUCHAR)base + 0x28) = 0xCAFEBABE; // canario pos-thread
         g_Base.Base = (ULONG64)base;
         RtlZeroMemory(readback, sizeof(readback));
         RtlCopyMemory(readback, base, sizeof(g_Stub));
@@ -257,14 +258,20 @@ static VOID HvlabRun(VOID)
     // 4) ler o marcador de DENTRO do alvo (thread do cliente executou o stub)
     RtlZeroMemory(readback, sizeof(readback));
     KeStackAttachProcess(proc, &apc);
-    RtlCopyMemory(readback, (PUCHAR)g_Base.Base + STUB_MARKER_OFF, 8);
+    RtlCopyMemory(readback, (PUCHAR)g_Base.Base + STUB_MARKER_OFF, 12);
     KeUnstackDetachProcess(&apc);
     RtlCopyMemory(&marker, readback, 4);
     RtlCopyMemory(&value, readback + 4, 4);
+    RtlCopyMemory(&canary, readback + 8, 4);
     HvlabLogHex("marker @+0x20      = ", marker);
     HvlabLogHex("valor  @+0x24      = ", value);
-    HvlabLogWrite((marker == 0x30435648) ? "VEREDITO: EXECUTOU DENTRO\r\n"
-                                         : "VEREDITO: NAO EXECUTOU\r\n");
+    HvlabLogHex("canario @+0x28     = ", canary);
+    if (marker == 0x30435648)
+        HvlabLogWrite("VEREDITO: EXECUTOU DENTRO\r\n");
+    else if (canary == 0xCAFEBABE)
+        HvlabLogWrite("VEREDITO: NAO EXECUTOU (pagina INTACTA -> thread nunca rodou)\r\n");
+    else
+        HvlabLogWrite("VEREDITO: NAO EXECUTOU (pagina APAGADA -> cliente invalidou a memoria)\r\n");
 
     ObDereferenceObject(proc);
 }
