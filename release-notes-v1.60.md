@@ -193,7 +193,7 @@ comparável em modo com build **desde que a versão não mude entre o build e a 
 | mo-rbx-host.exe | 31226ff42ff1f4e9699b6c53e42a32342159beae3c739b0aea6a072bb11f99f6 |
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
-| hv1_native.dll | dd900aa02edeb561b9d9e8830dacdcfdff06de1d8910af54b7cccb28b4ae38a0 |
-| bridge_target.exe | 6677986b2fc0f05ec529cfc72c87ae028ead0b9a4a9f60bf43f817aa30a6a126 |
+| hv1_native.dll | 7529188e053a4b3571a75189e459fa74fc281de3b10106f5439b3c2d02202754 |
+| bridge_target.exe | ea839c9bce486bdc2af063a48623a53cee7044e34eebceca643cf16037e35984 |
 
-medido em 2026-11-21T18:13:23.754Z · HEAD f437705 · tree limpa · versao 1.60
+medido em 2026-11-21T18:28:36.930Z · HEAD 25cbdd0 · tree limpa · versao 1.60
