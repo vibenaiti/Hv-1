@@ -183,14 +183,15 @@ function undoMemoryWrite(o) {
 // REGRA: hash/endereco/tamanho/referencia. NUNCA o conteudo (hex, codigo, script).
 function recordSideEffect(f) {
   const x = f || {};
-  const beforeBuf = decodeHex(x.before_hex);
-  const afterBuf = decodeHex(x.after_hex);
+  // hash SO' quando ha bytes de verdade: `sha256("")` num efeito sem before/after seria evidencia falsa
+  const beforeBuf = x.before_hex ? decodeHex(x.before_hex) : null;
+  const afterBuf = x.after_hex ? decodeHex(x.after_hex) : null;
   const rec = {
     kind: 'side_effect', tool: x.tool, target_id: x.target_id || null, request_id: x.request_id || null,
     attempt_id: x.attempt_id || null, effect: x.effect,
     address: x.address || null, bytes: x.bytes === undefined ? null : x.bytes,
-    before_sha256: beforeBuf ? sha256Bytes(beforeBuf) : null,
-    after_sha256: afterBuf ? sha256Bytes(afterBuf) : (x.payload_sha256 || null),
+    before_sha256: beforeBuf && beforeBuf.length ? sha256Bytes(beforeBuf) : null,
+    after_sha256: afterBuf && afterBuf.length ? sha256Bytes(afterBuf) : (x.payload_sha256 || null),
     undo_token: x.undo_token === undefined ? null : x.undo_token,
     reversible: !!x.reversible, route_id: x.route_id || null, experiment_id: x.experiment_id || null,
     backup: x.backup || null, ts: Date.now(),

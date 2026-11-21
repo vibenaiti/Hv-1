@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-21T19:33:48.891Z",
+ "generated_at": "2026-11-21T19:51:37.870Z",
  "root": "mcp",
  "server_version": "2.7.0",
  "count": 21,
@@ -121,8 +121,8 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "1aa3b07035b3a27b8120aa55b38b6ca6fe356f9ad54fa5523f0c56597a58a5e1",
-   "bytes": 35967,
+   "sha256": "82a6b322bb51f3c5398a499bf4387e7136419014b76e5d0dea48f55f06681e3d",
+   "bytes": 37750,
    "version": "2.7.0",
    "deps": [],
    "external": [
@@ -156,8 +156,8 @@
   },
   {
    "path": "mutate.js",
-   "sha256": "a2d4f3c3edf253c82f7f245fb0a454260491c9a30edeb4e44bfd788f833991c3",
-   "bytes": 15687,
+   "sha256": "71a0fbf1d6aa1bf0a718a43c7e9c09c2c22da1fe1e1d27eaa75852414681e162",
+   "bytes": 15874,
    "version": "2.7.0",
    "deps": [
     "./ledger.js",

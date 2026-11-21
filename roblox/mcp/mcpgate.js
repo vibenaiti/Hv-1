@@ -25,6 +25,7 @@ const TG = require(path.join(MCPDIR, 'target.js'));
 const LK = require(path.join(MCPDIR, 'locks.js'));
 
 let P = 0, F = 0, S = 0;
+const GATE_T0 = Date.now();   // registros do ledger produzidos NESTA rodada (append-only: o historico nao muda)
 function ck(name, got, want) {
   if (String(got) === String(want)) { P++; console.log(`PASS ${name} (${got})`); return true; }
   F++; console.log(`FAIL ${name} got=${got} want=${want}`); return false;
@@ -416,6 +417,26 @@ function proofOf(components, ts) {
   LK.release(lres, 'gate_owner');
   const ql = await call('hv_policy', { op: 'quarantine_list' });
   ck('hv_policy quarantine_list: responde com estado', typeof ql.active, 'number');
+
+  // side effects no ledger: hashes reais so' quando ha bytes (nunca sha256 de buffer vazio)
+  const seRecs = (fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/).filter(Boolean) : [])
+    .map((l) => { try { return JSON.parse(l); } catch (e) { return null; } })
+    .filter((r) => r && r.kind === 'side_effect' && Number(r.ts) >= GATE_T0);
+  const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+  ck('side_effect: existe no ledger', seRecs.length > 0, true);
+  ck('side_effect: sem bytes -> before/after null (nunca sha256 vazio)',
+    seRecs.filter((r) => !r.address && (r.before_sha256 === EMPTY_SHA || r.after_sha256 === EMPTY_SHA)).length, 0);
+  const mwSe = seRecs.filter((r) => r.effect === 'memory.write');
+  const mwOk = mwSe.filter((r) => !!r.undo_token && !!r.before_sha256 && !!r.after_sha256 && r.reversible === true);
+  ck('side_effect: memory.write com before+after sha256 e undo_token', mwOk.length >= 1, true);
+  ck('side_effect: escrita SEM backup marcada irreversivel (reversible=false, undo=null)',
+    mwSe.filter((r) => !r.undo_token).every((r) => r.reversible === false), true);
+  ck('side_effect: route_id/experiment_id declarados (null nesta etapa)',
+    seRecs.every((r) => 'route_id' in r && 'experiment_id' in r), true);
+  ck('side_effect: sem conteudo de memoria (nenhum hex/payload)',
+    seRecs.filter((r) => r.hex !== undefined || r.payload !== undefined || r.content !== undefined).length, 0);
+  const undoSe = seRecs.filter((r) => r.effect === 'memory.undo');
+  ck('side_effect: undo registrado com o token original', undoSe.length > 0 && undoSe.every((r) => !!r.undo_token), true);
 
   console.log('== E1 hv_crash_analyze ==');
   const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);
