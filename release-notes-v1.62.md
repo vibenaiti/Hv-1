@@ -184,6 +184,6 @@ redação na origem e teto de 40 KB; nada de dump/payload/memória bruta no log.
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 30808eda88b74cddcd3971c4b5466f75d4badf1d3a74519943aed63133274317 |
-| bridge_target.exe | 94afa32d87c50013736020dfa005594768616433cc92183db37c2cd7e1e994e6 |
+| bridge_target.exe | 99ccc244eb07196b6c3e162e8ef2048139ada3ff3f438ec3e467209c39cd272b |
 
-medido em 2026-11-21T22:04:26.477Z · HEAD 92c4191 · tree limpa · versao 1.62
+medido em 2026-11-21T22:19:45.765Z · HEAD 9db22d1 · tree limpa · versao 1.62
