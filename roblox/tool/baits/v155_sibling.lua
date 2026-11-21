@@ -326,7 +326,17 @@ return Combat
 end function __DARKLUA_BUNDLE_MODULES.d()local v=__DARKLUA_BUNDLE_MODULES.cache.d if not v then v={c=__modImpl()}__DARKLUA_BUNDLE_MODULES.cache.d=v end return v.c end end do local function __modImpl()--!strict
 
 local Players = game:GetService("Players")
-local CoreGui = game:GetService("CoreGui")
+local CoreGui = (function()
+	local ok, s = pcall(function() return game:GetService("CoreGui") end)
+	return (ok and s) or nil
+end)()
+-- v1.57: no cliente real a CoreGui e' nil (identidade 2). Sem guarda, indexar o resultado estourava no load
+-- deste modulo e o `pcall(require)` do main.luau engolia o erro (Initialize nunca rodava). O container cai no
+-- PlayerGui, que e' onde o main.luau ja' poe a janela (main.luau:240).
+local function espContainer()
+	if CoreGui then return CoreGui end
+	return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 5)
+end
 
 
 
@@ -354,11 +364,11 @@ local Visuals= {
 
 -- Inicializa container seguro que não colide na CoreGui
 local function getESPFolder()	
-local folder = CoreGui:FindFirstChild("Glorybound_ESP_Cache")
+local folder = espContainer():FindFirstChild("Glorybound_ESP_Cache")
 	if not folder then
 		folder = Instance.new("Folder")
 		folder.Name = "Glorybound_ESP_Cache"
-		folder.Parent = CoreGui
+		folder.Parent = espContainer()
 	end
 	return folder 
 end
@@ -803,7 +813,7 @@ function Controller.Initialize(Window)
 	VisualsTab:AddToggle("Realtime Damage Meter", false, function(state)
 		if state then
 			if not currentMeterFrame then
-				local searchFrame = game:GetService("CoreGui"):FindFirstChild("Glorybound_Refined_UI") 
+				local searchFrame = (function() local ok, cg = pcall(function() return game:GetService("CoreGui") end) return (ok and cg) or game:GetService("Players").LocalPlayer:FindFirstChild("PlayerGui") end)():FindFirstChild("Glorybound_Refined_UI") 
 					or game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"):FindFirstChild("Glorybound_Refined_UI")
 				
 				if searchFrame then

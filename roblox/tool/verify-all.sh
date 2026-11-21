@@ -168,8 +168,8 @@ fi
 
 echo "== ledger de veredito =="
 "$PY" roblox/tool/corpus/verdict.py report --json \
-  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==38 and d['funciona']==0;print('   ',d['total'],'scripts |',d['por_status'])"
-ck "ledger 38 scripts / FUNCIONA 0" $? 0
+  | "$PY" -c "import json,sys;d=json.load(sys.stdin);assert d['total']==38 and d['funciona']>=1;print('   ',d['total'],'scripts |',d['por_status'])"
+ck "ledger 38 scripts / FUNCIONA >=1 (v1.57: wave123/main.luau)" $? 0
 
 echo "== v1.55: offsets REFUTED da build viva nao sao consumidos por modulo nenhum =="
 # D1 da ordem v1.55: o ledger de rejeicao so' serve se o codigo nao voltar na rota refutada. Este check
