@@ -1,0 +1,42 @@
+EVIDENCIA E1 — CARRIER SEM LOADER FUNCIONA E SOBREVIVE NO CLIENTE (2026-11-21 tarde)
+Cliente RobloxPlayerBeta pid 11984, base 0x7FF766CA0000, build pe-4F25C703-154566656,
+place 70436455086277. Zero driver, zero thread criada, zero mudanca de contexto.
+
+[PREFLIGHT v1.64 — read-only, antes da escrita]
+paginas: ntdll_text 0x40000/0x20 · exe_base 0x40000/0x20 · win32u_text 0x20000/0x20 ·
+         win32u_data 0x20000 (protect 0x04 RW)
+mitigations: DEP 0x100000003 · ASLR 0x5 · DynamicCode 0x0 · CFG 0x0 · Signature 0x0 ·
+             ExtensionPoint 0x0 · ImageLoad 0x0 · SystemCallDisable 0x0 · ShadowStack 0x0
+patch pendente: NtUserGetMessage 4c8bd1b806100000 · NtUserPeekMessage 4c8bd1b801100000 (ambos originais)
+offsets: 27 vivos · 109 refutados na build · 91 rotas · listener 8765 up (200)
+suites em voo: 0 · dumps baseline: 4 · kdnet DOWN · HVCI OFF · repo bd3da55 limpo
+
+[CUSTO DOS CARRIERS — medido antes de escrever]
+(b) payload position-independent: 57 B, 0 imports, 0 relocs, sem calls/globais. Compilado de
+    hvlab_payload.c (/O2 /GS-), export HvPayload. Conferido local: dll == slot == LCG Python.
+(a) mapeamento PE: imagem mo-client.dll = 131.584 B, 1 dependencia (KERNEL32), exige loader
+    proprio (resolver imports pelo PEB, relocar, chamar entry) — ordens de grandeza acima.
+Decisao: (b). Destino: padding zerado de win32u .data (MEM_PRIVATE), VirtualProtectEx RWX ok.
+
+[EXECUCAO — uma variavel: o call ao payload; sem suspensao de threads]
+hook E9 rel32 (8 B) em win32u!NtUserGetMessage 0x7FFEBCFA10F0 -> stub 96 B em 0x7FFEBCFBB800
+stub: marca 0x12345678 · push rcx/rdx/r8/r9 · call payload(slot, seed) · marker2 = rax ·
+      pop · 8 B roubados · E9 de volta. Payload em 0x7FFEBCFBB700.
+
+Saida medida:
+{"pid": 11984, "bytes_antes": "4c8bd1b806100000", "marker1": "0x7FFEBCFBB600",
+ "result_slot": "0xC29469BF34FB20C8", "marker2": "0xC29469BF34FB20C8",
+ "payload_len": 57, "stub_len": 96, "threads_suspensas": 0,
+ "lcg_esperado": "0xC29469BF34FB20C8", "marker1_ms": 20, "lcg_confere": true,
+ "restore_write": true, "bytes_depois": "4c8bd1b806100000", "restaurado": true,
+ "processo_vivo": true, "watch_n": 20, "watch_todos_vivos": true, "vivo_no_fim": true}
+
+ACEITE E1 (declarado antes): segundo marcador escrito PELO payload — CUMPRIDO;
+cliente vivo 5 min (20/20) — CUMPRIDO; 0 dump novo (4 -> 4) — CUMPRIDO;
+prologo restaurado por readback — CUMPRIDO.
+
+[NOTA DE INSTRUMENTO]
+No controle hvlab_msgloop (timer 1 ms) o mesmo patch derruba o processo 2/2, com ou sem suspensao
+de threads e sem o call (modo nocall). No cliente (pump ~60 Hz) o patch passou 4/4 nesta sessao
+(2 hooks minimos + 2 E1). A diferenca medida e' a frequencia de chamada da entrada — o risco de
+corrida existe e e' proporcional a ela; a proxima vez que o alvo mudar de ritmo, re-medir.

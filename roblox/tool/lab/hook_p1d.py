@@ -107,7 +107,7 @@ def build(marker1, result_slot, marker2, payload_va, stolen, back, stub_va):
     s += b'\xE9' + rel32(stub_va + off + 5, back)
     return s
 
-def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None, nocall=False):
+def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None, nocall=False, nosusp=False):
     global PENDING
     out = {'pid': pid, 'entry': '0x%X' % entry, 'page': '0x%X' % page}
     hp = k32.OpenProcess(0x1F0FFF, False, pid)
@@ -139,7 +139,7 @@ def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None, nocall=Fal
         if not (ok_s and ok_e): out['error'] = 'VIRTUALPROTECT'; return out
         if not write(h, stub_va, st): out['error'] = 'WRITE_STUB'; return out
         patch = b'\xE9' + rel32(entry + 5, stub_va) + b'\x90' * (STEAL - 5)
-        hs = suspend_all(pid)
+        hs = [] if nosusp else suspend_all(pid)
         okp = write(h, entry, patch)
         resume_all(hs)
         out['threads_suspensas'] = len(hs)
@@ -170,7 +170,7 @@ def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None, nocall=Fal
         out['result_slot'] = ('0x%X' % rs) if rs else None
         out['lcg_confere'] = (rs == expect)
         out['restore_write'] = None
-        hs2 = suspend_all(pid)
+        hs2 = [] if nosusp else suspend_all(pid)
         out['restore_write'] = write(h, entry, orig)
         resume_all(hs2)
         out['threads_suspensas_restore'] = len(hs2)
@@ -199,9 +199,11 @@ if __name__ == '__main__':
     pid = int(sys.argv[1]); entry = int(sys.argv[2], 16); page = int(sys.argv[3], 16)
     watch = int(sys.argv[4]) if len(sys.argv) > 4 else 300
     poke = sys.argv[5] if len(sys.argv) > 5 else None
-    nocall = len(sys.argv) > 6 and sys.argv[6] == 'nocall'
+    flags = [a for a in sys.argv[6:] if a]
+    nocall = 'nocall' in flags
+    nosusp = 'nosusp' in flags
     try:
-        print(json.dumps(run(pid, entry, page, watch, poke_class=poke, nocall=nocall), ensure_ascii=False))
+        print(json.dumps(run(pid, entry, page, watch, poke_class=poke, nocall=nocall, nosusp=nosusp), ensure_ascii=False))
     finally:
         if PENDING:
             hh = k32.OpenProcess(0x1F0FFF, False, PENDING['pid'])

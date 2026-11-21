@@ -144,3 +144,29 @@ e sem dump — `TerminateProcess`. O mesmo stub carregou a DLL em 21 ms num cont
 Consequencia: o carrier tem de entrar **sem loader** — mapeamento em memoria (PE loader proprio,
 sem `LdrLoadDll`, sem notificacao de imagem) escrito a partir do stub, ou payload
 position-independent direto numa pagina RWX (que o cliente permite) chamado pelo stub.
+
+## 8. E1 fechado: payload compilado roda e sobrevive (medido 14:10-14:20, cliente pid 11984)
+
+Custo medido antes de escrever: payload position-independent **57 B, 0 imports, 0 relocs** (funcao
+leaf compilada de `hvlab_payload.c`) versus imagem `mo-client.dll` de **131.584 B, 1 dependencia**,
+que exigiria um loader PE proprio. Decisao: payload em `.data` da win32u (MEM_PRIVATE, RWX ok).
+
+Execucao (uma variavel: o `call` ao payload; **sem suspender threads**): hook `E9` em
+`NtUserGetMessage` 0x7FFEBCFA10F0 -> stub 96 B em 0x7FFEBCFBB800 -> `call` no payload em
+0x7FFEBCFBB700 (LCG de 64 passos).
+
+```
+marker1 (stub)            20 ms
+result_slot               0xC29469BF34FB20C8   (calculado pelo payload dentro do cliente)
+marker2 (retorno no RAX)  0xC29469BF34FB20C8   (lcg_confere = true)
+prologo restaurado        readback 4c8bd1b806100000
+300 s                     20/20 amostras vivas · 0 dump novo (4 -> 4) · cliente vivo
+```
+
+Aceite E1 cumprido por inteiro: marcador escrito **pelo payload**, 5 min vivo, 0 dump, restore
+verificado por readback.
+
+Nota de instrumento: no controle `hvlab_msgloop` (timer 1 ms) o mesmo patch derruba o processo 2/2,
+com ou sem suspensao e sem o `call`; no cliente (pump ~60 Hz) o patch passou **4/4** nesta sessao.
+O risco de corrida do patch existe e escala com a frequencia de chamada da entrada — re-medir se o
+ritmo do alvo mudar.
