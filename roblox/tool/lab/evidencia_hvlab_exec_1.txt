@@ -1,0 +1,17 @@
+# evidencia bruta — C:\hv\lab\hvlab_exec.log apos kdu -prv 30 -map C:/hv/lab/hvlab_exec.sys (2026-11-21)
+# KDU: [+] Input driver file "C:/hv/lab/hvlab_exec.sys" loaded / Shellcode result: NTSTATUS (0x0) / Return value: 1
+DriverObject       = 0x0000000000000000
+== hvlab_exec (D1 one-shot, carga por map) ==
+pid alvo           = 0x0000000000004E5C          <- 20060, achado por nome RobloxPlayerBeta.exe
+PsLookupProcess    = 0x0000000000000000          <- STATUS_SUCCESS
+ZwAllocateVirtual  = 0x0000000000000000          <- alocado DENTRO do cliente (attached)
+base no alvo       = 0x0000019311880000
+readback do stub   = C7 05 16 00 00 00 48 56 43 30 B8 34 12 00 00 89 05 0F 00 00 00 C3
+ObOpenObjectByPtr  = 0x0000000000000000          <- handle kernel-mode do processo alvo
+RtlCreateUserThread= 0xFFFFF80379510000
+create thread      = 0x0000000000000000          <- STATUS_SUCCESS: thread de usuario criado DE DENTRO DO KERNEL
+wait ntstatus      = 0x0000000000000000          <- sinalizou em < 5 s
+marker @+0x20      = 0x0000000000000000          <- NAO executou (nenhum byte escrito pelo stub)
+valor  @+0x24      = 0x0000000000000000
+VEREDITO: NAO EXECUTOU
+== fim ==

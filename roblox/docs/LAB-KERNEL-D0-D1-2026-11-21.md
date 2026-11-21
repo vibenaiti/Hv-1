@@ -67,8 +67,38 @@ com o número completo (a API "dá certo", o thread morre). Próximo passo obrig
 6. `hvActive=0`: o hypervisor residente não está de pé; nada aqui depende dele, mas D2 (VM Luau in-client)
    provavelmente vai precisar de mais que o canal de leitura/escrita.
 
+
+## D1 — 2a rodada: thread criado DE DENTRO DO KERNEL (execucao ainda nao observada)
+
+Modulo one-shot proprio (`roblox/tool/lab/hvlab_exec.c` -> `C:\hv\lab\hvlab_exec.sys`, 7 680 B,
+sha256 `740f6f0fd0dd5ab7e5fa8db37cc9eefaf00cc26c448fadcadc4829083cf1d00a`), mapeado com
+`kdu -prv 30 -map C:/hv/lab/hvlab_exec.sys` (Shellcode result `0x0`, `Return value: 1`). O proprio
+`DriverEntry` e o payload (sem device/IOCTL). Log completo em `roblox/tool/lab/evidencia_hvlab_exec_1.txt`.
+
+```
+pid alvo           = 0x4E5C        (20060, por nome)
+PsLookupProcess    = 0x0           (STATUS_SUCCESS)
+ZwAllocateVirtual  = 0x0  base=0x19311880000   (attached ao alvo, RWX)
+readback do stub   = C7 05 16 00 00 00 48 56 43 30 B8 34 12 00 00 89 05 0F 00 00 00 C3  (22 B, byte-identico)
+ObOpenObjectByPtr  = 0x0           (handle kernel-mode)
+RtlCreateUserThread= 0xFFFFF80379510000
+create thread      = 0x0           <- thread de USUARIO criado de dentro do kernel
+wait ntstatus      = 0x0           (< 5 s)
+marker @+0x20      = 0x0   valor @+0x24 = 0x0
+VEREDITO: NAO EXECUTOU
+```
+
+Leitura honesta: criar thread de dentro do kernel **passa** (ao contrario de `CreateRemoteThread`
+user-mode, que devolvia OK e morria com `0xC000071C`), mas o stub **nao escreveu nada** — a execucao
+ainda nao esta provada. Discriminacao que falta (proxima medicao, 1 linha de log): reler os 22 B do
+stub *depois* do wait, para separar (a) pagina invalidada/limpada pelo cliente, de (b) thread
+invalidado no start (como no caminho user-mode). Primitiva alternativa ja na fila, pela regra das 3
+falhas: `KeInitializeApc`+`KeInsertQueueApc` num thread existente do cliente (kernel-side, sem
+`CreateThread`).
+
 ## Arquivos
 
 - `roblox/tool/lab/HvLabProbe.ps1` — abre os nomes de dispositivo e lê o nível de proteção (PPL) do pid.
 - `roblox/tool/lab/HvLabExec.ps1` — modos `alive|alloc|thread|read` (assistência user-mode para o D1).
+- Build do modulo one-shot: `roblox/tool/lab/build_lab_exec.sh`.
 - Driver mapeado: `C:\hv\HvCoreLab.sys` (binário fora do repo por política: `*.sys` é ignorado).
