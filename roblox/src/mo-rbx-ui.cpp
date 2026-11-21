@@ -14,6 +14,8 @@
 #include "lualib.h"
 #include "rbx_core.h"
 #include "rbx_instance.h"
+#include "rbx_bridge_api.h"
+#include "rbx_slots_render.h"
 // ---- instancia/game: implementacao unica em mod_instance.cpp (defeito D3) ----
 typedef rbx::RInst RInst;
 static int    pushinst(lua_State* S, uint64_t va)            { return rbx::push_instance(S, va); }
@@ -426,6 +428,9 @@ static void lua_setup(void) {
 
     // modulos do executor (fs, crypt, http, env, task, console, input, misc, debug)
     rbx::register_all(L);
+    // v1.59: o renderer GDI (host-side) e' registrado AQUI — o DLL nativo nao linka GDI.
+    // Sem esta linha, hv1.bridge.slots_render() falha NOMEADA (RENDERER_NAO_LIGADO).
+    rbx::bridge_set_slot_render((int (*)(void*, int, int, void*))&slots_render);
     executor_api(L);
 }
 

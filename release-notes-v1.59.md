@@ -73,14 +73,14 @@ gate: ver `scripts/run_tests.sh` desta rodada (15 suítes) + `verify-all`.
 6. **Regressao encontrada e corrigida na propria rodada**: linkar o renderer DENTRO do `hv1_native.dll` fez o
    mapper cair (medido: `verde=0`, `host_alive=0`, `imports=219`); o renderer passou a ser registrado por
    ponteiro (`bridge_set_slot_render`), so' no host e na UI, e o DLL voltou a `imports=216 / verde=1`.
-   **Falta a linha de registro no `mo-rbx-ui`** (1 linha) — declarada.
+   **Linha de registro no `mo-rbx-ui` IMPLEMENTADA** (includes + `rbx::bridge_set_slot_render(&slots_render)` apos `rbx::register_all`) — o hash da UI foi reapinado.
 7. **Dedupe de UI** (v1.14) pode fundir nós de mesmo (classe,nome,pai): `TextLabel=2` num projeto com 7 toggles é
    suspeito e precisa de medição própria antes de virar conclusão.
 
 ## Binários (hashes medidos nesta entrega)
 
 - `mo-rbx-host.exe` — `fa5a6d6a572870cefa0c84dfb5a1b272767fd3ec40386dbf7de2adeb975f2294`
-- `mo-rbx-ui.exe` — `ab5e3bbaa0775cfd3993afb9c76a5d18f655150c10777b6ed3ed5c13948e7bd1`
+- `mo-rbx-ui.exe` — `dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0`
 - `mo-client.dll` — `a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3`
 - `hv1_native.dll` — `dd900aa02edeb561b9d9e8830dacdcfdff06de1d8910af54b7cccb28b4ae38a0`
 - `bridge_target.exe` — `07c3c0d6f25aa25956615ff15ba32a1e23e957ec009d0029278014dd2df13d4f`
