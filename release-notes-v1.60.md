@@ -179,6 +179,13 @@ Medido: `n_tools=66`, negativos **69/69**, `pos_fail=0`, `stage1 13/13`.
 10. **`hv_crash_analyze {dump}` inexistente agora é erro** (`ERROR_ARTEFATO_AUSENTE`) em vez de cair no dump mais
     recente. Era falso positivo real (o gate pegou): analisava outro crash e devolvia `ok`.
 
+## BINÁRIOS: por que o host mudou nesta etapa (medido)
+
+Esta etapa é JS/gate, mas `rbx_version.h` (1.59→1.60) é **embutido** no executável: o rebuild do host mudou o
+hash de `fa5a6d6a…` para `31226ff4…`. Determinismo medido em duas execuções consecutivas de
+`build-host.bat` com as mesmas entradas: **31226ff4… = 31226ff4…** (byte-idêntico). Ou seja, o pin da nota é
+comparável em modo com build **desde que a versão não mude entre o build e a nota**.
+
 ## Binarios (hashes medidos nesta entrega)
 
 | arquivo | sha256 |
