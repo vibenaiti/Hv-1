@@ -437,6 +437,8 @@ function proofOf(components, ts) {
     seRecs.filter((r) => r.hex !== undefined || r.payload !== undefined || r.content !== undefined).length, 0);
   const undoSe = seRecs.filter((r) => r.effect === 'memory.undo');
   ck('side_effect: undo registrado com o token original', undoSe.length > 0 && undoSe.every((r) => !!r.undo_token), true);
+  ck('side_effect: undo atribuido ao alvo da ESCRITA original (nao ao alvo corrente)',
+    undoSe.every((u) => { const w = seRecs.find((r) => r.effect === 'memory.write' && r.undo_token === u.undo_token); return w ? u.target_id === w.target_id : true; }), true);
 
   console.log('== E1 hv_crash_analyze ==');
   const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);

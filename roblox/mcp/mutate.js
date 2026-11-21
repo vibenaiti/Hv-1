@@ -161,6 +161,10 @@ function undoMemoryWrite(o) {
   const id = opt.args && opt.args.id;
   if (!id) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'ID_OBRIGATORIO' };
   const t0 = Date.now();
+  // o undo pertence ao alvo da ESCRITA ORIGINAL (token -> side_effect), nao ao alvo corrente:
+  // um undo de fixture nao pode ser atribuido ao cliente.
+  let orig = null;
+  try { orig = L.readAll().filter((r) => r.kind === 'side_effect' && r.undo_token === id && r.effect === 'memory.write').pop() || null; } catch (e) { orig = null; }
   const r = ST.memUndo({ id });
   TEL.emit('undo', { tool: 'hv_mem_undo', id, ok: !!(r && r.ok), restored: !!(r && r.restored), verified: !!(r && r.verified) });
   if (!r || r.ok === false) {
@@ -168,11 +172,12 @@ function undoMemoryWrite(o) {
       destrava: 'verificar se backups/<id>.bin existe e se o pid original ainda esta vivo' };
   }
   const se = recordSideEffect({
-    tool: 'hv_mem_undo', effect: 'memory.undo', target_id: (opt.target && opt.target.target_id) || null,
+    tool: 'hv_mem_undo', effect: 'memory.undo', target_id: (orig && orig.target_id) || (opt.target && opt.target.target_id) || null,
     request_id: opt.request_id || null, attempt_id: (opt.decision && opt.decision.attempt_id) || null,
     address: r.va || null, bytes: r.n || null, before_hex: null, after_hex: null, undo_token: id,
     reversible: true, backup: 'C:/hv/backups/' + id + '.bin',
-    extra: { undo_of: id, restored: !!r.restored, verified: !!r.verified, duration_ms: Date.now() - t0 },
+    extra: { undo_of: id, restored: !!r.restored, verified: !!r.verified, duration_ms: Date.now() - t0,
+      target_of_write: (orig && orig.target_id) || null, attempt_of_write: (orig && orig.attempt_id) || null },
   });
   return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_mem_undo', applied: true, restored: !!r.restored,
     verified: !!r.verified, undo_token: id, va: r.va || null, n: r.n || null, target_touched: true,
