@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-21T18:10:42.139Z",
+ "generated_at": "2026-11-21T18:18:30.786Z",
  "root": "mcp",
  "server_version": "2.6.0",
  "count": 18,
@@ -26,15 +26,16 @@
   },
   {
    "path": "doctor.js",
-   "sha256": "0250f583be8dae5390975d8ae2a54d88741f080e75978abf2832b7445e634c9c",
-   "bytes": 11678,
+   "sha256": "86b1ca0e1611c626a1864525d1131ff2bdc5303b7c89c2ae7576f16bf01e8ef4",
+   "bytes": 12554,
    "version": "2.6.0",
    "deps": [
     "./freshness.js",
     "./ledger.js",
     "./security.js",
     "./studio.js",
-    "./target.js"
+    "./target.js",
+    "./telemetry.js"
    ],
    "external": [
     "node:child_process",
@@ -106,8 +107,8 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "37c3054704e146f3a49e1b9bb29e6ebe952a6a6a44a907ade742404c820f49e9",
-   "bytes": 27497,
+   "sha256": "581e715b09a8cbd799ebd1f78a0fbd63567b7cbebb79f3313a753a204c364478",
+   "bytes": 27516,
    "version": "2.6.0",
    "deps": [],
    "external": [

@@ -345,7 +345,7 @@ function proofOf(components, ts) {
   console.log('== E1 telemetria ==');
   // consulta POR KIND: a janela "ultimos N" pode nao conter um evento antigo (manifest_verify do inicio
   // da rodada) — perguntar por tipo e' deterministico e pequeno o bastante para nao virar spill.
-  const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision'];
+  const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision', 'cache_staleness'];
   const byKind = {};
   for (const k of wantKinds) {
     const r = await call('hv_telemetry', { kind: k, tail: 20 });

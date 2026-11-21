@@ -17,6 +17,7 @@ const S = require('./studio.js');
 const FR = require('./freshness.js');
 const SEC = require('./security.js');
 const TG = require('./target.js');
+const TEL = require('./telemetry.js');   // v1.60 E1: decisao de saude + staleness de cache sao eventos
 
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
@@ -182,7 +183,8 @@ async function doctor(a) {
     erro: status && status.ok === false ? String(status.error || 'sem canal') : null,
   };
 
-  const caches = [{ name: 'studio.mode', freshness: stFresh.freshness, staleness: stFresh.staleness, age_ms: stFresh.age_ms, ttl_ms: stFresh.ttl_ms }];
+  const caches = [{ name: 'studio.mode', freshness: stFresh.freshness, staleness: stFresh.staleness, state: stFresh.state,
+    age_ms: stFresh.age_ms, ttl_ms: stFresh.ttl_ms }];
   const v = SEC.verdictOf({
     measured: { client: client_measured, bugchecks: security.bugchecks.ok, security: security.sources.bcd_ok && security.sources.registry_ok },
     client: { present: !!cpid, ready: pode_medir, place },
@@ -193,6 +195,18 @@ async function doctor(a) {
     caches, tree_dirty: g.dirty,
     security: { kdnet_enabled: security.kdnet.enabled, hvci: security.hvci.enabled },
   });
+
+  // E1: a DECISAO de saude e o FRESCOR de cada cache viram evento estruturado (append-only, sem conteudo).
+  // Nao e' log de depuracao: e' a trilha de auditoria de por que o doctor disse ok/degraded/blocked.
+  for (const c of caches) {
+    if (c.freshness && c.freshness !== 'fresh') {
+      TEL.emit('cache_staleness', { cache: c.name, freshness: c.freshness, staleness: c.staleness, state: c.state === undefined ? null : c.state,
+        age_ms: c.age_ms, ttl_ms: c.ttl_ms });
+    }
+  }
+  TEL.emit('policy_decision', { tool: 'hv_doctor', decision: v.verdict, reasons: v.reasons,
+    warnings: (v.warnings || []).map((x) => x.code),
+    actions: Object.keys(v.actions).reduce((acc, k) => { acc[k] = v.actions[k].state; return acc; }, {}) });
 
   return {
     ok: true, exit: 0, verdict: v.verdict, verdict_reasons: v.reasons, tool: 'hv_doctor',
