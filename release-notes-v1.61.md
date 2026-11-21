@@ -155,14 +155,14 @@ Medido: `tools=68`, negativos **71/71**, `stage1 15/15`, `stage2 17/17`, `pos_fa
 ## D11 — resultado do canônico (medido nesta entrega)
 
 ```
-commit final 46b712a:
+commit final b4fc145 (HEAD):
   bash roblox/tool/verify-all.sh      (com build)  21 PASS / 0 FAIL / 0 SKIP   rc=0
   bash roblox/tool/verify-all.sh      (--no-build) 15 PASS / 0 FAIL / 0 SKIP
-  bash scripts/run_tests.sh           (--no-build) 15 suites: 835 pass / 0 fail / 9 skip
-                                                   verify-mcp 184/0/0 · verify-all 15/0/0 · EXIT=0
-  bash roblox/tool/verify-mcp.sh                    184 PASS / 0 FAIL / 0 SKIP
+  bash scripts/run_tests.sh           (--no-build) 15 suites: 836 pass / 0 fail / 9 skip
+                                                   verify-mcp 185/0/0 · verify-all 15/0/0 · EXIT=0
+  bash roblox/tool/verify-mcp.sh                    185 PASS / 0 FAIL / 0 SKIP
   hv_selftest mode=schema                           68 tools | negativos 71/71 | stage1 15/15 | stage2 17/17
-commit dbfbbf6 (rodada COM build, antes dos 2 ultimos fixes de JS):
+commit dbfbbf6 (rodada COM build, antes dos 3 ultimos fixes de JS):
   bash scripts/run_tests.sh           (com build)   15 suites: 864 pass / 0 fail / 9 skip
                                                    verify-mcp 177/0/0 · verify-all 16/5 (pins ausentes)
 ```
