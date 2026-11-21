@@ -5,7 +5,8 @@ Esta etapa **não** adiciona primitiva de injeção, **não** executa rota de dr
 bancada: tudo foi medido em processo descartável (`device.dll` de fixture) e no cliente vivo só em **leitura**.
 
 Números desta release: **25 módulos .js, 8.611 linhas, 71 tools, 74 casos negativos, stage1 15, stage2 17,
-stage3 19, verify-mcp __VERIFYMCP2__, verify-all __VERIFYALL2__, suítes __SUITES2__ (ver D12).**
+stage3 19, verify-mcp 238 PASS / 0 FAIL / 0 SKIP, verify-all 21 PASS, suítes 925 pass / 0 fail / 9 skip
+(15 suítes, com build) — ver D12.**
 
 ## D0 — Riscos da E2 que esta etapa fecha (com a medida)
 
@@ -129,6 +130,9 @@ com a chave local, TTL 30 s) carregando o hash do contexto. A execução revalid
 token expirado **ou** contexto diferente → `POLICY_DECISION_STALE`; assinatura inválida → `POLICY_DECISION_TOKEN_INVALIDO`.
 O token **não** substitui decisão, lock, prova, backup nem confirmação.
 
+Códigos de política nomeados: 19 → **24** (novos: `POLICY_DECISION_TOKEN_INVALIDO`, `POLICY_DECISION_STALE`,
+`POLICY_HOST_FORA_DA_ALLOWLIST`, `POLICY_HOST_INVALIDO`, `POLICY_SUITE_DETECTION_UNCERTAIN`).
+
 ## D10 — Selftest stage3 (19 casos, contrato semântico)
 
 `experiment_sem_target`, `experiment_sem_plano`, `attempt_running_so_com_lock`, `attempt_orfao_detectado`,
@@ -150,13 +154,12 @@ redação na origem e teto de 40 KB; nada de dump/payload/memória bruta no log.
 
 ## D12 — Medições finais
 
-- **build**: `rbx-luau-host` + `device.dll` compilam (v1.62).
-- **suítes**: __SUITES__
-- **verify-mcp**: __VERIFYMCP__ (`238 PASS / 0 FAIL / 0 SKIP` na árvore limpa).
-- **verify-all**: __VERIFYALL__
+- **build**: `verify-prod` compila e aprova — `TOTAL: 224 pass, 0 fail, 2 skip`.
+- **suítes (canônico `bash scripts/run_tests.sh`, com build)**: **15 suítes, 925 pass / 0 fail / 9 skip**, `EXIT=0`.
+- **verify-mcp**: **238 PASS / 0 FAIL / 0 SKIP** (árvore limpa, `238 pass, 0 fail, 0 skip`).
+- **verify-all**: **21 PASS / 0 FAIL / 0 SKIP** (build, notas com pin, canário, repo).
 - **selftest**: 71 tools · 74/74 negativos · stage1 15/15 · stage2 17/17 · stage3 19/19.
-- **gate**: __GATE__
-- **stream**: 38 experimentos no arquivo; 4 completados com 2 gates; `reap` fecha 12 órfãos de fixtures antigas.
+- **stream**: 60 experimentos no arquivo; 8 completados com pre+pos; 31 gates; 0 órfãos após `reap`.
 
 ## Pontos fracos declarados (o que NÃO está provado)
 
