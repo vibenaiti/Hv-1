@@ -117,3 +117,30 @@ esta. A proxima classe a testar e' a que **nao muda contexto de thread nem cria 
 image-backed (patch de 14 B numa pagina de imagem com `VirtualProtectEx`, Rip nunca sai de um
 modulo), que e' o P1 da ORDEM v1.62. Antes disso, isolar o gatilho custa reinicio do cliente por
 teste; nao repetir as tres acoes juntas.
+
+## 7. P1 image-backed: o que sobrevive e o que mata (medido 13:00-13:15, cliente pid 3976)
+
+**A rota autorizada nao era executavel na ntdll.** `VirtualQueryEx`/`VirtualProtectEx` no cliente:
+ntdll e o EXE estao como `MEM_MAPPED` (0x40000) e recusam protecao RWX com erro **87**; `win32u.dll`
+esta como `MEM_PRIVATE` (0x20000) e aceita. Controle (`hvlab_busy`): a mesma ntdll e' `MEM_IMAGE`
+e aceita RWX. Ou seja: o cliente remapeia as imagens que lhe importam; `win32u` ficou privada.
+
+**Hook que sobreviveu** (`win32u!NtUserGetMessage` 0x7FFEBCFA10F0 -> stub de 31 B em
+`0x7FFEBCFBB800`, padding zerado de `.data` do mesmo modulo):
+
+```
+patch  E9 rel32 + 3 NOPs (8 B)     stub  mov r11,marker / mov edx,0x12345678 / mov [r11],edx
+                                        <8 B roubados> / jmp E9 de volta
+resultado  marcador 0x12345678 em 10 ms · bytes restaurados (4c8bd1b806100000)
+           300 s vivo em 20/20 amostras · 0 dump novo
+```
+
+**LoadLibraryW de dentro do cliente matou o cliente.** Stub de 73 B com pilha scratch chamou
+`LoadLibraryW("C:\hv\lab\hvlab_load.dll")`: marcador em 12 ms, modulo **nao** apareceu em 8 s,
+`restore` falhou (handle esvaziado) e o cliente saiu em `16:14:15Z` sem shutdown, sem "Blocked DLL"
+e sem dump — `TerminateProcess`. O mesmo stub carregou a DLL em 21 ms num controle. Conclusao:
+**carregar DLL do disco de dentro e' classe morta**; o que mata e' o `LoadLibrary`, nao o stub.
+
+Consequencia: o carrier tem de entrar **sem loader** — mapeamento em memoria (PE loader proprio,
+sem `LdrLoadDll`, sem notificacao de imagem) escrito a partir do stub, ou payload
+position-independent direto numa pagina RWX (que o cliente permite) chamado pelo stub.
