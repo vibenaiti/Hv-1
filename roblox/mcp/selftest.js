@@ -125,6 +125,14 @@ async function stage1(a) {
     return { ok: !!r && r.error === 'ERROR_PROVA_ASSINATURA_INVALIDA', got: r && r.error, want: 'ERROR_PROVA_ASSINATURA_INVALIDA' };
   });
 
+  // 3c. identidade INCOMPLETA nao produz target_id (nunca "inventar alvo")
+  add('target_identidade_incompleta_sem_id', () => {
+    const T = TG.targetFor({ pid: process.pid, base: null, build: null, exe: null, sid: null }, { pid_alive: true });
+    return { ok: T.target_id === null && T.identity_complete === false && T.target_present === true,
+      got: `id=${T.target_id} complete=${T.identity_complete} present=${T.target_present} missing=${JSON.stringify(T.missing)}`,
+      want: 'id=null complete=false present=true' };
+  });
+
   // 4. doctor com bugcheck RECENTE nunca e' ok; 5 min -> blocked, 2 h -> degraded
   add('doctor_bugcheck_recente', () => {
     const base = {

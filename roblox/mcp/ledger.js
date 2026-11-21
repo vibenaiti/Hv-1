@@ -249,10 +249,10 @@ function exeMtime(p) {
 function staleCheck(proof, maxAgeMs, opts) {
   const o = opts || {};
   const max = Number.isFinite(maxAgeMs) ? maxAgeMs : DEFAULT_MAX_AGE;
-  const rid = o.request_id || TEL.newRequestId();
+  const rid = o.request_id || null;   // sem id explicito, o evento herda o request_id da tool (telemetry.ALS)
   const done = (err, info) => {
     TEL.emit('proof_validation', Object.assign({
-      request_id: rid, ok: !err, error_code: err ? err.error : null, max_age_ms: max,
+      request_id: rid || undefined, ok: !err, error_code: err ? err.error : null, max_age_ms: max,
       age_ms: proof && Number.isFinite(Number(proof.ts)) ? nowMs() - Number(proof.ts) : null,
       proof_target_id: (proof && proof.target_id) || null, target_bound: !!(proof && proof.target_id),
       fresh: !err, tool: o.tool || null,
@@ -293,7 +293,7 @@ function staleCheck(proof, maxAgeMs, opts) {
   }
   const diffs = TG.bindCheck(proof, target);
   if (diffs.length) {
-    TEL.emit('target_mismatch', { request_id: rid, tool: o.tool || null, proof_target_id: proof.target_id,
+    TEL.emit('target_mismatch', { request_id: rid || undefined, tool: o.tool || null, proof_target_id: proof.target_id,
       current_target_id: target.target_id, diffs: diffs.slice(0, 6), n_diffs: diffs.length });
     return done({ ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_MISMATCH',
       field: diffs[0].field, want: diffs[0].want, got: diffs[0].got, diffs: diffs.slice(0, 6),

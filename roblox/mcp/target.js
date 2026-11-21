@@ -204,7 +204,7 @@ function targetFor(sess, opts) {
   if (!alive) why.push('pid ' + pid + ' morto');
   if (!b.value) why.push('boot_id nao medido');
   if (!x.value) why.push('exe_sha256 indisponivel (' + (x.why || '?') + ')');
-  return Object.assign({}, d, {
+  const out = Object.assign({}, d, {
     target_present: alive,
     alive,
     why: why.length ? why.join('; ') : null,
@@ -214,6 +214,15 @@ function targetFor(sess, opts) {
       exe: { value: x.value, available: !!x.value, bytes: x.bytes || null, mtime: x.mtime || null, source: x.available ? 'sha256 do binario da sessao' : (x.why || null) },
     },
   });
+  // E1: target_id SO' existe quando a identidade esta COMPLETA. Identidade parcial (sem base/build/exe)
+  // nao e' um alvo nomeavel — expor um id derivado de metade dos campos seria "inventar alvo".
+  if (!d.identity_complete) {
+    out.target_id = null;
+    out.target_hash = null;
+    out.identity_missing = d.missing;
+    out.why = (out.why ? out.why + '; ' : '') + 'identidade incompleta (falta ' + d.missing.join(',') + '): sem target_id';
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- assinatura da prova

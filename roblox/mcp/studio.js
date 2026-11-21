@@ -116,14 +116,17 @@ async function listenerStart(a) {
   });
   child.unref();
   fs.writeFileSync(LISTENER_JSON, JSON.stringify({ pid: child.pid, port, life_s: life, started: new Date(t0).toISOString(), started_ts: t0 }, null, 1));
-  // health check em vez de espera cega
+  // health check em vez de espera cega. 15 s (150 x 100 ms): medido que o python pode levar >4 s para
+// bindar a porta logo apos um stop (TIME_WAIT/reimport), e um "NAO_SUBIU" cedo deixava o listener morto
+// com o processo vivo — o restart do doctor falhava sem motivo real.
   let h = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 150; i++) {
     h = await listenerHealth();
     if (h.ok) break;
     await new Promise((r) => setTimeout(r, 100));
   }
   if (!h || !h.ok) {
+    try { process.kill(child.pid); } catch (e) { /* ja' morreu */ }   // nao deixa orfao sem registro
     TEL.emit('listener_lifecycle', { action: 'start', state: 'dead', ok: false, error_code: 'LISTENER_NAO_SUBIU', port, pid: child.pid, duration_ms: L.nowMs() - t0 });
     return {
       ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'LISTENER_NAO_SUBIU',

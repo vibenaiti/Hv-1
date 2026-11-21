@@ -975,7 +975,7 @@ async function handle(msg) {
     let out = null;
     let status = 'ok', error_code = null, crash = null;
     try {
-      const raw = await callTool(name, args);
+      const raw = await TEL.runWithContext({ request_id: rid, tool: name }, () => callTool(name, args));
       out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
       // v1.55 D2: todo artefato carrega pid/base/build/mtime/age_ms da medicao desta chamada
       // v1.60 E1: e agora tambem target_id/boot_id/exe_sha256/session_id/signature

@@ -11,12 +11,20 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { AsyncLocalStorage } = require('node:async_hooks');
 
 const HV_ROOT = process.env.HV_ROOT || 'C:\\hv';
 const FILE = process.env.HV2_TELEMETRY || path.join(HV_ROOT, 'hv2mcp-telemetry.jsonl');
 const SCHEMA = 1;
 const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_STR = 200;
+
+// Contexto por request (AsyncLocalStorage): eventos ANINHADOS (proof_validation, listener_lifecycle,
+// crash_analysis, policy_decision...) herdam o request_id da tool_invocation que os causou. Sem isso
+// cada evento tinha um id proprio e a correlacao era por tempo — nao por id (defeito sentido na pratica).
+const ALS = new AsyncLocalStorage();
+function runWithContext(ctxObj, fn) { return ALS.run(ctxObj || {}, fn); }
+function context() { try { return ALS.getStore() || null; } catch (e) { return null; } }
 
 // chaves cujo VALOR e' conteudo: nunca vai para o log
 const CONTENT_KEYS = new Set([
@@ -69,8 +77,13 @@ function rotateIfBig() {
 // Nunca lanca: telemetria nao pode derrubar tool.
 function emit(kind, fields) {
   const ts = new Date().toISOString();
+  const c = context();
   const ev = Object.assign({ schema: SCHEMA, ts, kind: String(kind) }, sanitize(fields || {}, null, 0));
-  if (!ev.request_id) ev.request_id = newRequestId();
+  if (!ev.request_id) {
+    ev.request_id = (c && c.request_id) || newRequestId();
+    if (c && c.request_id) ev.nested = true;   // evento causado por uma tool_invocation: mesmo request_id
+  }
+  if (!ev.tool && c && c.tool) ev.tool = c.tool;
   ev.server_pid = process.pid;
   try {
     rotateIfBig();
@@ -111,4 +124,4 @@ function compact(e) {
   return out;
 }
 
-module.exports = { FILE, SCHEMA, newRequestId, emit, tail, sanitize, CONTENT_KEYS, PATH_KEYS };
+module.exports = { FILE, SCHEMA, newRequestId, emit, tail, sanitize, runWithContext, context, CONTENT_KEYS, PATH_KEYS };

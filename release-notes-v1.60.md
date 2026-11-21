@@ -37,8 +37,9 @@ Decisões:
   `Z` (armadilha medida: bugcheck de 12:29 local aparecia como `12:29Z` com boot real às `15:29Z`). Fallbacks:
   CIM `LastBootUpTime` (precisão 1 s) e `os.uptime` (minuto) — o último nasce `verified:false`.
 - `machine_id` ausente cai para hostname com `stable:false` (nunca finge ser o MachineGuid).
-- `identity_complete=false` quando falta componente; prova incompleta é **recusada**
-  (`ERROR_PROVA_INCOMPLETA`), porque sem dado não é dado seguro.
+- `identity_complete=false` quando falta componente — e nesse caso **não existe `target_id`** (identidade
+  parcial não nomeia alvo); prova incompleta é **recusada** (`ERROR_PROVA_INCOMPLETA`), porque sem dado não é
+  dado seguro.
 
 ## D2 — prova BINDADA, com assinatura
 
@@ -120,6 +121,8 @@ Doctor expõe `state | started_at | last_heartbeat_at | ttl_ms | dead_for_ms | d
 Stop grava **túmulo** (`stopped:true, stopped_ts`) em vez de apagar `listener.json` (apagar matava a evidência
 de quando morreu). `hv_place_run` continua recusando com `ERROR_LISTENER_MORTO` e agora anexa
 `dead_for_ms/restart_command`. Restart só por chamada explícita (`hv_listener_restart` / `op=restart`).
+O health check do start passou de 4 s para **15 s** (medido: o python pode levar >4 s para bindar depois de um
+stop) e, se não subir, o filho é morto (órfão sem registro era o que deixava o restart "morto" com processo vivo).
 
 ## D7 — deploy completo por manifesto
 
@@ -137,6 +140,8 @@ gate e reprova com `MODULO_FORA_DO_MANIFESTO`, `MANIFESTO_HASH_DIVERGE`, `DEPLOY
 `C:\hv\hv2mcp-telemetry.jsonl`, JSONL append-only, 8 MB + rotação `.1`, eventos:
 `tool_invocation, policy_decision, proof_validation, target_mismatch, crash_analysis, cache_staleness,
 listener_lifecycle, manifest_verify`. Todo evento tem `request_id` (`req_...`) e `server_pid`.
+**Correlação por id, não por tempo**: eventos aninhados (prova, listener, crash, cache, política) herdam o
+`request_id` da `tool_invocation` que os causou via `AsyncLocalStorage` e saem marcados `nested:true`.
 Redação na origem: `hex/code/data/raw/payload/bytes/mem/buffer/...` viram `{redacted:true,len}`; caminhos viram
 basename; strings cortadas em 200 chars; `proof` completo (com hash/signature) não entra.
 `hv_telemetry` devolve visão compacta com teto de 40 KB (o arquivo tem o evento inteiro).
@@ -145,18 +150,20 @@ basename; strings cortadas em 200 chars; `proof` completo (com hash/signature) n
 
 `stage1` (todos comparam campo/erro específico, não "não crashou"): `proof_sem_target_id`,
 `proof_pid_divergente` (com controle positivo no mesmo alvo), `proof_expirado`, `proof_adulterada`,
+`target_identidade_incompleta_sem_id` (identidade parcial → `target_id=null`, nunca alvo inventado),
 `doctor_bugcheck_recente` (5 min→blocked, 2 h→degraded, 0→ok como controle), `doctor_cliente_fechado`,
 `doctor_listener_morto` (dead_for_ms=420000), `doctor_sem_evidencia_unknown`, `cache_stale`
 (2x=stale, 30x=expired, sem ts=unmeasured, refutado=invalid, build invalid/unmeasured),
 `crash_analyze` (contrato: code presente se analisou; route_touched=false), `manifest_modulo_novo`,
 `manifest_hash_divergente`, `manifest_cobertura_total`.
 
-Medido: `n_tools=66`, negativos **69/69**, `pos_fail=0`, `stage1 13/13`.
+Medido: `n_tools=66`, negativos **69/69**, `pos_fail=0`, `stage1 14/14`.
 
 ## D10 — gate
 
-`node roblox/mcp/mcpgate.js --server C:/hv/hv2mcp/server.js` → **118 PASS / 0 FAIL / 1 SKIP**
-(o SKIP é o release positivo, que exige árvore limpa — roda no canônico).
+`node roblox/mcp/mcpgate.js --server C:/hv/hv2mcp/server.js` → **120 PASS / 0 FAIL / 0 SKIP** em árvore limpa
+(119 com a árvore suja: o release positivo vira SKIP, como antes). `verify-mcp.sh` roda o mesmo gate + o
+manifesto e publica `TOTAL: 120 pass, 0 fail, 0 skip`.
 
 ## PONTOS FRACOS DECLARADOS
 

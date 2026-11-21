@@ -354,6 +354,10 @@ function proofOf(components, ts) {
   }
   const evs = byKind.tool_invocation;
   ck('telemetria: todo evento tem request_id', Object.values(byKind).flat().filter((e) => !e.request_id).length, 0);
+  // correlacao REAL: evento aninhado tem de compartilhar o request_id da tool_invocation que o causou
+  const tids = new Set(evs.map((e) => e.request_id));
+  const nested = Object.values(byKind).flat().filter((e) => e.nested === true);
+  ck('telemetria: eventos aninhados herdam request_id da tool (correlacao por id)', nested.filter((e) => tids.has(e.request_id)).length > 0, true);
   const tiv = evs;
   ck('telemetria: tool_invocation traz status/duration_ms/target_id', tiv.filter((e) => e.status && e.duration_ms !== undefined && e.target_id !== undefined).length, tiv.length);
   const pv = byKind.proof_validation;

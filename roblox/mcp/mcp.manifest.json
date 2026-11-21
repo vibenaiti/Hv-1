@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-21T18:18:30.786Z",
+ "generated_at": "2026-11-21T18:42:49.237Z",
  "root": "mcp",
  "server_version": "2.6.0",
  "count": 18,
@@ -62,8 +62,8 @@
   },
   {
    "path": "ledger.js",
-   "sha256": "f127ad66ad9c0b4d1c21fb38a209e83f33e8f7ca865be199e4014518fee9ee8a",
-   "bytes": 16754,
+   "sha256": "699f3ee0f1d21b390e0df1bc76bd6459879737f724b0304b4d5f364a90d7fd5d",
+   "bytes": 16841,
    "version": "2.6.0",
    "deps": [
     "./target.js",
@@ -107,8 +107,8 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "581e715b09a8cbd799ebd1f78a0fbd63567b7cbebb79f3313a753a204c364478",
-   "bytes": 27516,
+   "sha256": "217fa758bd90ff13347871adbe889a88513acef1ec4649440278805fdf98beb3",
+   "bytes": 27901,
    "version": "2.6.0",
    "deps": [],
    "external": [
@@ -157,8 +157,8 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "e8872365905b8fc6d37962640c3d36a1f5cb16964058e2600fc4f0ea0c5db19d",
-   "bytes": 17878,
+   "sha256": "52dd374f4b3556e72a7b6f35324d773f509be3915562003767eae061f1db5ae5",
+   "bytes": 18415,
    "version": "2.6.0",
    "deps": [
     "./crash_analyze.js",
@@ -177,8 +177,8 @@
   },
   {
    "path": "server.js",
-   "sha256": "054075bf70752f27f57e8369ad3a04873fca41ffb05a436fee4ee4a673d972a0",
-   "bytes": 65288,
+   "sha256": "9f2bfcfc957abdff4ded5e4ac37bc8a51a94a70aeb8c104b8f4d70e1fec79c4d",
+   "bytes": 65347,
    "version": "2.6.0",
    "deps": [
     "./crash_analyze.js",
@@ -231,8 +231,8 @@
   },
   {
    "path": "studio.js",
-   "sha256": "5450fdbe91299137be94adf9bddc8fd65fd13c71f4e68c92388ffe5794d6971b",
-   "bytes": 24220,
+   "sha256": "1b48530cb2e327ffabafa0e772afd479d558f4056c36668b53132d3336e913d2",
+   "bytes": 24563,
    "version": "2.6.0",
    "deps": [
     "./ledger.js",
@@ -248,8 +248,8 @@
   },
   {
    "path": "target.js",
-   "sha256": "402e0d124beaa6803fa0d393d2bb163e69ca17f5047aac3540fa434f6ea8d313",
-   "bytes": 14322,
+   "sha256": "27b58920faaffcbc416a4c3c087bac97a6bd080a85e0b93cafebf9b7ab003928",
+   "bytes": 14794,
    "version": "2.6.0",
    "deps": [],
    "external": [
@@ -262,11 +262,12 @@
   },
   {
    "path": "telemetry.js",
-   "sha256": "96b843ddc8bc7ab95304ffb4abfb152380f5b8a04ef297febb83c74b3a417aea",
-   "bytes": 5147,
+   "sha256": "7d03326fc31f67deadd2c602294cfe8a9d09bc257b401052a23ea80090af196f",
+   "bytes": 5957,
    "version": "2.6.0",
    "deps": [],
    "external": [
+    "node:async_hooks",
     "node:crypto",
     "node:fs",
     "node:path"
