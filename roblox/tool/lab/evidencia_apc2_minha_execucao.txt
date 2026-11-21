@@ -1,0 +1,66 @@
+== hvlab_apc2 (diagnostic) ==
+----------------------------
+TEST: RobloxPlayerBeta.exe
+pid                = 0x0000000000004E5C
+PsLookupProcess    = 0x0000000000000000
+ZwAllocateVirtual  = 0x0000000000000000
+base               = 0x0000019311910000
+threads            = 118
+BEFORE insert:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 118
+  state other        = 0
+  Alertable          = 10
+  UserApcPending     = 0
+inserted           = 118
+AFTER insert:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 118
+  state other        = 0
+  Alertable          = 10
+  UserApcPending     = 0
+AFTER 10s:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 117
+  state other        = 1
+  Alertable          = 10
+  UserApcPending     = 0
+marker             = 0x0000000000000000
+valor              = 0x0000000000000000
+canario            = 0x00000000CAFEBABE
+RESULT: NAO EXECUTOU
+----------------------------
+TEST: RobloxStudioBeta.exe
+pid                = 0x0000000000004270
+PsLookupProcess    = 0x0000000000000000
+ZwAllocateVirtual  = 0x0000000000000000
+base               = 0x0000014A64C10000
+threads            = 124
+BEFORE insert:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 124
+  state other        = 0
+  Alertable          = 8
+  UserApcPending     = 0
+inserted           = 124
+AFTER insert:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 124
+  state other        = 0
+  Alertable          = 8
+  UserApcPending     = 0
+AFTER 10s:  state Ready(1)     = 0
+  state Running(2)   = 0
+  state Waiting(5)   = 124
+  state other        = 0
+  Alertable          = 8
+  UserApcPending     = 0
+marker             = 0x0000000030435648
+valor              = 0x0000000000001234
+canario            = 0x00000000CAFEBABE
+RESULT: EXECUTOU
+----------------------------
+TEST: notepad.exe
+pid                = 0x0000000000000000
+FALHA: processo ausente
+== fim ==
