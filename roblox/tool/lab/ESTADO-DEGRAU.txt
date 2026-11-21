@@ -1,0 +1,21 @@
+estado do degrau (medido 2026-11-21, sessao 20060)
+
+CANAL KERNEL: vivo. mo_cli ping -> status=0 flags=2147483648; read 8 B @base do alvo = 4D 5A 90 00 (MZ);
+  kernel-VA read 0xFFFFF78000000000 = ok; alloc RWX DENTRO do alvo = ok (0x19311890000 e outros).
+CODIGO NOSSO DENTRO: escrito, nunca executado. 4 execucoes / 3 primitivas:
+  CreateRemoteThread user-mode -> API OK, exitCode 0xC000071C STATUS_INVALID_THREAD, marker 0
+  RtlCreateUserThread (kernel) x2 -> status 0x0, wait 0x0, marker 0, canario 0xCAFEBABE INTACTO
+  APC de usuario pelo kernel x3 variacoes -> 118/118 inseridas, 118/118 kernel APCs RODARAM dentro,
+    marker 0, canario intacto; MESMA primitiva EXECUTOU em RobloxStudioBeta (marker 0x30435648, valor 0x1234)
+MODULO NOSSO CARREGADO NO ALVO: NENHUM.
+  tasklist /m /fi "PID eq 20060" -> 113 DLLs carregadas; grep de mo-client|hv1_native|bridge|maptest|hv124 = 0
+VM NOSSA NO ALVO: ausente.
+  mo-client.dll = 131584 B, 1 dependencia (KERNEL32), exports HvBoot/HvPmHook/HvTickedNow/HvTicks (sem VM dentro)
+  hv1_native.dll = 1738752 B, 7 dependencias (WINHTTP/WININET/bcrypt/USER32/GDI32/WINMM/KERNEL32), VM Luau estatica dentro
+  (v1.59 ja mediu: linkar GDI no hv1_native derruba o mapper -> imports 216->219, verde=0, host_alive=0)
+MAPPER (instrumento de carga): funciona. V124 RESULT dllmain_retornou=1 sinalizado=1 alive_after=1 exit=0x0;
+  HV127 MAP imports=216 relocs=4090 secoes=6 verde=1; V123BENCH 42/42 checks.
+
+PROXIMO DELTA DERIVADO: (1) primitiva de execucao no alvo (hijack de contexto de thread, em voo);
+(2) carrier da VM in-process: modulo VM-only (Luau+bridge, sem GDI/USER32/WININET), pois o carrier atual
+    com GDI tem o mapper derrubado por medicao.
