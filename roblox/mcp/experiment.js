@@ -350,8 +350,8 @@ function status(id) {
   const cur = stateOf(id);
   if (!cur) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'EXP_DESCONHECIDO', experiment_id: id };
   const gates = GATE.readAll().filter((g) => g.experiment_id === cur.experiment_id);
-  const se = require('./ledger.js').readAll().filter((r) => r.kind === 'side_effect' && (cur.side_effect_refs || []).length
-    && cur.attempts_detail.some((a) => a.attempt_id === r.attempt_id));
+  const attIds = new Set((cur.attempts_detail || []).map((a) => a.attempt_id));
+  const se = require('./ledger.js').readAll().filter((r) => r.kind === 'side_effect' && attIds.has(r.attempt_id));
   return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_experiment', experiment: cur, gates,
     side_effects: se.map((r) => ({ effect: r.effect, attempt_id: r.attempt_id, ts: r.ts, undo_token: r.undo_token || null })),
     orphans: (cur.orphaned_attempts || []).length };
