@@ -19,7 +19,7 @@ class MBI(ctypes.Structure):
                 ('Alignment', w.WORD), ('RegionSize', ctypes.c_size_t),
                 ('State', w.DWORD), ('Protect', w.DWORD), ('Type', w.DWORD)]
 
-def one(h, va, label):
+def one(h, va, label, query_only=False):
     mbi = MBI()
     q = k32.VirtualQueryEx(ctypes.c_void_p(h), ctypes.c_void_p(va), ctypes.byref(mbi), ctypes.sizeof(mbi))
     rec = {'label': label, 'va': '0x%X' % va}
@@ -27,6 +27,8 @@ def one(h, va, label):
         rec['query_err'] = ctypes.get_last_error(); return rec
     rec.update({'base': '0x%X' % (mbi.BaseAddress or 0), 'region': mbi.RegionSize,
                 'state': '0x%X' % mbi.State, 'protect': '0x%X' % mbi.Protect, 'type': '0x%X' % mbi.Type})
+    if query_only:
+        return rec
     old = w.DWORD(0)
     ok = k32.VirtualProtectEx(ctypes.c_void_p(h), ctypes.c_void_p(mbi.BaseAddress), 0x1000, 0x40, ctypes.byref(old))
     rec['protect_rwx'] = bool(ok)
@@ -37,13 +39,15 @@ def one(h, va, label):
         rec['restore'] = bool(k32.VirtualProtectEx(ctypes.c_void_p(h), ctypes.c_void_p(mbi.BaseAddress), 0x1000, old.value, ctypes.byref(back)))
     return rec
 
-def run(pid, pages):
+def run(pid, pages, query_only=False):
     hp = k32.OpenProcess(0x1F0FFF, False, pid)
     if not hp: return {'error': 'OpenProcess', 'err': ctypes.get_last_error()}
-    h = hp; out = {'pid': pid, 'paginas': []}
+    h = hp; out = {'pid': pid, 'query_only': query_only, 'paginas': []}
     try:
         for label, va in pages:
-            out['paginas'].append(one(h, va, label))
+            out['paginas'].append(one(h, va, label, query_only))
+        if query_only:
+            return out
         # controle: pagina privada recem-alocada
         p = k32.VirtualAllocEx(ctypes.c_void_p(h), None, 0x1000, 0x3000, 0x40)
         out['alloc_rwx'] = ('0x%X' % p) if p else None
@@ -56,8 +60,11 @@ def run(pid, pages):
 
 if __name__ == '__main__':
     pid = int(sys.argv[1])
-    pages = [('ntdll_text', 0x7FFEBF7FF000), ('win32u_text', 0x7FFEBCFA1000), ('exe_base', 0x7FF766CA0000 + 0x1000)]
-    for a in sys.argv[2:]:
+    qo = len(sys.argv) > 2 and sys.argv[2] == 'q'
+    rest = sys.argv[3:] if qo else sys.argv[2:]
+    pages = [('ntdll_text', 0x7FFEBF7FF000), ('win32u_text', 0x7FFEBCFA1000),
+             ('win32u_data', 0x7FFEBCFBB000), ('exe_base', 0x7FF766CA0000 + 0x1000)]
+    for a in rest:
         label, va = a.split('=')
         pages.append((label, int(va, 16)))
-    print(json.dumps(run(pid, pages), ensure_ascii=False))
+    print(json.dumps(run(pid, pages, query_only=qo), ensure_ascii=False))
