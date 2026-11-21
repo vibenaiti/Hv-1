@@ -52,10 +52,45 @@ def prot(h, va, new):
 def rel32(src_next, dst):
     return (dst - src_next).to_bytes(4, 'little', signed=True)
 
+class THREADENTRY32(ctypes.Structure):
+    _fields_ = [('dwSize', w.DWORD), ('cntUsage', w.DWORD), ('th32ThreadID', w.DWORD),
+                ('th32OwnerProcessID', w.DWORD), ('tpBasePri', ctypes.c_long),
+                ('tpDeltaPri', ctypes.c_long), ('dwFlags', w.DWORD)]
+
+def suspend_all(pid):
+    """Suspende todas as threads do alvo (janela minima) para escrita atomica do patch."""
+    snap = k32.CreateToolhelp32Snapshot(0x4, 0)
+    if not snap or snap == w.HANDLE(-1).value:
+        return []
+    te = THREADENTRY32(); te.dwSize = ctypes.sizeof(te)
+    ok = k32.Thread32First(w.HANDLE(snap), ctypes.byref(te)); hs = []
+    while ok:
+        if te.th32OwnerProcessID == pid:
+            h = k32.OpenThread(0x0002, False, te.th32ThreadID)  # THREAD_SUSPEND_RESUME
+            if h and k32.SuspendThread(w.HANDLE(h)) != 0xFFFFFFFF:
+                hs.append(h)
+            elif h:
+                k32.CloseHandle(w.HANDLE(h))
+        ok = k32.Thread32Next(w.HANDLE(snap), ctypes.byref(te))
+    k32.CloseHandle(w.HANDLE(snap))
+    return hs
+
+def resume_all(hs):
+    for h in hs:
+        k32.ResumeThread(w.HANDLE(h))
+        k32.CloseHandle(w.HANDLE(h))
+
 def build(marker1, result_slot, marker2, payload_va, stolen, back, stub_va):
     s = b'\x49\xBB' + marker1.to_bytes(8, 'little')      # mov r11, marker1
     s += b'\xBA' + MARK.to_bytes(4, 'little')            # mov edx, MARK
     s += b'\x41\x89\x13'                                 # mov [r11], edx
+    if not payload_va:
+        s += b'\x49\xBB' + marker2.to_bytes(8, 'little')  # modo nocall: so' marca marker2
+        s += b'\x41\xC7\x03\xEF\xBE\xAD\xDE'              # mov dword ptr [r11], 0xDEADBEEF
+        s += stolen
+        off = len(s)
+        s += b'\xE9' + rel32(stub_va + off + 5, back)
+        return s
     # preserva os 4 argumentos do syscall antes de usar rcx/rdx como argumentos do payload
     s += b'\x51\x52' + b'\x41\x50\x41\x51'               # push rcx; push rdx; push r8; push r9
     s += b'\x48\x83\xEC\x08'                             # sub rsp, 8 (alinha p/ call)
@@ -72,7 +107,7 @@ def build(marker1, result_slot, marker2, payload_va, stolen, back, stub_va):
     s += b'\xE9' + rel32(stub_va + off + 5, back)
     return s
 
-def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None):
+def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None, nocall=False):
     global PENDING
     out = {'pid': pid, 'entry': '0x%X' % entry, 'page': '0x%X' % page}
     hp = k32.OpenProcess(0x1F0FFF, False, pid)
@@ -86,14 +121,14 @@ def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None):
         marker1 = page + 0x600
         result_slot = page + 0x620
         marker2 = page + 0x640
-        payload_va = page + 0x700
+        payload_va = 0 if nocall else page + 0x700
         stub_va = page + 0x800
         payload = bytes.fromhex(PAYLOAD_HEX)
         # .data ja' e' PAGE_READWRITE; escreve slots, payload e stub
         zero = b'\x00' * 8
         for slot in (marker1, result_slot, marker2):
             if not write(h, slot, zero): out['error'] = 'WRITE_SLOT'; return out
-        if not write(h, payload_va, payload): out['error'] = 'WRITE_PAYLOAD'; return out
+        if payload_va and not write(h, payload_va, payload): out['error'] = 'WRITE_PAYLOAD'; return out
         st = build(marker1, result_slot, marker2, payload_va, orig, entry + STEAL, stub_va)
         out.update({'marker1': '0x%X' % marker1, 'result_slot': '0x%X' % result_slot,
                     'marker2': '0x%X' % marker2, 'payload_va': '0x%X' % payload_va,
@@ -104,7 +139,11 @@ def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None):
         if not (ok_s and ok_e): out['error'] = 'VIRTUALPROTECT'; return out
         if not write(h, stub_va, st): out['error'] = 'WRITE_STUB'; return out
         patch = b'\xE9' + rel32(entry + 5, stub_va) + b'\x90' * (STEAL - 5)
-        if not write(h, entry, patch): out['error'] = 'WRITE_PATCH'; return out
+        hs = suspend_all(pid)
+        okp = write(h, entry, patch)
+        resume_all(hs)
+        out['threads_suspensas'] = len(hs)
+        if not okp: out['error'] = 'WRITE_PATCH'; return out
         PENDING = {'pid': pid, 'entry': entry, 'orig': orig}
         k32.FlushInstructionCache(ctypes.c_void_p(h), ctypes.c_void_p(entry), STEAL)
         expect = lcg(SEED)
@@ -130,7 +169,11 @@ def run(pid, entry, page, watch_s=300, wait_ms=5000, poke_class=None):
         out['marker2'] = ('0x%X' % m2) if m2 else None
         out['result_slot'] = ('0x%X' % rs) if rs else None
         out['lcg_confere'] = (rs == expect)
+        out['restore_write'] = None
+        hs2 = suspend_all(pid)
         out['restore_write'] = write(h, entry, orig)
+        resume_all(hs2)
+        out['threads_suspensas_restore'] = len(hs2)
         k32.FlushInstructionCache(ctypes.c_void_p(h), ctypes.c_void_p(entry), STEAL)
         out['bytes_depois'] = (read(h, entry, STEAL) or b'').hex()
         out['restaurado'] = out['bytes_depois'] == orig.hex()
@@ -156,8 +199,9 @@ if __name__ == '__main__':
     pid = int(sys.argv[1]); entry = int(sys.argv[2], 16); page = int(sys.argv[3], 16)
     watch = int(sys.argv[4]) if len(sys.argv) > 4 else 300
     poke = sys.argv[5] if len(sys.argv) > 5 else None
+    nocall = len(sys.argv) > 6 and sys.argv[6] == 'nocall'
     try:
-        print(json.dumps(run(pid, entry, page, watch, poke_class=poke), ensure_ascii=False))
+        print(json.dumps(run(pid, entry, page, watch, poke_class=poke, nocall=nocall), ensure_ascii=False))
     finally:
         if PENDING:
             hh = k32.OpenProcess(0x1F0FFF, False, PENDING['pid'])

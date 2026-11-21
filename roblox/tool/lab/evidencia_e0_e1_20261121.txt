@@ -43,3 +43,13 @@ primitiva atual tem probabilidade de crash por aplicacao. Antes de usar como car
      cliente esta em pagina MEM_MAPPED (VirtualProtectEx -> 87), entao exige pagina MEM_PRIVATE;
  (c) patch em funcao FRIA (chamada rara) para reduzir a janela a ~0.
 Nenhuma das tres foi executada no cliente. A proxima sessao escolhe por medicao, nao por tentativa.
+
+[E1-b] MITIGACAO TESTADA E REFUTADA NO CONTROLE (medido depois da secao acima)
+- patch com TODAS as threads do alvo suspensas antes da escrita (suspend_all/resume_all):
+  msgloop pid 5096, 4 threads, 3 suspensas, patch escrito, resume -> marcador nao aparece,
+  restore_write=false (0 threads no restore) e processo morre. Nao salvou.
+- mesmo stub SEM o call ao payload (modo nocall, 48 B: marker1 + marker2=0xDEADBEEF + 8 B roubados):
+  msgloop pid 2588, 3 threads suspensas -> tambem morre, marcador nao aparece.
+Conclusao: o que mata e' o patch de codigo na entrada quente, nao o payload nem o call. No controle a
+entrada e' chamada a cada 1 ms; no cliente o pump ~60 Hz estava bloqueado no syscall. A primitiva
+sobreviveu no cliente por timing, nao por construcao.
