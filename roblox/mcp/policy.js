@@ -15,6 +15,7 @@ const os = require('node:os');
 const TG = require('./target.js');
 const SEC = require('./security.js');
 const LK = require('./locks.js');
+const AR = require('./active_runs.js');
 const TEL = require('./telemetry.js');
 
 const POLICY_VERSION = '1';
@@ -30,10 +31,31 @@ const MODES = ['lab', 'bench', 'production'];
 
 // credenciais de modo: o que cada modo PODE conceder. Config/sessao so' REMOVEM (nunca adicionam).
 const MODE_CAPS = {
-  lab: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'policy_read'],
-  bench: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'policy_read', 'inject', 'exec', 'policy_admin'],
+  lab: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment'],
+  bench: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment', 'inject', 'exec', 'policy_admin'],
   production: ['memory_read', 'observe', 'policy_read'],
 };
+
+// allowlist de rede (E3 #9): fetch so' para host listado; host interno/metadata SEMPRE negado
+const NET_ALLOW_DEFAULT = ['github.com', 'raw.githubusercontent.com', 'gist.githubusercontent.com', 'gitlab.com',
+  'cdn.jsdelivr.net', 'unpkg.com', 'pastebin.com'];
+const NET_BLOCK_RE = /^(localhost|127\.|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?|metadata|instance-data)/i;
+function netAllowlist() {
+  const cfg = localConfig();
+  const list = (cfg && Array.isArray(cfg.net_allowlist) && cfg.net_allowlist.length) ? cfg.net_allowlist : NET_ALLOW_DEFAULT;
+  return list.map((h) => String(h).toLowerCase());
+}
+function hostOf(url) {
+  try { return new URL(String(url)).hostname.toLowerCase(); } catch (e) { return null; }
+}
+function hostAllowed(url) {
+  const h = hostOf(url);
+  if (!h) return { ok: false, code: 'POLICY_HOST_INVALIDO', host: null, url: String(url).slice(0, 200) };
+  if (NET_BLOCK_RE.test(h)) return { ok: false, code: 'POLICY_HOST_FORA_DA_ALLOWLIST', host: h, motivo: 'host interno/metadata bloqueado por padrao' };
+  const list = netAllowlist();
+  const hit = list.some((a) => h === a || h.endsWith('.' + a));
+  return hit ? { ok: true, host: h } : { ok: false, code: 'POLICY_HOST_FORA_DA_ALLOWLIST', host: h, allowlist: list };
+}
 
 // ---------------------------------------------------------------- configuracoes (sessao/config/env)
 let CFG_CACHE = null;
@@ -206,14 +228,24 @@ D.hv_release = def({ risk: 'release', capabilities: ['manifest'], modes: ['lab',
   notes: 'arvore limpa/HEAD publicado sao checados pela propria tool (RELEASE_TREE_SUJA)' });
 D.hv_manifest = def({ risk: 'read', capabilities: ['manifest'], modes: ['lab', 'bench'], default_dry_run: false, dry_run_supported: false,
   rate: { per_minute: 30 }, lock: 'manifest', side_effect: 'manifest.deploy', notes: 'op=write/deploy muda para release (riskOf)' });
-D.hv_fs = def({ risk: 'read', capabilities: ['fs'], modes: ALL, default_dry_run: false, dry_run_supported: false,
-  rate: { per_minute: 120 }, lock: 'fs', side_effect: 'fs.write', notes: 'op=write/delete muda para mutate (riskOf)' });
-D.hv_library = def({ risk: 'read', capabilities: ['fs'], modes: ALL, default_dry_run: false, dry_run_supported: false,
-  rate: { per_minute: 60 }, lock: 'fs', side_effect: 'fs.library', notes: 'fetch/autoload/remove mudam para mutate (riskOf)' });
+D.hv_fs = def({ risk: 'read', capabilities: ['fs', 'fs.write'], modes: ALL, default_dry_run: false, dry_run_supported: true,
+  rate: { per_minute: 120 }, lock: 'fs', side_effect: 'fs.write',
+  notes: 'op=write/delete mudam para mutate (riskOf); write tem dry-run NATIVO (plano) e allowlist; delete e irreversivel' });
+D.hv_library = def({ risk: 'read', capabilities: ['fs', 'network.fetch'], modes: ALL, default_dry_run: false, dry_run_supported: true,
+  rate: { per_minute: 60 }, lock: 'fs', side_effect: 'fs.library', requires: [],
+  notes: 'op=fetch/autoload/remove mudam para mutate (riskOf); fetch exige host na allowlist e tem dry-run de plano' });
 
 // ---- policy admin
 D.hv_policy = def({ risk: 'read', capabilities: ['policy_read'], modes: ALL, default_dry_run: false, dry_run_supported: true,
   rate: { per_minute: 120 }, notes: 'op=quarantine_release muda para mutate (riskOf); em lab devolve plano, em bench executa' });
+
+// ---- E3: experimento, bench gate e superficie
+D.hv_experiment = def({ risk: 'read', capabilities: ['experiment'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 60 }, lock: null, notes: 'orquestrador: create/plan/status/abort sao metadado; op=run dispara a politica REAL da primitiva (que decide modo/risco/lock)' });
+D.hv_bench_gate = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 60 }, lock: null, notes: 'captura read-only + gate pre/post; nao toca o alvo' });
+D.hv_surface = def({ risk: 'read', capabilities: ['memory_read'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 120 }, lock: null, notes: 'VirtualQueryEx + modulos + mitigacoes; read-only (nenhuma escrita no alvo)' });
 
 // riskOf(): risco EFETIVO por args (o mesmo tool pode ser read ou mutate)
 function riskOf(tool, args) {
@@ -271,32 +303,97 @@ function activeQuarantine(tool, targetId) {
     && (!q.target_id || !targetId || q.target_id === targetId)) || null;
 }
 
-// associate(crash) — associa um crash a ULTIMA tentativa registrada no ledger (temporal, nao causal).
-// Grava {kind:'quarantine', association:'temporal', delta_ms, evidence} no arquivo de quarentena.
+// associate(crash) — ASSOCIACAO DETERMINISTICA (E3 #5), nesta ordem:
+//   1. attempt ativo no instante do crash;  2. experimento ativo;  3. lock target:<id> ativo;
+//   4. request_id correlacionado;           5. temporal (fallback, CONFIANCA BAIXA).
+// Contexto ativo -> association "context"/confidence "high". Temporal -> "temporal"/"low".
+// Mais de um candidato no mesmo nivel -> ambiguous:true e NENHUMA quarentena (nada de escolher no chute).
+function quarantineRecord(fields) {
+  const rec = Object.assign({
+    kind: 'quarantine', attempt_id: null, experiment_id: null, tool: null, target_id: null, route_id: null,
+    crash_id: null, bugcheck: null, mechanism: null, association: null, confidence: null, delta_ms: null,
+    evidence: null, candidates: null, requires_review: false, ts: new Date().toISOString(),
+    reason: 'bugcheck associado a tentativa/experimento', note: 'associacao NAO e atribuicao de causa; liberar exige justificativa',
+  }, fields || {});
+  appendJsonl(QUAR_FILE, rec);
+  return rec;
+}
+
 function associate(opts) {
   const o = opts || {};
   const crashTs = Number(o.crash_ts) || Date.now();
-  const L = require('./ledger.js');
-  const all = L.readAll();
-  const candidates = all.filter((r) => (r.kind === 'side_effect' || r.kind === 'attempt')
-    && Number(r.ts) <= crashTs && Number(r.ts) >= crashTs - ASSOC_WINDOW_MS);
-  if (!candidates.length) {
-    return { ok: true, associated: false, reason: 'nenhuma tentativa registrada na janela de ' + Math.round(ASSOC_WINDOW_MS / 60000) + ' min antes do crash', crash_ts: new Date(crashTs).toISOString() };
-  }
-  const last = candidates.reduce((a, b) => (Number(a.ts) >= Number(b.ts) ? a : b));
-  if (activeQuarantine(last.tool, last.target_id)) {
-    return { ok: true, associated: false, reason: 'ja' + ' existe quarentena ativa para ' + last.tool, attempt_id: last.attempt_id };
-  }
-  const rec = {
-    kind: 'quarantine', attempt_id: last.attempt_id || ('att_' + crypto.createHash('sha1').update(String(last.ts)).digest('hex').slice(0, 12)),
-    tool: last.tool || null, target_id: last.target_id || null, route_id: last.route_id || null,
-    crash_id: o.crash_id || null, bugcheck: o.bugcheck || null,
-    association: 'temporal', delta_ms: crashTs - Number(last.ts), evidence: o.evidence || null,
-    ts: new Date().toISOString(), reason: 'bugcheck dentro da janela de observacao apos tentativa',
-    note: 'associacao TEMPORAL — nao e atribuicao de causa; liberar exige justificativa',
+  const targetId = o.target_id || null;
+  const crash = { crash_id: o.crash_id || null, bugcheck: o.bugcheck || null, evidence: o.evidence || null };
+  let EX = null;
+  try { EX = require('./experiment.js'); } catch (e) { EX = null; }
+  const folded = EX ? EX.fold() : { atts: new Map(), exps: new Map() };
+  const atts = [...folded.atts.values()];
+  const exps = [...folded.exps.values()];
+  // match EXATO do alvo: com targetId conhecido, tentativa de outro alvo (ou sem alvo) NAO entra
+  const matchesTarget = (tid) => !targetId || tid === targetId;
+
+  const ambiguous = (mechanism, cands) => {
+    const rec = { kind: 'crash_association', ambiguous: true, mechanism, crash_id: crash.crash_id, bugcheck: crash.bugcheck,
+      target_id: targetId, candidates: cands, ts: new Date().toISOString(),
+      note: 'mais de um candidato no mesmo nivel: quarentena NAO aplicada (sem escolha arbitraria)' };
+    appendJsonl(QUAR_FILE, rec);
+    return { ok: true, associated: false, ambiguous: true, mechanism, quarantine: null,
+      reason: 'ambiguo: ' + cands.length + ' candidatos por ' + mechanism + ' — quarentena nao aplicada', candidates: cands };
   };
-  appendJsonl(QUAR_FILE, rec);
-  return { ok: true, associated: true, quarantine: rec };
+  const byContext = (mechanism, f) => {
+    const rec = quarantineRecord(Object.assign({ mechanism, association: 'context', confidence: 'high' }, crash, f));
+    return { ok: true, associated: true, ambiguous: false, mechanism, association: 'context', confidence: 'high',
+      quarantine: rec, reason: 'contexto ativo (' + mechanism + ')' };
+  };
+
+  // 1. attempt ativo no instante do crash
+  const liveAtts = atts.filter((a) => a.status === 'running' && Number(a.started_ts) <= crashTs && matchesTarget(a.target_id));
+  if (liveAtts.length > 1) return ambiguous('attempt', liveAtts.map((a) => ({ attempt_id: a.attempt_id, experiment_id: a.experiment_id, tool: a.tool, started_at: a.started_at })));
+  if (liveAtts.length === 1) {
+    const a = liveAtts[0];
+    return byContext('attempt', { attempt_id: a.attempt_id, experiment_id: a.experiment_id, tool: a.tool,
+      target_id: a.target_id, delta_ms: crashTs - Number(a.started_ts) });
+  }
+  // 2. experimento ativo
+  const liveExps = exps.filter((e) => e.status === 'running' && matchesTarget(e.target_id));
+  if (liveExps.length > 1) return ambiguous('experiment', liveExps.map((e) => ({ experiment_id: e.experiment_id, name: e.name, risk: e.risk })));
+  if (liveExps.length === 1) {
+    const e = liveExps[0];
+    return byContext('experiment', { experiment_id: e.experiment_id, tool: e.primitive || null, target_id: e.target_id });
+  }
+  // 3. lock target:<id> ativo
+  if (targetId) {
+    const lock = LK.list().locks.find((l) => l.resource === 'target:' + targetId && l.state !== 'stale');
+    if (lock) return byContext('lock', { target_id: targetId, lock_owner: lock.owner, lock_resource: lock.resource,
+      attempt_id: /^att_/.test(String(lock.owner)) ? lock.owner : null });
+  }
+  // 4. request_id correlacionado
+  if (o.request_id) {
+    const a = atts.find((x) => x.request_id === o.request_id || x.attempt_id === o.request_id);
+    if (a) return byContext('request_id', { attempt_id: a.attempt_id, experiment_id: a.experiment_id, tool: a.tool, request_id: o.request_id });
+  }
+  // 5. temporal (fallback): marca LOW e exige revisao; ambiguidade nao gera quarentena
+  const L = require('./ledger.js');
+  const cands = L.readAll().filter((r) => (r.kind === 'side_effect' || r.kind === 'attempt')
+    && Number(r.ts) <= crashTs && Number(r.ts) >= crashTs - ASSOC_WINDOW_MS && matchesTarget(r.target_id));
+  if (!cands.length) {
+    return { ok: true, associated: false, ambiguous: false, mechanism: 'none', quarantine: null,
+      reason: 'nenhuma tentativa registrada na janela de ' + Math.round(ASSOC_WINDOW_MS / 60000) + ' min antes do crash',
+      crash_ts: new Date(crashTs).toISOString() };
+  }
+  const distinct = [...new Set(cands.map((r) => r.attempt_id || ('ts:' + r.ts)))];
+  if (distinct.length > 1) {
+    return ambiguous('temporal', cands.slice(-6).map((r) => ({ attempt_id: r.attempt_id || null, tool: r.tool || null, ts: r.ts })));
+  }
+  const last = cands.reduce((a, b) => (Number(a.ts) >= Number(b.ts) ? a : b));
+  if (activeQuarantine(last.tool, last.target_id)) {
+    return { ok: true, associated: false, ambiguous: false, mechanism: 'temporal', reason: 'ja existe quarentena ativa para ' + last.tool, attempt_id: last.attempt_id };
+  }
+  const rec = quarantineRecord(Object.assign({ mechanism: 'temporal', association: 'temporal', confidence: 'low', requires_review: true,
+    attempt_id: last.attempt_id || null, tool: last.tool || null, target_id: last.target_id || null,
+    route_id: last.route_id || null, delta_ms: crashTs - Number(last.ts) }, crash));
+  return { ok: true, associated: true, ambiguous: false, mechanism: 'temporal', association: 'temporal', confidence: 'low',
+    requires_review: true, quarantine: rec, reason: 'fallback temporal: tentativa ate ' + Math.round(ASSOC_WINDOW_MS / 60000) + ' min antes do crash' };
 }
 
 function releaseQuarantine(attemptId, justification, by) {
@@ -414,6 +511,66 @@ function deny(base, code, extra) {
   return Object.assign({}, base, { decision: base.decision || 'deny', denial_code: code }, extra || {});
 }
 
+// ---------------------------------------------------------------- decision token (E3 #10)
+// Reduz o gap entre explain e execucao: o explain emite um token CURTO (30 s) que carrega o hash do
+// contexto (tool, target_id, modo, args normalizados, risk, policy_version). A execucao revalida; se o
+// contexto mudou, POLICY_DECISION_STALE. O token NAO substitui a decisao final nem dispensa prova/lock/
+// backup/confirm — ele só prova que o plano explicado é o plano executado.
+const TOKEN_TTL_MS = 30 * 1000;
+const TOKEN_DROP = new Set(['decision_token', 'mode', 'run_mode', 'target_id', 'target_touched', 'confirm', 'irreversible_ack']);
+function canonArgs(args) {
+  const a = args || {};
+  const out = {};
+  for (const k of Object.keys(a).sort()) {
+    if (TOKEN_DROP.has(k)) continue;
+    const v = a[k];
+    if (v === undefined) continue;
+    if (typeof v === 'string' && v.length > 256) out[k] = 'sha256:' + crypto.createHash('sha256').update(v).digest('hex');
+    else if (v && typeof v === 'object') out[k] = JSON.parse(JSON.stringify(v));
+    else out[k] = v;
+  }
+  return out;
+}
+function contextHash(o) {
+  const x = o || {};
+  return crypto.createHash('sha256').update([POLICY_VERSION, x.tool || '', x.target_id || '-', x.mode || '-', x.risk || '-',
+    JSON.stringify(canonArgs(x.args))].join('|')).digest('hex');
+}
+function issueDecisionToken(o) {
+  const x = o || {};
+  const iat = Date.now();
+  const ttl = Number.isFinite(x.ttl_ms) ? Number(x.ttl_ms) : TOKEN_TTL_MS;   // ttl_ms so' para teste/ops
+  const exp = iat + ttl;
+  const payload = { t: x.tool, g: x.target_id || null, m: x.mode || null, r: x.risk || null,
+    h: contextHash(x), iat, exp, nonce: crypto.randomBytes(4).toString('hex') };
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', TG.proofKey().key).update(body).digest('base64url');
+  return { decision_token: body + '.' + sig, context_hash: payload.h, ttl_ms: TOKEN_TTL_MS,
+    issued_at: new Date(iat).toISOString(), expires_at: new Date(exp).toISOString() };
+}
+function verifyDecisionToken(token, o) {
+  const x = o || {};
+  const t = String(token || '');
+  const parts = t.split('.');
+  if (parts.length !== 2) return { ok: false, code: 'POLICY_DECISION_TOKEN_INVALIDO', detail: 'formato invalido' };
+  let payload = null;
+  try { payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')); }
+  catch (e) { return { ok: false, code: 'POLICY_DECISION_TOKEN_INVALIDO', detail: 'payload ilegivel' }; }
+  const want = crypto.createHmac('sha256', TG.proofKey().key).update(parts[0]).digest('base64url');
+  const got = parts[1];
+  const sigOk = want.length === got.length && crypto.timingSafeEqual(Buffer.from(want), Buffer.from(got));
+  if (!sigOk) return { ok: false, code: 'POLICY_DECISION_TOKEN_INVALIDO', detail: 'assinatura nao confere' };
+  if (!Number.isFinite(payload.exp) || Date.now() > payload.exp) {
+    return { ok: false, code: 'POLICY_DECISION_STALE', detail: 'token expirado', token: { iat: payload.iat, exp: payload.exp } };
+  }
+  const h = contextHash(x);
+  if (h !== payload.h || payload.t !== x.tool || (payload.g || null) !== (x.target_id || null) || (payload.m || null) !== (x.mode || null)) {
+    return { ok: false, code: 'POLICY_DECISION_STALE', detail: 'contexto mudou desde o explain (tool/target/modo/args)',
+      token_hash: payload.h, context_hash: h, token_tool: payload.t, token_target: payload.g, token_mode: payload.m };
+  }
+  return { ok: true, iat: payload.iat, exp: payload.exp, h: payload.h };
+}
+
 // Intencao de PLANO (dry-run): usada para NAO negar um plano por precondicao de execucao — o plano
 // REPORTA o bloqueio (plan_blockers); so' a execucao real e' negada.
 function dryRunIntent(decl, risk, args, mode) {
@@ -460,6 +617,21 @@ async function decide(ctx) {
   if (missing.length && d.exempt !== 'rollback') {
     return deny(base, 'POLICY_CAPABILITY_MISSING', { reason: 'capability nao concedida neste modo/sessao', missing,
       granted: [...caps].sort(), revoke_hint: 'policy.config.json {revoke:{...}} ou sessao {revoke:{...}}' });
+  }
+  // 3b. allowlist de HOST (fetch/exec_url): nenhum download de host fora da lista, nem de host interno
+  const wantsHost = d.requires.includes('host_allowlist') || (tool === 'hv_library' && args.op === 'fetch') || tool === 'hv_exec_url';
+  if (wantsHost) {
+    if (!args.url) return deny(base, 'POLICY_HOST_INVALIDO', { reason: 'fetch sem url' });
+    const h = hostAllowed(args.url);
+    base.host = { host: h.host, allowed: !!h.ok, allowlist: h.allowlist || null };
+    if (!h.ok) return deny(base, h.code, { reason: 'host nao permitido', host: h.host, allowlist: h.allowlist || null, url: String(args.url).slice(0, 200) });
+  }
+  // 3c. decision token (E3 #10): vincula o explain a ESTA execucao. Nao substitui decisao/lock/prova/backup.
+  if (args.decision_token) {
+    const v = verifyDecisionToken(args.decision_token, { tool, target_id: target && target.target_id, mode: rm.mode, risk, args });
+    if (!v.ok) return deny(base, v.code, { reason: v.detail, token: v.token || null, token_hash: v.token_hash || null,
+      context_hash: v.context_hash || null, destrava: 'refazer hv_policy op=explain e usar o token novo (TTL 30 s)' });
+    base.decision_token = { verified: true, issued_at: v.iat, expires_at: v.exp, context_hash: v.h };
   }
   // 4. rollback/reversao declarados quando ha mutacao
   if ((risk === 'mutate' || risk === 'inject') && d.reversible === false && !d.irreversible_reason) {
@@ -547,22 +719,37 @@ async function decide(ctx) {
       return deny(base, 'POLICY_CRASH_RECENT', { reason: 'primitiva em QUARENTENA por crash associado', quarantined: true, attempt_id: q.attempt_id, quarantine_ts: q.ts, bugcheck: q.bugcheck, release_hint: 'hv_policy op=quarantine_release {attempt_id, justification}' });
     }
   }
-  // 9. suite em voo: lock 'build' (garantia dura, inclusive build fora do MCP) + processos de build medidos.
-  // Ausencia de medicao NAO vira permissao silenciosa: fica registrada em warnings da decisao.
-  if (risk === 'mutate' || risk === 'inject' || risk === 'release') {
+  // 9. suite/build em voo: lock 'build' (duro) + registro de active_runs + compiladores no tasklist.
+  // Deteccao incerta NAO vira permissao: inject/driver negam (POLICY_SUITE_DETECTION_UNCERTAIN); mutate leva warning.
+  if (risk === 'mutate' || risk === 'inject' || risk === 'release' || risk === 'driver') {
     const buildLock = LK.read(LK.fileOf('build'));
     if (buildLock && Number(buildLock.expires_ts) > Date.now() && LK.pidAlive(buildLock.pid)) {
       return deny(base, 'POLICY_SUITE_IN_FLIGHT', { reason: 'lock build ativo: build/suite em voo', holder: buildLock.owner,
-        remaining_ms: Math.max(0, Number(buildLock.expires_ts) - Date.now()) });
+        resource: 'build', remaining_ms: Math.max(0, Number(buildLock.expires_ts) - Date.now()) });
     }
-    let suites = c.injected && c.injected.suites;
-    if (!suites) {
-      try { suites = SEC.collectSuites(c.ctl || null, c.tasklist_rows || [], Date.now()); } catch (e) { suites = { n: null, active: [], error: String((e && e.message) || e) }; }
+    let det = c.injected && c.injected.suites;
+    if (!det) {
+      try { det = AR.detect({ rows: c.tasklist_rows || [] }); }
+      catch (e) { det = { detection: 'partial', n_active: null, active: [], compilers: [], error: String((e && e.message) || e).slice(0, 120) }; }
     }
-    if (suites && Number(suites.n) > 0) {
-      return deny(base, 'POLICY_SUITE_IN_FLIGHT', { reason: 'build/suite em voo: alvo e artefatos nao sao confiaveis agora', active: suites.active });
+    const nRuns = Number(det && det.n_active);
+    const compilers = (det && det.compilers) || [];
+    if ((Number.isFinite(nRuns) && nRuns > 0) || compilers.length > 0) {
+      const first = (det.active || [])[0] || null;
+      return deny(base, 'POLICY_SUITE_IN_FLIGHT', {
+        reason: nRuns > 0 ? 'execucao ativa registrada (build/test/experiment)' : 'processo compilador ativo no tasklist (build manual)',
+        run_id: first ? first.run_id : null, pid: first ? first.pid : (compilers[0] ? compilers[0].pid : null),
+        command: first ? first.command : (compilers.map((c2) => c2.image).join(',') || null),
+        remaining_ms: first ? first.remaining_ms : null, runs: det.active || [], compilers, detection: det.detection });
     }
-    if (suites && suites.n === null) base.warnings = (base.warnings || []).concat(['suite_check_unmeasured']);
+    const uncertain = !det || det.detection === 'partial' || !Number.isFinite(nRuns);
+    if (uncertain) {
+      if (risk === 'inject' || risk === 'driver') {
+        return deny(base, 'POLICY_SUITE_DETECTION_UNCERTAIN', { reason: 'nao foi possivel medir build/suite em voo com confianca',
+          detection: det ? det.detection : 'unavailable', sources: det && det.sources ? det.sources : null });
+      }
+      base.warnings = (base.warnings || []).concat(['suite_detection_partial']);
+    }
   }
   // 10. dry-run SO' para mutacao de verdade (mutate/inject/driver). read/observe/release nao tem dry-run.
   const mutating = (risk === 'mutate' || risk === 'inject' || risk === 'driver');
@@ -620,27 +807,27 @@ async function decide(ctx) {
     }
   }
 
-  // 15. lock
+  // 15. lock — o DONO e' o attempt_id (a tentativa aparece no lock); request_id fica como correlacao
   const resource = d.lock ? lockResourceFor(tool, risk, base.target_id, args) : null;
+  base.attempt_id = 'att_' + crypto.createHash('sha1').update(tool + '|' + (base.target_id || '-') + '|' + (c.request_id || '') + '|' + Date.now()).digest('hex').slice(0, 12);
   if (resource) {
     if (c.simulate) {
       base.lock = { resource, acquired: false, simulated: true };
       base.required_actions.push('lock:' + resource);
     } else {
-      const owner = c.request_id || ('pol-' + process.pid);
-      const got = LK.acquire(resource, { owner, meta: { tool, risk, mode: rm.mode }, ttl_ms: c.lock_ttl_ms });
+      const owner = c.request_id || base.attempt_id;
+      const got = LK.acquire(resource, { owner, meta: { tool, risk, mode: rm.mode, attempt_id: base.attempt_id }, ttl_ms: c.lock_ttl_ms });
       if (!got.ok) {
         return deny(base, 'POLICY_LOCK_HELD', { reason: 'recurso ocupado por outra execucao', resource,
           holder: got.owner, holder_pid: got.pid, since: got.since, remaining_ms: got.remaining_ms, ttl_ms: got.ttl_ms });
       }
       base.lock = { resource, acquired: true, owner, ttl_ms: got.ttl_ms, expires_at: got.expires_at };
-      TEL.emit('lock_acquire', { resource, owner, tool, risk, mode: rm.mode, ttl_ms: got.ttl_ms, expires_at: got.expires_at, audit_ref });
+      TEL.emit('lock_acquire', { resource, owner, tool, risk, mode: rm.mode, ttl_ms: got.ttl_ms, expires_at: got.expires_at, audit_ref, attempt_id: base.attempt_id });
     }
   }
 
   base.decision = 'allow';
   base.reason = 'POLICY_ALLOW_' + risk.toUpperCase() + '_' + rm.mode.toUpperCase();
-  base.attempt_id = 'att_' + crypto.createHash('sha1').update(tool + '|' + (base.target_id || '-') + '|' + (c.request_id || '') + '|' + Date.now()).digest('hex').slice(0, 12);
   return base;
 }
 
@@ -676,7 +863,9 @@ function audit(decision, extra) {
 
 module.exports = {
   POLICY_VERSION, RISK_LEVELS, MODES, MODE_CAPS, AUDIT_FILE, QUAR_FILE, RATE_FILE, CONFIG_FILE, SESSION_FILE,
-  QUAR_TTL_MS, ASSOC_WINDOW_MS, D, declOf, describeAll, riskOf, resolveMode, capabilitiesFor, decide,
-  lockResourceFor, audit, quarantineState, activeQuarantine, associate, releaseQuarantine,
-  checkRate, recentBugcheck, limitOf, maxOf, _internals: { MEM_RATE, CFG_CACHE: () => CFG_CACHE, resetCfg: () => { CFG_CACHE = null; SESS_CACHE = { mtime: 0, value: null }; } },
+  QUAR_TTL_MS, ASSOC_WINDOW_MS, TOKEN_TTL_MS, D, declOf, describeAll, riskOf, resolveMode, capabilitiesFor, decide,
+  lockResourceFor, audit, quarantineState, activeQuarantine, associate, releaseQuarantine, quarantineRecord,
+  checkRate, recentBugcheck, limitOf, maxOf,
+  issueDecisionToken, verifyDecisionToken, contextHash, canonArgs, hostAllowed, netAllowlist, hostOf,
+  _internals: { MEM_RATE, CFG_CACHE: () => CFG_CACHE, resetCfg: () => { CFG_CACHE = null; SESS_CACHE = { mtime: 0, value: null }; } },
 };

@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.7.0' };
+const SERVER = { name: 'hv2', version: '2.8.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -37,8 +37,20 @@ const MAN = require('./manifest.js');  // v1.60 E1: manifesto/deploy completo
 const POL = require('./policy.js');    // v1.61 E2: taxonomia de risco + decide() antes de executar
 const LK = require('./locks.js');      // v1.61 E2: locks por recurso (target/build/listener/ledger/...)
 const MUT = require('./mutate.js');    // v1.61 E2: dry-run -> backup -> escrita -> side effect -> undo
+const EXP = require('./experiment.js'); // v1.62 E3: experimento como entidade (plano -> attempt -> gates)
+const BGT = require('./bench_gate.js'); // v1.62 E3: bench gate pre/post (inject|driver obrigatorio)
+const SURF = require('./surface.js');   // v1.62 E3: superficie do alvo (regioes/modulos/mitigacoes)
+const AR = require('./active_runs.js'); // v1.62 E3: registro de execucao ativa (build/test/experiment)
 const BIG = 48 * 1024;          // acima disto: grava arquivo e devolve preview
 const CAP_DEFAULT = 64;
+// E3 #9: allowlist de filesystem (escrita/delete) e teto de tamanho. Resolve .. e exige prefixo.
+const FS_ALLOW = (process.env.HV2_FS_ALLOWLIST || [FSROOT, OUTDIR].join(';')).split(';').filter(Boolean);
+const FS_MAX_BYTES = Number(process.env.HV2_FS_MAX_BYTES || 4 * 1024 * 1024);
+function fsPathOf(p) { return path.resolve(FSROOT, String(p || '').replace(/^[\\/]+/, '')); }
+function fsAllowed(p) {
+  const r = path.resolve(p).toLowerCase();
+  return FS_ALLOW.some((d) => { const dd = path.resolve(d).toLowerCase(); return r === dd || r.startsWith(dd + path.sep); });
+}
 
 // ---------------------------------------------------------------- transporte
 function send(msg) { process.stdout.write(JSON.stringify(msg) + '\n'); }
@@ -228,10 +240,11 @@ const TOOLS = [
       build_hash: { type: 'string' },
       proof: { type: 'object', description: '{n, how, evidence} - sem isso REFUTED nao grava' },
     }, ['op']),
-  T('hv_place_run', 'Entrega pelo LUGAR via StudioMCP: autora Script (mode=server) ou LocalScript (mode=client) com o FONTE do arquivo, roda o play, coleta o evento do listener, poe sha_src==sha_readback e limpa. Recusa com ERROR_LISTENER_MORTO antes de rodar se o listener estiver morto (nunca events=0 por instrumento).',
+  T('hv_place_run', 'Entrega pelo LUGAR via StudioMCP: autora Script (run_mode=server) ou LocalScript (run_mode=client) com o FONTE do arquivo, roda o play, coleta o evento do listener, poe sha_src==sha_readback e limpa. Recusa com ERROR_LISTENER_MORTO antes de rodar se o listener estiver morto (nunca events=0 por instrumento).',
     {
       script: { type: 'string', description: 'arquivo .lua a autorar' },
-      mode: { type: 'string', enum: ['server', 'client'], default: 'server' },
+      run_mode: { type: 'string', enum: ['server', 'client'], default: 'server', description: 'ONDE o script roda (server=Script, client=LocalScript). NAO e o modo de politica' },
+      mode: { type: 'string', enum: ['server', 'client'], description: 'DEPRECADO: use run_mode (E3 #8). Emite warning na telemetria' },
       also_server: { type: 'string', description: 'segundo script (relay) em ServerScriptService' },
       wait_s: { type: 'integer', default: 20 },
       console_grep: { type: 'string' },
@@ -257,8 +270,9 @@ const TOOLS = [
     { no_build: { type: 'boolean', default: true }, notes_only: { type: 'boolean', default: false }, timeout_ms: { type: 'integer' } }),
   T('hv_release', 'Monta a secao de binarios (sha256 REAL de cada binario do disco) para a nota da versao. tree suja -> RELEASE_TREE_SUJA com a lista; HEAD != origin/main -> RELEASE_HEAD_NAO_PUBLICADO. write=true grava na nota.',
     { version: { type: 'string' }, notes: { type: 'string' }, write: { type: 'boolean', default: false } }),
-  T('hv_selftest', 'SELFTEST do servidor: positivo (declarada + schema + handler roteavel) e NEGATIVO por tool (chamada real recusada com erro nomeado; caso derivado do schema garante um negativo por tool). mode=schema (default, offline) ou live.',
-    { mode: { type: 'string', enum: ['schema', 'live'], default: 'schema' } }),
+  T('hv_selftest', 'SELFTEST do servidor: positivo (declarada + schema + handler roteavel) e NEGATIVO por tool (chamada real recusada com erro nomeado; caso derivado do schema garante um negativo por tool). run_mode=schema (default, offline) ou live. mode= e DEPRECADO (use run_mode).',
+    { run_mode: { type: 'string', enum: ['schema', 'live'], default: 'schema', description: 'schema=offline, live=com alvo. NAO e o modo de politica' },
+      mode: { type: 'string', enum: ['schema', 'live'], description: 'DEPRECADO: use run_mode (E3 #8)' } }),
   T('hv_where', 'ESTADO PARA COMECAR em UMA chamada (antes eram 3): sessao (pid/base/build/sid/dm/age_s) + cadeia do DataModel + offsets vivos/refutados da build + proximo_passo.'),
   T('hv_see', 'Alias de leitura com texto por default: bytes de VA como string (n=64).', { va: { type: 'string' }, n: { type: 'integer', default: 64 }, as_text: { type: 'boolean', default: true } }, ['va']),
   T('hv_look', 'Alias de mapa: protmap agregado por (State,Type,Protect) em MB.', { free: { type: 'boolean' }, min_mb: { type: 'integer' } }),
@@ -287,6 +301,18 @@ const TOOLS = [
     { op: { type: 'string', enum: ['list', 'release', 'renew'], default: 'list' },
       resource: { type: 'string' }, owner: { type: 'string' }, ttl_ms: { type: 'integer' },
       admin: { type: 'boolean', default: false }, justification: { type: 'string' } }),
+  // ---- v1.62 E3: experimento, bench gate, superficie
+  T('hv_experiment', 'EXPERIMENTO como entidade: op=create {name,hypothesis,target_id,mode,risk,primitive,max_attempts} -> exp_...; op=plan {experiment_id} (politica decide e grava o plano APROVADO); op=run {experiment_id,tool,args} (attempt_id criado ANTES, lock com dono=attempt, bench gate OBRIGATORIO para risk inject|driver, side effect, gates e veredito); op=status/list/abort/reap. Experimento sem target_id, sem plano allow ou com plano expirado NAO executa.',
+    { op: { type: 'string', enum: ['create', 'plan', 'run', 'status', 'list', 'abort', 'reap'], default: 'status' },
+      experiment_id: { type: 'string' }, name: { type: 'string' }, hypothesis: { type: 'string' },
+      risk: { type: 'string', enum: ['inject', 'driver', 'mutate'] }, primitive: { type: 'string' },
+      route_id: { type: 'string' }, max_attempts: { type: 'integer' }, tool: { type: 'string' }, args: { type: 'object' },
+      gate: { type: 'string', enum: ['auto', 'on', 'off'], default: 'auto' }, reason: { type: 'string' } }),
+  T('hv_bench_gate', 'BENCH GATE pre|post de experimento: captura target_id, prova, cliente, uptime, boot id, sha256 do binario, minidumps, bugchecks, drivers, listener, locks, suites em voo, hashes de artefatos e disco; no pos compara por DELTA. Novo minidump/bugcheck -> fail; cliente morto/boot trocado/binario trocado -> blocked. Obrigatorio para risk inject|driver.',
+    { op: { type: 'string', enum: ['pre', 'post', 'capture', 'list'], default: 'capture' },
+      experiment_id: { type: 'string' }, attempt_id: { type: 'string' }, pre_gate_id: { type: 'string' } }),
+  T('hv_surface', 'SUPERFICIE DO ALVO (read-only): mitigacoes efetivas (CFG/ACG/CIG/DEP/ASLR, basis measured|unavailable), regioes via VirtualQueryEx (base/size/state/protect/type), regioes writable+executable, modulos carregados, assinatura do exe e estatisticas de heap (proxy private+commit+rw). Nao escreve no alvo.',
+    { max_regions: { type: 'integer', default: 400 }, filter: { type: 'string', enum: ['all', 'commit', 'rwx', 'writable', 'exec'], default: 'all' } }),
 ];
 
 // v1.60 E1: TODA tool aceita target_id opcional (e todo retorno traz target_id/target_present).
@@ -294,17 +320,35 @@ const TOOLS = [
 // Injetado no schema para nao quebrar a validacao ARG_NAO_DECLARADO. Excecao: tool que JA' tem `mode`
 // com outro significado (hv_selftest: schema|live) mantem o seu — o modo operacional vem do ambiente.
 const MODE_ARG_TOOLS = new Set();
+// E3 #8: tools com `mode` PROPRIO (server|client, schema|live) usam `run_mode`; `mode` antigo segue aceito
+// com warning de deprecacao. O modo de POLITICA nunca vem desses argumentos.
+const RUN_MODE_TOOLS = new Set(['hv_place_run', 'hv_selftest']);
+function runModeOf(name, a) {
+  const arg = a || {};
+  if (!RUN_MODE_TOOLS.has(name)) return { value: arg.mode, deprecated: false, source: 'mode' };
+  if (arg.run_mode !== undefined && arg.run_mode !== null && arg.run_mode !== '') return { value: arg.run_mode, deprecated: false, source: 'run_mode' };
+  if (arg.mode !== undefined && arg.mode !== null && arg.mode !== '') return { value: arg.mode, deprecated: true, source: 'mode(deprecado)' };
+  return { value: undefined, deprecated: false, source: 'default' };
+}
 for (const t of TOOLS) {
   t.inputSchema.properties.target_id = { type: 'string',
     description: 'opcional: exige que a tool rode NESTE alvo (tgt_...); divergencia -> ERROR_TARGET_MISMATCH' };
+  t.inputSchema.properties.decision_token = { type: 'string',
+    description: 'opcional: token do hv_policy op=explain (TTL 30 s) que vincula o plano explicado a ESTA execucao; contexto diferente -> POLICY_DECISION_STALE' };
   const own = t.inputSchema.properties.mode;
-  if (own && Array.isArray(own.enum) && !own.enum.includes('lab')) continue;   // mode proprio (hv_selftest)
+  if (own && Array.isArray(own.enum) && !own.enum.includes('lab')) continue;   // mode proprio (run_mode)
   t.inputSchema.properties.mode = { type: 'string', enum: ['lab', 'bench', 'production'],
     description: 'opcional: modo de operacao DESTA chamada (sobrepoe sessao/env/config). Sem modo explicito, o servidor usa sessao > HV2_MODE > policy.config.json (default lab = dry-run em mutacao)' };
   MODE_ARG_TOOLS.add(t.name);
 }
+// tools com run_mode proprio: `mode` antigo entra no schema SEM default (compat) e o handler avisa
+for (const n of RUN_MODE_TOOLS) {
+  const t = TOOLS.find((x) => x.name === n);
+  if (t && t.inputSchema.properties.mode) delete t.inputSchema.properties.mode.default;
+}
 for (const [name, extra] of Object.entries({
   hv_mem_write: ['dry_run'], hv_place_run: ['dry_run'], hv_ui_delta: ['dry_run'], hv_restore: ['dry_run'],
+  hv_fs: ['dry_run'], hv_library: ['dry_run'],
   hv_inject: ['dry_run', 'irreversible_ack'], hv_write: ['dry_run', 'irreversible_ack'], hv_poke: ['dry_run', 'irreversible_ack'],
   hv_exec: ['dry_run', 'irreversible_ack'], hv_run: ['dry_run', 'irreversible_ack'], hv_exec_file: ['dry_run', 'irreversible_ack'],
   hv_exec_url: ['dry_run', 'irreversible_ack'], hv_test_run: ['dry_run', 'irreversible_ack'],
@@ -352,13 +396,21 @@ async function library(a) {
   }
   if (a.op === 'fetch') {
     if (!a.url) return { ok: false, error: 'url obrigatoria' };
+    const h = POL.hostAllowed(a.url);
+    if (!h.ok) return { ok: false, exit: 3, verdict: 'sem_premissa', error: h.code, host: h.host, allowlist: h.allowlist || null };
     const base = (a.name || a.url.split('/').pop() || 'script').split('?')[0];
     const fname = /\.(lua|luau)$/i.test(base) ? base : base + '.lua';
     try {
       const body = await httpGet(a.url);
+      const MAX = 2 * 1024 * 1024;
+      if (body.length > MAX) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_FETCH_TAMANHO', bytes: body.length, max_bytes: MAX };
+      const text = body.toString('utf8');
+      if (/[\x00-\x08\x0e-\x1f]/.test(text.slice(0, 4096))) {
+        return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_FETCH_CONTEUDO_BINARIO', bytes: body.length };
+      }
       const out = path.join(LIB, fname);
-      fs.writeFileSync(out, body);
-      return { ok: true, file: out, bytes: body.length };
+      fs.writeFileSync(out, text);
+      return { ok: true, file: out, bytes: body.length, host: h.host, sha256: MUT.sha256Text(text) };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e), url: a.url };
     }
@@ -520,7 +572,16 @@ const PRIM = {
     if ((a.action || 'status') === 'status') args.push('--status');
     if (a.repo) args.push('--repo', String(a.repo));
     if (a.script) args.push('--script', String(a.script));
-    return ctl(args, 30000);
+    const r = ctl(args, 30000);
+    // E3 #6: canon start entra no registro de execucao ativa com o PID real da suite (pid vivo = run ativo)
+    if (r && r.pid && r.running === true && (a.action || 'status') === 'start') {
+      AR.start({ run_id: 'run_canon_' + r.pid, pid: r.pid, resource: 'build',
+        command: 'canon ' + String(a.script || 'scripts/run_tests.sh'), lock_ref: 'build' });
+    }
+    if (r && r.pid && r.running === false && r.finished === true) {
+      AR.finish('run_canon_' + r.pid, { exit_code: Number.isFinite(r.suite_exit) ? r.suite_exit : null, status: 'finished' });
+    }
+    return r;
   },
 };
 
@@ -704,21 +765,31 @@ const NEW = {
     for (const r of all) fam[r.family] = (fam[r.family] || 0) + 1;
     return { ok: true, exit: 0, verdict: 'ok', rotas: fam, n: all.length, sementes: 8, limite: L.N_ROTA, ledger: L.FILE };
   },
-  hv_place_run: (a) => SST.placeRun(a),
+  hv_place_run: (a) => SST.placeRun(withRunModeArg('hv_place_run', a)),
   hv_place_clean: (a) => SST.placeClean(a),
   hv_listener: (a) => SST.listenerCall(a),
   hv_listener_restart: (a) => SST.listenerRestart(a),
   hv_ui_delta: (a) => SST.uiDelta(a),
-  hv_verify: (a) => SST.verify(a),
+  hv_verify: (a) => withRun('test', 'hv_verify notes_only=' + (a.notes_only === true), 'build', async () => SST.verify(a)),
   hv_release: (a) => SST.release(a),
-  hv_selftest: (a) => ST.run(a),
+  hv_selftest: (a) => ST.run(withRunModeArg('hv_selftest', a)),
   hv_target: () => targetNow(),
-  hv_crash_analyze: (a) => CA.analyze(a),
+  hv_crash_analyze: (a) => CA.analyze(Object.assign({}, a, { target_id: (currentTargetCached() || {}).target_id || null })),
   hv_manifest: (a) => manifestOp(a),
   hv_telemetry: (a) => telemetryView(a),
   hv_policy: (a) => policyTool(a),
   hv_locks: (a) => locksTool(a),
+  hv_experiment: (a) => experimentTool(a),
+  hv_bench_gate: (a) => benchGateTool(a),
+  hv_surface: (a) => surfaceTool(a),
 };
+
+// E3 #8: mapeia run_mode -> o argumento interno que o handler espera (mode server|client / schema|live)
+function withRunModeArg(name, a) {
+  const rm = runModeOf(name, a);
+  if (rm.value === undefined) return a;
+  return Object.assign({}, a, { mode: rm.value });
+}
 
 // ---------------------------------------------------------------- v1.61 E2: hv_policy / hv_locks
 async function policyTool(a) {
@@ -739,6 +810,8 @@ async function policyTool(a) {
       session: { file: POL.SESSION_FILE, exists: !!sess, mode: sess ? sess.mode : null },
       env: { HV2_MODE: process.env.HV2_MODE || null },
       n_tools: POL.describeAll().length,
+      net_allowlist: POL.netAllowlist(),
+      fs_allowlist: FS_ALLOW,
       tools: POL.describeAll(),
       note: 'a decisao REAL de uma chamada esta em policy.decision/audit_ref da resposta dela; aqui e o contrato declarado',
     };
@@ -751,8 +824,12 @@ async function policyTool(a) {
       proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
       ctl, tasklist_rows: tasklistRowsCached() });
     POL.audit(dec, { simulate: true, executed: false });
+    const tok = dec.decision === 'allow'
+      ? POL.issueDecisionToken({ tool: arg.tool, target_id: target && target.target_id, mode: dec.mode, risk: dec.risk, args: simArgs })
+      : null;
     return Object.assign({ ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op, simulated: true, executed: false,
-      target_touched: false, note: 'SIMULACAO: nada foi executado, nenhum lock foi pego, nenhuma cota consumida' }, dec);
+      target_touched: false, note: 'SIMULACAO: nada foi executado, nenhum lock foi pego, nenhuma cota consumida' },
+      tok || {}, dec);
   }
   if (op === 'quarantine_list') {
     const q = POL.quarantineState();
@@ -852,6 +929,114 @@ function manifestOp(a) {
     ok ? {} : { error: (r.errors[0] || {}).code || 'MANIFESTO_FALHOU', n_errors: (r.errors || []).length });
 }
 
+// ---------------------------------------------------------------- v1.62 E3: experimento / gate / superficie
+async function experimentTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'status';
+  const rid = (TEL.context() && TEL.context().request_id) || null;
+  const target = currentTargetCached();
+  if (op === 'create') {
+    return EXP.create({ name: arg.name, hypothesis: arg.hypothesis, target_id: arg.target_id,
+      mode: arg.mode || POL.resolveMode({}).mode, risk: arg.risk, primitive: arg.primitive || arg.tool || null,
+      route_id: arg.route_id, max_attempts: arg.max_attempts });
+  }
+  if (op === 'plan') {
+    if (!arg.experiment_id) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'EXP_ID_OBRIGATORIO' };
+    const exp = EXP.stateOf(arg.experiment_id);
+    if (!exp) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'EXP_DESCONHECIDO', experiment_id: arg.experiment_id };
+    const toolName = exp.primitive || (exp.risk === 'inject' ? 'hv_inject' : null);
+    if (!toolName) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'EXP_PRIMITIVE_OBRIGATORIO',
+      motivo: 'risk=' + exp.risk + ' sem primitiva declarada: informe primitive no create' };
+    const dec = await POL.decide({ tool: toolName, args: {}, mode: exp.mode, target,
+      proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
+      ctl, tasklist_rows: tasklistRowsCached() });
+    POL.audit(dec, { tool: 'hv_experiment', action: 'plan', experiment_id: exp.experiment_id, simulated: true });
+    return EXP.plan(exp.experiment_id, dec);
+  }
+  if (op === 'run') {
+    if (!arg.experiment_id) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'EXP_ID_OBRIGATORIO' };
+    const exp = EXP.stateOf(arg.experiment_id);
+    if (!exp) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'EXP_DESCONHECIDO', experiment_id: arg.experiment_id };
+    const toolName = arg.tool || exp.primitive;
+    if (!toolName) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'EXP_TOOL_OBRIGATORIO' };
+    let lh = null;
+    try { lh = await SST.listenerHealth(); } catch (e) { lh = null; }
+    return EXP.run({ experiment_id: exp.experiment_id, tool: toolName, args: arg.args || {}, gate: arg.gate,
+      target, decl: POL.declOf(toolName), listener: lh, rows: tasklistRowsCached(),
+      client_ready: !!(target && target.target_present), client_place: null,
+      decide: async (o) => {
+        const d = await POL.decide({ tool: o.tool, args: o.args || {}, mode: o.mode, request_id: o.request_id, target: o.target,
+          proof: o.target ? L.proofOf(sessFast(), Date.now(), { target: o.target }) : null, ctl, tasklist_rows: tasklistRowsCached() });
+        POL.audit(d, { tool: 'hv_experiment', action: 'run', experiment_id: exp.experiment_id, attempt_id: o.request_id });
+        return d;
+      } });
+  }
+  if (op === 'status') {
+    if (!arg.experiment_id) return Object.assign({ ok: true, exit: 0, verdict: 'ok', tool: 'hv_experiment' },
+      { experiments: EXP.list().map((e) => ({ experiment_id: e.experiment_id, name: e.name, status: e.status, verdict: e.verdict,
+        risk: e.risk, mode: e.mode, target_id: e.target_id, n_attempts: e.n_attempts, created_at: e.created_at })), orphans: EXP.orphans().length });
+    return EXP.status(arg.experiment_id);
+  }
+  if (op === 'list') return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_experiment', n: EXP.list().length, experiments: EXP.list() };
+  if (op === 'abort') return EXP.abort(arg.experiment_id, arg.reason, { admin: arg.admin === true });
+  if (op === 'reap') return EXP.reap();
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'OP_DESCONHECIDA', op };
+}
+
+async function benchGateTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'capture';
+  const target = currentTargetCached();
+  let lh = null;
+  try { lh = await SST.listenerHealth(); } catch (e) { lh = null; }
+  const common = { target, listener: lh, rows: tasklistRowsCached(),
+    client_ready: !!(target && target.target_present), client_place: null };
+  if (op === 'capture') {
+    const snap = await BGT.capture(common);
+    return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_gate', op: 'capture', captured: snap };
+  }
+  if (op === 'pre') {
+    return Object.assign({ tool: 'hv_bench_gate' }, await BGT.run(Object.assign({ phase: 'pre',
+      experiment_id: arg.experiment_id || null, attempt_id: arg.attempt_id || null }, common)));
+  }
+  if (op === 'post') {
+    let pre = null;
+    if (arg.pre_gate_id) {
+      const rec = BGT.readAll().find((g) => g.gate_id === arg.pre_gate_id);
+      pre = rec ? rec.captured : null;
+      if (!pre) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'GATE_PRE_DESCONHECIDO', pre_gate_id: arg.pre_gate_id };
+    } else if (arg.attempt_id) {
+      const rec = BGT.forAttempt(arg.attempt_id).find((g) => g.phase === 'pre');
+      pre = rec ? rec.captured : null;
+    }
+    if (!pre) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'GATE_PRE_OBRIGATORIO',
+      hint: 'informe pre_gate_id ou attempt_id com gate pre registrado' };
+    return Object.assign({ tool: 'hv_bench_gate' }, await BGT.run(Object.assign({ phase: 'post', pre,
+      experiment_id: arg.experiment_id || null, attempt_id: arg.attempt_id || null }, common)));
+  }
+  if (op === 'list') {
+    const all = BGT.readAll();
+    return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_gate', n: all.length,
+      gates: all.slice(-40).map((g) => ({ gate_id: g.gate_id, phase: g.phase, experiment_id: g.experiment_id,
+        attempt_id: g.attempt_id, verdict: g.verdict, blockers: (g.blockers || []).map((b) => b.code), ts: g.ts })) };
+  }
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'OP_DESCONHECIDA', op };
+}
+
+async function surfaceTool(a) {
+  const arg = a || {};
+  return SURF.surface({ target: currentTargetCached(), max_regions: arg.max_regions, filter: arg.filter });
+}
+
+// execucao registrada (E3 #6): build/test/experiment que passa pelo MCP aparece em active_runs
+async function withRun(resource, command, lockRef, fn) {
+  const run = AR.start({ resource, command, lock_ref: lockRef || null, pid: process.pid, parent_pid: process.ppid });
+  let rc = null, err = null;
+  try { const out = await fn(); rc = out && Number.isFinite(out.exit) ? out.exit : (out && out.ok === false ? 1 : 0); return out; }
+  catch (e) { err = String((e && e.message) || e); throw e; }
+  finally { AR.finish(run.run_id, { exit_code: rc, status: err ? 'failed' : (rc === 0 ? 'finished' : 'failed') }); }
+}
+
 function resolveHandler(name) {
   if (PRIM[name]) return PRIM[name];
   if (NEW[name]) return NEW[name];
@@ -936,6 +1121,26 @@ function dryRunPlan(name, a, dec, target) {
     p.policy = policySummary(dec);
     return p;
   }
+  if (name === 'hv_fs' && a.op === 'write') {
+    const p = fsPathOf(a.path);
+    const bytes = Buffer.byteLength(a.data === undefined || a.data === null ? '' : String(a.data));
+    const allowed = fsAllowed(p);
+    return { tool: name, dry_run: true, applied: false, target_touched: false, target_id: dec.target_id || null,
+      would_write: { path: p, bytes, mode: 'utf8', allowed, max_bytes: FS_MAX_BYTES, within_allowlist: allowed },
+      requires: ['allowlist', 'size<=max_bytes'], rollback: 'hv_fs op=delete (sem lixo fora da allowlist)',
+      blockers: allowed && bytes <= FS_MAX_BYTES ? [] : [allowed ? 'POLICY_FS_TAMANHO' : 'POLICY_FS_FORA_DA_ALLOWLIST'],
+      steps: ['dry-run: NADA foi escrito', 'executar exige dry_run=false + mode=bench'],
+      policy: policySummary(dec) };
+  }
+  if (name === 'hv_library' && a.op === 'fetch') {
+    const h = POL.hostAllowed(a.url);
+    return { tool: name, dry_run: true, applied: false, target_touched: false, target_id: dec.target_id || null,
+      would_fetch: { url: String(a.url || '').slice(0, 300), host: h.host, allowed: !!h.ok, allowlist: h.allowlist || null,
+        max_bytes: 2 * 1024 * 1024, timeout_ms: 15000, dest: path.join(SCRIPTS, 'library') },
+      requires: ['host_allowlist', 'size<=2MiB'], blockers: h.ok ? [] : [h.code],
+      steps: ['dry-run: NADA foi baixado', 'executar exige dry_run=false + mode=bench'],
+      policy: policySummary(dec) };
+  }
   return staticPlan(name, a, dec, target);
 }
 
@@ -979,6 +1184,10 @@ async function callToolImpl(name, a) {
     }
   }
   // E2: DECISAO DE POLITICA antes de qualquer efeito. allow -> executa; dry_run -> plano; resto -> erro nomeado.
+  const rmArg = runModeOf(name, a);
+  const dep = rmArg.deprecated ? { arg: 'mode', use: 'run_mode', value: rmArg.value,
+    motivo: 'mode= neste tool e o modo de EXECUCAO, nao o de politica; renomeado para run_mode (E3 #8)' } : null;
+  if (dep) TEL.emit('deprecation', { tool: name, deprecated_arg: 'mode', use: 'run_mode', value: rmArg.value });
   const target = currentTargetCached();
   const reqId = (TEL.context() && TEL.context().request_id) || null;
   let dec;
@@ -992,12 +1201,13 @@ async function callToolImpl(name, a) {
   }
   POL.audit(dec, { tool: name });
   const fail = policyFailure(dec);
-  if (fail) return fail;
+  if (fail) { if (dep) fail.deprecation = dep; return fail; }
   if (dec.decision === 'dry_run') {
     const plan = dryRunPlan(name, a, dec, target);
     TEL.emit('dry_run', { tool: name, risk: dec.risk, mode: dec.mode, audit_ref: dec.audit_ref,
       backup_created: plan.backup_created === undefined ? null : plan.backup_created,
       target_touched: false, plan_ok: plan.ok !== false });
+    if (dep) plan.deprecation = dep;
     return plan;
   }
   const decl = POL.declOf(name);
@@ -1013,6 +1223,7 @@ async function callToolImpl(name, a) {
       if (out && typeof out === 'object') { out.side_effect_ref = (se && se.ref) || null; out.side_effect_registered = true; }
     }
     if (out && typeof out === 'object') out.policy = policySummary(dec);
+    if (out && typeof out === 'object' && dep) out.deprecation = dep;
     return out;
   } finally {
     if (dec.lock && dec.lock.acquired) {
@@ -1128,30 +1339,47 @@ async function dispatchTool(name, a, dec) {
         return { ok: true, path: target, data: fs.readFileSync(target, 'utf8') };
       }
       if (a.op === 'write') {
+        if (!fsAllowed(inSandbox)) {
+          TEL.emit('policy_decision', { tool: 'hv_fs', decision: 'deny', denial_code: 'POLICY_FS_FORA_DA_ALLOWLIST', path: inSandbox });
+          return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_FS_FORA_DA_ALLOWLIST', path: inSandbox,
+            allowlist: FS_ALLOW, target_touched: false, destrava: 'escrever dentro de ' + FS_ALLOW.join(' ou ') };
+        }
+        const bytes = Buffer.byteLength(a.data === undefined || a.data === null ? '' : String(a.data));
+        if (bytes > FS_MAX_BYTES) {
+          return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_FS_TAMANHO', bytes, max_bytes: FS_MAX_BYTES };
+        }
         fs.mkdirSync(path.dirname(inSandbox), { recursive: true });
         fs.writeFileSync(inSandbox, a.data ?? '', 'utf8');
-        return { ok: true, path: inSandbox, bytes: Buffer.byteLength(a.data ?? '') };
+        return { ok: true, path: inSandbox, bytes };
       }
       if (a.op === 'list') {
         const dir = fs.existsSync(inSandbox) ? inSandbox : path.resolve(a.path);
         if (!fs.existsSync(dir)) return { ok: false, error: 'diretorio nao existe: ' + dir };
         return { ok: true, path: dir, entries: fs.readdirSync(dir) };
       }
-      if (a.op === 'delete') { fs.rmSync(inSandbox, { force: true }); return { ok: true, path: inSandbox }; }
+      if (a.op === 'delete') {
+        if (!fsAllowed(inSandbox)) {
+          return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_FS_FORA_DA_ALLOWLIST', path: inSandbox,
+            allowlist: FS_ALLOW, target_touched: false };
+        }
+        fs.rmSync(inSandbox, { force: true }); return { ok: true, path: inSandbox };
+      }
       return { ok: false, error: 'op desconhecida' };
     }
     case 'hv_build': {
-      try {
-        if (a.op === 'check') {
-          const out = execFileSync(HOST, ['--check', a.input], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
-          return { ok: /SYNTAX-OK/.test(out), output: out.trim() };
+      return withRun('build', 'hv_build ' + a.op + ' ' + String(a.input || '').slice(0, 120), 'build', async () => {
+        try {
+          if (a.op === 'check') {
+            const out = execFileSync(HOST, ['--check', a.input], { encoding: 'utf8', windowsHide: true, timeout: 60000 });
+            return { ok: /SYNTAX-OK/.test(out), output: out.trim() };
+          }
+          const out = execFileSync(RBXCC, [a.op, a.input, a.output], { encoding: 'utf8', windowsHide: true, timeout: 120000 });
+          const size = fs.existsSync(a.output) ? fs.statSync(a.output).size : 0;
+          return { ok: true, output: out.trim(), bytes: size };
+        } catch (e) {
+          return { ok: false, error: String(e.message || e), stdout: e.stdout ? String(e.stdout) : '' };
         }
-        const out = execFileSync(RBXCC, [a.op, a.input, a.output], { encoding: 'utf8', windowsHide: true, timeout: 120000 });
-        const size = fs.existsSync(a.output) ? fs.statSync(a.output).size : 0;
-        return { ok: true, output: out.trim(), bytes: size };
-      } catch (e) {
-        return { ok: false, error: String(e.message || e), stdout: e.stdout ? String(e.stdout) : '' };
-      }
+      });
     }
     case 'hv_library': return library(a);
     case 'hv_compat_probe': {
@@ -1212,23 +1440,22 @@ async function handle(msg) {
       capabilities: { tools: {} },
       serverInfo: SERVER,
       instructions:
-        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.61 E2. Comece por hv_doctor (verdict ' +
-        'ok|degraded|blocked|unknown + security snapshot + listener lifecycle + freshness) ou hv_where. ' +
-        'POLITICA (E2): TODA chamada passa por policy.decide() antes de executar. Modos lab|bench|production ' +
-        '(arg mode= > sessao C:/hv/hv2mcp-session.json > env HV2_MODE > policy.config.json > lab). Em lab a mutacao ' +
-        'e DRY-RUN por padrao (plano, nada toca o alvo); executar exige mode=bench + dry_run=false (+ confirm=true). ' +
-        'Falha de politica volta com codigo nomeado (POLICY_MODE_FORBIDDEN, POLICY_PROOF_STALE, POLICY_TARGET_MISMATCH, ' +
-        'POLICY_LOCK_HELD, POLICY_RATE_LIMITED, POLICY_CRASH_RECENT, POLICY_BACKUP_MISSING, POLICY_DRY_RUN_REQUIRED, ...) ' +
-        '+ audit_ref. hv_mem_write: plano -> backup OBRIGATORIO com undo_token -> leitura pos-escrita -> side_effect no ' +
-        'ledger -> hv_mem_undo restaura pelo token. hv_policy op=list|explain simula sem executar; hv_policy ' +
-        'op=quarantine_list|quarantine_release (bugcheck associado a tentativa = 1-strike). hv_locks op=list|release|renew ' +
-        '(release so do proprio owner). IDENTIDADE DO ALVO: hv_target devolve target_id=tgt_<sha256>; toda tool aceita ' +
-        'target_id e devolve target_id/target_present; alvo divergente -> ERROR_TARGET_MISMATCH. Toda prova traz ' +
-        '{target_id,pid,base,build,boot_id,exe_sha256,session_id,ts,age_ms,fresh,signature}; sem target_id -> ' +
-        'ERROR_PROVA_SEM_TARGET; assinatura adulterada -> ERROR_PROVA_ASSINATURA_INVALIDA; velha -> ERROR_PROVA_STALE. ' +
-        'CRASH: hv_crash_analyze {since_min|dump|crash_id}. CACHE: captured_at/age_ms/ttl_ms/freshness em todo estado. ' +
-        'DEPLOY: hv_manifest op=check|write|deploy. TELEMETRIA: hv_telemetry + JSONL com request_id herdado. ' +
-        'Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido. hv_batch agrupa (results[] + failed[]).',
+        'Controlador do HV-2 (Roblox via hypervisor HV-1), v1.62 E3. Comece por hv_doctor ou hv_where. ' +
+        'POLITICA (E2): TODA chamada passa por policy.decide(). Modos lab|bench|production (arg mode= > sessao ' +
+        'C:/hv/hv2mcp-session.json > env HV2_MODE > policy.config.json > lab). Em lab a mutacao e DRY-RUN por padrao; ' +
+        'executar exige mode=bench + dry_run=false (+ confirm/irreversible_ack). Falha de politica volta com codigo ' +
+        'nomeado + audit_ref. hv_policy op=explain SIMULA e emite decision_token (TTL 30 s) que a execucao revalida ' +
+        '(contexto diferente -> POLICY_DECISION_STALE). hv_locks op=list|release|renew (release so do proprio owner). ' +
+        'EXPERIMENTOS (E3): hv_experiment op=create {name,hypothesis,target_id,mode,risk,primitive} -> op=plan ' +
+        '(plano aprovado pela politica) -> op=run {experiment_id,tool,args} (attempt_id criado ANTES, lock com dono=attempt, ' +
+        'bench gate OBRIGATORIO para inject|driver, side_effect, veredito supported|refuted|inconclusive|blocked) -> ' +
+        'op=status|abort|reap. hv_bench_gate pre|post|capture compara por DELTA: novo minidump/bugcheck=fail, cliente ' +
+        'morto/boot/binario trocado=blocked. hv_surface e READ-ONLY (mitigacoes CFG/ACG/CIG, regioes VirtualQueryEx, ' +
+        'modulos, heap). run_mode substitui mode= em hv_place_run/hv_selftest (mode antigo aceito com deprecation). ' +
+        'hv_fs write tem allowlist + dry-run; hv_library fetch exige host na allowlist. IDENTIDADE: hv_target -> ' +
+        'target_id=tgt_<sha256>; toda tool aceita target_id e devolve target_id/target_present; prova assinada com ' +
+        'target_id/boot_id/exe_sha256/session_id. CRASH: hv_crash_analyze; cache com freshness; deploy por hv_manifest; ' +
+        'telemetria hv_telemetry com request_id herdado. Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.',
     });
     return;
   }
@@ -1285,6 +1512,7 @@ L.seedIfEmpty();
 L.bindSession(sessFast);
 L.bindTarget(currentTargetCached);   // v1.60 E1: prova e consumidores comparam contra o alvo atual
 require('./state.js').bindTarget(currentTargetCached);   // escrita/injecao: pid pedido tem de ser o do alvo
+EXP.bindDispatch((tool, args, dec) => dispatchTool(tool, args, dec));   // E3: experimento orquestra a primitiva
 DOC.bindCtl(ctl);
 callTool.bindTools();
 

@@ -20,6 +20,7 @@ const OUT = process.env.HV2OUT || 'C:\\hv\\hv2out';
 const FIX = path.join(OUT, 'gate');
 const LEDGER = process.env.HV2_LEDGER || 'C:/hv/hv-ledger.jsonl';
 const TELEMETRY = process.env.HV2_TELEMETRY || 'C:/hv/hv2mcp-telemetry.jsonl';
+const { spawnSync } = require('node:child_process');
 const MAN = require(path.join(MCPDIR, 'manifest.js'));
 const TG = require(path.join(MCPDIR, 'target.js'));
 const LK = require(path.join(MCPDIR, 'locks.js'));
@@ -130,7 +131,7 @@ function proofOf(components, ts) {
   } finally { fs.rmSync(tmpMan, { recursive: true, force: true }); }
 
   console.log('== D8 selftest (positivo + negativo por tool + STAGE1) ==');
-  const st = await call('hv_selftest', { mode: 'schema' }, 600000);
+  const st = await call('hv_selftest', { run_mode: 'schema' }, 600000);
   ck('selftest ok', st.ok, true);
   ck('selftest: negativo por tool, sem falha', `${st.neg_ok}/${st.n_casos_negativos} fail=${(st.neg_fail || []).length}`, `${st.n_casos_negativos}/${st.n_casos_negativos} fail=0`);
   ck('selftest: tool sem caso negativo', (st.sem_caso_negativo || []).length, 0);
@@ -142,6 +143,10 @@ function proofOf(components, ts) {
   ck('selftest: stage2 >= 15 casos obrigatorios', (st.stage2 && st.stage2.n) >= 15, true);
   ck('selftest: stage2 falhas', ((st.stage2 && st.stage2.fail) || []).length, 0);
   ck('selftest: stage2 sem skip (alvo + fixture vivos)', ((st.stage2 && st.stage2.skipped) || []).length, 0);
+  ck('selftest: stage3 ok (experimento/gate/surface)', st.stage3 && st.stage3.ok, true);
+  ck('selftest: stage3 >= 18 casos obrigatorios', (st.stage3 && st.stage3.n) >= 18, true);
+  ck('selftest: stage3 falhas', ((st.stage3 && st.stage3.fail) || []).length, 0);
+  ck('selftest: stage3 sem skip', ((st.stage3 && st.stage3.skipped) || []).length, 0);
 
   console.log('== D1 ledger de rejeicao ==');
   const before = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split('\n').length : 0;
@@ -440,6 +445,108 @@ function proofOf(components, ts) {
   ck('side_effect: undo atribuido ao alvo da ESCRITA original (nao ao alvo corrente)',
     undoSe.every((u) => { const w = seRecs.find((r) => r.effect === 'memory.write' && r.undo_token === u.undo_token); return w ? u.target_id === w.target_id : true; }), true);
 
+  console.log('== E3 experimento / bench gate / surface ==');
+  ck('tools: hv_experiment/hv_bench_gate/hv_surface presentes', ['hv_experiment', 'hv_bench_gate', 'hv_surface'].filter((n) => names.includes(n)).length, 3);
+  // --- hv_surface (read-only)
+  const sf = await call('hv_surface', { max_regions: 5 }, 180000);
+  ck('hv_surface: read_only e target_touched=false', `${sf.read_only}/${sf.target_touched}`, 'true/false');
+  ck('hv_surface: mitigacoes com basis measured|unavailable', ['measured', 'unavailable'].includes(sf.mitigations && sf.mitigations.basis), true);
+  ck('hv_surface: mitigacoes CFG/ACG/CIG declaradas', ['cfg', 'acg', 'cig'].every((k) => k in (sf.mitigations || {})), true);
+  ck('hv_surface: toda regiao com base/size/state/protect/type',
+    (sf.regions || []).filter((r) => r.base && r.size > 0 && r.state && r.protect && r.type).length, (sf.regions || []).length);
+  ck('hv_surface: regioes medidas (>100)', sf.regions_total > 100, true);
+  ck('hv_surface: modulos medidos (>10)', (sf.modules || []).length > 10, true);
+  ck('hv_surface: heap com regions/bytes', !!(sf.heap && sf.heap.regions >= 0 && sf.heap.committed_bytes >= 0), true);
+  ck('hv_surface: lista writable+executable', Array.isArray(sf.writable_executable), true);
+  // --- hv_experiment: create sem target -> erro nomeado
+  const exSem = await call('hv_experiment', { op: 'create' });
+  ck('hv_experiment create sem target_id: EXP_ARG_OBRIGATORIO', exSem.error, 'EXP_ARG_OBRIGATORIO');
+  const ex = await call('hv_experiment', { op: 'create', name: 'gate-e3', hypothesis: 'gate cria planeja e aborta um experimento',
+    target_id: tgt.target_id, mode: 'bench', risk: 'inject', primitive: 'hv_surface', max_attempts: 2 });
+  ck('hv_experiment create: exp_<12hex>', /^exp_[0-9a-f]{12}$/.test(String(ex.experiment_id || '')), true);
+  ck('hv_experiment: status inicial planned', ex.status, 'planned');
+  const exPlan = await call('hv_experiment', { op: 'plan', experiment_id: ex.experiment_id });
+  ck('hv_experiment plan: aprovado (allow)', `${exPlan.ok}/${exPlan.plan && exPlan.plan.decision}`, 'true/allow');
+  ck('hv_experiment plan: audit_ref da politica gravado', !!(exPlan.plan && exPlan.plan.audit_ref), true);
+  const exRunBad = await call('hv_experiment', { op: 'run', experiment_id: 'exp_000000000000', tool: 'hv_inject' });
+  ck('hv_experiment run de id desconhecido: EXP_DESCONHECIDO', exRunBad.error, 'EXP_DESCONHECIDO');
+  const exAbort = await call('hv_experiment', { op: 'abort', experiment_id: ex.experiment_id, reason: 'gate: encerra o experimento de fixture' });
+  ck('hv_experiment abort: status aborted + motivo', `${exAbort.status}/${!!exAbort.reason}`, 'aborted/true');
+  ck('hv_experiment abort: lista locks liberados', Array.isArray(exAbort.released), true);
+  // --- bench gate: capture/pre/post no estado atual
+  const gc = await call('hv_bench_gate', { op: 'capture' }, 180000);
+  ck('bench_gate capture: suites.detection full|partial', ['full', 'partial'].includes(gc.captured && gc.captured.suites && gc.captured.suites.detection), true);
+  ck('bench_gate capture: minidumps+bugchecks+artefatos+disco',
+    !!(gc.captured && gc.captured.minidumps && gc.captured.bugchecks && gc.captured.artifacts && gc.captured.disk), true);
+  const gpre = await call('hv_bench_gate', { op: 'pre', experiment_id: ex.experiment_id }, 180000);
+  ck('bench_gate pre: passa com cliente vivo e sem crash recente', gpre.verdict, 'pass');
+  const gpost = await call('hv_bench_gate', { op: 'post', pre_gate_id: gpre.gate_id, experiment_id: ex.experiment_id }, 180000);
+  ck('bench_gate post: sem mudanca -> pass', gpost.verdict, 'pass');
+  ck('bench_gate post: deltas new_minidumps=0 e new_bugchecks=0',
+    `${gpost.deltas && gpost.deltas.new_minidumps_n}/${gpost.deltas && gpost.deltas.new_bugchecks_n}`, '0/0');
+  const BG = require(path.join(MCPDIR, 'bench_gate.js'));
+  const vPre = BG.verdictOf('pre', { target_id: 'tgt_x', target_present: true, proof: { fresh: true }, client: { alive: true },
+    bugchecks: { ok: true, n: 1, refs: ['e'], latest_age_ms: 5 * 60 * 1000, basis: 'measured' }, suites: { n: 0, detection: 'full' } });
+  ck('bench_gate pre com bugcheck recente: blocked', vPre.verdict + ':' + vPre.blockers.map((b) => b.code).join(','), 'blocked:GATE_BUGCHECK_RECENTE');
+  const vPost = BG.verdictOf('post', { client: { alive: true }, minidumps: { ids: ['a'] }, bugchecks: { refs: [] }, boot_id: 'b', exe_sha256: 'x' },
+    { client: { alive: true }, minidumps: { ids: ['a', 'z'] }, bugchecks: { refs: [] }, boot_id: 'b', exe_sha256: 'x' });
+  ck('bench_gate post com minidump novo: fail', vPost.verdict + ':' + vPost.blockers.map((b) => b.code).join(','), 'fail:GATE_NEW_MINIDUMP');
+  const vDead = BG.verdictOf('post', { client: { alive: true }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'b', exe_sha256: 'x' },
+    { client: { alive: false }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'b', exe_sha256: 'x' });
+  ck('bench_gate post com cliente morto: blocked', vDead.verdict + ':' + vDead.blockers.map((b) => b.code).join(','), 'blocked:GATE_CLIENT_DIED');
+  const vBoot = BG.verdictOf('post', { client: { alive: true }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'b1', exe_sha256: 'x' },
+    { client: { alive: true }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'b2', exe_sha256: 'x' });
+  ck('bench_gate post com boot trocado: blocked', vBoot.blockers.map((b) => b.code).join(','), 'GATE_BOOT_CHANGED');
+  // --- associacao de crash: sem tentativa nao associa
+  const POLM3 = require(path.join(MCPDIR, 'policy.js'));
+  const a0 = POLM3.associate({ crash_ts: Date.now(), target_id: 'tgt_' + 'e'.repeat(24), crash_id: 'gate_none', bugcheck: { code: '0x50' } });
+  ck('associacao sem tentativa: associated=false', a0.associated, false);
+  // --- decision token (contexto REAL e read-only: hv_surface)
+  const expTok = await call('hv_policy', { op: 'explain', tool: 'hv_surface', args: { max_regions: 1 }, mode: 'bench' });
+  ck('hv_policy explain: emite decision_token', /^[A-Za-z0-9_-]+\./.test(String(expTok.decision_token || '')), true);
+  const tokOk = await call('hv_surface', { max_regions: 1, mode: 'bench', decision_token: expTok.decision_token }, 120000);
+  ck('decision token valido: execucao segue', tokOk.ok, true);
+  const tokStale = await call('hv_surface', { max_regions: 2, mode: 'bench', decision_token: expTok.decision_token }, 120000);
+  ck('decision token de contexto diferente: POLICY_DECISION_STALE', tokStale.error, 'POLICY_DECISION_STALE');
+  const tokBad = await call('hv_surface', { max_regions: 1, mode: 'bench', decision_token: 'lixo.zero' }, 120000);
+  ck('decision token invalido: POLICY_DECISION_TOKEN_INVALIDO', tokBad.error, 'POLICY_DECISION_TOKEN_INVALIDO');
+  // --- run_mode x mode (deprecacao)
+  await call('hv_listener', { op: 'start', life_s: 1800 });
+  const prNew = await call('hv_place_run', { script: 'roblox/tool/baits/place_a_post.lua', run_mode: 'server' });
+  ck('place_run run_mode: sem deprecation e plano', `${prNew.deprecation === undefined}/${prNew.dry_run}`, 'true/true');
+  const prOld = await call('hv_place_run', { script: 'roblox/tool/baits/place_a_post.lua', mode: 'server' });
+  ck('place_run mode antigo: deprecation use=run_mode', !!(prOld.deprecation && prOld.deprecation.use === 'run_mode'), true);
+  ck('place_run mode antigo NAO vira modo de politica', ['lab', 'bench', 'production'].includes(prOld.policy && prOld.policy.mode), true);
+  // --- fs: dry-run em lab, escrita em bench com allowlist, escape negado
+  const fsRel = 'gate_e3_' + Date.now() + '.txt';
+  const fsAbs = path.join('C:/hv/rbx-fs', fsRel);
+  const fdr = await call('hv_fs', { op: 'write', path: fsRel, data: 'gate', mode: 'lab' });
+  ck('fs write em lab: dry-run (nada escrito)', `${fdr.dry_run}/${fs.existsSync(fsAbs)}`, 'true/false');
+  ck('fs write em lab: plano mostra path/bytes/allowed', !!(fdr.would_write && fdr.would_write.path && fdr.would_write.bytes === 4 && fdr.would_write.allowed === true), true);
+  const fReal = await call('hv_fs', { op: 'write', path: fsRel, data: 'gate', mode: 'bench', dry_run: false });
+  ck('fs write em bench na allowlist: grava', `${fReal.ok}/${fs.existsSync(fsAbs)}`, 'true/true');
+  const fDel = await call('hv_fs', { op: 'delete', path: fsRel, mode: 'bench' });
+  ck('fs delete em bench: remove', `${fDel.ok}/${fs.existsSync(fsAbs)}`, 'true/false');
+  const fEsc = await call('hv_fs', { op: 'write', path: '../../gate_escape.txt', data: 'x', mode: 'bench', dry_run: false });
+  ck('fs write fora da allowlist: POLICY_FS_FORA_DA_ALLOWLIST', fEsc.error, 'POLICY_FS_FORA_DA_ALLOWLIST');
+  // --- network allowlist
+  const libMeta = await call('hv_library', { op: 'fetch', url: 'http://169.254.169.254/latest/meta-data/iam', mode: 'bench', dry_run: false });
+  ck('library fetch de metadata: POLICY_HOST_FORA_DA_ALLOWLIST', libMeta.error, 'POLICY_HOST_FORA_DA_ALLOWLIST');
+  const libBad = await call('hv_library', { op: 'fetch', url: 'https://evil.example.com/x.lua', mode: 'bench', dry_run: false });
+  ck('library fetch de host fora da lista: POLICY_HOST_FORA_DA_ALLOWLIST', libBad.error, 'POLICY_HOST_FORA_DA_ALLOWLIST');
+  // --- background wrapper propaga exit code real
+  const bgLog = path.join(OUT, 'gate_bg_check.log');
+  const bg = spawnSync('bash', [path.join(REPO, 'roblox/tool/bg-run.sh'), bgLog, '--', 'bash', '-c', 'exit 7'], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  ck('bg-run.sh propaga exit code real (7)', bg.status, 7);
+  ck('bg-run.sh log registra EXIT=7', /EXIT=7/.test(fs.existsSync(bgLog) ? fs.readFileSync(bgLog, 'utf8') : ''), true);
+  // --- stream de experimentos
+  const EXM = require(path.join(MCPDIR, 'experiment.js'));
+  const doneExps = EXM.list().filter((e) => e.status === 'completed' && (e.gates || []).length === 2);
+  ck('experimento completado com gate pre+pos (stream real)', doneExps.length >= 1, true);
+  const reaped = EXM.reap();
+  ck('attempts orfaos: reap fecha todos', EXM.orphans().length, 0);
+  ck('attempts orfaos: reap reportou quantos fechou', typeof reaped.n, 'number');
+
   console.log('== E1 hv_crash_analyze ==');
   const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);
   ck('crash_analyze: analysis_status em {ok,partial,unavailable}', ['ok', 'partial', 'unavailable'].includes(cr.analysis_status), true);
@@ -462,7 +569,8 @@ function proofOf(components, ts) {
   // consulta POR KIND: a janela "ultimos N" pode nao conter um evento antigo (manifest_verify do inicio
   // da rodada) — perguntar por tipo e' deterministico e pequeno o bastante para nao virar spill.
   const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision', 'cache_staleness',
-    'dry_run', 'lock_acquire', 'lock_release', 'side_effect', 'undo', 'binary_hash', 'rate_limit', 'crash_quarantine'];
+    'dry_run', 'lock_acquire', 'lock_release', 'side_effect', 'undo', 'binary_hash', 'rate_limit', 'crash_quarantine',
+    'experiment', 'bench_gate', 'deprecation'];
   const byKind = {};
   for (const k of wantKinds) {
     const r = await call('hv_telemetry', { kind: k, tail: 20 });

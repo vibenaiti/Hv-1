@@ -1,16 +1,50 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-21T20:00:54.425Z",
+ "generated_at": "2026-11-21T21:46:01.793Z",
  "root": "mcp",
- "server_version": "2.7.0",
- "count": 21,
+ "server_version": "2.8.0",
+ "count": 25,
  "files": [
   {
+   "path": "active_runs.js",
+   "sha256": "a62d23f6b177e82205e86cd2933e5eefa88c6262cbbef12e0f3b98cfbcb1e53c",
+   "bytes": 7693,
+   "version": "2.8.0",
+   "deps": [
+    "./locks.js"
+   ],
+   "external": [
+    "node:child_process",
+    "node:crypto",
+    "node:fs",
+    "node:path"
+   ]
+  },
+  {
+   "path": "bench_gate.js",
+   "sha256": "5e237d57315a6f05e5bd607cd785f9fe92be4ebb3691d4ec0d3ec964e013f777",
+   "bytes": 12056,
+   "version": "2.8.0",
+   "deps": [
+    "./active_runs.js",
+    "./freshness.js",
+    "./locks.js",
+    "./security.js",
+    "./target.js",
+    "./telemetry.js"
+   ],
+   "external": [
+    "node:crypto",
+    "node:fs",
+    "node:path"
+   ]
+  },
+  {
    "path": "crash_analyze.js",
-   "sha256": "bb10fcebbc07ba491375c1cb275794e16a273ca7b711bf1cb963eb39349f3c5d",
-   "bytes": 23925,
-   "version": "2.7.0",
+   "sha256": "acceb601114759a5464d216abd4bae087eac733672496957b46fb97fe623b2ae",
+   "bytes": 24351,
+   "version": "2.8.0",
    "deps": [
     "./freshness.js",
     "./ledger.js",
@@ -29,7 +63,7 @@
    "path": "doctor.js",
    "sha256": "86b1ca0e1611c626a1864525d1131ff2bdc5303b7c89c2ae7576f16bf01e8ef4",
    "bytes": 12554,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./freshness.js",
     "./ledger.js",
@@ -44,10 +78,30 @@
    ]
   },
   {
+   "path": "experiment.js",
+   "sha256": "0b832e78cff7f0db4cdec38060ee0ee9397699c178875c22a4f8aed7fb983e10",
+   "bytes": 24425,
+   "version": "2.8.0",
+   "deps": [
+    "./active_runs.js",
+    "./bench_gate.js",
+    "./ledger.js",
+    "./locks.js",
+    "./mutate.js",
+    "./target.js",
+    "./telemetry.js"
+   ],
+   "external": [
+    "node:crypto",
+    "node:fs",
+    "node:path"
+   ]
+  },
+  {
    "path": "freshness.js",
    "sha256": "3210f2940fa793d2ade40f2ce07aa09ffb05e0d2acce75a2df7422fb16401682",
    "bytes": 5660,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": []
   },
@@ -55,7 +109,7 @@
    "path": "hvcall.js",
    "sha256": "d545784435c825365e97f32f9d19dd0e2131f052d1abda8feb6cad548780fb0a",
    "bytes": 1586,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process"
@@ -65,7 +119,7 @@
    "path": "ledger.js",
    "sha256": "c81282e46ef60462febb8b25438f158012f4680f1e19bca4cd371a1c6b612a75",
    "bytes": 17628,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./locks.js",
     "./target.js",
@@ -80,7 +134,7 @@
    "path": "locks.js",
    "sha256": "7ab9d0511ff7503c3627c94c9c126e62ee45402861816e793733f422b9d8ff3d",
    "bytes": 7829,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:fs",
@@ -92,7 +146,7 @@
    "path": "logs.js",
    "sha256": "09722b1fe227d9ab047b4361a1bcb58aa6b83c9172499830ef0bd74ef6deefd7",
    "bytes": 6831,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./logs.js",
     "./silent.js"
@@ -107,7 +161,7 @@
    "path": "manifest.js",
    "sha256": "e38c95b0a0b37d97153ce4da8aa415ef59a5cebc588750ccc9c4d736496a11b8",
    "bytes": 9240,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./x.js"
    ],
@@ -121,9 +175,9 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "72b04ee1e021fffea9c6cca61fed6a921134f32684bae41454b18588e97c87bf",
-   "bytes": 38013,
-   "version": "2.7.0",
+   "sha256": "2e750318e5e01ca0b527e8b91a91106bbd2613a0f2d155b525a7c932dd77c1e2",
+   "bytes": 48571,
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process",
@@ -137,7 +191,7 @@
    "path": "mcpsuite.js",
    "sha256": "1a2b35446e0725d57ba727a4e1b3b79ad79102d1988f36a948dc25178e3fe6da",
    "bytes": 3924,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process"
@@ -147,7 +201,7 @@
    "path": "mcptest.js",
    "sha256": "759b82f2781bad2a6de007bb33ebcc6d89ec522d2eb9fc88f6751fcdcebf48a3",
    "bytes": 2715,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process",
@@ -158,7 +212,7 @@
    "path": "mutate.js",
    "sha256": "0a91636812f47817febb6309025d8c6240b8f479b2d04ea68f4c7ca1e797cbd1",
    "bytes": 16350,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./ledger.js",
     "./security.js",
@@ -172,10 +226,12 @@
   },
   {
    "path": "policy.js",
-   "sha256": "0e7d0eb2569d396ff3f8eb3f1c214036c0c077f23f67fd5a62afc4d1ee7feafc",
-   "bytes": 41868,
-   "version": "2.7.0",
+   "sha256": "e461d84938344823b84896acb6af9c3384272d1fc3b2c847a1aba76074b3b676",
+   "bytes": 54744,
+   "version": "2.8.0",
    "deps": [
+    "./active_runs.js",
+    "./experiment.js",
     "./ledger.js",
     "./locks.js",
     "./security.js",
@@ -194,7 +250,7 @@
    "path": "security.js",
    "sha256": "2e91a62ae076dcf6a1b155271877f5a55fd07609c1e79113dd5f1fc03c738512",
    "bytes": 30173,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./freshness.js",
     "./target.js"
@@ -207,11 +263,14 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "b431bc37861e81d7d433d490ac75c8ed24f77cd11f7ad8648335e94fa7e4cd77",
-   "bytes": 38375,
-   "version": "2.7.0",
+   "sha256": "0a57582ed13c205760ccb2da893ab62780a083bf09bf1fa626788c444d7dc2eb",
+   "bytes": 59511,
+   "version": "2.8.0",
    "deps": [
+    "./active_runs.js",
+    "./bench_gate.js",
     "./crash_analyze.js",
+    "./experiment.js",
     "./freshness.js",
     "./ledger.js",
     "./locks.js",
@@ -220,6 +279,7 @@
     "./policy.js",
     "./security.js",
     "./state.js",
+    "./surface.js",
     "./target.js"
    ],
    "external": [
@@ -232,12 +292,15 @@
   },
   {
    "path": "server.js",
-   "sha256": "873e8b52fd74979449c99e85a52664353f928e4ee6cf22b01d1acbf81d4237ba",
-   "bytes": 81764,
-   "version": "2.7.0",
+   "sha256": "b1db423e5c928d7a9f2ad4ca06aa1df2f4cdd5bb49647757794fc4cbc99b485a",
+   "bytes": 98402,
+   "version": "2.8.0",
    "deps": [
+    "./active_runs.js",
+    "./bench_gate.js",
     "./crash_analyze.js",
     "./doctor.js",
+    "./experiment.js",
     "./freshness.js",
     "./ledger.js",
     "./locks.js",
@@ -250,6 +313,7 @@
     "./silent.js",
     "./state.js",
     "./studio.js",
+    "./surface.js",
     "./target.js",
     "./telemetry.js"
    ],
@@ -265,7 +329,7 @@
    "path": "silent.js",
    "sha256": "40464d37ab84f579945ce3aea913f5293ac5a2e6cd4e5841b7b1b3f957fb8ed3",
    "bytes": 2573,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process"
@@ -275,7 +339,7 @@
    "path": "state.js",
    "sha256": "42ff68b1c044d7b82b7fb0694344b40060a6b41e5388b7b6b29e98094037f942",
    "bytes": 15750,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./silent.js",
     "./target.js"
@@ -291,7 +355,7 @@
    "path": "studio.js",
    "sha256": "1b48530cb2e327ffabafa0e772afd479d558f4056c36668b53132d3336e913d2",
    "bytes": 24563,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [
     "./ledger.js",
     "./telemetry.js"
@@ -305,10 +369,25 @@
    ]
   },
   {
+   "path": "surface.js",
+   "sha256": "3be1ba5bab23931e7e5ee5841b8f366a37e9d13d1afc23f8917dc35267d6cefb",
+   "bytes": 6917,
+   "version": "2.8.0",
+   "deps": [
+    "./freshness.js",
+    "./security.js"
+   ],
+   "external": [
+    "node:child_process",
+    "node:fs",
+    "node:path"
+   ]
+  },
+  {
    "path": "target.js",
    "sha256": "3ab353535edf5795687ff8f2e9fc7dfd45b428015015f2c164aba731dffcf0b8",
    "bytes": 16178,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:child_process",
@@ -322,7 +401,7 @@
    "path": "telemetry.js",
    "sha256": "7d03326fc31f67deadd2c602294cfe8a9d09bc257b401052a23ea80090af196f",
    "bytes": 5957,
-   "version": "2.7.0",
+   "version": "2.8.0",
    "deps": [],
    "external": [
     "node:async_hooks",

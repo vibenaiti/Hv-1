@@ -384,11 +384,14 @@ async function analyze(a) {
   try {
     const POL = require('./policy.js');
     quar = POL.associate({ crash_ts: entry.mtime_ms, crash_id: out.crash_id, bugcheck: out.bugcheck,
-      evidence: out.evidence.event_log_refs });
+      evidence: out.evidence.event_log_refs, target_id: opt.target_id || null, request_id: opt.request_id || null });
     out.quarantine = quar;
     if (quar && quar.associated) TEL.emit('crash_quarantine', { action: 'associate', attempt_id: quar.quarantine.attempt_id,
-      tool: quar.quarantine.tool, target_id: quar.quarantine.target_id, crash_id: out.crash_id,
-      bugcheck: out.bugcheck && out.bugcheck.code, delta_ms: quar.quarantine.delta_ms });
+      experiment_id: quar.quarantine.experiment_id || null, tool: quar.quarantine.tool, target_id: quar.quarantine.target_id,
+      crash_id: out.crash_id, bugcheck: out.bugcheck && out.bugcheck.code, delta_ms: quar.quarantine.delta_ms,
+      mechanism: quar.mechanism, association: quar.association, confidence: quar.confidence });
+    if (quar && quar.ambiguous) TEL.emit('crash_quarantine', { action: 'ambiguous', mechanism: quar.mechanism,
+      crash_id: out.crash_id, n_candidates: (quar.candidates || []).length, quarantine: false });
   } catch (e) { out.quarantine = { ok: false, error: String((e && e.message) || e).slice(0, 120) }; }
 
   // ledger: evento crash_analysis (nunca REFUTED de rota)

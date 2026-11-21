@@ -15,6 +15,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const HV_ROOT_PADRAO = process.env.HV_ROOT || 'C:\\hv';
+const REPO_PADRAO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 
 let TOOLS = null;
 let callTool = null;
@@ -546,6 +547,287 @@ async function stage2(a) {
   return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out };
 }
 
+// ================================================================ STAGE3 (v1.62 E3)
+// Casos da EXECUCAO COMO EXPERIMENTO. Deterministicos: fixtures injetadas para associacao/gate,
+// arquivos temporarios para attempt orfao, e um experimento REAL com primitiva READ-ONLY (hv_surface)
+// para provar o gate pre/post de ponta a ponta sem injetar nada no cliente.
+function stage3Lib() {
+  return { POL: require('./policy.js'), LK: require('./locks.js'), EXP: require('./experiment.js'),
+    GATE: require('./bench_gate.js'), SURF: require('./surface.js'), AR: require('./active_runs.js'), MUT: require('./mutate.js') };
+}
+
+async function stage3(a) {
+  const opt = a || {};
+  const { L, TG } = stage1Lib();
+  const { POL, LK, EXP, GATE, SURF, AR } = stage3Lib();
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { spawnSync } = require('node:child_process');
+  const cases = [];
+  const add = (id, fn) => cases.push({ id, fn });
+  const live = (function () { try { const s = L.sess && L.sess(); return s && s.target ? s.target : null; } catch (e) { return null; } })();
+  const liveId = live && live.target_id ? live.target_id : null;
+  const INJ = { suites: { n_active: 0, detection: 'full', active: [], compilers: [] }, bugcheck: { ok: true, n_recent: 0, latest_age_ms: null } };
+  const dec = async (ctx) => {
+    const c = Object.assign({ target: live || null, request_id: 'req_stage3', proof: { age_ms: 10 }, simulate: true }, ctx || {});
+    c.injected = Object.assign({}, INJ, (ctx && ctx.injected) || {});
+    const d = await POL.decide(c);
+    POL.audit(d, { tool: d.tool, source: 'selftest_stage3' });
+    return d;
+  };
+  const tid = liveId || ('tgt_' + 'a'.repeat(24));
+
+  // 1. experimento NAO existe sem target_id
+  add('experiment_sem_target', () => {
+    const r = EXP.create({ name: 'x', hypothesis: 'hipotese de teste com 8+ chars', risk: 'inject', mode: 'bench' });
+    return { ok: r.error === 'EXP_ARG_OBRIGATORIO' && (r.missing || []).some((m) => /target_id/.test(m)),
+      got: r.error + ' missing=' + JSON.stringify(r.missing || []), want: 'EXP_ARG_OBRIGATORIO missing inclui target_id' };
+  });
+
+  // 2. experimento NAO executa sem plano aprovado
+  add('experiment_sem_plano', async () => {
+    const e = EXP.create({ name: 'sem-plano', hypothesis: 'executar sem plano deve falhar', target_id: tid, mode: 'bench', risk: 'inject', primitive: 'hv_inject' });
+    const r = await EXP.run({ experiment_id: e.experiment_id, tool: 'hv_inject', args: {}, target: live, decide: async () => ({ decision: 'allow' }) });
+    return { ok: r.error === 'EXP_SEM_PLANO', got: r.error || ('ok=' + r.ok), want: 'EXP_SEM_PLANO' };
+  });
+
+  // 3. attempt so' fica running com lock (sem lock -> ATTEMPT_SEM_LOCK e nada running)
+  add('attempt_running_so_com_lock', async () => {
+    const e = EXP.create({ name: 'sem-lock', hypothesis: 'attempt sem lock nao pode rodar', target_id: tid, mode: 'bench', risk: 'inject', primitive: 'hv_inject' });
+    EXP.plan(e.experiment_id, { decision: 'allow', mode: 'bench', risk: 'inject', audit_ref: 'evt_test', policy_version: '1' });
+    const r = await EXP.run({ experiment_id: e.experiment_id, tool: 'hv_inject', args: {}, target: live,
+      decide: async () => ({ decision: 'allow', lock: null, mode: 'bench', risk: 'inject', audit_ref: 'evt_test', attempt_id: 'att_x' }) });
+    const running = (EXP.stateOf(e.experiment_id).attempts_detail || []).filter((x) => x.status === 'running').length;
+    return { ok: r.error === 'ATTEMPT_SEM_LOCK' && running === 0, got: `${r.error} running=${running}`, want: 'ATTEMPT_SEM_LOCK running=0' };
+  });
+
+  // 4. attempt orfao (running sem lock ativo) e' detectado
+  add('attempt_orfao_detectado', () => {
+    const eid = 'exp_orf_' + Date.now().toString(16);
+    const aid = 'att_orf_' + Date.now().toString(16);
+    fs.mkdirSync(path.dirname(EXP.FILE), { recursive: true });
+    fs.appendFileSync(EXP.FILE, JSON.stringify({ kind: 'experiment', op: 'create', experiment_id: eid, name: 'orfao',
+      hypothesis: 'attempt orfao tem de ser detectado', target_id: tid, mode: 'bench', risk: 'inject', created_at: new Date().toISOString(), ts: Date.now() }) + '\n');
+    fs.appendFileSync(EXP.FILE, JSON.stringify({ kind: 'attempt', op: 'start', attempt_id: aid, experiment_id: eid, target_id: tid,
+      tool: 'hv_inject', started_at: new Date().toISOString(), started_ts: Date.now() - 5000, status: 'running',
+      lock: { resource: 'target:' + tid, owner: aid, ttl_ms: 1000, expires_at: new Date(0).toISOString() }, gated: true, request_id: aid }) + '\n');
+    const orfs = EXP.orphans().map((x) => x.attempt_id);
+    const st = EXP.stateOf(eid);
+    const rp = EXP.reap();
+    const after = EXP.orphans().map((x) => x.attempt_id);
+    return { ok: orfs.includes(aid) && (st.orphaned_attempts || []).includes(aid) && (rp.reaped || []).includes(aid) && !after.includes(aid),
+      got: 'orphans=' + orfs.length + ' deste=' + orfs.includes(aid) + ' reaped=' + (rp.reaped || []).includes(aid) + ' depois=' + after.includes(aid),
+      want: 'orphans inclui o attempt, reap fecha e ele deixa de aparecer' };
+  });
+
+  // 5. bench gate PRE bloqueia com bugcheck recente
+  add('bench_gate_pre_bugcheck', () => {
+    const pre = { target_id: tid, target_present: true, proof: { fresh: true }, client: { alive: true },
+      bugchecks: { ok: true, n: 1, refs: ['event:System/1001#1'], latest_age_ms: 5 * 60 * 1000, basis: 'measured' },
+      suites: { n: 0, detection: 'full', runs: [], compilers: [] } };
+    const v = GATE.verdictOf('pre', pre);
+    return { ok: v.verdict === 'blocked' && v.blockers.some((b) => b.code === 'GATE_BUGCHECK_RECENTE'),
+      got: v.verdict + ' ' + v.blockers.map((b) => b.code).join(','), want: 'blocked GATE_BUGCHECK_RECENTE' };
+  });
+
+  // 6. bench gate POS detecta minidump novo -> fail
+  add('bench_gate_post_novo_minidump', () => {
+    const pre = { target_id: tid, client: { alive: true }, minidumps: { ids: ['a.dmp'] }, bugchecks: { refs: [] },
+      boot_id: 'boot_x', exe_sha256: 'aa', artifacts: { 'server.js': 's1' }, uptime_s: 100 };
+    const post = { target_id: tid, client: { alive: true }, minidumps: { ids: ['b.dmp', 'a.dmp'] }, bugchecks: { refs: [] },
+      boot_id: 'boot_x', exe_sha256: 'aa', artifacts: { 'server.js': 's1' }, uptime_s: 160 };
+    const v = GATE.verdictOf('post', pre, post);
+    return { ok: v.verdict === 'fail' && v.blockers.some((b) => b.code === 'GATE_NEW_MINIDUMP'),
+      got: v.verdict + ' ' + v.blockers.map((b) => b.code).join(','), want: 'fail GATE_NEW_MINIDUMP' };
+  });
+
+  // 7. bench gate POS com cliente morto -> blocked
+  add('bench_gate_post_cliente_morto', () => {
+    const pre = { target_id: tid, client: { alive: true }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'boot_x', exe_sha256: 'aa', uptime_s: 100 };
+    const post = { target_id: tid, client: { alive: false }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'boot_x', exe_sha256: 'aa', uptime_s: 160 };
+    const v = GATE.verdictOf('post', pre, post);
+    return { ok: v.verdict === 'blocked' && v.blockers.some((b) => b.code === 'GATE_CLIENT_DIED'),
+      got: v.verdict + ' ' + v.blockers.map((b) => b.code).join(','), want: 'blocked GATE_CLIENT_DIED' };
+  });
+
+  // 8. crash associado por CONTEXTO ativo (attempt running + lock) -> high
+  add('crash_assoc_contexto', () => {
+    const ctg = 'tgt_' + crypto.randomBytes(12).toString('hex');   // alvo UNICO por rodada (isola de attempts acumulados)
+    const eid = 'exp_ctx_' + Date.now().toString(16);
+    const aid = 'att_ctx_' + Date.now().toString(16);
+    const res = 'target:' + ctg;
+    const got = LK.acquire(res, { owner: aid, ttl_ms: 5000 });
+    try {
+      fs.appendFileSync(EXP.FILE, JSON.stringify({ kind: 'experiment', op: 'create', experiment_id: eid, name: 'ctx',
+        hypothesis: 'crash com attempt ativo associa por contexto', target_id: ctg, mode: 'bench', risk: 'inject',
+        primitive: 'hv_inject', created_at: new Date().toISOString(), ts: Date.now() }) + '\n');
+      fs.appendFileSync(EXP.FILE, JSON.stringify({ kind: 'attempt', op: 'start', attempt_id: aid, experiment_id: eid, target_id: ctg,
+        tool: 'hv_inject', started_at: new Date().toISOString(), started_ts: Date.now() - 1000, status: 'running',
+        lock: { resource: res, owner: aid, ttl_ms: 5000 }, gated: true, request_id: aid }) + '\n');
+      const r = POL.associate({ crash_ts: Date.now(), crash_id: 'crash_test', bugcheck: { code: '0x50' }, target_id: ctg });
+      return { ok: r.associated === true && r.association === 'context' && r.confidence === 'high' && r.mechanism === 'attempt' && r.quarantine && r.quarantine.attempt_id === aid,
+        got: `${r.associated}/${r.association}/${r.confidence}/${r.mechanism} amb=${r.ambiguous} n=${(r.candidates || []).length}`,
+        want: 'true/context/high/attempt' };
+    } finally { LK.release(res, aid); }
+  });
+
+  // 9. crash temporal (sem contexto) -> low + requires_review
+  add('crash_assoc_temporal_low', () => {
+    const tg = 'tgt_' + crypto.randomBytes(12).toString('hex');
+    L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_tmp_' + Date.now().toString(16), ts: Date.now() - 5000 });
+    const r = POL.associate({ crash_ts: Date.now(), crash_id: 'crash_tmp', bugcheck: { code: '0x50' }, target_id: tg });
+    return { ok: r.associated === true && r.association === 'temporal' && r.confidence === 'low' && r.requires_review === true,
+      got: `${r.associated}/${r.association}/${r.confidence}/review=${r.requires_review}`, want: 'true/temporal/low/review=true' };
+  });
+
+  // 10. dois attempts ativos -> ambiguous, SEM quarentena
+  add('crash_assoc_ambiguo', () => {
+    const tg = 'tgt_' + crypto.randomBytes(12).toString('hex');
+    for (const k of [1, 2]) {
+      L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_amb_' + k + '_' + Date.now().toString(16), ts: Date.now() - (4000 + k * 100) });
+    }
+    const r = POL.associate({ crash_ts: Date.now(), crash_id: 'crash_amb', bugcheck: { code: '0x50' }, target_id: tg });
+    return { ok: r.ambiguous === true && r.quarantine === null && (r.candidates || []).length >= 2,
+      got: `ambiguous=${r.ambiguous} quarantine=${r.quarantine} n=${(r.candidates || []).length}`, want: 'ambiguous=true quarantine=null n>=2' };
+  });
+
+  // 11. suite em voo bloqueia build concorrente (run_id/pid/command na negacao) + registro real
+  add('suite_em_voo_bloqueia', async () => {
+    const run = AR.start({ resource: 'build', command: 'selftest-fixture build', lock_ref: 'build', pid: process.pid });
+    try {
+      // caminho REAL: sem suites injetadas — a deteccao vem do registro active_runs
+      const d = await POL.decide({ tool: 'hv_build', args: { op: 'check', input: 'x.luau' }, mode: 'bench', target: live,
+        request_id: 'req_stage3_suite', proof: { age_ms: 10 }, simulate: true,
+        injected: { bugcheck: { ok: true, n_recent: 0, latest_age_ms: null } } });
+      POL.audit(d, { tool: 'hv_build', source: 'selftest_stage3' });
+      const viaRegistry = d.denial_code === 'POLICY_SUITE_IN_FLIGHT' && !!d.run_id && d.pid === process.pid && /fixture/.test(String(d.command));
+      const d2 = await dec({ tool: 'hv_build', args: { op: 'check', input: 'x.luau' }, mode: 'bench',
+        injected: { suites: { n_active: 1, detection: 'full', active: [{ run_id: 'run_x', pid: 4242, command: 'build manual', remaining_ms: 5000 }], compilers: [] } } });
+      const viaInjected = d2.denial_code === 'POLICY_SUITE_IN_FLIGHT' && d2.run_id === 'run_x' && d2.pid === 4242;
+      return { ok: viaRegistry && viaInjected, got: `registry=${viaRegistry}(${d.denial_code},${d.run_id}) injected=${viaInjected}(${d2.run_id})`,
+        want: 'registry=true injected=true POLICY_SUITE_IN_FLIGHT com run_id/pid' };
+    } finally { AR.finish(run.run_id, { exit_code: 0, status: 'finished' }); }
+  });
+
+  // 12. hv_surface NAO altera o alvo (bytes antes == depois, read_only, sem side effect)
+  add('surface_nao_altera', async () => {
+    if (!liveId || !live) return { ok: false, skipped: true, got: 'sem alvo vivo', want: 'alvo' };
+    const va = '0x' + (BigInt(live.components.base) + 0x1000n).toString(16).toUpperCase();
+    const before = callTool ? await callTool('hv_mem_read', { va, n: 16 }) : null;
+    const seBefore = L.readAll().filter((r) => r.kind === 'side_effect').length;
+    const s1 = await SURF.surface({ target: live, max_regions: 5 });
+    const s2 = await SURF.surface({ target: live, max_regions: 5 });
+    const after = callTool ? await callTool('hv_mem_read', { va, n: 16 }) : null;
+    const seAfter = L.readAll().filter((r) => r.kind === 'side_effect').length;
+    return { ok: !!(s1.ok && s2.ok && s1.read_only === true && s1.target_touched === false && before && after && before.hex === after.hex && seBefore === seAfter),
+      got: `ok=${s1.ok}/${s2.ok} ro=${s1.read_only} touched=${s1.target_touched} mem=${before && before.hex}->${after && after.hex} se=${seBefore}->${seAfter}`,
+      want: 'ok=true ro=true touched=false mem igual se igual' };
+  });
+
+  // 13. run_mode NAO colide com o modo de politica
+  add('run_mode_nao_colide', async () => {
+    const d1 = await dec({ tool: 'hv_place_run', args: { script: 'x.lua', run_mode: 'server' }, mode: 'lab' });
+    const d2 = await dec({ tool: 'hv_place_run', args: { script: 'x.lua', mode: 'server' }, mode: undefined });
+    const ok = d1.mode === 'lab' && d1.risk === 'mutate' && d1.decision === 'dry_run'
+      && d2.mode !== 'server' && ['lab', 'bench', 'production'].includes(d2.mode);
+    return { ok, got: `run_mode: mode=${d1.mode} risk=${d1.risk} dec=${d1.decision} | mode antigo: mode=${d2.mode}`,
+      want: 'run_mode -> mode=lab risk=mutate decision=dry_run | mode=server NAO vira modo de politica' };
+  });
+
+  // 14. hv_fs write em lab entra em dry-run (plano) e NAO cria arquivo
+  add('fs_write_lab_dry_run', async () => {
+    const rel = 'e3_selftest_' + Date.now() + '.txt';
+    const abs = path.resolve('C:/hv/rbx-fs', rel);
+    try { fs.rmSync(abs, { force: true }); } catch (e) { /* nao existia */ }
+    const r = await callTool('hv_fs', { op: 'write', path: rel, data: 'E3', mode: 'lab' });
+    const created = fs.existsSync(abs);
+    return { ok: r.dry_run === true && r.applied !== true && created === false && r.would_write && r.would_write.allowed === true,
+      got: `dry=${r.dry_run} applied=${r.applied} criado=${created} allowed=${r.would_write && r.would_write.allowed}`,
+      want: 'dry_run=true applied!=true criado=false allowed=true' };
+  });
+
+  // 15. hv_library fetch respeita allowlist (host de metadata negado)
+  add('library_fetch_allowlist', async () => {
+    const r = await callTool('hv_library', { op: 'fetch', url: 'http://169.254.169.254/latest/meta-data/iam' });
+    const r2 = await callTool('hv_library', { op: 'fetch', url: 'https://evil.example.com/x.lua', mode: 'bench' });
+    return { ok: r.error === 'POLICY_HOST_FORA_DA_ALLOWLIST' && r2.error === 'POLICY_HOST_FORA_DA_ALLOWLIST',
+      got: `${r.error} / ${r2.error}`, want: 'POLICY_HOST_FORA_DA_ALLOWLIST nos dois' };
+  });
+
+  // 16. decision token expira -> POLICY_DECISION_STALE
+  add('decision_token_expira', () => {
+    const ctx = { tool: 'hv_mem_write', target_id: tid, mode: 'bench', risk: 'mutate', args: { va: '0x1000', hex: '90', dry_run: true } };
+    const tok = POL.issueDecisionToken(Object.assign({ ttl_ms: -1000 }, ctx));
+    const v = POL.verifyDecisionToken(tok.decision_token, ctx);
+    return { ok: v.ok === false && v.code === 'POLICY_DECISION_STALE', got: v.code || 'ok', want: 'POLICY_DECISION_STALE' };
+  });
+
+  // 17. decision token invalido/adulterado -> POLICY_DECISION_TOKEN_INVALIDO
+  add('decision_token_invalido', () => {
+    const ctx = { tool: 'hv_mem_write', target_id: tid, mode: 'bench', risk: 'mutate', args: { va: '0x1000', hex: '90', dry_run: true } };
+    const tok = POL.issueDecisionToken(ctx);
+    const parts = tok.decision_token.split('.');
+    const tampered = parts[0].slice(0, -2) + 'AA.' + parts[1];
+    const v1 = POL.verifyDecisionToken('lixo.lixo', ctx);
+    const v2 = POL.verifyDecisionToken(tampered, ctx);
+    const v3 = POL.verifyDecisionToken(tok.decision_token, Object.assign({}, ctx, { args: { va: '0x2000', hex: '90', dry_run: true } }));
+    return { ok: v1.code === 'POLICY_DECISION_TOKEN_INVALIDO' && v2.code === 'POLICY_DECISION_TOKEN_INVALIDO' && v3.code === 'POLICY_DECISION_STALE',
+      got: `${v1.code}/${v2.code}/${v3.code}`, want: 'TOKEN_INVALIDO/TOKEN_INVALIDO/STALE (contexto mudou)' };
+  });
+
+  // 18. background wrapper propaga o EXIT CODE real
+  add('background_wrapper_exit', () => {
+    const log = path.join(os.tmpdir(), 'hv2_bg_' + process.pid + '.log');
+    const sh = path.join(REPO_PADRAO, 'roblox/tool/bg-run.sh');
+    const r = spawnSync('bash', [sh, log, '--', 'bash', '-c', 'echo falha-sintetica; exit 7'], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+    const logTxt = fs.existsSync(log) ? fs.readFileSync(log, 'utf8') : '';
+    try { fs.rmSync(log, { force: true }); } catch (e) { /* lixo */ }
+    return { ok: r.status === 7 && /EXIT=7/.test(logTxt) && /falha-sintetica/.test(logTxt),
+      got: `status=${r.status} log=${JSON.stringify(logTxt.trim().split('\n').slice(-2))}`, want: 'status=7 EXIT=7 no log' };
+  });
+
+  // 19. experimento REAL: decisao de politica real (lock build), bench gate pre E pos obrigatorios, tool real
+  add('experiment_run_com_gates', async () => {
+    if (!liveId || !live) return { ok: false, skipped: true, got: 'sem alvo vivo', want: 'alvo' };
+    const e = EXP.create({ name: 'e3-gate-e2e', hypothesis: 'gate pre e pos rodam em experimento inject com decisao real',
+      target_id: liveId, mode: 'bench', risk: 'inject', primitive: 'hv_build', max_attempts: 2 });
+    const planDec = await POL.decide({ tool: 'hv_build', args: { op: 'check', input: 'C:/Users/Administrator/work/hv-1/roblox/tool/baits/place_a_post.lua' },
+      mode: 'bench', target: live, request_id: 'req_stage3_e2e_plan', proof: { age_ms: 10 }, simulate: true,
+      injected: { bugcheck: { ok: true, n_recent: 0, latest_age_ms: null }, suites: { n_active: 0, detection: 'full', active: [], compilers: [] } } });
+    const p = EXP.plan(e.experiment_id, planDec);
+    if (!p.ok) return { ok: false, got: 'plano nao aprovado: ' + p.error + ' ' + planDec.denial_code, want: 'plano allow' };
+    const r = await EXP.run({ experiment_id: e.experiment_id, tool: 'hv_build', args: { op: 'check', input: 'C:/Users/Administrator/work/hv-1/roblox/tool/baits/place_a_post.lua' },
+      target: live, decl: POL.declOf('hv_build'), listener: null, rows: [], client_ready: true, client_place: null,
+      decide: async (o) => {
+        const d = await POL.decide({ tool: o.tool, args: o.args, mode: o.mode, request_id: o.request_id, target: o.target,
+          proof: { age_ms: 10 }, injected: { bugcheck: { ok: true, n_recent: 0, latest_age_ms: null },
+            suites: { n_active: 0, detection: 'full', active: [], compilers: [] } } });
+        POL.audit(d, { tool: o.tool, source: 'selftest_stage3_e2e', attempt_id: o.request_id });
+        return d;
+      } });
+    const st = EXP.status(e.experiment_id);
+    const gates = (st.gates || []);
+    const phases = gates.map((g) => g.phase).sort().join(',');
+    const att = (st.experiment.attempts_detail || [])[0] || {};
+    return { ok: r.ok === true && gates.length === 2 && phases === 'post,pre' && st.experiment.status === 'completed'
+      && !!att.lock && !!att.pre_run_ref && !!att.post_run_ref && /SYNTAX-OK/.test(String((r.result && r.result.output) || ''))
+      && (st.experiment.attempts_detail || []).every((x) => x.status !== 'running'),
+      got: `run=${r.ok} gates=${gates.length}(${phases}) status=${st.experiment.status} lock=${!!att.lock} refs=${!!att.pre_run_ref}/${!!att.post_run_ref} tool=${/SYNTAX-OK/.test(String((r.result && r.result.output) || ''))}`,
+      want: 'run=true gates=2(post,pre) status=completed lock=true refs=true/true tool=SYNTAX-OK' };
+  });
+
+  const out = [];
+  for (const c of cases) {
+    let r;
+    try { r = await c.fn(); } catch (e) { r = { ok: false, got: 'EXCEPTION: ' + String((e && e.message) || e), want: 'sem exception + contrato' }; }
+    out.push({ id: c.id, ok: !!r.ok, skipped: !!r.skipped, got: r.got, want: r.want });
+  }
+  const fail = out.filter((x) => !x.ok && !x.skipped);
+  const skipped = out.filter((x) => x.skipped);
+  return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out };
+}
+
 async function run(a) {
   const opt = a || {};
   if (!TOOLS || !callTool) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'SELFTEST_SEM_BIND' };
@@ -586,7 +868,12 @@ async function run(a) {
   try { s2 = await stage2(opt); } catch (e) {
     s2 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage2_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
   }
-  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok;
+  // v1.62 E3: stage3 SEMPRE roda (experimento/gate/surface sao gate, nao opcao)
+  let s3;
+  try { s3 = await stage3(opt); } catch (e) {
+    s3 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage3_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
+  }
+  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok && s3.ok;
   return {
     ok, exit: ok ? 0 : 4, verdict: ok ? 'ok' : 'falso_positivo', tool: 'hv_selftest',
     n_tools: TOOLS.length, n_casos_negativos: cases.length, n_curados: cases.filter((c) => c.how === 'curado').length,
@@ -594,8 +881,9 @@ async function run(a) {
     neg_ok: negOk, neg_fail: negFail, sem_caso_negativo: semCaso,
     stage1: { ok: s1.ok, n: s1.n, pass: s1.pass, fail: s1.fail, skipped: s1.skipped || null },
     stage2: { ok: s2.ok, n: s2.n, pass: s2.pass, fail: s2.fail, skipped: (s2.skipped || []).map((x) => x.id) },
-    versao: '2.7.0',
+    stage3: { ok: s3.ok, n: s3.n, pass: s3.pass, fail: s3.fail, skipped: (s3.skipped || []).map((x) => x.id) },
+    versao: '2.8.0',
   };
 }
 
-module.exports = { bind, run, stage1, stage2, CURADOS, derived, fakeTarget, proofFor };
+module.exports = { bind, run, stage1, stage2, stage3, CURADOS, derived, fakeTarget, proofFor };
