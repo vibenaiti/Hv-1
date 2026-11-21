@@ -171,17 +171,19 @@ manifesto e publica `TOTAL: 121 pass, 0 fail, 0 skip`.
 ## D11 — resultado do canônico (medido nesta entrega)
 
 ```
-bash scripts/run_tests.sh            (com build)  15 suites: 807 pass / 0 fail / 9 skip   verify-all 21/0/0  EXIT=0
-bash scripts/run_tests.sh --no-build             15 suites: 772 pass / 0 fail / 9 skip   verify-all 15/0/0  EXIT=0
-bash roblox/tool/verify-all.sh       (com build) 21 PASS / 0 FAIL / 0 SKIP  rc=0   <- no commit final
-bash roblox/tool/verify-mcp.sh                   121 PASS / 0 FAIL / 0 SKIP            <- verify-mcp 121/0/0
-hv_selftest mode=schema                          66 tools | negativos 69/69 | stage1 14/14 | pos_fail 0
+commit final b07a3b1:
+  bash roblox/tool/verify-all.sh      (com build) 21 PASS / 0 FAIL / 0 SKIP   rc=0
+  bash scripts/run_tests.sh --no-build            15 suites: 772 pass / 0 fail / 9 skip
+                                                  verify-mcp 121/0/0 · verify-all 15/0/0 · EXIT=0
+  bash roblox/tool/verify-mcp.sh                  121 PASS / 0 FAIL / 0 SKIP
+  hv_selftest mode=schema                         66 tools | negativos 69/69 | stage1 15/15 | pos_fail 0
+commit 74bb632 (imediatamente anterior):
+  bash scripts/run_tests.sh          (com build)  15 suites: 807 pass / 0 fail / 9 skip
+                                                  verify-all 21/0/0 · EXIT=0
 ```
 
-A rodada com build foi medida no commit imediatamente anterior (`74bb632`) e a rodada `--no-build` + `verify-all`
-com build no commit final: as três últimas mudanças (target_id só com identidade completa, correlação por
-`request_id` via AsyncLocalStorage, janela de 15 s do listener) são JS e estão cobertas pelo `verify-mcp`
-(121 checks), que roda dentro das duas rodadas.
+A diferença 807 → 772 é o modo `--no-build` (os checks de build viram menos checks, não falhas); 9 SKIP em
+ambas são precondições de ambiente declaradas (binário travado, Studio fora de Edit, etc.).
 
 ## PONTOS FRACOS DECLARADOS
 
