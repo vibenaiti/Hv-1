@@ -1,0 +1,32 @@
+EVIDENCIA E2.2 — VARREDURA IN-PROCESS: duas mortes medidas, correcao por diagnostico, bloqueio externo
+
+[1] hvscan (v1, deref direto) — cliente pid 11984
+hook aplicado, primeira chamada HvScan: scans=1, cursor 0xDE847ED000, ncand=0, bytes lidos ~0 (deref),
+e o processo MORREU no restore (restore_write=false, bytes_depois="", tasklist vazio, 0 dump de kernel).
+Hipotese: pagina que o VirtualQuery declara legivel e faulta no acesso direto (protecao do cliente).
+
+[2] hvscan2 (ReadProcessMemory(self), buffer de 4 KB NO FRAME) — cliente pid 9396 (reaberto)
+hook aplicado (bytes_antes 4c8bd1b806100000), primeira chamada: scans=1, bytes_read=4.194.304
+(budget consumido), ncand=0, cursor 0x3F0B3DE000, restore_write=false, bytes_depois="" e o processo MORREU.
+Nao houve fault de leitura (RPM devolve erro em vez de excecao) -> a morte nao vem de leitura invalida.
+Suspeito medido-compativel: STACK. O frame do payload carrega unsigned char[4096]; o hook executa na
+thread do pump, cuja pilha pode nao ter 4 KB livres -> stack overflow (0xC00000FD) = processo morre sem
+dump de kernel. O payload do E1 (57 B, sem frame) sobreviveu 300 s; a diferenca e' o frame.
+
+[3] hvscan3 (buffer FORA da pilha, na pagina de contexto) — compilado e validado LOCALMENTE
+Mesma logica de RPM(self), mas o buffer de 4 KB vive em ctx->buf (pagina alocada por nos) e o frame
+fica < 100 B. Validacao local (processo Python + ctypes, sem Roblox):
+{"ret": 8, "scans": 1, "cursor": "0x1EC32309000", "bytes_read": 2097152, "ncand": 8}
+Ou seja: caminha, le 2 MB por chamada, nao usa pilha grande, nao crasha.
+NAO EXECUTADO NO CLIENTE: o pid 9396 morreu em [2] e nao houve reabertura.
+
+[4] Estado exato no fim
+RobloxPlayerBeta: AUSENTE. Studio 9960 vivo. Dumps de kernel: 4 (nenhum novo — a morte foi user-mode).
+Repo limpo nos commits anteriores; hvscan{,2,3}.c e hook_scan.py versionados neste commit.
+
+[5] Proximo passo (bloqueado por cliente fechado)
+Reabrir o cliente e rodar: python hook_scan.py <pid> 0x7FFEBCFA10F0 0x7FFEBCFBB000 60 20
+Aceite declarado: scans > 10, cursor avancando, ncand/hist publicados, cliente vivo 60 s, 0 dump novo.
+Se cair de novo na primeira chamada, a causa nao e' pilha nem leitura — passa a ser a propria chamada
+(virtualquery/rpm a partir da thread do pump) e a proxima medicao e' chamar a mesma funcao com budget=0
+e, depois, so' VirtualQuery (sem RPM), uma variavel por execucao.
