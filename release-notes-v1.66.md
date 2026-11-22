@@ -74,9 +74,12 @@ zero silencioso). Nenhum código novo (já coberto por `page_in_fallback`).
   oracle_truncation_warning, batch_policy_preflight). Wall 47,7 s. JSON `C:/hv/hv2out/selftest166.json`,
   log `C:/hv/hv2out/selftest166.log`. Medido na sessão pid 14588 (cliente religado no place após o crash
   da sessão 11256), imediatamente antes de o cliente cair de novo (a última rodada foi na sessão pid 13296, DM 0x16B9B0732C0).
-- `verify-mcp`: **BLOQUEADO por cliente** — duas sessões caíram com Crashpad/`EXCEPTION_ACCESS_VIOLATION`
-  (0xC0000005): pid 14588 às 16:05:59 e pid 13296 às 16:13:11 (`ExceptionAddress=0x7FF7416136BB`, log
-  `..._Player_A8F94_CrashHandler_last.log`). A rodada final deu
+- `verify-mcp`: **BLOQUEADO por cliente** — três sessões caíram com Crashpad/`EXCEPTION_ACCESS_VIOLATION`
+  (0xC0000005) no MESMO ponto: pid 14588 (16:05:59), 13296 (16:13:11) e 7908 (16:25:30,
+  `ExceptionAddress=0x7FF7416136BB`). Dump `b8a91304-ab4c-42ef-9433-df9500515918.dmp` analisado no cdb:
+  `RobloxPlayerBeta_exe+0x1c436bb`, instrução `cmp qword ptr [r8+10h],64h` com `r8=0` (null deref do
+  PRÓPRIO cliente; rcx/rdi/rbp apontam para o DataModel 0x236499B1AC0). Não é leitura inválida do hv2ctl:
+  o hv2ctl não executa código no processo alvo. A rodada final deu
   `RESULTADO-MCP: 249 PASS / 30 FAIL / 2 SKIP` (EXIT=1), todos os FAIL de alvo (selftest/hv_target/
   hv_where/hv_surface/hv_experiment/bench_gate), porque o `RobloxPlayerBeta` já não existia.
   O relançamento por deep link respondeu **`Authentication Failed Error Code: 403`** — bloqueio de login,
