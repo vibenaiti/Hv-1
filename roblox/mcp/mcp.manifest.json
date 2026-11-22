@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-22T18:06:30.121Z",
+ "generated_at": "2026-11-22T18:32:23.796Z",
  "root": "mcp",
  "server_version": "2.10.0",
  "count": 31,
@@ -502,8 +502,8 @@
   },
   {
    "path": "telemetry.js",
-   "sha256": "7d03326fc31f67deadd2c602294cfe8a9d09bc257b401052a23ea80090af196f",
-   "bytes": 5957,
+   "sha256": "374300b9ad4837cb0af972ba90189d39b1d4d07fec89d236c54d9328c6b981fb",
+   "bytes": 6480,
    "version": "2.10.0",
    "deps": [],
    "external": [

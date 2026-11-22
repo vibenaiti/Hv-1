@@ -64,6 +64,11 @@ preciso ler o fonte (1 turno); agora é 0.
 - **#8 idades separadas**: `session_age_s` (uptime do processo, `age_kind=process_uptime_s`) e
   `cache_age_ms`/`dm_cache.age_ms` (idade da âncora, `anchor_measurement_ms`), além de `cache.mem_age_ms`
   (cópia do processo). A tabela de idades do `hv_dm` e do `hv_where` não mistura mais as duas.
+- **telemetria x rotação (defeito de instrumento medido no gate)**: uma rodada longa do `verify-mcp`
+  atravessa a rotação de 8 MB do JSONL; `hv_telemetry {kind}` lia só o arquivo corrente e os eventos do
+  INÍCIO da mesma rodada (`bench_run_complete`, `bench_report_generated`, `parity_gap_detected`)
+  "desapareciam" (3 FAIL falsos). `tail()` agora lê `.1` + corrente para consultas por kind e devolve
+  `rotated:true`; medido: 5 eventos recuperados do `.1`.
 
 ### #7 releasebuild
 Backlog (workaround existente: `hv_release write=true` depois do build). Nada alterado.
@@ -74,8 +79,8 @@ Backlog (workaround existente: `hv_release write=true` depois do build). Nada al
   **stage5 12/12** (dm persistente, invalidação por build_hash, content mismatch, códigos distintos, batch
   com mem_write, cap 64, confirm bloqueado, oráculo positivo, oráculo sem match, paginação, page-in,
   idades separadas). Wall 32,8 s.
-- `verify-mcp`: ver abaixo (gate executado nesta entrega).
-- `verify-all`: ver abaixo.
+- `verify-mcp`: **278 PASS / 0 FAIL / 3 SKIP** (EXIT=0), incluindo os 3 checks novos do stage5.
+- `verify-all` (com build): **21 PASS / 0 FAIL / 0 SKIP** (EXIT=0); `--no-build`: 15/0/0.
 
 ## Arquivos alterados
 - `roblox/src/hv2ctl_ops.cpp` — âncora do dm, códigos distintos, oráculo, range e paginação do needle, spill JSON válido.

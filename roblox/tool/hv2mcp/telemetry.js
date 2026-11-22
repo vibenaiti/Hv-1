@@ -98,15 +98,25 @@ function emit(kind, fields) {
 function tail(n, kind, opts) {
   const lim = Math.max(1, Math.min(500, Number(n) || 50));
   const o = opts || {};
-  let lines = [];
-  try { lines = fs.readFileSync(FILE, 'utf8').split(/\r?\n/).filter(Boolean); } catch (e) { return { ok: false, file: FILE, error: 'telemetria ausente: ' + String((e && e.message) || e).slice(0, 120), events: [] }; }
+  // v1.65: uma rodada longa do gate atravessa a rotacao de 8 MB. Consultar por KIND tem de enxergar o
+  // arquivo rotacionado (.1): sem isso os eventos do INICIO da mesma rodada "desaparecem" quando o
+  // arquivo rotaciona no meio dela (medido: bench_run_complete/bench_report_generated/parity_gap_detected
+  // gravados e nao encontrados). O .1 e' o unico backup mantido por rotateIfBig().
+  const readLines = (f) => {
+    try { return fs.readFileSync(f, 'utf8').split(/\r?\n/).filter(Boolean); }
+    catch (e) { return null; }
+  };
+  const cur = readLines(FILE);
+  if (cur === null) return { ok: false, file: FILE, error: 'telemetria ausente', events: [] };
+  const bak = readLines(FILE + '.1');
+  const lines = (bak || []).concat(cur);
   const picked = [];
   for (let i = lines.length - 1; i >= 0 && picked.length < lim; i--) {
     let j; try { j = JSON.parse(lines[i]); } catch (e) { continue; }
     if (kind && j.kind !== kind) continue;
     picked.push(o.full ? j : compact(j));
   }
-  return { ok: true, file: FILE, n_total: lines.length, n: picked.length, events: picked.reverse() };
+  return { ok: true, file: FILE, rotated: !!bak, n_total: lines.length, n: picked.length, events: picked.reverse() };
 }
 
 // visao de auditoria: escalares + proof, sem listas/objetos grandes (o arquivo tem o evento inteiro).
