@@ -71,18 +71,22 @@ zero silencioso). Nenhum código novo (já coberto por `page_in_fallback`).
 
 - `hv_selftest`: **ok=true**, negativos **78/78**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
   **stage5 17/17** (12 antigos + primeira_chamada_rapida, dm_compacto, teleport_silent_change,
-  oracle_truncation_warning, batch_policy_preflight). Wall 45,7 s. JSON `C:/hv/hv2out/selftest166.json`,
+  oracle_truncation_warning, batch_policy_preflight). Wall 47,7 s. JSON `C:/hv/hv2out/selftest166.json`,
   log `C:/hv/hv2out/selftest166.log`. Medido na sessão pid 14588 (cliente religado no place após o crash
-  da sessão 11256), imediatamente antes de o cliente cair de novo.
-- `verify-mcp`: **BLOQUEADO por cliente** — o pid 14588 caiu (Crashpad, 0xC0000005) logo após o selftest;
-  sem `RobloxPlayerBeta` a rodada deu 21 FAIL de alvo (selftest hv_target/hv_surface/hv_experiment).
-  Log exato: `C:/hv/hv2out/verify-mcp166.log` (`RESULTADO-MCP: 221 PASS / 21 FAIL / 7 SKIP`, EXIT=1).
+  da sessão 11256), imediatamente antes de o cliente cair de novo (a última rodada foi na sessão pid 13296, DM 0x16B9B0732C0).
+- `verify-mcp`: **BLOQUEADO por cliente** — duas sessões caíram com Crashpad/`EXCEPTION_ACCESS_VIOLATION`
+  (0xC0000005): pid 14588 às 16:05:59 e pid 13296 às 16:13:11 (`ExceptionAddress=0x7FF7416136BB`, log
+  `..._Player_A8F94_CrashHandler_last.log`). A rodada final deu
+  `RESULTADO-MCP: 249 PASS / 30 FAIL / 2 SKIP` (EXIT=1), todos os FAIL de alvo (selftest/hv_target/
+  hv_where/hv_surface/hv_experiment/bench_gate), porque o `RobloxPlayerBeta` já não existia.
   O relançamento por deep link respondeu **`Authentication Failed Error Code: 403`** — bloqueio de login,
-  não de código. Destrava: logar no cliente Roblox e entrar no place 70436455086277 (ou abrir um cliente
-  autenticado); depois `bash roblox/tool/verify-mcp.sh`, `bash roblox/tool/verify-all.sh`,
-  `bash scripts/run_tests.sh`.
-- `verify-all` (com build) / `scripts/run_tests.sh`: **não executados até o fim** pela mesma causa (sem
-  cliente vivo). O build/notas/canário/ledger não dependem dele; a parte de cliente vira SKIP/FAIL.
+  não de código. Destrava: logar no cliente Roblox e entrar no place 70436455086277 (cliente estável), depois
+  `bash roblox/tool/verify-mcp.sh`, `bash roblox/tool/verify-all.sh`, `bash scripts/run_tests.sh`.
+- `verify-all --no-build` (parte que NÃO depende do cliente): **12 PASS / 0 FAIL / 3 SKIP** — os 3 SKIP são
+  exatamente `canal UM`, `workspace/Color3` e `PLACEID`, com motivo medido "cliente fechado (nenhum
+  RobloxPlayerBeta.exe)". Notas/hashes/canário/ledger/repo verdes.
+- `verify-all` (com build) / `scripts/run_tests.sh`: **não verdes** pela mesma causa; a parte de cliente
+  fica SKIP/FAIL até o cliente voltar.
 
 ## Arquivos alterados
 - `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
