@@ -1179,6 +1179,193 @@ async function stage4(a) {
   return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out, teardown };
 }
 
+
+// ================================================================ STAGE5 (v1.65): eficacia medida
+// Cada caso mede o EFEITO (latencia, chamadas, campos), nao a existencia do codigo.
+function stage5Lib() {
+  return { fs: require('node:fs'), path: require('node:path'), spawn: require('node:child_process').spawn };
+}
+async function stage5(a) {
+  const { fs, path, spawn } = stage5Lib();
+  const cases = [];
+  const add = (id, fn) => cases.push({ id, fn });
+  const AP = process.env.HV2_DM_ANCHOR || path.join('C:', 'hv', 'hv2mcp-dm-anchor.txt');
+
+  add('dm_cache_persistente', async () => {
+    const t1 = Date.now(); const d1 = await callTool('hv_dm', {}); const ms1 = Date.now() - t1;
+    const t2 = Date.now(); const d2 = await callTool('hv_dm', {}); const ms2 = Date.now() - t2;
+    const c = d2 && d2.cache || {};
+    const ok = !!(d1 && d1.ok !== false && d2 && d2.ok !== false && d1.datamodel === d2.datamodel
+      && (c.hit === true) && ms2 < 50 && Number.isFinite(d2.cache_age_ms) && Number.isFinite(d2.session_age_s)
+      && d2.age_kind && d2.age_kind.session_age_s === 'process_uptime_s' && d2.age_kind.cache_age_ms === 'anchor_measurement_ms');
+    return { ok, got: `dm=${d2 && d2.datamodel} hit=${c.hit} mem=${c.mem_hit === true} ms1=${ms1} ms2=${ms2} cache_age=${d2 && d2.cache_age_ms} sess_age=${d2 && d2.session_age_s}`,
+      want: 'mesmo dm; cache.hit=true; 2a chamada <50 ms; cache_age_ms e session_age_s separados' };
+  });
+
+  add('dm_build_hash_invalida', async () => {
+    let orig = null; try { orig = fs.readFileSync(AP, 'utf8'); } catch (e) { orig = null; }
+    if (!orig) return { ok: false, skipped: true, got: 'sem ancora em ' + AP, want: 'ancora presente (cliente vivo)' };
+    const d0 = await callTool('hv_dm', {});
+    if (!d0 || d0.ok === false) return { ok: false, skipped: true, got: 'sem dm: ' + (d0 && (d0.error || d0.why)), want: 'cliente vivo' };
+    try {
+      fs.writeFileSync(AP, orig.replace(/^build=.*$/m, 'build=pe-SELFTEST-BUILD-1'));
+      const r = await callTool('hv_dm', { refresh: true });
+      const ok = !!(r && r.ok !== false && r.datamodel === d0.datamodel && r.cache && r.cache.stale_reason === 'build_changed');
+      return { ok, got: `dm=${r && r.datamodel} stale=${r && r.cache && r.cache.stale_reason} src=${r && r.dm_source}`, want: 'dm igual; stale_reason=build_changed; reancorado' };
+    } finally {
+      try { if (!/^build=pe-[0-9A-F]+-/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+    }
+  });
+
+  add('dm_content_mismatch_invalida', async () => {
+    let orig = null; try { orig = fs.readFileSync(AP, 'utf8'); } catch (e) { orig = null; }
+    if (!orig) return { ok: false, skipped: true, got: 'sem ancora', want: 'ancora presente' };
+    const d0 = await callTool('hv_dm', {});
+    try {
+      fs.writeFileSync(AP, orig.replace(/^place=.*$/m, 'place=1'));
+      const r = await callTool('hv_dm', { refresh: true });
+      const ok = !!(r && r.ok !== false && r.datamodel === d0.datamodel && r.cache && r.cache.stale_reason === 'content_mismatch');
+      return { ok, got: `dm=${r && r.datamodel} stale=${r && r.cache && r.cache.stale_reason}`, want: 'conteudo rejeitado (content_mismatch) e dm reancorado' };
+    } finally {
+      try { if (!/^place=\d+$/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+    }
+  });
+
+  // codigos distintos: 2 servidores filhos com o hook de teste (off por default)
+  add('codigos_distintos', async () => {
+    const run = (mode) => new Promise((resolve) => {
+      const ch = spawn(process.execPath, [path.join(__dirname, 'server.js')], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+        env: Object.assign({}, process.env, { HV2_DM_FORCE: mode }) });
+      let buf = '', id = 0; const wait = new Map();
+      const done = (v) => { try { ch.kill(); } catch (e) {} resolve(v); };
+      ch.stdout.on('data', (d) => {
+        buf += d.toString(); let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+          if (!line.startsWith('{')) continue;
+          let m; try { m = JSON.parse(line); } catch (e) { continue; }
+          if (m.id !== undefined && wait.has(m.id)) { const f = wait.get(m.id); wait.delete(m.id); f(m); }
+        }
+      });
+      const rpc = (method, params) => new Promise((res) => { const my = ++id; wait.set(my, res); ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: my, method, params }) + '\n'); });
+      (async () => {
+        await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+        ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+        const r = await rpc('tools/call', { name: 'hv_dm', arguments: {} });
+        const b = JSON.parse(r.result.content[0].text);
+        done({ ok: true, code: b.error, destrava: b.destrava, cache: b.cache, test_hook: b.test_hook });
+      })().catch((e) => done({ ok: false, erro: String(e && e.message) }));
+      setTimeout(() => done({ ok: false, erro: 'timeout' }), 30000).unref();
+    });
+    const c1 = await run('chain_dead'); const c2 = await run('cache_error');
+    const ok = c1.code === 'ERROR_CHAIN_DEAD' && c2.code === 'ERROR_DM_CACHE'
+      && !!c1.destrava && !!c2.destrava && c1.test_hook === true && c2.test_hook === true;
+    return { ok, got: `chain_dead=${c1.code} cache=${c2.code}`, want: 'ERROR_CHAIN_DEAD x ERROR_DM_CACHE com destrava' };
+  });
+
+  let dm = null;
+  try { const d = await callTool('hv_dm', {}); dm = d && d.ok !== false ? d.datamodel : null; } catch (e) { dm = null; }
+
+  add('batch_mem_write_dry_run', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const r = await callTool('hv_batch', { calls: [
+      { tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: true } },
+      { tool: 'hv_mem_write', args: { va: dm, hex: '11', dry_run: true } },
+    ], budget_ms: 60000 });
+    const rs = (r && r.results) || [];
+    const ok = !!(r && r.n === 2 && r.preflight && r.preflight.ok === 2
+      && rs.every((x) => x.ok === true && x.dry_run === true && x.applied === false && x.target_touched === false));
+    return { ok, got: `n=${r && r.n} pre=${r && r.preflight && r.preflight.ok} itens=${rs.map((x) => `${x.ok}/${x.dry_run}/${x.applied}/${x.target_touched}`).join(',')} err=${(rs[0] || {}).error || 'nenhum'}`,
+      want: '2 itens aceitos, dry_run=true, applied=false, target_touched=false' };
+  });
+
+  add('batch_cap_64', async () => {
+    const calls = Array.from({ length: 65 }, () => ({ tool: 'hv_tool_inexistente_v165', args: {} }));
+    const r = await callTool('hv_batch', { calls, budget_ms: 5000 });
+    const ok = !!(r && r.n === 64 && r.cap === 64 && r.dropped === 1 && r.requested === 65);
+    return { ok, got: `n=${r && r.n} cap=${r && r.cap} dropped=${r && r.dropped} req=${r && r.requested}`, want: 'n=64 cap=64 dropped=1' };
+  });
+
+  add('batch_confirm_bloqueado', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const r = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }], budget_ms: 30000 });
+    const it = (r && r.results && r.results[0]) || {};
+    const ok = !!(it.ok === false && it.code === 'BATCH_CONFIRM_BLOCKED' && it.applied !== true);
+    return { ok, got: `ok=${it.ok} code=${it.code} applied=${it.applied}`, want: 'BATCH_CONFIRM_BLOCKED e applied!=true' };
+  });
+
+  add('oracle_resolve', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const rd = await callTool('hv_read', { va: dm, n: 8 });
+    const vf = rd && rd.hex;
+    if (!vf) return { ok: false, got: 'sem vftable: ' + JSON.stringify(rd).slice(0, 160), want: 'hv_read dm 8' };
+    const end = '0x' + (BigInt(dm) + 0x1000n).toString(16).toUpperCase();
+    const r = await callTool('hv_needle', { pattern: vf, type: 'hex', start: dm, end, max: 8,
+      oracle: 'place_id', oracle_hop: '+0x1a0', oracle_type: 'qword' });
+    const o = (r && r.oracle) || {};
+    const ok = !!(r && r.ok !== false && o.matched === 1 && String(o.va || '').toLowerCase() === String(dm).toLowerCase()
+      && (r.slots || []).length === 1 && r.applied !== true);
+    return { ok, got: `matched=${o.matched} va=${o.va} esperado=${dm} slots=${(r && r.slots || []).length} err=${r && r.error || 'nenhum'}`,
+      want: `matched=1 va=${dm} (1 chamada, sem sondagem por candidato)` };
+  });
+
+  add('oracle_sem_match', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const rd = await callTool('hv_read', { va: dm, n: 8 });
+    const vf = rd && rd.hex;
+    const end = '0x' + (BigInt(dm) + 0x1000n).toString(16).toUpperCase();
+    const r = await callTool('hv_needle', { pattern: vf, type: 'hex', start: dm, end, max: 8,
+      oracle: 'place_id', oracle_hop: '+0x1a0', oracle_eq: '0x1' });
+    const ok = !!(r && r.verdict === 'sem_premissa' && r.error === 'ORACLE_SEM_MATCH' && (r.oracle || {}).matched === 0);
+    return { ok, got: `verdict=${r && r.verdict} error=${r && r.error} matched=${r && r.oracle && r.oracle.matched}`,
+      want: 'sem_premissa + ORACLE_SEM_MATCH + matched=0 (nao silencia o zero)' };
+  });
+
+  add('needle_paginado', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const end = '0x' + (BigInt(dm) + 0x100n).toString(16).toUpperCase();
+    const r = await callTool('hv_needle', { pattern: '0000000000000000', type: 'qword', start: dm, end, max: 100, page: 4 });
+    const ok = !!(r && r.ok !== false && (r.slots || []).length === 4 && r.slots_total >= 4
+      && r.page && r.page.cursor === 0 && r.page.returned === 4 && r.page.next_cursor === 4 && r.truncated !== true);
+    return { ok, got: `slots=${(r && r.slots || []).length} total=${r && r.slots_total} page=${JSON.stringify(r && r.page)} trunc=${r && r.truncated}`,
+      want: '4 slots, slots_total>=4, next_cursor=4, sem spill' };
+  });
+
+  add('page_in_fallback', async () => {
+    const sm = await callTool('hv_smap', {});
+    const base = sm && sm.sess && sm.sess.base;
+    if (!base) return { ok: false, skipped: true, got: 'sem base', want: 'cliente vivo' };
+    const va = '0x' + (BigInt(base) + 0x1000n).toString(16).toUpperCase();
+    const a = await callTool('hv_read', { va, n: 8 });
+    const b = await callTool('hv_read', { va, n: 8, rwm: true });
+    const bad = await callTool('hv_read', { va: '0x1', n: 8 });
+    const ok = !!(a && a.ok !== false && b && b.ok !== false && a.hex === b.hex
+      && b.method === 'rpm' && b.page_in === true && a.method === 'cr3_walk'
+      && bad && bad.error === 'ERROR_READ_FISICA' && bad.fallback_tried === true);
+    return { ok, got: `cr3=${a && a.hex}/${a && a.method} rpm=${b && b.hex}/${b && b.method} bad=${bad && bad.error}/${bad && bad.fallback_tried}`,
+      want: 'mesmo hex nos dois canais; rpm.page_in=true; falha nomeada ERROR_READ_FISICA + fallback_tried' };
+  });
+
+  add('idades_separadas', async () => {
+    const w = await callTool('hv_where', {});
+    const ok = !!(w && w.sess && w.sess.session_age_s !== undefined && w.cache_age_ms !== undefined
+      && w.sess.age_kind === 'process_uptime_s' && w.age_kind && w.age_kind.cache_age_ms === 'anchor_measurement_ms'
+      && w.dm_cache && w.dm_cache.age_ms !== undefined);
+    return { ok, got: `session_age_s=${w && w.sess && w.sess.session_age_s} cache_age_ms=${w && w.cache_age_ms} dm_cache.age_ms=${w && w.dm_cache && w.dm_cache.age_ms}`,
+      want: 'session_age_s (uptime) e cache_age_ms (medicao) em campos distintos, com age_kind' };
+  });
+
+  const out = [];
+  for (const c of cases) {
+    let r;
+    try { r = await c.fn(); } catch (e) { r = { ok: false, got: 'EXCEPTION: ' + String((e && e.message) || e), want: 'sem exception + contrato' }; }
+    out.push({ id: c.id, ok: !!r.ok, skipped: !!r.skipped, got: r.got, want: r.want });
+  }
+  const fail = out.filter((x) => !x.ok && !x.skipped);
+  const skipped = out.filter((x) => x.skipped);
+  return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out };
+}
+
 async function run(a) {
   const opt = a || {};
   if (!TOOLS || !callTool) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'SELFTEST_SEM_BIND' };
@@ -1229,7 +1416,12 @@ async function run(a) {
   try { s4 = await stage4(opt); } catch (e) {
     s4 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage4_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
   }
-  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok && s3.ok && s4.ok;
+  // v1.65: stage5 SEMPRE roda (eficacia dos 4 itens de alta prioridade e dos 3 medios)
+  let s5;
+  try { s5 = await stage5(opt); } catch (e) {
+    s5 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage5_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
+  }
+  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok && s3.ok && s4.ok && s5.ok;
   return {
     ok, exit: ok ? 0 : 4, verdict: ok ? 'ok' : 'falso_positivo', tool: 'hv_selftest',
     n_tools: TOOLS.length, n_casos_negativos: cases.length, n_curados: cases.filter((c) => c.how === 'curado').length,
@@ -1239,7 +1431,9 @@ async function run(a) {
     stage2: { ok: s2.ok, n: s2.n, pass: s2.pass, fail: s2.fail, skipped: (s2.skipped || []).map((x) => x.id) },
     stage3: { ok: s3.ok, n: s3.n, pass: s3.pass, fail: s3.fail, skipped: (s3.skipped || []).map((x) => x.id) },
     stage4: { ok: s4.ok, n: s4.n, pass: s4.pass, fail: s4.fail, skipped: (s4.skipped || []).map((x) => x.id), teardown: s4.teardown || [] },
-    versao: '2.9.0',
+    stage5: { ok: s5.ok, n: s5.n, pass: s5.pass, fail: s5.fail, skipped: (s5.skipped || []).map((x) => x.id),
+      casos: (s5.cases || []).map((x) => ({ id: x.id, ok: x.ok, got: x.got })) },
+    versao: '2.10.0',
   };
 }
 

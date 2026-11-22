@@ -354,6 +354,23 @@ uint64_t datamodel() {
 
 // v1.46: leitura do cache sem disparar a varredura ancorada (envelope de sessao das primitivas).
 uint64_t datamodel_cached() { return is_ptr(g_dm_cache) ? g_dm_cache : 0; }
+// v1.65: ancora do DataModel carregada de arquivo (validada por pid/sid/build/conteudo) alimenta o cache
+// da sessao sem refazer a cadeia fixa nem a varredura ancorada.
+void set_datamodel_cached(uint64_t dm) { g_dm_cache = is_ptr(dm) ? dm : 0; }
+
+// v1.65: leitura user-mode com page-in. O caminho fisico (canal HV) falha em pagina paged-out e a falha
+// era reportada como "leitura fisica falhou" sem tentar o canal que o SO resolve. O chamador sabe qual
+// canal respondeu (campo method na resposta do hv_read).
+bool rpm_read(uint64_t va, void* out, uint32_t n) {
+    if (!out || n == 0 || n > 0x1000) return false;
+    if (!g_pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, g_pid);
+    if (!h) return false;
+    SIZE_T got = 0;
+    bool ok = ReadProcessMemory(h, (LPCVOID)(uintptr_t)va, out, n, &got) != 0 && got == n;
+    CloseHandle(h);
+    return ok;
+}
 
 // ---------------- execucao ----------------
 // Mensagem de erro de compilacao: quando o Parser consegue localizar, sai com linha (1-based) — e' o

@@ -66,6 +66,10 @@ uint64_t datamodel();
 // v1.46: DataModel JA RESOLVIDO nesta sessao (0 se ainda nao). Nao dispara a varredura ancorada
 // de ~199 s: o envelope de sessao das primitivas usa este caminho barato.
 uint64_t datamodel_cached();
+// v1.65: ancora persistente do DataModel (hv2ctl dm) - seta o cache explicito sem refazer a cadeia.
+void     set_datamodel_cached(uint64_t dm);
+// v1.65: leitura por ReadProcessMemory (faz page-in); fallback do caminho fisico (CR3-walk).
+bool     rpm_read(uint64_t va, void* out, uint32_t n);
 
 // ---- log ----
 typedef void (*LogFn)(const char* line);

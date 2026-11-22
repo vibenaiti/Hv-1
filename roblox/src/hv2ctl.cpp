@@ -164,21 +164,32 @@ static int cmd_probe() {
     return 0;
 }
 
-static int cmd_read(const char* vahex, int n, int as_text) {
+static int cmd_read(const char* vahex, int n, int as_text, int force_rpm) {
     if (n <= 0 || n > 4096) { SAY("{\"ok\":false,\"error\":\"n fora de 1..4096\"}\n"); return 2; }
     uint64_t va = _strtoui64(vahex, NULL, 16);
     unsigned char* buf = (unsigned char*)malloc((size_t)n + 1);
     if (!buf) { SAY("{\"ok\":false,\"error\":\"sem memoria\"}\n"); return 2; }
-    bool ok = rbx::mem_read(va, buf, (uint32_t)n);
-    if (!ok) { free(buf); SAY("{\"ok\":false,\"error\":\"leitura fisica falhou em 0x%llX\"}\n", (unsigned long long)va); return 1; }
+    // v1.65 (#3): o caminho fisico (CR3-walk) nao faz page-in. Se ele falhar, tenta ReadProcessMemory
+    // (o SO resolve a pagina) e diz QUAL canal respondeu; --rwm forca o canal user-mode para o teste
+    // positivo do fallback. A falha dos dois e' nomeada (ERROR_READ_FISICA + fallback_tried).
+    const char* method = "cr3_walk";
+    bool ok;
+    if (force_rpm) { ok = rbx::rpm_read(va, buf, (uint32_t)n); method = "rpm"; }
+    else {
+        ok = rbx::mem_read(va, buf, (uint32_t)n);
+        if (!ok) { ok = rbx::rpm_read(va, buf, (uint32_t)n); method = "rpm_fallback"; }
+    }
+    bool page_in = !strcmp(method, "rpm") || !strcmp(method, "rpm_fallback");
+    if (!ok) { free(buf); SAY("{\"ok\":false,\"error\":\"ERROR_READ_FISICA\",\"method\":\"%s\",\"fallback_tried\":%s,\"va\":\"0x%llX\"}\n",
+        method, force_rpm ? "false" : "true", (unsigned long long)va); return 1; }
     if (as_text) {
         char txt[4097]; int i = 0;
         for (int k = 0; k < n; k++) txt[i++] = (buf[k] >= 32 && buf[k] < 127) ? (char)buf[k] : '.';
         txt[i] = 0;
-        SAY("{\"ok\":true,\"va\":\"0x%llX\",\"n\":%d,\"text\":\"%s\"}\n", (unsigned long long)va, n, txt);
+        SAY("{\"ok\":true,\"va\":\"0x%llX\",\"n\":%d,\"method\":\"%s\",\"page_in\":%s,\"text\":\"%s\"}\n", (unsigned long long)va, n, method, page_in ? "true" : "false", txt);
     } else {
         char hx[8300]; hexstr(buf, n, hx, sizeof(hx));
-        SAY("{\"ok\":true,\"va\":\"0x%llX\",\"n\":%d,\"hex\":\"%s\"}\n", (unsigned long long)va, n, hx);
+        SAY("{\"ok\":true,\"va\":\"0x%llX\",\"n\":%d,\"method\":\"%s\",\"page_in\":%s,\"hex\":\"%s\"}\n", (unsigned long long)va, n, method, page_in ? "true" : "false", hx);
     }
     free(buf);
     return 0;
@@ -473,9 +484,12 @@ int main(int argc, char** argv) {
     else if (!strcmp(cmd, "probe"))   rc = cmd_probe();
     else if (!strcmp(cmd, "read")) {
         int n = (argc > 3) ? atoi(argv[3]) : 16;
-        int text = 0;
-        for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--text")) text = 1;
-        rc = cmd_read(argv[2], n, text);
+        int text = 0, rwm = 0;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--text")) text = 1;
+            if (!strcmp(argv[i], "--rwm")) rwm = 1;
+        }
+        rc = cmd_read(argv[2], n, text, rwm);
     }
     else if (!strcmp(cmd, "write"))   rc = cmd_write(argv[2], argv[3]);
     else if (!strcmp(cmd, "ws"))      { write_humanoid_float("ws", atof(argv[2])); rc = 0; }

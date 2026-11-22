@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.9.0' };
+const SERVER = { name: 'hv2', version: '2.10.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -86,7 +86,20 @@ function exec5(file, args, timeout, opts) {
 
 function ctl(args, timeout = 120000) {
   const r = exec5(CTL, args, timeout);
-  if (r.json) { if (r.exit !== 0 && r.json.exit === undefined) r.json.exit = r.exit; return r.json; }
+  if (r.json) {
+    if (r.exit !== 0 && r.json.exit === undefined) r.json.exit = r.exit;
+    // v1.65: spill do hv2ctl (>48 KB) virou envelope valido com o caminho; o detalhe esta no arquivo.
+    // Le de volta para o consumidor nao perder a lista (quem quiser payload menor usa --page/--cursor).
+    if (r.json.truncated === true && r.json.log && fs.existsSync(String(r.json.log))) {
+      try {
+        const full = JSON.parse(fs.readFileSync(String(r.json.log), 'utf8'));
+        full.was_truncated = true;
+        full.spill_log = r.json.log;
+        return full;
+      } catch (e) { /* mantem o envelope truncado */ }
+    }
+    return r.json;
+  }
   return { ok: false, verdict: 'instrumento_invalido', exit: r.exit || 1, error: r.error || 'hv2ctl sem saida JSON', raw: String(r.raw).slice(0, 2000) };
 }
 function ui(payload, timeout = 60000) { return ctl(['uis', JSON.stringify(payload)], timeout); }
@@ -118,14 +131,16 @@ const TOOLS = [
   // ---- estado / sessao
   T('hv_status', 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.'),
   T('hv_smap', 'MAPA DE SESSAO (barato, ~30 ms): base, build (PE TimeDateStamp+SizeOfImage), sid (FILETIME de criacao do processo), regioes, threads, MB commit/reserve/free, DataModel ja resolvido. Use ANTES de publicar qualquer numero: sid diferente = numero de outra sessao.'),
-  T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. Nao dispara a varredura ancorada de 199 s; diz "sem_premissa" quando a cadeia fixa esta morta.'),
+  T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. ANCORA PERSISTENTE (C:/hv/hv2mcp-dm-anchor.txt) revalidada por pid+sid+build_hash+conteudo (place_id): cache.hit=true = <50 ms; refresh=true reancora. Codigos distintos: ERROR_DM_CACHE (havia ancora e foi rejeitada: build/sessao/conteudo) x ERROR_CHAIN_DEAD (sem ancora e cadeia fixa morta). dm_cache.age_ms (idade da ancora) e session_age_s (uptime do processo) sao idades DIFERENTES.',
+    { refresh: { type: 'boolean', description: 'ignora a ancora e remede o DataModel (reancora)' } }),
   T('hv_probe', 'Cadeia completa do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera (pode levar ~200 s na primeira vez: varredura ancorada).'),
   // ---- memoria
-  T('hv_read', 'Le memoria do processo alvo por VA (CR3-walk; falha explicita).',
-    { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false } }, ['va']),
+  T('hv_read', 'Le memoria do processo alvo por VA (CR3-walk com fallback ReadProcessMemory/page-in; method diz qual canal respondeu).',
+    { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false },
+      rwm: { type: 'boolean', description: 'forca o canal user-mode (ReadProcessMemory) para testar o fallback page-in' } }, ['va']),
   T('hv_write', 'Escreve bytes (hex) no processo alvo e devolve readback.',
     { va: { type: 'string' }, hex: { type: 'string' } }, ['va', 'hex']),
-  T('hv_needle', 'AGULHA EM LOTE: varre a memoria viva em chunks de 1 MiB e devolve todos os slots (VA, regiao, protect, type) com coverage MB_varridos/MB_totais, reads_ok/falhas e ms. Cada hit e re-lido (reread_ok) para nao publicar falso positivo. ~470 MB/s medido.',
+  T('hv_needle', 'AGULHA EM LOTE: varre a memoria viva em chunks de 1 MiB e devolve os slots (VA, regiao, protect, type) com coverage MB_varridos/MB_totais, reads_ok/falhas e ms. Cada hit e re-lido (reread_ok). ~470 MB/s. ORACULO (#4): oracle=<campo do probe> devolve o VA cujo valor casa com o campo (datamodel|workspace|place_id|game_id|job_id|server), seguindo oracle_hop (ex. +0x1a0 ou *+0x18); 1 chamada no lugar de 1 sondagem por candidato. PAGINACAO (#5): cursor+page devolvem um bloco de slots com next_cursor.',
     {
       route_family: { type: 'string', description: 'v1.55: familia de rota; com 3 refutacoes a tentativa aborta ANTES de tocar o alvo (ERROR_NAO_HA_9A_CLASSE)' },
       pattern: { type: 'string', description: 'qword hex (16 chars) | bytes hex | texto' },
@@ -137,6 +152,15 @@ const TOOLS = [
       mem: { type: 'string', enum: ['private', 'image', 'any'] },
       align: { type: 'integer', description: 'passo de comparacao (default 8 p/ qword)' },
       tick_ms: { type: 'integer', description: 'mantem o cliente em tick durante a varredura' },
+      oracle: { type: 'string', enum: ['datamodel', 'dm', 'workspace', 'place_id', 'game_id', 'job_id', 'server'], description: 'resolvedor por oraculo: campo do probe cujo valor identifica o VA certo' },
+      oracle_hop: { type: 'string', description: 'onde ler o campo: +0x1a0 (no proprio hit), *+0x18 (dereferencia o hit e soma), *+0x18+0x10' },
+      oracle_type: { type: 'string', enum: ['qword', 'u32', 'str'], description: 'tipo do campo (default qword; job_id/server = str)' },
+      oracle_eq: { type: 'string', description: 'valor esperado explicito (teste/replay); aceita 0x... ou decimal' },
+      oracle_max: { type: 'integer', description: 'cap de candidatos checados pelo oraculo (default 4096)' },
+      start: { type: 'string', description: 'VA inicial da varredura (reduz o universo)' },
+      end: { type: 'string', description: 'VA final (exclusivo)' },
+      cursor: { type: 'integer', description: 'paginacao: indice do primeiro slot devolvido' },
+      page: { type: 'integer', description: 'paginacao: slots por pagina (default: todos)' },
     }, ['pattern']),
   T('hv_chain', 'CADEIA DECLARATIVA: start (0xVA ou base+0xOFF) + hops ("+0x78" le qword e segue, "+0x78:u32" le e para, "+0x78:hex32" le bytes). Por salto devolve VA, protect/type, legivel? e hex. Toda rota de sessao era isso feito a mao.',
     { start: { type: 'string' }, hops: { type: 'array', items: { type: 'string' } }, tick_ms: { type: 'integer' }, route_family: { type: 'string' } }, ['start']),
@@ -221,11 +245,9 @@ const TOOLS = [
   T('hv_compat_probe', 'Audita script externo (URL ou arquivo): A roda, B roda com limitacao nomeada, C bloqueado.',
     { target: { type: 'string' }, runner: { type: 'string', enum: ['live', 'host'] }, strict: { type: 'boolean' }, budget_s: { type: 'integer' } }, ['target']),
   // ---- higiene de sessao / lote / canonico / probes promovidos
-  T('hv_batch', 'N comandos numa chamada (economiza round-trip do MCP). Cada item {tool, args}; roda em sequencia com budget_ms total e devolve verdict/exit por item. Nao aceita exec/canon.',
-    {
-      calls: { type: 'array', items: { type: 'object', properties: { tool: { type: 'string' }, args: { type: 'object' } }, required: ['tool'] } },
-      budget_ms: { type: 'integer', default: 60000 },
-    }, ['calls']),
+  T('hv_batch', 'N comandos numa chamada (economiza round-trip do MCP; cap 64). Cada item {tool, args}; valida ferramenta+schema+confirmacao ANTES, roda em sequencia com budget_ms total e devolve verdict/exit/dry_run por item. hv_mem_write e aceito com dry-run por item (default); allow_confirm=true + confirm=true libera execucao real pelo pipeline normal (politica/prova/lock/backup/undo). Nao aceita exec/canon/hv_write.',
+    { calls: { type: 'array', items: { type: 'object' } }, budget_ms: { type: 'integer', description: 'orcamento total; ao estourar, para e diz stopped=budget_ms' },
+      allow_confirm: { type: 'boolean', description: 'libera hv_mem_write com confirm=true no lote (default false = tudo dry-run)' } }, ['calls']),
   T('hv_canon', 'Canonico DETACHED: action=start dispara scripts/run_tests.sh com log em arquivo e devolve pid+log (o agregado nao cabe no foreground de 420 s); action=status devolve a ultima linha de progresso e o EXIT= quando terminou.',
     { action: { type: 'string', enum: ['start', 'status'], default: 'status' }, repo: { type: 'string' }, script: { type: 'string' } }),
   T('hv_probes', 'Probes reaproveitados promovidos a tool (mesmo caminho de 6 rodadas): aob_info, aob_dm, aob_scan, aob_strings, client_ready, d2_l80, d4_ext_verify. Devolve stdout, ultima linha JSON e caminho do log.',
@@ -487,9 +509,54 @@ function artifactStale(a) {
 }
 
 // ------------------------------------------------ primitivas (delegam ao hv2ctl, sem reparse)
+// v1.65 (#1): o hv2ctl devolve o dm ancorado (~21 ms). Aqui fica o cache de PROCESSO (1 s) para varias
+// chamadas na mesma conexao; a ancora de arquivo continua sendo a fonte e e' revalidada por ela.
+let DM_MEM = null;
+function dmNow(a) {
+  const opt = a || {};
+  const t0 = Date.now();
+  // hook de TESTE (off por default): exercita os codigos distintos sem depender de cliente morto
+  const force = process.env.HV2_DM_FORCE;
+  if (force) {
+    const code = force === 'cache_error' ? 'ERROR_DM_CACHE' : 'ERROR_CHAIN_DEAD';
+    return { ok: false, exit: 3, verdict: 'sem_premissa', cmd: 'dm', datamodel: '0x0', error: code,
+      why: 'falha forcada por HV2_DM_FORCE=' + force + ' (hook de teste; nada foi lido do alvo)',
+      test_hook: true, target_touched: false,
+      cache: { hit: false, source: 'forced', stale_reason: force === 'cache_error' ? 'build_changed' : 'anchor_missing' },
+      destrava: code === 'ERROR_DM_CACHE' ? 'hv_dm refresh=true (reancora) ou hv_probe (varredura ancorada)'
+        : 'hv_probe (varredura ancorada) uma vez; a ancora passa a ser reusada' };
+  }
+  if (!opt.refresh && DM_MEM && Date.now() - DM_MEM.at < 1000 && DM_MEM.pid && L.pidAlive(DM_MEM.pid)) {
+    const b = Object.assign({}, DM_MEM.body);
+    const memAge = Date.now() - DM_MEM.at;
+    b.cache = Object.assign({}, b.cache || {}, { hit: true, mem_hit: true, mem_age_ms: memAge,
+      age_ms: b.cache && b.cache.age_ms !== undefined ? b.cache.age_ms + memAge : null });
+    b.dm_cache = b.cache;
+    b.cache_age_ms = b.cache.age_ms;
+    b.session_age_s = b.sess ? b.sess.age_s : null;
+    b.age_kind = { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' };
+    b.ms = Date.now() - t0;
+    return b;
+  }
+  const r = ctl(['dm']);
+  if (r && r.ok !== false && r.datamodel && r.datamodel !== '0x0') {
+    r.dm_cache = r.cache || null;
+    r.cache_age_ms = r.dm_cache && r.dm_cache.age_ms !== undefined ? r.dm_cache.age_ms : null;
+    r.session_age_s = r.sess ? r.sess.age_s : null;
+    r.age_kind = { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' };
+    DM_MEM = { at: Date.now(), pid: r.sess && r.sess.pid, body: r };
+  } else if (r && !r.error) {
+    // binario antigo (sem os codigos): separa pelo stale_reason devolvido pela ancora
+    const why = (r.cache && r.cache.stale_reason) || 'anchor_missing';
+    r.error = (why === 'anchor_missing' || why === 'corrupt') ? 'ERROR_CHAIN_DEAD' : 'ERROR_DM_CACHE';
+    r.destrava = r.error === 'ERROR_DM_CACHE' ? 'hv_dm refresh=true ...' : 'hv_probe ...';
+  }
+  r.ms = Date.now() - t0;
+  return r;
+}
 const PRIM = {
   hv_smap: (a) => ctl(['smap']),
-  hv_dm: () => ctl(['dm']),
+  hv_dm: (a) => dmNow(a),
   hv_protmap: (a) => {
     const args = ['protmap'];
     if (a.free) args.push('--free');
@@ -504,6 +571,17 @@ const PRIM = {
     if (a.mem && a.mem !== 'any') args.push('--mem', a.mem);
     if (Number.isFinite(a.align)) args.push('--align', String(a.align));
     if (Number.isFinite(a.tick_ms)) args.push('--tick', String(a.tick_ms));
+    if (a.oracle) {
+      args.push('--oracle', String(a.oracle));
+      if (a.oracle_hop) args.push('--oracle-hop', String(a.oracle_hop));
+      if (a.oracle_type) args.push('--oracle-type', String(a.oracle_type));
+      if (a.oracle_eq !== undefined && a.oracle_eq !== null && a.oracle_eq !== '') args.push('--oracle-eq', String(a.oracle_eq));
+      if (Number.isFinite(a.oracle_max)) args.push('--oracle-max', String(a.oracle_max));
+    }
+    if (a.start) args.push('--start', String(a.start));
+    if (a.end) args.push('--end', String(a.end));
+    if (Number.isFinite(a.cursor)) args.push('--cursor', String(a.cursor));
+    if (Number.isFinite(a.page)) args.push('--page', String(a.page));
     return ctl(args, 600000);
   },
   hv_chain: (a) => {
@@ -570,6 +648,7 @@ const PRIM = {
   hv_read_impl: (a) => {
     const args = ['read', a.va, String(a.n ?? 32)];
     if (a.as_text) args.push('--text');
+    if (a.rwm) args.push('--rwm');
     return ctl(args);
   },
   hv_snap: (a) => {
@@ -657,36 +736,65 @@ function runProbe(a) {
 }
 
 // ------------------------------------------------ lote
+// v1.65 (#2): o lote aceita hv_mem_write com DRY-RUN POR ITEM (default) e cap de 64. Execucao real so'
+// com allow_confirm=true + confirm=true no item (e continua passando por politica/prova/lock/backup/undo).
+// A validacao de ferramenta, schema e confirmacao e' PREVIA: item invalido nao chega a rodar.
+const BATCH_CAP = 64;
 const BATCH_ALLOW = new Set([...Object.keys(PRIM), 'hv_read', 'hv_players', 'hv_radar', 'hv_scripts', 'hv_instance',
-  'hv_modules', 'hv_status', 'hv_log', 'hv_pstate', 'hv_mem_read', 'hv_report', 'hv_probe']);
-const BATCH_FORBID = new Set(['hv_exec', 'hv_exec_file', 'hv_exec_url', 'hv_write', 'hv_mem_write', 'hv_inject', 'hv_canon', 'hv_batch', 'hv_test_run']);
+  'hv_modules', 'hv_status', 'hv_log', 'hv_pstate', 'hv_mem_read', 'hv_mem_write', 'hv_report', 'hv_probe']);
+const BATCH_FORBID = new Set(['hv_exec', 'hv_exec_file', 'hv_exec_url', 'hv_write', 'hv_poke', 'hv_inject', 'hv_canon', 'hv_batch', 'hv_test_run']);
+const BATCH_MUT = new Set(['hv_mem_write']);
 
 async function batch(a) {
-  const list = Array.isArray(a.calls) ? a.calls.slice(0, 32) : [];
-  if (!list.length) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'CALLS_VAZIO' };
+  const req = Array.isArray(a.calls) ? a.calls : [];
+  if (!req.length) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'CALLS_VAZIO' };
+  const list = req.slice(0, BATCH_CAP);
+  const dropped = Math.max(0, req.length - list.length);
   const budget = Number.isFinite(a.budget_ms) ? a.budget_ms : 60000;
   const t0 = Date.now();
+  // ---- PREFLIGHT: ferramenta permitida + schema + regra de confirmacao (nada executa antes disto)
+  const pre = list.map((it) => {
+    const tool = String((it && it.tool) || '');
+    const args = Object.assign({}, (it && it.args) || {});
+    if (BATCH_FORBID.has(tool) || (!BATCH_ALLOW.has(tool) && !PROBES[tool.replace(/^hv_probes:/, '')])) {
+      return { ok: false, tool, exit: 5, code: 'BATCH_TOOL_NAO_PERMITIDA', error: 'tool nao permitida em lote: ' + tool };
+    }
+    const bad = validateArgs(tool, args);
+    if (bad) return { ok: false, tool, exit: bad.exit || 5, code: 'BATCH_ARGS_INVALIDOS', error: bad.error };
+    if (BATCH_MUT.has(tool)) {
+      if (args.confirm === true && a.allow_confirm !== true) {
+        return { ok: false, tool, exit: 3, code: 'BATCH_CONFIRM_BLOCKED',
+          error: 'mutacao real no lote exige allow_confirm=true (o default e dry-run por item)' };
+      }
+      if (a.allow_confirm !== true) args.dry_run = true;
+      return { ok: true, tool, args, dry_run: args.dry_run === true };
+    }
+    return { ok: true, tool, args, dry_run: null };
+  });
+  const preFailed = pre.filter((p) => !p.ok);
   const results = [];
   let stopped = null;
-  for (const it of list) {
-    const tool = String(it.tool || '');
-    const args = it.args || {};
-    if (BATCH_FORBID.has(tool) || (!BATCH_ALLOW.has(tool) && !PROBES[tool.replace(/^hv_probes:/, '')])) {
-      results.push({ tool, ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'tool nao permitida em lote' });
+  for (let i = 0; i < list.length; i++) {
+    const p = pre[i];
+    if (!p.ok) {
+      results.push({ tool: p.tool, ok: false, exit: p.exit, verdict: 'instrumento_invalido', error: p.error,
+        preflight: false, code: p.code });
       continue;
     }
     if (Date.now() - t0 > budget) { stopped = 'budget_ms'; break; }
     const t1 = Date.now();
     let r;
-    try { r = await callTool(tool, args); } catch (e) { r = { ok: false, exit: 1, verdict: 'sem_premissa', error: String(e && e.message) }; }
+    try { r = await callTool(p.tool, p.args); } catch (e) { r = { ok: false, exit: 1, verdict: 'sem_premissa', error: String(e && e.message) }; }
     // resumo enxuto por item: nao devolve listas inteiras dentro do lote
     const brief = {
-      tool, ok: r && r.ok !== false, exit: (r && r.exit) || 0,
+      tool: p.tool, ok: r && r.ok !== false, exit: (r && r.exit) || 0,
       verdict: (r && r.verdict) || (((r && r.exit) || 0) === 0 ? 'ok' : 'sem_premissa'), ms: Date.now() - t1,
+      dry_run: r && r.dry_run !== undefined ? r.dry_run : p.dry_run,
+      applied: !!(r && r.applied === true), target_touched: !!(r && r.target_touched === true),
     };
     for (const kk of ['hits', 'coverage', 'io', 'count', 'returned', 'regions', 'threads', 'live', 'dead', 'unknown',
-      'new_rx_regions', 'new_rx_bytes', 'gone_pages', 'protect_changes', 'same_session', 'accepted',
-      'instrument_validated', 'dm_cheap', 'parts', 'verdicts']) {
+      'new_rx_regions', 'new_rx_bytes', 'gone_pages', 'protect_changes', 'same_session', 'accepted', 'slots_total',
+      'instrument_validated', 'dm_cheap', 'parts', 'verdicts', 'plan_valid', 'backup_created', 'undo_token', 'oracle']) {
       if (r && r[kk] !== undefined) brief[kk] = r[kk];
     }
     if (r && r.sess) brief.sess = { sid: r.sess.sid, base: r.sess.base, build: r.sess.build };
@@ -696,10 +804,12 @@ async function batch(a) {
   }
   const failed = results.filter((r) => r.ok === false || (r.exit && r.exit !== 0)).map((r) => r.tool);
   const bad = failed.length;
-  return { ok: true, tool: 'hv_batch', verdict: bad ? 'sem_premissa' : 'ok', exit: bad ? 3 : 0, n: results.length, ms: Date.now() - t0, stopped, results, failed,
-    resumo: `${results.length - bad}/${results.length} ok` };
+  return { ok: true, tool: 'hv_batch', verdict: bad ? 'sem_premissa' : 'ok', exit: bad ? 3 : 0,
+    n: results.length, requested: req.length, cap: BATCH_CAP, dropped, ms: Date.now() - t0, stopped,
+    preflight: { ok: pre.length - preFailed.length, failed: preFailed.map((p) => ({ tool: p.tool, code: p.code })),
+      regra: 'schema+tool+confirmacao validados ANTES; hv_mem_write roda dry_run=true por item (allow_confirm=true libera real)' },
+    results, failed, resumo: `${results.length - bad}/${results.length} ok` };
 }
-
 
 // ------------------------------------------------ v1.55: validacao de schema + guarda de prova
 const TIDX = new Map(TOOLS.map((t) => [t.name, t]));
@@ -772,7 +882,7 @@ function resolveBenchTarget(name, a) {
 async function whereNow() {
   const t0 = Date.now();
   const smap = ctl(['smap']);
-  const dm = ctl(['dm']);
+  const dm = dmNow({});
   const sess = (smap && smap.sess) || {};
   const build = sess.build || 'desconhecida';
   const all = L.readAll();
@@ -783,8 +893,12 @@ async function whereNow() {
     ok: alive, exit: alive ? 0 : 3, verdict: alive ? 'ok' : 'sem_premissa', tool: 'hv_where',
     estado: alive ? 'pronto_para_medir' : 'SEM_CLIENTE',
     target_id: (sess.target && sess.target.target_id) || null, target_present: !!(sess.target && sess.target.target_present),
-    sess: { pid: sess.pid || null, base: sess.base || null, build: sess.build || null, sid: sess.sid || null, dm: sess.dm || null, age_s: sess.age_s },
-    dm: { datamodel: (dm && dm.datamodel) || null, place_id: (dm && dm.place_id) || null, chain_live: !!(smap && smap.dm_chain_live), why: (dm && dm.why) || null },
+    sess: { pid: sess.pid || null, base: sess.base || null, build: sess.build || null, sid: sess.sid || null, dm: sess.dm || null,
+      age_s: sess.age_s, session_age_s: sess.age_s, age_kind: 'process_uptime_s' },
+    dm: { datamodel: (dm && dm.datamodel) || null, place_id: (dm && dm.place_id) || null, chain_live: !!(smap && smap.dm_chain_live),
+      why: (dm && dm.why) || null, error: (dm && dm.error) || null, cache: (dm && dm.cache) || null },
+    dm_cache: (dm && dm.cache) || null, cache_age_ms: dm && dm.cache && dm.cache.age_ms !== undefined ? dm.cache.age_ms : null,
+    age_kind: { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' },
     offsets: { vivos, refutados_na_build: refut }, provas: 'offset REFUTED nunca volta como 0: devolve ERROR_OFFSET_REFUTADO com a prova',
     proof: L.proofOf(sess, t0),
     proximo_passo: alive ? (dm && dm.datamodel && dm.datamodel !== '0x0' ? 'hv_see/hv_needle com a sessao acima' : 'DataModel 0x0 (menu/loading): hv_probe uma vez ou entrar em jogo') : 'abrir o cliente',
@@ -1596,6 +1710,8 @@ async function handle(msg) {
     try {
       const raw = await TEL.runWithContext({ request_id: rid, tool: name }, () => callTool(name, args));
       out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
+      // v1.65 (#8): idades com NOMES distintos (uptime do processo x idade da medicao em cache)
+      if (out.sess && out.sess.age_s !== undefined) { out.sess.age_kind = 'process_uptime_s'; out.session_age_s = out.sess.age_s; }
       // v1.55 D2: todo artefato carrega pid/base/build/mtime/age_ms da medicao desta chamada
       // v1.60 E1: e agora tambem target_id/boot_id/exe_sha256/session_id/signature
       if (!out.proof) out.proof = L.proofOf(tgK && tgK.kind === 'bench' ? benchSessOf(tgK) : sessFast(), t0);

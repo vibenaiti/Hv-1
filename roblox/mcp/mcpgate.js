@@ -151,6 +151,10 @@ function proofOf(components, ts) {
   ck('selftest: stage4 ok (bancada)', st.stage4 && st.stage4.ok, true);
   ck('selftest: stage4 >= 16 casos obrigatorios', (st.stage4 && st.stage4.n) >= 16, true);
   ck('selftest: stage4 falhas', ((st.stage4 && st.stage4.fail) || []).length, 0);
+  // v1.65: eficacia dos 4 itens de alta prioridade (dm ancorado, lote com escrita, oraculo, codigos)
+  ck('selftest: stage5 ok (eficacia v1.65)', st.stage5 && st.stage5.ok, true);
+  ck('selftest: stage5 cobre >= 12 casos', (st.stage5 && st.stage5.n) >= 12, true);
+  ck('selftest: stage5 falhas', ((st.stage5 && st.stage5.fail) || []).length, 0);
   ck('selftest: stage4 sem skip', ((st.stage4 && st.stage4.skipped) || []).length, 0);
 
   console.log('== D1 ledger de rejeicao ==');

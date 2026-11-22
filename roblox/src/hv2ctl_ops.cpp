@@ -152,14 +152,135 @@ static void emit_session(Sink* k) {
            ex.c_str(), g_t.start, g_t.pid, (unsigned long long)rbx::datamodel_cached(), iso_now().c_str(), age);
 }
 
-// dm: cache da sessao -> cadeia fixa -> varredura ancorada (F5: cada tool roda em processo novo, entao o
-// cache in-process nasce vazio; sem este fallback snap/players/dm voltavam vazios com cliente vivo)
-static uint64_t dm_cheap() {
+// ------------------------------------------------ ancora persistente do DataModel (v1.65 #1)
+// Defeito medido: cada tool MCP e' um processo novo; dm_cheap() refazia cadeia fixa/varredura ancorada
+// (~220 ms p95) em TODA chamada. A ancora e' um ARQUIVO, nao um daemon: (a) nao deixa processo orfao;
+// (b) qualquer consumidor (MCP/CLI/bancada) reusa; (c) cada leitura e' revalidada por pid+sid+build_hash
+// + CONTEUDO (place_id lido do DM). Build novo ou sessao nova invalida na hora. Save atomico.
+static std::string anchor_path() {
+    const char* p = getenv("HV2_DM_ANCHOR");
+    if (p && *p) return std::string(p);
+    const char* r = getenv("HV_ROOT");
+    return std::string(r && *r ? r : "C:\\hv") + "\\hv2mcp-dm-anchor.txt";
+}
+
+struct DmAnchor {
+    bool existed = false;
+    bool present = false;
+    uint32_t pid = 0;
+    unsigned long long sid = 0;
+    char build[128] = {0};
+    uint64_t dm = 0, place = 0, game = 0, ws = 0;
+    char job[96] = {0}, srv[64] = {0};
+    unsigned long long ts = 0;
+    char reject[48] = "missing";
+};
+
+static bool anchor_load(DmAnchor* a) {
+    *a = DmAnchor();
+    FILE* f = NULL;
+    if (fopen_s(&f, anchor_path().c_str(), "rb") != 0 || !f) return false;
+    a->existed = true;
+    char line[512];
+    bool ver = false, took_dm = false;
+    while (fgets(line, sizeof(line), f)) {
+        char* nl = strchr(line, '\n'); if (nl) *nl = 0;
+        char* cr = strchr(line, '\r'); if (cr) *cr = 0;
+        if (!strcmp(line, "hv2dm=1")) { ver = true; continue; }
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        const char* k = line; const char* v = eq + 1;
+        if      (!strcmp(k, "pid"))   a->pid = (uint32_t)strtoul(v, NULL, 10);
+        else if (!strcmp(k, "sid"))   a->sid = _strtoui64(v, NULL, 16);
+        else if (!strcmp(k, "build")) _snprintf_s(a->build, sizeof(a->build), _TRUNCATE, "%s", v);
+        else if (!strcmp(k, "dm"))    { a->dm = _strtoui64(v, NULL, 16); took_dm = true; }
+        else if (!strcmp(k, "place")) a->place = _strtoui64(v, NULL, 10);
+        else if (!strcmp(k, "game"))  a->game = _strtoui64(v, NULL, 10);
+        else if (!strcmp(k, "ws"))    a->ws = _strtoui64(v, NULL, 16);
+        else if (!strcmp(k, "job"))   _snprintf_s(a->job, sizeof(a->job), _TRUNCATE, "%s", v);
+        else if (!strcmp(k, "srv"))   _snprintf_s(a->srv, sizeof(a->srv), _TRUNCATE, "%s", v);
+        else if (!strcmp(k, "ts"))    a->ts = _strtoui64(v, NULL, 10);
+    }
+    fclose(f);
+    a->present = ver && took_dm && a->dm != 0;
+    if (!a->present) _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "corrupt");
+    return a->present;
+}
+
+// Rejeicao e' NOMEADA (build_changed/session_changed/pid_changed/content_mismatch/...): o consumidor
+// separa ERROR_DM_CACHE de ERROR_CHAIN_DEAD sem ler fonte.
+static uint64_t anchor_valid(DmAnchor* a) {
+    if (!a->present) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "corrupt"); return 0; }
+    if (a->pid != g_t.pid) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "pid_changed"); return 0; }
+    if (a->sid != g_t.start) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "session_changed"); return 0; }
+    if (!a->build[0] || _stricmp(a->build, g_t.build)) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "build_changed"); return 0; }
+    if (!rbx::is_ptr(a->dm)) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "bad_pointer"); return 0; }
+    uint64_t place = rbx::r64(a->dm + OFF_DM_PLACEID);
+    uint64_t ws = rbx::r64(a->dm + OFF_DM_WORKSPACE);
+    if (place != a->place) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "content_mismatch"); return 0; }
+    if (!rbx::is_ptr(ws)) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "workspace_invalid"); return 0; }
+    _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "ok");
+    return a->dm;
+}
+
+static void anchor_save(uint64_t dm) {
+    if (!rbx::is_ptr(dm)) return;
+    DmAnchor a;
+    a.pid = g_t.pid; a.sid = g_t.start; a.dm = dm;
+    _snprintf_s(a.build, sizeof(a.build), _TRUNCATE, "%s", g_t.build);
+    a.place = rbx::r64(dm + OFF_DM_PLACEID);
+    a.game = rbx::r64(dm + OFF_DM_GAMEID);
+    a.ws = rbx::r64(dm + OFF_DM_WORKSPACE);
+    rbx::read_str(dm + OFF_DM_JOBID, a.job, sizeof(a.job));
+    rbx::read_str(dm + OFF_DM_SERVERIP, a.srv, sizeof(a.srv));
+    a.ts = (unsigned long long)time(NULL);
+    for (char* p = a.job; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    for (char* p = a.srv; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    std::string path = anchor_path();
+    std::string tmp = path + ".tmp." + std::to_string((unsigned long)GetCurrentProcessId());
+    FILE* f = NULL;
+    if (fopen_s(&f, tmp.c_str(), "wb") != 0 || !f) return;
+    fprintf(f, "hv2dm=1\npid=%u\nsid=%llX\nbuild=%s\ndm=0x%llX\nplace=%llu\ngame=%llu\nws=0x%llX\njob=%s\nsrv=%s\nts=%llu\n",
+            a.pid, a.sid, a.build, (unsigned long long)a.dm, (unsigned long long)a.place,
+            (unsigned long long)a.game, (unsigned long long)a.ws, a.job, a.srv, a.ts);
+    fclose(f);
+    MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+// dm: ancora -> cache da sessao -> cadeia fixa -> varredura ancorada.
+// `why`: anchor | anchor_missing | build_changed | session_changed | pid_changed | content_mismatch |
+//        workspace_invalid | corrupt | bad_pointer (em falha, diz se HAVIA ancora a invalidar)
+static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long long* captured_ms) {
+    static char whybuf[64];   // o rotulo tem de sobreviver ao retorno (a.reject e' local)
+    if (why) *why = "anchor_missing";
+    if (anchor_hit) *anchor_hit = false;
+    if (captured_ms) *captured_ms = 0;
+    DmAnchor a;
+    if (anchor_load(&a)) {
+        uint64_t v = anchor_valid(&a);
+        if (rbx::is_ptr(v)) {
+            rbx::set_datamodel_cached(v);
+            if (why) *why = "anchor";
+            if (anchor_hit) *anchor_hit = true;
+            if (captured_ms) *captured_ms = a.ts * 1000ULL;
+            return v;
+        }
+        if (why) { _snprintf_s(whybuf, sizeof(whybuf), _TRUNCATE, "%s", a.reject); *why = whybuf; }
+    } else if (a.existed) {
+        if (why) *why = "corrupt";
+    }
     uint64_t c = rbx::datamodel_cached();
-    if (rbx::is_ptr(c)) return c;
-    uint64_t d = rbx::datamodel();   // inclui a cadeia fixa e o anchored com prova de conteudo
+    if (rbx::is_ptr(c)) { anchor_save(c); if (captured_ms) *captured_ms = (unsigned long long)time(NULL) * 1000ULL; return c; }
+    uint64_t d = rbx::datamodel();   // cadeia fixa + varredura ancorada com prova de conteudo
+    if (rbx::is_ptr(d)) {
+        rbx::set_datamodel_cached(d);
+        anchor_save(d);
+        if (captured_ms) *captured_ms = (unsigned long long)time(NULL) * 1000ULL;
+    }
     return rbx::is_ptr(d) ? d : 0;
 }
+static uint64_t dm_cheap() { return dm_cheap_ex(NULL, NULL, NULL); }
 
 // ---------------------------------------------------------------- regioes
 struct Reg { uint64_t base, size; uint32_t state, type, prot; };
@@ -336,8 +457,12 @@ static int emit(Sink* k, int verdict, const char* verdict_name) {
         FILE* f = NULL;
         fopen_s(&f, p, "wb");
         if (f) { fwrite(k->s.data(), 1, k->s.size(), f); fclose(f); }
-        std::string head = k->s.substr(0, 6000);
-        printf("%s,\"truncated\":true,\"bytes\":%zu,\"log\":\"%s\"}\n", head.c_str(), k->s.size(), jstr(p).c_str());
+        // v1.65: o spill devolve um envelope JSON VALIDO (antes o head cortado no meio de um array
+        // produzia JSON invalido e o consumidor via "instrumento_invalido"). Detalhe completo no arquivo.
+        std::string preview = k->s.substr(0, 1200);
+        std::string pj; jesc(pj, preview.c_str(), preview.size());
+        printf("{\"ok\":true,\"truncated\":true,\"bytes\":%zu,\"log\":\"%s\",\"verdict\":\"%s\",\"preview\":\"%s\"}\n",
+               k->s.size(), jstr(p).c_str(), verdict_name, pj.c_str());
     } else {
         printf("%s}\n", k->s.c_str());
     }
@@ -413,6 +538,77 @@ static int cmd_protmap(int argc, char** argv) {
 }
 
 // ================================================================ needle
+// ------------------------------------------------ oraculo do needle (v1.65 #4)
+// needle responde "onde esta o padrao"; o oraculo responde "QUAL desses slots e' o objeto cujo campo casa
+// com o probe". Sem ele o operador gastava 1 leitura/escrita de sondagem por candidato (3 no caso medido).
+// O esperado vem do probe (dm) ou de --oracle-eq (teste/replay). Tudo dentro do MESMO processo: 1 chamada.
+struct OracleSpec {
+    bool on = false;
+    bool expected_ok = false;
+    bool has_eq = false;
+    bool truncated = false;
+    std::string field, hop, type, eq, exp_s;
+    uint64_t exp_q = 0;
+    uint64_t dm = 0;
+    uint64_t va_match = 0;
+    int max_checks = 4096;
+    unsigned long long checked = 0, matched = 0, read_fail = 0;
+};
+
+// spec: "" | "+0x1a0" | "*+0x1a0" | "*+0x18+0x10"  ('*' inicial dereferencia o VA do hit)
+static uint64_t follow_spec(uint64_t va, const std::string& spec, bool* ok) {
+    *ok = true;
+    size_t i = 0;
+    if (!spec.empty() && spec[0] == '*') { va = rbx::r64(va); if (!rbx::is_ptr(va)) { *ok = false; return 0; } i = 1; }
+    while (i < spec.size()) {
+        if (spec[i] != '+') { *ok = false; return 0; }
+        i++;
+        size_t j = i;
+        while (j < spec.size() && spec[j] != '+' && spec[j] != ':') j++;
+        std::string tok = spec.substr(i, j - i);
+        va += _strtoui64(tok.c_str(), NULL, 16);
+        i = j;
+    }
+    return va;
+}
+
+static bool oracle_expected(OracleSpec* o) {
+    if (o->has_eq) {
+        if (o->type.empty()) o->type = "qword";
+        if (o->type == "str") o->exp_s = o->eq;
+        else o->exp_q = _strtoui64(o->eq.c_str(), NULL, 0);
+        o->expected_ok = true;
+        return true;
+    }
+    o->dm = dm_cheap();
+    if (!rbx::is_ptr(o->dm)) return false;
+    const std::string f = o->field;
+    if (f == "datamodel" || f == "dm") o->exp_q = o->dm;
+    else if (f == "workspace") o->exp_q = rbx::r64(o->dm + OFF_DM_WORKSPACE);
+    else if (f == "place_id") o->exp_q = rbx::r64(o->dm + OFF_DM_PLACEID);
+    else if (f == "game_id") o->exp_q = rbx::r64(o->dm + OFF_DM_GAMEID);
+    else if (f == "job_id") { char b[96] = {0}; rbx::read_str(o->dm + OFF_DM_JOBID, b, sizeof(b)); o->exp_s = b; o->type = "str"; }
+    else if (f == "server") { char b[64] = {0}; rbx::read_str(o->dm + OFF_DM_SERVERIP, b, sizeof(b)); o->exp_s = b; o->type = "str"; }
+    else return false;
+    if (o->type.empty()) o->type = "qword";
+    o->expected_ok = true;
+    return true;
+}
+
+static bool oracle_match(OracleSpec* o, uint64_t hit) {
+    bool ok = false;
+    uint64_t at = follow_spec(hit, o->hop, &ok);
+    if (!ok) { o->read_fail++; return false; }
+    if (o->type == "str") {
+        char b[128] = {0};
+        if (!rbx::read_str(at, b, sizeof(b))) { o->read_fail++; return false; }
+        return !o->exp_s.empty() && o->exp_s == std::string(b);
+    }
+    uint64_t v = (o->type == "u32") ? (uint64_t)rbx::r32(at) : rbx::r64(at);
+    if (v == 0 && o->exp_q != 0) { o->read_fail++; return false; }   // leitura falhou != valor zero
+    return v == o->exp_q;
+}
+
 struct Hit { uint64_t va; uint64_t rbase; uint32_t rprot; uint32_t rtype; bool reread; };
 
 static int cmd_needle(int argc, char** argv) {
@@ -420,7 +616,10 @@ static int cmd_needle(int argc, char** argv) {
     for (int i = 2; i < argc; i++) {
         if (argv[i][0] == '-') { if (!strcmp(argv[i], "--type") || !strcmp(argv[i], "--max") || !strcmp(argv[i], "--chunk") ||
             !strcmp(argv[i], "--max-bytes") || !strcmp(argv[i], "--prot") || !strcmp(argv[i], "--mem") ||
-            !strcmp(argv[i], "--align") || !strcmp(argv[i], "--tick")) i++; continue; }
+            !strcmp(argv[i], "--align") || !strcmp(argv[i], "--tick") || !strcmp(argv[i], "--oracle") ||
+            !strcmp(argv[i], "--oracle-hop") || !strcmp(argv[i], "--oracle-type") || !strcmp(argv[i], "--oracle-eq") ||
+            !strcmp(argv[i], "--oracle-max") || !strcmp(argv[i], "--start") || !strcmp(argv[i], "--end") ||
+            !strcmp(argv[i], "--cursor") || !strcmp(argv[i], "--page")) i++; continue; }
         if (!pat) pat = argv[i];
     }
     const char* tv = flag(argc, argv, "--type"); if (tv) type = tv;
@@ -452,6 +651,29 @@ static int cmd_needle(int argc, char** argv) {
     const char* memf = flag(argc, argv, "--mem");
     int tickms = flag_int(argc, argv, "--tick", 0);
 
+    // v1.65 #4: oraculo resolvido ANTES da varredura (esperado do probe ou --oracle-eq)
+    OracleSpec orc;
+    const char* ov = flag(argc, argv, "--oracle");
+    if (ov && *ov) {
+        orc.on = true; orc.field = ov;
+        const char* oh = flag(argc, argv, "--oracle-hop"); if (oh) orc.hop = oh;
+        const char* ot = flag(argc, argv, "--oracle-type"); if (ot) orc.type = ot;
+        const char* oe = flag(argc, argv, "--oracle-eq"); if (oe) { orc.has_eq = true; orc.eq = oe; }
+        orc.max_checks = flag_int(argc, argv, "--oracle-max", 4096);
+        if (orc.max_checks < 1) orc.max_checks = 1;
+        if (!oracle_expected(&orc)) {
+            printf("{\"ok\":false,\"verdict\":\"sem_premissa\",\"error\":\"ERROR_ORACLE_SEM_PROBE\",\"field\":\"%s\",\"destrava\":\"hv_probe/hv_dm antes do oraculo, ou --oracle-eq <valor>\"}\n", ov);
+            return V_NOPREMISE;
+        }
+    }
+    uint64_t startva = flag_u64(argc, argv, "--start", 0);
+    uint64_t endva = flag_u64(argc, argv, "--end", 0);
+    // v1.65 #5: paginacao AQUI (antes do spill de 48 KB). Sem --page o payload e' o de sempre.
+    int page_cursor = flag_int(argc, argv, "--cursor", 0);
+    int page_n = flag_int(argc, argv, "--page", 0);
+    if (page_cursor < 0) page_cursor = 0;
+    if (page_n < 0) page_n = 0;
+
     unsigned long long t0 = GetTickCount64();
     if (tickms > 0) tick_begin(tickms, false);
 
@@ -459,9 +681,16 @@ static int cmd_needle(int argc, char** argv) {
     unsigned long long scanned = 0, readable = 0;
     unsigned reads_ok = 0, reads_fail = 0, hits_total = 0;
     std::vector<Hit> hits;
-    uint64_t addr = 0; Reg r;
+    // v1.65: a varredura comeca no --start (quando dado): nao percorre o espaco inteiro para achar a
+    // primeira regiao do intervalo.
+    uint64_t addr = startva ? startva : 0; Reg r;
     size_t patlen = pb.size();
     while (next_region(g_t.h, addr, &r)) {
+        if (endva && r.base >= endva) break;
+        uint64_t rbeg = r.base, rend = r.base + r.size;
+        if (startva && rend <= startva) { addr = rend; continue; }
+        if (startva > rbeg) rbeg = startva;
+        if (endva && endva < rend) rend = endva;
         if (r.state == MEM_COMMIT && prot_readable(r.prot)) {
             bool pf = true;
             if (protf) {
@@ -473,22 +702,33 @@ static int cmd_needle(int argc, char** argv) {
                 if (!_stricmp(memf, "private")) mf = r.type == MEM_PRIVATE;
                 else if (!_stricmp(memf, "image")) mf = r.type == MEM_IMAGE;
             }
-            if (pf && mf) {
-                readable += r.size;
-                for (uint64_t off = 0; off < r.size; off += chunk) {
+            uint64_t rspan = (rend > rbeg) ? (rend - rbeg) : 0;
+            if (pf && mf && rspan) {
+                readable += rspan;
+                for (uint64_t off = 0; off < rspan; off += chunk) {
                     if (maxb && scanned >= maxb) break;
-                    size_t want = (size_t)((r.size - off > chunk) ? chunk : (r.size - off));
+                    size_t want = (size_t)((rspan - off > chunk) ? chunk : (rspan - off));
                     if (want > (16u << 20)) want = 16u << 20;
                     buf.resize(want + patlen);
-                    uint32_t got = bulk_read(g_t.h, r.base + off, buf.data(), (uint32_t)(want + patlen - 1));
+                    uint32_t got = bulk_read(g_t.h, rbeg + off, buf.data(), (uint32_t)(want + patlen - 1));
                     scanned += got;
                     if (got < want) { reads_fail++; } else { reads_ok++; }
                     if (got >= patlen) {
                         for (uint32_t i = 0; i + patlen <= got; i += (uint32_t)align) {
                             if (memcmp(buf.data() + i, pb.data(), patlen)) continue;
                             hits_total++;
-                            if ((int)hits.size() < cap) {
-                                Hit h; h.va = r.base + off + i; h.rbase = r.base; h.rprot = r.prot; h.rtype = r.type;
+                            uint64_t hva = rbeg + off + i;
+                            bool match = true;
+                            if (orc.on && orc.expected_ok) {
+                                if (orc.checked >= (unsigned long long)orc.max_checks) { orc.truncated = true; match = false; }
+                                else {
+                                    orc.checked++;
+                                    match = oracle_match(&orc, hva);
+                                    if (match) { orc.matched++; if (!orc.va_match) orc.va_match = hva; }
+                                }
+                            }
+                            if (match && (int)hits.size() < cap) {
+                                Hit h; h.va = hva; h.rbase = r.base; h.rprot = r.prot; h.rtype = r.type;
                                 unsigned char chk[16] = {0};
                                 SIZE_T g2 = 0;
                                 h.reread = ReadProcessMemory(g_t.h, (LPCVOID)(uintptr_t)h.va, chk, patlen, &g2) && g2 == patlen && !memcmp(chk, pb.data(), patlen);
@@ -519,21 +759,44 @@ static int cmd_needle(int argc, char** argv) {
           hits_total, hits.size(), cap, scanned / 1048576.0, readable / 1048576.0, cov);
     k.put(",\"io\":{\"reads_ok\":%u,\"reads_fail\":%u,\"chunk\":%u,\"ms\":%llu,\"mb_per_s\":%.1f}",
           reads_ok, reads_fail, chunk, ms, ms ? (scanned / 1048576.0) / (ms / 1000.0) : 0.0);
+    if (startva || endva) k.put(",\"range\":{\"start\":\"0x%llX\",\"end\":\"0x%llX\"}", (unsigned long long)startva, (unsigned long long)endva);
+    if (orc.on) {
+        std::string expo;
+        if (orc.type == "str") expo = jstr(orc.exp_s.c_str());
+        else { char b[32]; _snprintf_s(b, sizeof(b), _TRUNCATE, "0x%llX", (unsigned long long)orc.exp_q); expo = b; }
+        k.put(",\"oracle\":{\"field\":\"%s\",\"hop\":\"%s\",\"type\":\"%s\",\"expected\":\"%s\",\"checked\":%llu,\"matched\":%llu,\"read_fail\":%llu,\"max_checks\":%d,\"truncated_checks\":%s,\"va\":\"0x%llX\"}",
+              orc.field.c_str(), orc.hop.c_str(), orc.type.c_str(), expo.c_str(), orc.checked, orc.matched, orc.read_fail,
+              orc.max_checks, orc.truncated ? "true" : "false", (unsigned long long)orc.va_match);
+    }
+    size_t pstart = (size_t)page_cursor;
+    if (pstart > hits.size()) pstart = hits.size();
+    size_t pend = hits.size(); if (page_n > 0) { size_t want = pstart + (size_t)page_n; if (want < pend) pend = want; }
+    bool paged = (page_cursor > 0) || (page_n > 0);
+    if (paged) {
+        k.put(",\"slots_total\":%zu,\"page\":{\"cursor\":%zu,\"returned\":%zu,\"total\":%zu,\"next_cursor\":",
+              hits.size(), pstart, pend - pstart, hits.size());
+        if (pend < hits.size()) k.put("%zu}", pend); else k.put("null}");
+    }
     k.put(",\"slots\":[");
-    for (size_t i = 0; i < hits.size(); i++) {
+    bool firstSlot = true;
+    for (size_t i = pstart; i < pend; i++) {
         char pn[24];
         k.put("%s{\"va\":\"0x%llX\",\"region\":\"0x%llX\",\"protect\":\"%s\",\"type\":\"%s\",\"reread_ok\":%s}",
-              i ? "," : "", (unsigned long long)hits[i].va, (unsigned long long)hits[i].rbase,
+              firstSlot ? "" : ",", (unsigned long long)hits[i].va, (unsigned long long)hits[i].rbase,
               prot_name(hits[i].rprot, pn, sizeof(pn)), type_name(hits[i].rtype), hits[i].reread ? "true" : "false");
+        firstSlot = false;
     }
     k.put("]");
     tick_end(&k);
     emit_session(&k);
     const char* verdict = "ok";
+    const char* errcode = NULL;
     int v = V_OK;
-    if (hits_total && !verified) { verdict = "falso_positivo"; v = V_FALSEPOS; }
-    else if (!hits_total && cov < 0.2) { verdict = "sem_premissa"; v = V_NOPREMISE; }
+    if (orc.on && orc.expected_ok && orc.matched == 0) { verdict = "sem_premissa"; v = V_NOPREMISE; errcode = "ORACLE_SEM_MATCH"; }
+    else if (hits_total && !verified) { verdict = "falso_positivo"; v = V_FALSEPOS; }
+    else if (!hits_total && cov < 0.2) { verdict = "sem_premissa"; v = V_NOPREMISE; errcode = "COVERAGE_BAIXA"; }
     k.put(",\"verdict\":\"%s\"", verdict);
+    if (errcode) k.put(",\"error\":\"%s\"", errcode);
     return emit(&k, v, verdict);
 }
 
@@ -1680,8 +1943,19 @@ static int cmd_canon(int argc, char** argv) {
 static int cmd_dm(int argc, char** argv) {
     (void)argc; (void)argv;
     Sink k;
-    uint64_t dm = dm_cheap();
+    const char* why = NULL;
+    bool hit = false;
+    unsigned long long captured = 0;
+    uint64_t dm = dm_cheap_ex(&why, &hit, &captured);
+    if (!why) why = "anchor_missing";
+    bool anchor_seen = strcmp(why, "anchor") && strcmp(why, "anchor_missing");
+    unsigned long long now_ms = (unsigned long long)time(NULL) * 1000ULL;
+    unsigned long long age_ms = (hit && captured && now_ms > captured) ? (now_ms - captured) : 0;
+    std::string ap = anchor_path();
     k.put("{\"ok\":%s,\"cmd\":\"dm\",\"datamodel\":\"0x%llX\"", rbx::is_ptr(dm) ? "true" : "false", (unsigned long long)dm);
+    k.put(",\"dm_source\":\"%s\",\"cache\":{\"hit\":%s,\"source\":\"%s\",\"stale_reason\":\"%s\",\"captured_at\":%llu,\"age_ms\":%llu,\"anchor\":\"%s\"}",
+          hit ? "anchor" : "refresh", hit ? "true" : "false", hit ? "anchor" : "refresh", why,
+          captured, age_ms, jstr(ap.c_str()).c_str());
     if (rbx::is_ptr(dm)) {
         uint64_t ws = rbx::r64(dm + OFF_DM_WORKSPACE);
         char job[96] = {0}, ip[64] = {0};
@@ -1690,7 +1964,15 @@ static int cmd_dm(int argc, char** argv) {
         k.put(",\"place_id\":%llu,\"game_id\":%llu,\"workspace\":\"0x%llX\",\"job_id\":\"%s\",\"server\":\"%s\"",
               (unsigned long long)rbx::r64(dm + OFF_DM_PLACEID), (unsigned long long)rbx::r64(dm + OFF_DM_GAMEID),
               (unsigned long long)ws, job, ip);
-    } else k.put(",\"why\":\"cadeia fixa morta; use probe (varredura ancorada) uma vez e o dm fica em cache\"");
+    } else {
+        // v1.65 (#6): a causa e' NOMEADA. Antes era so' "sem_premissa" + why textual e o operador tinha
+        // de ler o fonte para saber se o problema era a ancora/cache ou a cadeia toda morta.
+        const char* code = anchor_seen ? "ERROR_DM_CACHE" : "ERROR_CHAIN_DEAD";
+        k.put(",\"error\":\"%s\",\"why\":\"%s\"", code,
+              anchor_seen ? "ancora rejeitada e a cadeia fixa/varredura nao resolveu o DataModel" : "sem ancora valida nesta sessao e a cadeia fixa esta morta");
+        k.put(",\"destrava\":\"%s\"",
+              anchor_seen ? "hv_dm refresh=true (reancora) ou hv_probe (varredura ancorada) uma vez" : "hv_probe (varredura ancorada) uma vez; a ancora passa a ser reusada por todas as tools");
+    }
     emit_session(&k);
     k.put(",\"verdict\":\"%s\"", rbx::is_ptr(dm) ? "ok" : "sem_premissa");
     return emit(&k, rbx::is_ptr(dm) ? V_OK : V_NOPREMISE, "dm");
