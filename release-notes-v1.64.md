@@ -36,10 +36,10 @@ Base: v1.63 / commit 963940f (lab vm-only: runtime Luau nocrt executando no clie
 
 | arquivo | sha256 |
 |---|---|
-| mo-rbx-host.exe | b6efdd83d892a515433186d2259aa165ac557c8aa54c0813320e3f2c45c5ca95 |
+| mo-rbx-host.exe | d2580e853ee281ad91766766291098beff28b12fa95b07854b5ac1f88ff5ec78 |
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
-| hv1_native.dll | abc84aca003aa8bb14e0e8c853ab320d848e855dc5439511348b4ee280284d30 |
-| bridge_target.exe | 10b103c6b92f1e2435f2cb0f537fb6088a569cd52651a8a3480957725e60e092 |
+| hv1_native.dll | aa7636ad19cbee67be42734333ab188926c753af75b2dc4a972e87a9e312e135 |
+| bridge_target.exe | e0d117377602066721f3149922b3124142dea2ba9b6e59a88307a951a90a0e58 |
 
-medido em 2026-11-22T17:26:28.114Z · HEAD 49a7a0b · tree limpa · versao 1.64
+medido em 2026-11-22T17:37:46.171Z · HEAD aed5c9c · tree limpa · versao 1.64
