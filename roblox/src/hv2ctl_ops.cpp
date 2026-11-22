@@ -152,13 +152,12 @@ static void emit_session(Sink* k) {
            ex.c_str(), g_t.start, g_t.pid, (unsigned long long)rbx::datamodel_cached(), iso_now().c_str(), age);
 }
 
-// dm pela cadeia fixa apenas (nao dispara varredura ancorada de 199 s)
+// dm: cache da sessao -> cadeia fixa -> varredura ancorada (F5: cada tool roda em processo novo, entao o
+// cache in-process nasce vazio; sem este fallback snap/players/dm voltavam vazios com cliente vivo)
 static uint64_t dm_cheap() {
     uint64_t c = rbx::datamodel_cached();
     if (rbx::is_ptr(c)) return c;
-    uint64_t fdm = rbx::r64(g_t.base + OFF_FDM_PTR);
-    if (!rbx::is_ptr(fdm)) return 0;
-    uint64_t d = rbx::r64(fdm + OFF_FDM_REALDM);
+    uint64_t d = rbx::datamodel();   // inclui a cadeia fixa e o anchored com prova de conteudo
     return rbx::is_ptr(d) ? d : 0;
 }
 
@@ -1254,8 +1253,9 @@ static int cmd_snap(int argc, char** argv) {
         // personagem do local player
         {
             uint64_t dm = dm_cheap();
-            uint64_t ws = dm ? rbx::r64(dm + OFF_DM_WORKSPACE) : 0;
-            uint64_t arr = rbx::is_ptr(ws) ? rbx::r64(ws + OFF_INST_CHILDREN) : 0;
+            // F5: services (Players/Workspace/...) sao filhos do DATAMODEL; o antigo ws+children nunca
+            // continha "Players" -> snap --parts sempre vazio; o off OFF_PLAYERS_LOCAL (0x118) segue valido.
+            uint64_t arr = rbx::is_ptr(dm) ? rbx::r64(dm + OFF_INST_CHILDREN) : 0;
             uint64_t s = rbx::is_ptr(arr) ? rbx::r64(arr) : 0, e = rbx::is_ptr(arr) ? rbx::r64(arr + OFF_INST_CHILD_END) : 0;
             int cnt = (rbx::is_ptr(s) && rbx::is_ptr(e) && e > s) ? (int)((e - s) / 8) : 0;
             for (int i = 0; i < cnt && !chr; i++) {
