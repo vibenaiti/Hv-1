@@ -291,6 +291,8 @@ static bool hv_log_ids(uint64_t* place, uint64_t* game) {
     *game = _strtoui64(pg + 11, NULL, 10);
     return *place != 0 && *game != 0;
 }
+// v1.66: o validador da ancora compara o place_id do log com o da ancora (teleport = nova ancora).
+bool log_ids(uint64_t* place, uint64_t* game) { return hv_log_ids(place, game); }
 
 static bool hv_name_is(uint64_t inst, const char* want) {
     char nm[64] = {0};

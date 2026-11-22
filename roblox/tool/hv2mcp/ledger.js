@@ -223,7 +223,10 @@ function proofOf(sessObj, ts, opts) {
   const o = opts || {};
   // a identidade vem da MESMA sessao que a prova descreve (quando ela traz pid): assim proof.pid e
   // target_id nao podem divergir por cache. Sem pid, cai no alvo resolvido agora.
-  let target = o.target || null;
+  // v1.66 (R1): a sessao ja' pode trazer o target resolvido (sessFast com cache persistente). Sem isso
+  // o envelope chamava TG.targetFor() de novo e, num processo novo, refazia boot_id + sha256 do exe
+  // (~115 ms) mesmo com a identidade cacheada.
+  let target = o.target || s.target || null;
   if (!target) {
     try { target = s.pid ? TG.targetFor(s) : currentTarget(); } catch (e) { target = null; }
   }

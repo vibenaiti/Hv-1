@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.10.0' };
+const SERVER = { name: 'hv2', version: '2.11.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -131,11 +131,13 @@ const TOOLS = [
   // ---- estado / sessao
   T('hv_status', 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.'),
   T('hv_smap', 'MAPA DE SESSAO (barato, ~30 ms): base, build (PE TimeDateStamp+SizeOfImage), sid (FILETIME de criacao do processo), regioes, threads, MB commit/reserve/free, DataModel ja resolvido. Use ANTES de publicar qualquer numero: sid diferente = numero de outra sessao.'),
-  T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. ANCORA PERSISTENTE (C:/hv/hv2mcp-dm-anchor.txt) revalidada por pid+sid+build_hash+conteudo (place_id): cache.hit=true = <50 ms; refresh=true reancora. Codigos distintos: ERROR_DM_CACHE (havia ancora e foi rejeitada: build/sessao/conteudo) x ERROR_CHAIN_DEAD (sem ancora e cadeia fixa morta). dm_cache.age_ms (idade da ancora) e session_age_s (uptime do processo) sao idades DIFERENTES.',
-    { refresh: { type: 'boolean', description: 'ignora a ancora e remede o DataModel (reancora)' } }),
+  T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. ANCORA PERSISTENTE (C:/hv/hv2mcp-dm-anchor.txt) revalidada por pid+sid+build_hash+conteudo (place_id + hash FNV de campos estaveis) e por idade (default 5 s; vencida -> revalida por log+hash e renova ts, sem varredura). cache.hit=true = 20-50 ms; refresh=true forca leitura nova. Codigos: ERROR_DM_CACHE (ancora rejeitada) x ERROR_CHAIN_DEAD (sem ancora e cadeia morta). Resposta COMPACTA: cache.hit/age_ms + cache_age_ms (idade da ancora) + session_age_s (uptime do processo) sao idades DIFERENTES; verbose=true devolve dm_cache, age_kind, source/captured_at/anchor e o caminho completo do exe.',
+    { refresh: { type: 'boolean', description: 'ignora a ancora e remede o DataModel (reancora)' },
+      verbose: { type: 'boolean', description: 'inclui dm_cache, age_kind, cache.source/captured_at/anchor e o caminho completo do exe' },
+      max_age_ms: { type: 'integer', description: 'idade maxima da ancora antes de revalidar (default 5000)' } }),
   T('hv_probe', 'Cadeia completa do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera (pode levar ~200 s na primeira vez: varredura ancorada).'),
   // ---- memoria
-  T('hv_read', 'Le memoria do processo alvo por VA (CR3-walk com fallback ReadProcessMemory/page-in; method diz qual canal respondeu).',
+  T('hv_read', 'Le memoria do processo alvo por VA. Canais: CR3-walk (fisico) e ReadProcessMemory (user-mode, faz page-in). Se o fisico falhar em pagina paged-out, o fallback RPM roda sozinho e method=rpm_fallback/page_in=true; --rwm forca o RPM. Se AMBOS falharem (VA invalido ou pagina sem backing), o erro e NOMEADO: ERROR_READ_FISICA + fallback_tried=true (nunca um zero silencioso).',
     { va: { type: 'string' }, n: { type: 'integer', default: 32 }, as_text: { type: 'boolean', default: false },
       rwm: { type: 'boolean', description: 'forca o canal user-mode (ReadProcessMemory) para testar o fallback page-in' } }, ['va']),
   T('hv_write', 'Escreve bytes (hex) no processo alvo e devolve readback.',
@@ -247,7 +249,8 @@ const TOOLS = [
   // ---- higiene de sessao / lote / canonico / probes promovidos
   T('hv_batch', 'N comandos numa chamada (economiza round-trip do MCP; cap 64). Cada item {tool, args}; valida ferramenta+schema+confirmacao ANTES, roda em sequencia com budget_ms total e devolve verdict/exit/dry_run por item. hv_mem_write e aceito com dry-run por item (default); allow_confirm=true + confirm=true libera execucao real pelo pipeline normal (politica/prova/lock/backup/undo). Nao aceita exec/canon/hv_write.',
     { calls: { type: 'array', items: { type: 'object' } }, budget_ms: { type: 'integer', description: 'orcamento total; ao estourar, para e diz stopped=budget_ms' },
-      allow_confirm: { type: 'boolean', description: 'libera hv_mem_write com confirm=true no lote (default false = tudo dry-run)' } }, ['calls']),
+      allow_confirm: { type: 'boolean', description: 'libera hv_mem_write com confirm=true no lote (default false)' },
+      dry_run_all: { type: 'boolean', default: true, description: 'default TRUE: toda mutacao do lote e plano; execucao real exige dry_run_all=false + allow_confirm=true + confirm=true' } }, ['calls']),
   T('hv_canon', 'Canonico DETACHED: action=start dispara scripts/run_tests.sh com log em arquivo e devolve pid+log (o agregado nao cabe no foreground de 420 s); action=status devolve a ultima linha de progresso e o EXIT= quando terminou.',
     { action: { type: 'string', enum: ['start', 'status'], default: 'status' }, repo: { type: 'string' }, script: { type: 'string' } }),
   T('hv_probes', 'Probes reaproveitados promovidos a tool (mesmo caminho de 6 rodadas): aob_info, aob_dm, aob_scan, aob_strings, client_ready, d2_l80, d4_ext_verify. Devolve stdout, ultima linha JSON e caminho do log.',
@@ -511,9 +514,46 @@ function artifactStale(a) {
 // ------------------------------------------------ primitivas (delegam ao hv2ctl, sem reparse)
 // v1.65 (#1): o hv2ctl devolve o dm ancorado (~21 ms). Aqui fica o cache de PROCESSO (1 s) para varias
 // chamadas na mesma conexao; a ancora de arquivo continua sendo a fonte e e' revalidada por ela.
+// v1.66 (R2): resposta COMPACTA por default. O que era redundante saiu do caminho quente:
+// - `dm_cache` era uma COPIA de `cache`; - `age_kind` e' constante (documentada no schema);
+// - `cache.source/stale_reason/captured_at/anchor` sao diagnostico -> `verbose:true`;
+// - `sess.exe` completo (100 chars) -> basename (o exe_sha256 na prova continua sendo a identidade).
+// O que NAO sai: cache.hit/age_ms, cache_age_ms, session_age_s, place/game/workspace/job/server, sess.
+function compactDm(r, verbose) {
+  if (!r || typeof r !== 'object') return r;
+  // valores de idade sao copiados ANTES de enxugar; os dois nomes sobrevivem no topo (R8).
+  const cacheAge = r.cache && r.cache.age_ms !== undefined ? r.cache.age_ms : null;
+  const sessAge = r.sess ? r.sess.age_s : undefined;
+  if (!verbose) {
+    delete r.dm_cache;
+    delete r.age_kind;
+    delete r.dm_source;                 // redundante com cache.hit
+    if (r.sess) {
+      if (r.sess.exe) r.sess.exe = path.basename(String(r.sess.exe));
+      delete r.sess.ts;
+      delete r.sess.age_kind;           // o envelope readiciona; aqui e' constante
+      delete r.sess.dm;                 // duplica o datamodel do topo
+      delete r.sess.age_s;              // fica em session_age_s
+    }
+    if (r.cache) {
+      delete r.cache.revalidated;       // evidencia de R3 -> verbose
+      delete r.cache.mem_hit;
+      delete r.cache.mem_age_ms;
+      delete r.cache.age_ms;            // fica em cache_age_ms
+    }
+  } else {
+    r.dm_cache = r.cache || null;
+    r.age_kind = { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' };
+  }
+  r.cache_age_ms = cacheAge;
+  r.session_age_s = sessAge === undefined ? null : sessAge;
+  return r;
+}
+
 let DM_MEM = null;
 function dmNow(a) {
   const opt = a || {};
+  const verbose = opt.verbose === true;
   const t0 = Date.now();
   // hook de TESTE (off por default): exercita os codigos distintos sem depender de cliente morto
   const force = process.env.HV2_DM_FORCE;
@@ -526,25 +566,22 @@ function dmNow(a) {
       destrava: code === 'ERROR_DM_CACHE' ? 'hv_dm refresh=true (reancora) ou hv_probe (varredura ancorada)'
         : 'hv_probe (varredura ancorada) uma vez; a ancora passa a ser reusada' };
   }
-  if (!opt.refresh && DM_MEM && Date.now() - DM_MEM.at < 1000 && DM_MEM.pid && L.pidAlive(DM_MEM.pid)) {
+  if (!verbose && !opt.refresh && DM_MEM && Date.now() - DM_MEM.at < 1000 && DM_MEM.pid && L.pidAlive(DM_MEM.pid)) {
     const b = Object.assign({}, DM_MEM.body);
     const memAge = Date.now() - DM_MEM.at;
-    b.cache = Object.assign({}, b.cache || {}, { hit: true, mem_hit: true, mem_age_ms: memAge,
-      age_ms: b.cache && b.cache.age_ms !== undefined ? b.cache.age_ms + memAge : null });
-    b.dm_cache = b.cache;
-    b.cache_age_ms = b.cache.age_ms;
-    b.session_age_s = b.sess ? b.sess.age_s : null;
-    b.age_kind = { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' };
+    b.cache = Object.assign({}, b.cache || {}, { hit: true });
+    b.cache_age_ms = (b.cache_age_ms !== null && b.cache_age_ms !== undefined ? b.cache_age_ms : 0) + memAge;
+    b.session_age_s = b.session_age_s === undefined ? null : b.session_age_s;
     b.ms = Date.now() - t0;
     return b;
   }
-  const r = ctl(['dm']);
+  const args = ['dm'];
+  if (Number.isFinite(opt.max_age_ms)) args.push('--max-age-ms', String(opt.max_age_ms));
+  if (verbose) args.push('--verbose');
+  const r = ctl(args);
+  compactDm(r, verbose);
   if (r && r.ok !== false && r.datamodel && r.datamodel !== '0x0') {
-    r.dm_cache = r.cache || null;
-    r.cache_age_ms = r.dm_cache && r.dm_cache.age_ms !== undefined ? r.dm_cache.age_ms : null;
-    r.session_age_s = r.sess ? r.sess.age_s : null;
-    r.age_kind = { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' };
-    DM_MEM = { at: Date.now(), pid: r.sess && r.sess.pid, body: r };
+    if (!verbose) DM_MEM = { at: Date.now(), pid: r.sess && r.sess.pid, body: r };
   } else if (r && !r.error) {
     // binario antigo (sem os codigos): separa pelo stale_reason devolvido pela ancora
     const why = (r.cache && r.cache.stale_reason) || 'anchor_missing';
@@ -745,52 +782,91 @@ const BATCH_ALLOW = new Set([...Object.keys(PRIM), 'hv_read', 'hv_players', 'hv_
 const BATCH_FORBID = new Set(['hv_exec', 'hv_exec_file', 'hv_exec_url', 'hv_write', 'hv_poke', 'hv_inject', 'hv_canon', 'hv_batch', 'hv_test_run']);
 const BATCH_MUT = new Set(['hv_mem_write']);
 
+// v1.66 (R5): decisao de politica SIMULADA por item, ANTES de qualquer execucao do lote.
+// `simulate:true` nao adquire lock nem consome rate (policy.js), entao esta fase e' read-only.
+async function policyPreflight(name, args) {
+  const target = currentTargetCached();
+  const proof = target ? L.proofOf(sessFast(), Date.now(), { target }) : null;
+  const dec = await POL.decide({ tool: name, args, mode: MODE_ARG_TOOLS.has(name) ? args.mode : undefined,
+    target, proof, request_id: (TEL.context() || {}).request_id || null, ctl,
+    tasklist_rows: tasklistRowsFor(name, args), simulate: true });
+  return { decision: dec && dec.decision, denial_code: dec && dec.denial_code, reason: dec && dec.reason,
+    risk: dec && dec.risk, mode: dec && dec.mode };
+}
+
 async function batch(a) {
   const req = Array.isArray(a.calls) ? a.calls : [];
   if (!req.length) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'CALLS_VAZIO' };
   const list = req.slice(0, BATCH_CAP);
   const dropped = Math.max(0, req.length - list.length);
   const budget = Number.isFinite(a.budget_ms) ? a.budget_ms : 60000;
+  // v1.66 (R5): default EXPLICITO. Mesmo com allow_confirm=true, sem dry_run_all=false o item e' plano.
+  const dryAll = a.dry_run_all !== false;
   const t0 = Date.now();
-  // ---- PREFLIGHT: ferramenta permitida + schema + regra de confirmacao (nada executa antes disto)
-  const pre = list.map((it) => {
+  // ---- PREFLIGHT 1: ferramenta + schema + regra de confirmacao (sync)
+  const pre = [];
+  for (const it of list) {
     const tool = String((it && it.tool) || '');
     const args = Object.assign({}, (it && it.args) || {});
+    let p;
     if (BATCH_FORBID.has(tool) || (!BATCH_ALLOW.has(tool) && !PROBES[tool.replace(/^hv_probes:/, '')])) {
-      return { ok: false, tool, exit: 5, code: 'BATCH_TOOL_NAO_PERMITIDA', error: 'tool nao permitida em lote: ' + tool };
+      p = { ok: false, tool, exit: 5, code: 'BATCH_TOOL_NAO_PERMITIDA', error: 'tool nao permitida em lote: ' + tool };
+    } else {
+      const bad = validateArgs(tool, args);
+      if (bad) p = { ok: false, tool, exit: bad.exit || 5, code: 'BATCH_ARGS_INVALIDOS', error: bad.error };
+      else if (BATCH_MUT.has(tool)) {
+        if (dryAll) { args.dry_run = true; p = { ok: true, tool, args, dry_run: true }; }
+        else if (a.allow_confirm !== true) {
+          args.dry_run = true;   // sem allow_confirm, o default continua plano
+          p = args.confirm === true
+            ? { ok: false, tool, exit: 3, code: 'BATCH_CONFIRM_BLOCKED',
+                error: 'mutacao real no lote exige allow_confirm=true (o default e dry-run por item)' }
+            : { ok: true, tool, args, dry_run: true };
+        } else p = { ok: true, tool, args, dry_run: args.dry_run === true };
+      } else p = { ok: true, tool, args, dry_run: null };
     }
-    const bad = validateArgs(tool, args);
-    if (bad) return { ok: false, tool, exit: bad.exit || 5, code: 'BATCH_ARGS_INVALIDOS', error: bad.error };
-    if (BATCH_MUT.has(tool)) {
-      if (args.confirm === true && a.allow_confirm !== true) {
-        return { ok: false, tool, exit: 3, code: 'BATCH_CONFIRM_BLOCKED',
-          error: 'mutacao real no lote exige allow_confirm=true (o default e dry-run por item)' };
-      }
-      if (a.allow_confirm !== true) args.dry_run = true;
-      return { ok: true, tool, args, dry_run: args.dry_run === true };
+    pre.push(p);
+  }
+  // ---- PREFLIGHT 2: politica POR ITEM antes de executar qualquer item (R5)
+  let polAllowed = 0, polDenied = 0;
+  for (const p of pre) {
+    if (!p.ok) continue;
+    try {
+      const d = await policyPreflight(p.tool, p.args);
+      p.policy_decision = d.decision;
+      p.policy_mode = d.mode;
+      if (d.decision === 'deny') {
+        polDenied++;
+        p.ok = false; p.preflight = true; p.exit = 3;
+        p.code = d.denial_code || 'POLICY_DENIED';
+        p.error = 'politica por item negou ANTES do lote: ' + (d.denial_code || d.decision);
+        p.policy_reason = d.reason || null;
+      } else polAllowed++;
+    } catch (e) {
+      p.ok = false; p.preflight = true; p.exit = 5; p.code = 'BATCH_POLICY_ERRO';
+      p.error = 'politica por item falhou no preflight: ' + String((e && e.message) || e);
     }
-    return { ok: true, tool, args, dry_run: null };
-  });
+  }
   const preFailed = pre.filter((p) => !p.ok);
   const results = [];
   let stopped = null;
   for (let i = 0; i < list.length; i++) {
     const p = pre[i];
     if (!p.ok) {
-      results.push({ tool: p.tool, ok: false, exit: p.exit, verdict: 'instrumento_invalido', error: p.error,
-        preflight: false, code: p.code });
+      results.push({ tool: p.tool, ok: false, exit: p.exit, verdict: 'sem_premissa', error: p.error,
+        preflight: true, code: p.code, policy_reason: p.policy_reason || null });
       continue;
     }
     if (Date.now() - t0 > budget) { stopped = 'budget_ms'; break; }
     const t1 = Date.now();
     let r;
     try { r = await callTool(p.tool, p.args); } catch (e) { r = { ok: false, exit: 1, verdict: 'sem_premissa', error: String(e && e.message) }; }
-    // resumo enxuto por item: nao devolve listas inteiras dentro do lote
     const brief = {
       tool: p.tool, ok: r && r.ok !== false, exit: (r && r.exit) || 0,
       verdict: (r && r.verdict) || (((r && r.exit) || 0) === 0 ? 'ok' : 'sem_premissa'), ms: Date.now() - t1,
       dry_run: r && r.dry_run !== undefined ? r.dry_run : p.dry_run,
       applied: !!(r && r.applied === true), target_touched: !!(r && r.target_touched === true),
+      policy_decision: p.policy_decision || null,
     };
     for (const kk of ['hits', 'coverage', 'io', 'count', 'returned', 'regions', 'threads', 'live', 'dead', 'unknown',
       'new_rx_regions', 'new_rx_bytes', 'gone_pages', 'protect_changes', 'same_session', 'accepted', 'slots_total',
@@ -805,9 +881,11 @@ async function batch(a) {
   const failed = results.filter((r) => r.ok === false || (r.exit && r.exit !== 0)).map((r) => r.tool);
   const bad = failed.length;
   return { ok: true, tool: 'hv_batch', verdict: bad ? 'sem_premissa' : 'ok', exit: bad ? 3 : 0,
-    n: results.length, requested: req.length, cap: BATCH_CAP, dropped, ms: Date.now() - t0, stopped,
+    n: results.length, requested: req.length, cap: BATCH_CAP, dropped, dry_run_all: dryAll,
+    ms: Date.now() - t0, stopped,
     preflight: { ok: pre.length - preFailed.length, failed: preFailed.map((p) => ({ tool: p.tool, code: p.code })),
-      regra: 'schema+tool+confirmacao validados ANTES; hv_mem_write roda dry_run=true por item (allow_confirm=true libera real)' },
+      policy: { allowed: polAllowed, denied: polDenied },
+      regra: 'tool+schema+confirmacao e POLITICA (simulada, por item) validados ANTES; hv_mem_write roda dry_run=true por item; execucao real exige dry_run_all=false + allow_confirm=true + confirm=true' },
     results, failed, resumo: `${results.length - bad}/${results.length} ok` };
 }
 
@@ -844,15 +922,65 @@ function validateArgs(name, a) {
 
 // prova de sessao: cache de 3 s (o hv2ctl responde smap em ~74 ms, mas 1 por chamada e' desperdicio).
 // v1.60 E1: a MESMA medicao resolve o target_id (machine/boot/exe ficam em cache de processo).
+// v1.66 (R1): a PRIMEIRA chamada de todo processo MCP novo pagava ~418 ms (smap + targetFor frios:
+// exe_sha256 do binario do cliente + boot_id). A identidade da sessao e' a MESMA para todos os processos
+// enquanto pid+sid+build+exe(path,size,mtime) nao mudam, entao ela e' cacheada em ARQUIVO. A validacao
+// inclui a ancora do dm (pid/sid/build) — build_hash novo invalida na hora. Sem ancora, cai no smap.
+const SESS_CACHE_FILE = process.env.HV2_SESSION_CACHE || path.join(HV_ROOT, 'hv2mcp-session-proof.json');
+const SESS_CACHE_TTL_MS = Number(process.env.HV2_SESSION_CACHE_TTL_MS || 120000);
+const DM_ANCHOR_FILE = process.env.HV2_DM_ANCHOR || path.join(HV_ROOT, 'hv2mcp-dm-anchor.txt');
+
+function dmAnchorIdentity() {
+  try {
+    const t = fs.readFileSync(DM_ANCHOR_FILE, 'utf8');
+    const g = (k) => { const m = new RegExp('^' + k + '=(.*)$', 'm').exec(t); return m ? m[1].trim() : null; };
+    const pid = Number(g('pid')); const sid = g('sid'); const build = g('build');
+    if (!pid || !sid || !build) return null;
+    return { pid, sid, build };
+  } catch (e) { return null; }
+}
+
+function sessCacheRead() {
+  try {
+    const c = JSON.parse(fs.readFileSync(SESS_CACHE_FILE, 'utf8'));
+    if (!c || c.schema !== 1 || !c.sess || !c.target || !c.target.target_id) return null;
+    if (!Number.isFinite(c.at) || Date.now() - c.at > SESS_CACHE_TTL_MS) return null;
+    if (!c.sess.pid || !L.pidAlive(c.sess.pid)) return null;
+    if (!c.sess.exe) return null;
+    let st; try { st = fs.statSync(c.sess.exe); } catch (e) { return null; }
+    if (st.size !== c.exe_size || Math.round(st.mtimeMs) !== c.exe_mtime) return null;
+    const a = dmAnchorIdentity();
+    if (!a) return null;   // sem ancora nao ha build_hash para validar: caminho frio (smap)
+    if (a.pid !== c.sess.pid || a.sid !== c.sess.sid || a.build !== c.sess.build) return null;
+    const comp = c.target.components || {};
+    if (comp.pid !== c.sess.pid || comp.session_id !== c.sess.sid || comp.build !== c.sess.build) return null;
+    return Object.assign({}, c.sess, { target: c.target });
+  } catch (e) { return null; }
+}
+
+function sessCacheWrite(raw, v) {
+  try {
+    let st = null; try { st = fs.statSync(raw.exe); } catch (e) { st = null; }
+    const c = { schema: 1, at: Date.now(), sess: raw, exe_size: st ? st.size : null,
+      exe_mtime: st ? Math.round(st.mtimeMs) : null, target: v.target };
+    const tmp = SESS_CACHE_FILE + '.tmp.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(c));
+    fs.renameSync(tmp, SESS_CACHE_FILE);
+  } catch (e) { /* cache e' otimizacao: falha nao bloqueia a medicao */ }
+}
+
 let PROOF_CACHE = null;
 function sessFast() {
   if (PROOF_CACHE && Date.now() - PROOF_CACHE.at < 3000) return PROOF_CACHE.v;
+  const cached = sessCacheRead();
+  if (cached) { PROOF_CACHE = { at: Date.now(), v: cached }; return cached; }
   const s = ctl(['smap']);
   const raw = s && s.sess ? { pid: s.sess.pid, base: s.sess.base, build: s.sess.build, exe: s.sess.exe, sid: s.sess.sid } : null;
   let v = null;
   if (raw) {
     try { v = Object.assign({}, raw, { target: TG.targetFor(raw) }); } catch (e) { v = raw; }
   }
+  if (v && v.target && v.target.target_id) sessCacheWrite(raw, v);
   PROOF_CACHE = { at: Date.now(), v };
   return v;
 }
@@ -897,7 +1025,7 @@ async function whereNow() {
       age_s: sess.age_s, session_age_s: sess.age_s, age_kind: 'process_uptime_s' },
     dm: { datamodel: (dm && dm.datamodel) || null, place_id: (dm && dm.place_id) || null, chain_live: !!(smap && smap.dm_chain_live),
       why: (dm && dm.why) || null, error: (dm && dm.error) || null, cache: (dm && dm.cache) || null },
-    dm_cache: (dm && dm.cache) || null, cache_age_ms: dm && dm.cache && dm.cache.age_ms !== undefined ? dm.cache.age_ms : null,
+    dm_cache: (dm && dm.cache) || null, cache_age_ms: dm && dm.cache_age_ms !== undefined ? dm.cache_age_ms : null,
     age_kind: { session_age_s: 'process_uptime_s', cache_age_ms: 'anchor_measurement_ms' },
     offsets: { vivos, refutados_na_build: refut }, provas: 'offset REFUTED nunca volta como 0: devolve ERROR_OFFSET_REFUTADO com a prova',
     proof: L.proofOf(sess, t0),
@@ -1036,7 +1164,7 @@ async function policyTool(a) {
     const simArgs = Object.assign({}, arg.args || {});
     const dec = await POL.decide({ tool: arg.tool, args: simArgs, mode: arg.mode || simArgs.mode, target,
       proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
-      ctl, tasklist_rows: tasklistRowsCached() });
+      ctl, tasklist_rows: tasklistRowsFor(arg.tool, simArgs) });
     POL.audit(dec, { simulate: true, executed: false });
     const tok = dec.decision === 'allow'
       ? POL.issueDecisionToken({ tool: arg.tool, target_id: target && target.target_id, mode: dec.mode, risk: dec.risk, args: simArgs })
@@ -1385,6 +1513,14 @@ function tasklistRowsCached() {
   } catch (e) { ROWS_CACHE = { at: Date.now(), rows: [] }; }
   return ROWS_CACHE.rows;
 }
+// v1.66 (R1): tasklist so' e' consultado para risco que USA a deteccao de suite/build (mutate/inject/
+// release/driver). Em leitura (hv_dm/hv_status/hv_smap) o custo de ~100 ms era pago sem uso.
+function tasklistRowsFor(name, args) {
+  let risk = null;
+  try { risk = POL.riskOf(name, args || {}); } catch (e) { risk = null; }
+  if (!risk) { try { const d = POL.declOf(name); risk = d && d.risk; } catch (e) { /* sem declaracao */ } }
+  return ['mutate', 'inject', 'release', 'driver'].includes(risk) ? tasklistRowsCached() : null;
+}
 
 async function callToolImpl(name, a) {
   a = a || {};
@@ -1422,7 +1558,7 @@ async function callToolImpl(name, a) {
   try {
     dec = await POL.decide({ tool: name, args: a, mode: MODE_ARG_TOOLS.has(name) ? a.mode : undefined, target,
       proof: target ? L.proofOf(target.kind === 'bench' ? benchSessOf(target) : sessFast(), Date.now(), { target }) : null,
-      request_id: reqId, ctl, tasklist_rows: tasklistRowsCached() });
+      request_id: reqId, ctl, tasklist_rows: tasklistRowsFor(name, a) });
   } catch (e) {
     return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'POLICY_ENGINE_ERROR',
       motivo: String((e && e.message) || e).slice(0, 200), tool: name, target_touched: false };

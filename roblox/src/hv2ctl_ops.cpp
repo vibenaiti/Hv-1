@@ -173,8 +173,37 @@ struct DmAnchor {
     uint64_t dm = 0, place = 0, game = 0, ws = 0;
     char job[96] = {0}, srv[64] = {0};
     unsigned long long ts = 0;
-    char reject[48] = "missing";
+    unsigned long long dhash = 0;   // v1.66: hash FNV-1a de campos estaveis do DM
+    char reject[64] = "missing";
 };
+
+static uint64_t fnv1a64(const unsigned char* p, size_t n, uint64_t h) {
+    for (size_t i = 0; i < n; i++) { h ^= (uint64_t)p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+// v1.66: hash do CONTEUDO do DM (vftable + job_id + server + workspace + place/game), nao so place_id.
+// Detecta reuso/alteracao silenciosa do bloco; 0 = leitura indisponivel (nunca vira "hash valido").
+static uint64_t dm_content_hash(uint64_t dm) {
+    if (!rbx::is_ptr(dm)) return 0;
+    unsigned char b[64];
+    uint64_t h = 1469598103934665603ULL;
+    if (!rbx::mem_read(dm, b, 8)) return 0;
+    h = fnv1a64(b, 8, h);
+    if (!rbx::mem_read(dm + OFF_DM_JOBID, b, 64)) return 0;
+    h = fnv1a64(b, 64, h);
+    if (!rbx::mem_read(dm + OFF_DM_SERVERIP, b, 64)) return 0;
+    h = fnv1a64(b, 64, h);
+    if (!rbx::mem_read(dm + OFF_DM_WORKSPACE, b, 8)) return 0;
+    h = fnv1a64(b, 8, h);
+    uint64_t place = rbx::r64(dm + OFF_DM_PLACEID);
+    uint64_t game = rbx::r64(dm + OFF_DM_GAMEID);
+    h = fnv1a64((const unsigned char*)&place, 8, h);
+    h = fnv1a64((const unsigned char*)&game, 8, h);
+    return h ? h : 1;
+}
+
+static void anchor_save(uint64_t dm);   // proto: anchor_valid renova a idade regravando
 
 static bool anchor_load(DmAnchor* a) {
     *a = DmAnchor();
@@ -201,6 +230,7 @@ static bool anchor_load(DmAnchor* a) {
         else if (!strcmp(k, "job"))   _snprintf_s(a->job, sizeof(a->job), _TRUNCATE, "%s", v);
         else if (!strcmp(k, "srv"))   _snprintf_s(a->srv, sizeof(a->srv), _TRUNCATE, "%s", v);
         else if (!strcmp(k, "ts"))    a->ts = _strtoui64(v, NULL, 10);
+        else if (!strcmp(k, "dhash")) a->dhash = _strtoui64(v, NULL, 16);
     }
     fclose(f);
     a->present = ver && took_dm && a->dm != 0;
@@ -208,9 +238,11 @@ static bool anchor_load(DmAnchor* a) {
     return a->present;
 }
 
-// Rejeicao e' NOMEADA (build_changed/session_changed/pid_changed/content_mismatch/...): o consumidor
-// separa ERROR_DM_CACHE de ERROR_CHAIN_DEAD sem ler fonte.
-static uint64_t anchor_valid(DmAnchor* a) {
+// Rejeicao e' NOMEADA (build_changed/session_changed/pid_changed/content_mismatch/content_hash_*).
+// v1.66 (R3): idade maxima > max_age_ms -> revalida por log(place)+hash e RENOVA ts sem varredura;
+// se o log mudou (teleport) ou nao esta disponivel, rejeita e o chamador reancora pela varredura.
+static uint64_t anchor_valid(DmAnchor* a, unsigned long long max_age_ms, bool* revalidated) {
+    if (revalidated) *revalidated = false;
     if (!a->present) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "corrupt"); return 0; }
     if (a->pid != g_t.pid) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "pid_changed"); return 0; }
     if (a->sid != g_t.start) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "session_changed"); return 0; }
@@ -220,6 +252,20 @@ static uint64_t anchor_valid(DmAnchor* a) {
     uint64_t ws = rbx::r64(a->dm + OFF_DM_WORKSPACE);
     if (place != a->place) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "content_mismatch"); return 0; }
     if (!rbx::is_ptr(ws)) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "workspace_invalid"); return 0; }
+    if (!a->dhash) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "content_hash_missing"); return 0; }
+    uint64_t h = dm_content_hash(a->dm);
+    if (!h || h != a->dhash) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "content_hash_mismatch"); return 0; }
+    unsigned long long now_s = (unsigned long long)time(NULL);
+    unsigned long long age_ms = (a->ts && now_s > a->ts) ? (now_s - a->ts) * 1000ULL : 0;
+    if (max_age_ms && age_ms > max_age_ms) {
+        uint64_t lplace = 0, lgame = 0;
+        bool ids = rbx::log_ids(&lplace, &lgame);
+        if (!ids) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "anchor_expired_log_unavailable"); return 0; }
+        if (lplace != a->place) { _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "place_changed"); return 0; }
+        a->ts = now_s;
+        anchor_save(a->dm);   // regrava ts + dhash atuais; nenhum byte do alvo e' tocado
+        if (revalidated) *revalidated = true;
+    }
     _snprintf_s(a->reject, sizeof(a->reject), _TRUNCATE, "ok");
     return a->dm;
 }
@@ -235,30 +281,41 @@ static void anchor_save(uint64_t dm) {
     rbx::read_str(dm + OFF_DM_JOBID, a.job, sizeof(a.job));
     rbx::read_str(dm + OFF_DM_SERVERIP, a.srv, sizeof(a.srv));
     a.ts = (unsigned long long)time(NULL);
+    a.dhash = dm_content_hash(dm);
     for (char* p = a.job; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
     for (char* p = a.srv; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
     std::string path = anchor_path();
     std::string tmp = path + ".tmp." + std::to_string((unsigned long)GetCurrentProcessId());
     FILE* f = NULL;
     if (fopen_s(&f, tmp.c_str(), "wb") != 0 || !f) return;
-    fprintf(f, "hv2dm=1\npid=%u\nsid=%llX\nbuild=%s\ndm=0x%llX\nplace=%llu\ngame=%llu\nws=0x%llX\njob=%s\nsrv=%s\nts=%llu\n",
+    fprintf(f, "hv2dm=1\npid=%u\nsid=%llX\nbuild=%s\ndm=0x%llX\nplace=%llu\ngame=%llu\nws=0x%llX\njob=%s\nsrv=%s\nts=%llu\ndhash=0x%llX\n",
             a.pid, a.sid, a.build, (unsigned long long)a.dm, (unsigned long long)a.place,
-            (unsigned long long)a.game, (unsigned long long)a.ws, a.job, a.srv, a.ts);
+            (unsigned long long)a.game, (unsigned long long)a.ws, a.job, a.srv, a.ts,
+            (unsigned long long)a.dhash);
     fclose(f);
     MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
+static unsigned long long dm_default_max_age_ms() {
+    const char* e = getenv("HV2_DM_MAX_AGE_MS");
+    if (e && *e) { unsigned long long v = _strtoui64(e, NULL, 10); if (v) return v; }
+    return 5000;
+}
+
 // dm: ancora -> cache da sessao -> cadeia fixa -> varredura ancorada.
 // `why`: anchor | anchor_missing | build_changed | session_changed | pid_changed | content_mismatch |
-//        workspace_invalid | corrupt | bad_pointer (em falha, diz se HAVIA ancora a invalidar)
-static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long long* captured_ms) {
+//        workspace_invalid | content_hash_missing | content_hash_mismatch | anchor_expired_log_unavailable |
+//        place_changed | corrupt | bad_pointer
+static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long long* captured_ms,
+                            unsigned long long max_age_ms, bool* revalidated) {
     static char whybuf[64];   // o rotulo tem de sobreviver ao retorno (a.reject e' local)
     if (why) *why = "anchor_missing";
     if (anchor_hit) *anchor_hit = false;
     if (captured_ms) *captured_ms = 0;
+    if (revalidated) *revalidated = false;
     DmAnchor a;
     if (anchor_load(&a)) {
-        uint64_t v = anchor_valid(&a);
+        uint64_t v = anchor_valid(&a, max_age_ms, revalidated);
         if (rbx::is_ptr(v)) {
             rbx::set_datamodel_cached(v);
             if (why) *why = "anchor";
@@ -280,7 +337,7 @@ static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long lo
     }
     return rbx::is_ptr(d) ? d : 0;
 }
-static uint64_t dm_cheap() { return dm_cheap_ex(NULL, NULL, NULL); }
+static uint64_t dm_cheap() { return dm_cheap_ex(NULL, NULL, NULL, dm_default_max_age_ms(), NULL); }
 
 // ---------------------------------------------------------------- regioes
 struct Reg { uint64_t base, size; uint32_t state, type, prot; };
@@ -429,6 +486,10 @@ static const char* flag(int argc, char** argv, const char* name) {
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], name) && i + 1 < argc) return argv[i + 1];
     return NULL;
 }
+static bool has_flag(int argc, char** argv, const char* name) {
+    for (int i = 0; i < argc; i++) if (!strcmp(argv[i], name)) return true;
+    return false;
+}
 static bool has(int argc, char** argv, const char* name) {
     for (int i = 0; i < argc; i++) if (!strcmp(argv[i], name)) return true;
     return false;
@@ -551,7 +612,7 @@ struct OracleSpec {
     uint64_t exp_q = 0;
     uint64_t dm = 0;
     uint64_t va_match = 0;
-    int max_checks = 4096;
+    int max_checks = 8192;
     unsigned long long checked = 0, matched = 0, read_fail = 0;
 };
 
@@ -659,7 +720,7 @@ static int cmd_needle(int argc, char** argv) {
         const char* oh = flag(argc, argv, "--oracle-hop"); if (oh) orc.hop = oh;
         const char* ot = flag(argc, argv, "--oracle-type"); if (ot) orc.type = ot;
         const char* oe = flag(argc, argv, "--oracle-eq"); if (oe) { orc.has_eq = true; orc.eq = oe; }
-        orc.max_checks = flag_int(argc, argv, "--oracle-max", 4096);
+        orc.max_checks = flag_int(argc, argv, "--oracle-max", 8192);
         if (orc.max_checks < 1) orc.max_checks = 1;
         if (!oracle_expected(&orc)) {
             printf("{\"ok\":false,\"verdict\":\"sem_premissa\",\"error\":\"ERROR_ORACLE_SEM_PROBE\",\"field\":\"%s\",\"destrava\":\"hv_probe/hv_dm antes do oraculo, ou --oracle-eq <valor>\"}\n", ov);
@@ -767,6 +828,10 @@ static int cmd_needle(int argc, char** argv) {
         k.put(",\"oracle\":{\"field\":\"%s\",\"hop\":\"%s\",\"type\":\"%s\",\"expected\":\"%s\",\"checked\":%llu,\"matched\":%llu,\"read_fail\":%llu,\"max_checks\":%d,\"truncated_checks\":%s,\"va\":\"0x%llX\"}",
               orc.field.c_str(), orc.hop.c_str(), orc.type.c_str(), expo.c_str(), orc.checked, orc.matched, orc.read_fail,
               orc.max_checks, orc.truncated ? "true" : "false", (unsigned long long)orc.va_match);
+        // v1.66 (R4): truncamento NUNCA silencioso. Diz o que houve e como restringir.
+        if (orc.truncated) {
+            k.put(",\"warning\":\"ORACLE_TRUNCATED\",\"destrava\":\"aumentar --oracle-max ou restringir o universo com --start/--end\"");
+        }
     }
     size_t pstart = (size_t)page_cursor;
     if (pstart > hits.size()) pstart = hits.size();
@@ -1941,21 +2006,32 @@ static int cmd_canon(int argc, char** argv) {
 
 // ================================================================ ts / dm
 static int cmd_dm(int argc, char** argv) {
-    (void)argc; (void)argv;
     Sink k;
     const char* why = NULL;
-    bool hit = false;
+    bool hit = false, reval = false;
     unsigned long long captured = 0;
-    uint64_t dm = dm_cheap_ex(&why, &hit, &captured);
+    unsigned long long max_age = dm_default_max_age_ms();
+    const char* ma = flag(argc, argv, "--max-age-ms");
+    if (ma && *ma) { unsigned long long v = _strtoui64(ma, NULL, 10); if (v) max_age = v; }
+    bool verbose = has_flag(argc, argv, "--verbose");
+    uint64_t dm = dm_cheap_ex(&why, &hit, &captured, max_age, &reval);
     if (!why) why = "anchor_missing";
     bool anchor_seen = strcmp(why, "anchor") && strcmp(why, "anchor_missing");
     unsigned long long now_ms = (unsigned long long)time(NULL) * 1000ULL;
     unsigned long long age_ms = (hit && captured && now_ms > captured) ? (now_ms - captured) : 0;
     std::string ap = anchor_path();
-    k.put("{\"ok\":%s,\"cmd\":\"dm\",\"datamodel\":\"0x%llX\"", rbx::is_ptr(dm) ? "true" : "false", (unsigned long long)dm);
-    k.put(",\"dm_source\":\"%s\",\"cache\":{\"hit\":%s,\"source\":\"%s\",\"stale_reason\":\"%s\",\"captured_at\":%llu,\"age_ms\":%llu,\"anchor\":\"%s\"}",
-          hit ? "anchor" : "refresh", hit ? "true" : "false", hit ? "anchor" : "refresh", why,
-          captured, age_ms, jstr(ap.c_str()).c_str());
+    k.put("{\"ok\":%s,\"cmd\":\"dm\",\"datamodel\":\"0x%llX\",\"dm_source\":\"%s\"",
+          rbx::is_ptr(dm) ? "true" : "false", (unsigned long long)dm, hit ? "anchor" : "refresh");
+    // v1.66 (R2): cache COMPACTA por default (hit + age). stale_reason so' quando nao houve hit;
+    // source/captured_at/anchor/max_age so' com --verbose (o caminho do arquivo e' diagnostico, nao estado).
+    k.put(",\"cache\":{\"hit\":%s,\"age_ms\":%llu", hit ? "true" : "false", age_ms);
+    if (reval) k.put(",\"revalidated\":true");
+    if (!hit) k.put(",\"stale_reason\":\"%s\"", why);
+    if (verbose) {
+        k.put(",\"source\":\"%s\",\"captured_at\":%llu,\"anchor\":\"%s\",\"max_age_ms\":%llu",
+              hit ? "anchor" : "refresh", captured, jstr(ap.c_str()).c_str(), max_age);
+    }
+    k.put("}");
     if (rbx::is_ptr(dm)) {
         uint64_t ws = rbx::r64(dm + OFF_DM_WORKSPACE);
         char job[96] = {0}, ip[64] = {0};
@@ -1965,8 +2041,7 @@ static int cmd_dm(int argc, char** argv) {
               (unsigned long long)rbx::r64(dm + OFF_DM_PLACEID), (unsigned long long)rbx::r64(dm + OFF_DM_GAMEID),
               (unsigned long long)ws, job, ip);
     } else {
-        // v1.65 (#6): a causa e' NOMEADA. Antes era so' "sem_premissa" + why textual e o operador tinha
-        // de ler o fonte para saber se o problema era a ancora/cache ou a cadeia toda morta.
+        // v1.65 (#6): a causa e' NOMEADA. v1.66 (R3) acrescenta as causas de ancora vencida/hash.
         const char* code = anchor_seen ? "ERROR_DM_CACHE" : "ERROR_CHAIN_DEAD";
         k.put(",\"error\":\"%s\",\"why\":\"%s\"", code,
               anchor_seen ? "ancora rejeitada e a cadeia fixa/varredura nao resolveu o DataModel" : "sem ancora valida nesta sessao e a cadeia fixa esta morta");

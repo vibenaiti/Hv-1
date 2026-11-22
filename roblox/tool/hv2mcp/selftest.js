@@ -1191,13 +1191,42 @@ async function stage5(a) {
   const add = (id, fn) => cases.push({ id, fn });
   const AP = process.env.HV2_DM_ANCHOR || path.join('C:', 'hv', 'hv2mcp-dm-anchor.txt');
 
+  // v1.66 (R1): chama uma tool num SERVIDOR FILHO novo e mede a primeira chamada (o cache de sessao
+  // em arquivo deve evitar o custo frio de smap+targetFor). Nao conta o startup antes do initialize.
+  const childCall = (env, tool, args) => new Promise((resolve) => {
+    const ch = spawn(process.execPath, [path.join(__dirname, 'server.js')], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      env: Object.assign({}, process.env, env || {}) });
+    let buf = '', id = 0; const wait = new Map();
+    const done = (v) => { try { ch.kill(); } catch (e) {} resolve(v); };
+    ch.stdout.on('data', (d) => {
+      buf += d.toString(); let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('{')) continue;
+        let m; try { m = JSON.parse(line); } catch (e) { continue; }
+        if (m.id !== undefined && wait.has(m.id)) { const f = wait.get(m.id); wait.delete(m.id); f(m); }
+      }
+    });
+    ch.stderr.on('data', () => {});
+    const rpc = (method, params) => new Promise((res) => { const my = ++id; wait.set(my, res); ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: my, method, params }) + '\n'); });
+    (async () => {
+      await rpc('initialize', { protocolVersion: '2024-11-05', capabilities: {} });
+      ch.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      const t0 = Date.now();
+      const r = await rpc('tools/call', { name: tool, arguments: args || {} });
+      const ms = Date.now() - t0;
+      let b = null; try { b = JSON.parse(r.result.content[0].text); } catch (e) { b = null; }
+      done({ ok: !!(r && r.result), ms, body: b });
+    })().catch((e) => done({ ok: false, ms: null, erro: String(e && e.message) }));
+    setTimeout(() => done({ ok: false, ms: null, erro: 'timeout' }), 60000).unref();
+  });
+
   add('dm_cache_persistente', async () => {
     const t1 = Date.now(); const d1 = await callTool('hv_dm', {}); const ms1 = Date.now() - t1;
     const t2 = Date.now(); const d2 = await callTool('hv_dm', {}); const ms2 = Date.now() - t2;
     const c = d2 && d2.cache || {};
     const ok = !!(d1 && d1.ok !== false && d2 && d2.ok !== false && d1.datamodel === d2.datamodel
-      && (c.hit === true) && ms2 < 50 && Number.isFinite(d2.cache_age_ms) && Number.isFinite(d2.session_age_s)
-      && d2.age_kind && d2.age_kind.session_age_s === 'process_uptime_s' && d2.age_kind.cache_age_ms === 'anchor_measurement_ms');
+      && (c.hit === true) && ms2 < 50 && Number.isFinite(d2.cache_age_ms) && Number.isFinite(d2.session_age_s));
     return { ok, got: `dm=${d2 && d2.datamodel} hit=${c.hit} mem=${c.mem_hit === true} ms1=${ms1} ms2=${ms2} cache_age=${d2 && d2.cache_age_ms} sess_age=${d2 && d2.session_age_s}`,
       want: 'mesmo dm; cache.hit=true; 2a chamada <50 ms; cache_age_ms e session_age_s separados' };
   });
@@ -1288,7 +1317,7 @@ async function stage5(a) {
 
   add('batch_confirm_bloqueado', async () => {
     if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
-    const r = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }], budget_ms: 30000 });
+    const r = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }], budget_ms: 30000, dry_run_all: false });
     const it = (r && r.results && r.results[0]) || {};
     const ok = !!(it.ok === false && it.code === 'BATCH_CONFIRM_BLOCKED' && it.applied !== true);
     return { ok, got: `ok=${it.ok} code=${it.code} applied=${it.applied}`, want: 'BATCH_CONFIRM_BLOCKED e applied!=true' };
@@ -1346,12 +1375,80 @@ async function stage5(a) {
       want: 'mesmo hex nos dois canais; rpm.page_in=true; falha nomeada ERROR_READ_FISICA + fallback_tried' };
   });
 
+  add('primeira_chamada_rapida', async () => {
+    await callTool('hv_dm', {});   // aquece o cache de sessao
+    const r = await childCall({}, 'hv_dm', {});
+    const ok = !!(r.ok && r.ms !== null && r.ms < 100 && r.body && r.body.ok !== false && r.body.datamodel);
+    return { ok, got: `ms=${r.ms} dm=${r.body && r.body.datamodel} cache_hit=${r.body && r.body.cache && r.body.cache.hit}`,
+      want: 'primeira chamada de processo novo <100 ms (cache de sessao por pid/sid/build/exe)' };
+  });
+
+  add('dm_compacto', async () => {
+    const c = await callTool('hv_dm', {});
+    const v = await callTool('hv_dm', { verbose: true });
+    const compactOk = !!(c && c.ok !== false && c.dm_cache === undefined && c.age_kind === undefined
+      && Number.isFinite(c.cache_age_ms) && Number.isFinite(c.session_age_s)
+      && c.sess && typeof c.sess.exe === 'string' && c.sess.exe.indexOf('\\') === -1);
+    const verboseOk = !!(v && v.ok !== false && v.dm_cache && v.age_kind && v.sess && v.sess.exe && v.sess.exe.length > 40);
+    return { ok: compactOk && verboseOk,
+      got: `compact(dm_cache=${c && c.dm_cache} age_kind=${c && c.age_kind} exe=${c && c.sess && c.sess.exe} cache_age=${c && c.cache_age_ms}) verbose(dm_cache=${!!(v && v.dm_cache)})`,
+      want: 'compacto sem dm_cache/age_kind e com exe basename; verbose devolve dm_cache/age_kind e caminho completo' };
+  });
+
+  add('teleport_silent_change', async () => {
+    let orig = null; try { orig = fs.readFileSync(AP, 'utf8'); } catch (e) { orig = null; }
+    if (!orig) return { ok: false, skipped: true, got: 'sem ancora', want: 'ancora presente' };
+    const d0 = await callTool('hv_dm', {});
+    if (!d0 || d0.ok === false || !d0.datamodel) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    try {
+      fs.writeFileSync(AP, orig.replace(/^ts=.*$/m, 'ts=1'));
+      const age = await callTool('hv_dm', { verbose: true });
+      const ageOk = !!(age && age.ok !== false && age.datamodel === d0.datamodel && age.cache
+        && (age.cache.revalidated === true || age.cache.stale_reason === 'anchor_expired_log_unavailable'));
+      fs.writeFileSync(AP, fs.readFileSync(AP, 'utf8').replace(/^dhash=.*$/m, 'dhash=0x1'));
+      const hv = await callTool('hv_dm', { verbose: true });
+      const hashOk = !!(hv && hv.ok !== false && hv.datamodel === d0.datamodel && hv.cache && hv.cache.stale_reason === 'content_hash_mismatch');
+      return { ok: ageOk && hashOk,
+        got: `age=${age && age.cache && (age.cache.revalidated ? 'revalidated' : age.cache.stale_reason)} hash=${hv && hv.cache && hv.cache.stale_reason} dm=${hv && hv.datamodel}`,
+        want: 'idade vencida revalida (ou fail-closed) e dhash errado = content_hash_mismatch; dm igual' };
+    } finally {
+      try { if (!/^dhash=0x[0-9A-F]+$/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+    }
+  });
+
+  add('oracle_truncation_warning', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const end = '0x' + (BigInt(dm) + 0x100n).toString(16).toUpperCase();
+    const r = await callTool('hv_needle', { pattern: '0000000000000000', type: 'qword', start: dm, end, max: 100,
+      oracle: 'datamodel', oracle_eq: '0', oracle_type: 'qword', oracle_max: 1 });
+    const o = (r && r.oracle) || {};
+    const ok = !!(r && r.ok !== false && r.warning === 'ORACLE_TRUNCATED' && /--start\/--end/.test(String(r.destrava || ''))
+      && o.truncated_checks === true && o.checked === 1);
+    return { ok, got: `warning=${r && r.warning} checked=${o.checked} trunc=${o.truncated_checks} destrava=${r && r.destrava}`,
+      want: 'ORACLE_TRUNCATED + destrava citando --start/--end + checked=1' };
+  });
+
+  add('batch_policy_preflight', async () => {
+    if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
+    const r1 = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }],
+      allow_confirm: true, dry_run_all: false });
+    const it1 = (r1 && r1.results && r1.results[0]) || {};
+    const a = !!(r1 && r1.dry_run_all === false && r1.preflight && r1.preflight.policy && r1.preflight.policy.denied === 1
+      && it1.preflight === true && it1.code === 'POLICY_DRY_RUN_REQUIRED' && it1.applied !== true);
+    const r2 = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }],
+      allow_confirm: true });
+    const it2 = (r2 && r2.results && r2.results[0]) || {};
+    const b = !!(r2 && r2.dry_run_all === true && it2.dry_run === true && it2.applied === false);
+    return { ok: a && b, got: `policy_deny=${it1.code} denied=${r1 && r1.preflight && r1.preflight.policy && r1.preflight.policy.denied} default_dry=${it2.dry_run}`,
+      want: 'policy por item nega antes (POLICY_DRY_RUN_REQUIRED) e dry_run_all=true forca plano' };
+  });
+
   add('idades_separadas', async () => {
     const w = await callTool('hv_where', {});
-    const ok = !!(w && w.sess && w.sess.session_age_s !== undefined && w.cache_age_ms !== undefined
+    const ok = !!(w && w.sess && w.sess.session_age_s !== undefined && Number.isFinite(w.cache_age_ms)
       && w.sess.age_kind === 'process_uptime_s' && w.age_kind && w.age_kind.cache_age_ms === 'anchor_measurement_ms'
-      && w.dm_cache && w.dm_cache.age_ms !== undefined);
-    return { ok, got: `session_age_s=${w && w.sess && w.sess.session_age_s} cache_age_ms=${w && w.cache_age_ms} dm_cache.age_ms=${w && w.dm_cache && w.dm_cache.age_ms}`,
+      && w.dm_cache && w.dm_cache.hit === true);
+    return { ok, got: `session_age_s=${w && w.sess && w.sess.session_age_s} cache_age_ms=${w && w.cache_age_ms} dm_cache.hit=${w && w.dm_cache && w.dm_cache.hit}`,
       want: 'session_age_s (uptime) e cache_age_ms (medicao) em campos distintos, com age_kind' };
   });
 
@@ -1433,7 +1530,7 @@ async function run(a) {
     stage4: { ok: s4.ok, n: s4.n, pass: s4.pass, fail: s4.fail, skipped: (s4.skipped || []).map((x) => x.id), teardown: s4.teardown || [] },
     stage5: { ok: s5.ok, n: s5.n, pass: s5.pass, fail: s5.fail, skipped: (s5.skipped || []).map((x) => x.id),
       casos: (s5.cases || []).map((x) => ({ id: x.id, ok: x.ok, got: x.got })) },
-    versao: '2.10.0',
+    versao: '2.11.0',
   };
 }
 

@@ -1,0 +1,120 @@
+# HV-2 v1.66 — FECHAMENTO DOS 6 RISCOS RESIDUAIS DO v1.65
+
+Base: v1.65 / commit e9c781a. Produto 1.66; servidor MCP **2.11.0** (manifesto 32 módulos).
+
+## Ganho medido (mcpbench166 antes/depois, mesma máquina/cliente pid 11256)
+
+Nota de ambiente: a sessão pid 11256 caiu com 0xC0000005 (exit code do próprio cliente, alive 8,8 h) durante
+um gate; o cliente foi religado no MESMO place 70436455086277 (pid 14588) para os gates finais. As medidas
+antes/depois acima são da sessão 11256; o selftest final rodou na 14588.
+
+Artefatos: `C:/hv/hv2out/v166/mcpbench-before.json` (servidor v1.65 + hv2ctl v1.65),
+`mcpbench-after.json` (v1.66), `mcpbench-compare.json`. Harness: `roblox/mcp/mcpbench166.js`
+(JSON-RPC real por stdio; tokens = chars/4, declarado).
+
+| risco | antes (v1.65) | depois (v1.66) | ganho |
+|---|---|---|---|
+| R1 primeira chamada de processo MCP novo | 434/433/420 ms (p50 **433 ms**) | 31/28/30 ms (p50 **30 ms**) | **−93,1%** (selftest: 29 ms) |
+| R2 chars por `hv_dm` | **2 085** chars (tokens~521) | **1 483** chars (tokens~371) | **−28,9%** (−150 tokens) |
+| R3 âncora vencida | sem idade máxima; teleport silencioso não detectado | revalida log+hash em **27 ms** (vs 213 ms de varredura); dhash errado = `content_hash_mismatch` | fail-closed |
+| R4 oráculo truncado | `truncated_checks=true` sem aviso | `warning=ORACLE_TRUNCATED` + `destrava` (--oracle-max/--start/--end); default 4096→**8192** | explícito |
+| R5 lote com mutação real | política só durante; sem `dry_run_all` | política **simulada por item antes** do lote; `dry_run_all=true` default; real exige 3 opt-ins | pré-exec |
+| R6 page-in | erro nomeado, pouco documentado | schema de `hv_read` documenta CR3/RPM/`ERROR_READ_FISICA`+`fallback_tried` | doc |
+
+## O que mudou, por risco
+
+### R1 — primeira chamada <100 ms (medido 30 ms)
+O custo frio era **smap (~270 ms) + targetFor (~115 ms)** (boot_id via wevtutil + sha256 de um exe de
+143,8 MB) + `tasklist` (~100 ms) no envelope, não o `dm`. Duas correções:
+1. **Cache persistente da identidade da sessão** (`C:/hv/hv2mcp-session-proof.json`): guarda
+   `{pid, sid, build, exe(path,size,mtime), target_id/hash/components}`. Revalida pid vivo, sid, build
+   (contra a âncora do dm) e o fingerprint do exe. TTL 120 s; build_hash novo/sessão nova invalidam.
+2. `ledger.proofOf` usa o `target` já resolvido na sessão (não rechama `targetFor`), e `tasklist` só é
+   consultado para risco mutate/inject/release/driver (leitura não paga 100 ms por nada).
+Limite declarado: a **primeira sessão** (sem cache) ainda paga ~433 ms uma vez; o alvo de 100 ms vale para
+todo processo MCP novo depois que a sessão foi medida. `refresh`/cliente reiniciado invalidam o cache.
+
+### R2 — resposta do dm 28,9% menor
+Compacto por default: saíram `dm_cache` (cópia de `cache`), `age_kind` (constante), `dm_source`
+(redundante com `cache.hit`), `cache.source/stale_reason/captured_at/anchor` (diagnóstico), `sess.ts`,
+`sess.age_s` (fica `session_age_s`), `sess.dm` (duplica `datamodel`) e o caminho completo do exe (basename).
+Ficaram: `datamodel, place_id, game_id, workspace, job_id, server, cache.hit, cache_age_ms,
+session_age_s, sess{pid,base,build,sid,exe basename}`. `verbose=true` devolve o formato v1.65 completo
+(2 023 chars medidos no harness). `hv_where` continua com `age_kind`/`dm_cache`.
+
+### R3 — âncora com idade máxima + hash de conteúdo
+`DmAnchor` ganhou `dhash` (FNV-1a de vftable + job_id + server + workspace + place/game) e `max_age_ms`
+(default **5 000**; `--max-age-ms`/`hv_dm max_age_ms`). Vencida, revalida **log place_id + hash** e renova
+`ts` sem varredura (27 ms); se o log mudou (teleport) ou está indisponível, rejeita nomeado
+(`place_changed`/`anchor_expired_log_unavailable`) e reancora por varredura (213 ms). Conteúdo silenciosamente
+diferente → `content_hash_mismatch` (nunca serve ponteiro velho). Selftest `teleport_silent_change` cobre os
+dois caminhos.
+
+### R4 — truncamento do oráculo explícito
+Default `--oracle-max` 4096 → **8192**; quando trunca, a resposta traz `warning:"ORACLE_TRUNCATED"` e
+`destrava:"aumentar --oracle-max ou restringir o universo com --start/--end"` (além de
+`truncated_checks=true`). Selftest força `oracle_max=1` com 10 hits e confere `checked=1` + warning.
+
+### R5 — política antes do lote + `dry_run_all`
+Nova fase `policyPreflight`: para cada item, `POL.decide({simulate:true})` **antes de executar qualquer
+item**; negação vira item `preflight=true` com `code` (ex.: `POLICY_DRY_RUN_REQUIRED`) e nada roda.
+`dry_run_all` é `true` por default e explícito no schema: mesmo `allow_confirm=true + confirm=true` só faz
+plano; execução real exige `dry_run_all=false + allow_confirm=true + confirm=true` (e a política real
+redecide no item). Selftest `batch_policy_preflight` cobre os dois caminhos.
+
+### R6 — page-in documentado
+`hv_read` no schema: CR3-walk (físico) e RPM (page-in); fallback automático com `method=rpm_fallback`/
+`page_in=true`; `--rwm` força RPM; se ambos falharem, `ERROR_READ_FISICA` + `fallback_tried=true` (nunca
+zero silencioso). Nenhum código novo (já coberto por `page_in_fallback`).
+
+## Gates
+
+- `hv_selftest`: **ok=true**, negativos **78/78**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
+  **stage5 17/17** (12 antigos + primeira_chamada_rapida, dm_compacto, teleport_silent_change,
+  oracle_truncation_warning, batch_policy_preflight). Wall 45,7 s. JSON `C:/hv/hv2out/selftest166.json`,
+  log `C:/hv/hv2out/selftest166.log`. Medido na sessão pid 14588 (cliente religado no place após o crash
+  da sessão 11256), imediatamente antes de o cliente cair de novo.
+- `verify-mcp`: **BLOQUEADO por cliente** — o pid 14588 caiu (Crashpad, 0xC0000005) logo após o selftest;
+  sem `RobloxPlayerBeta` a rodada deu 21 FAIL de alvo (selftest hv_target/hv_surface/hv_experiment).
+  Log exato: `C:/hv/hv2out/verify-mcp166.log` (`RESULTADO-MCP: 221 PASS / 21 FAIL / 7 SKIP`, EXIT=1).
+  O relançamento por deep link respondeu **`Authentication Failed Error Code: 403`** — bloqueio de login,
+  não de código. Destrava: logar no cliente Roblox e entrar no place 70436455086277 (ou abrir um cliente
+  autenticado); depois `bash roblox/tool/verify-mcp.sh`, `bash roblox/tool/verify-all.sh`,
+  `bash scripts/run_tests.sh`.
+- `verify-all` (com build) / `scripts/run_tests.sh`: **não executados até o fim** pela mesma causa (sem
+  cliente vivo). O build/notas/canário/ledger não dependem dele; a parte de cliente vira SKIP/FAIL.
+
+## Arquivos alterados
+- `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
+  `ORACLE_TRUNCATED` e default 8192.
+- `roblox/src/rbx_core.cpp/.h` — `log_ids` (place/universe do log).
+- `roblox/mcp/server.js` — cache de sessão, `proofOf` com target da sessão, tasklist por risco, dm compacto,
+  `dry_run_all` + policy preflight, schema `hv_read`/`hv_dm`/`hv_batch`. Versão 2.11.0.
+- `roblox/mcp/ledger.js` — usa `s.target` quando presente.
+- `roblox/mcp/selftest.js` — stage5 17 casos.
+- `roblox/mcp/mcpbench166.js` — harness R1/R2/R4/R5 (novo).
+- `roblox/mcp/mcp.manifest.json` + `roblox/tool/hv2mcp/` — 32 módulos.
+- `version.json`, `roblox/include/rbx_version.h` — 1.66.
+
+## Binários (sha256 do disco depois do build desta entrega)
+
+| arquivo | sha256 |
+|---|---|
+| mo-rbx-host.exe | 888395dc11314ee103d0cc0266310fc8a01735a0bd0e6aea95c8595c248da383 |
+| mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
+| mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
+| hv1_native.dll | 6f2d155a3c59b149151045fae1c070c717567745c9ef3cef0bff4250282e214b |
+| bridge_target.exe | 7c4c8608d2e79dff18e09b406248b32788e65dbed5c7c2e0f646c7aec31b7dc0 |
+
+`hv2ctl.exe` desta entrega: `C:/hv/hv2out/hv2ctl-v1.66.sha256`.
+
+## Riscos residuais (atualizados)
+1. R1: sessão sem cache (primeira vez após abrir o cliente) ainda paga ~433 ms; depois, 30 ms. Cache TTL 120 s.
+2. R2: `policy` (~306) + `proof` (~600) dominam o payload; um modo "minimal" não foi aberto (fora do escopo).
+3. R3: a revalidação por idade depende do log do cliente; sem log, fail-closed com varredura (213 ms). A
+   âncora continua sendo arquivo compartilhado (último escritor vence); a validação por conteúdo impede
+   servir ponteiro inconsistente, não arbitra escritores concorrentes.
+4. R4: padrões muito comuns ainda podem truncar; agora é explícito e com instrução de recorte.
+5. R5: a política é aplicada duas vezes (preflight simulado + decisão real); o preflight não reserva
+   lock/rate — uma negação por lock/rate só aparece na execução do item.
+6. R6: se o SO negar `ReadProcessMemory` e o canal físico falhar, a leitura falha nomeada; não há terceiro canal.

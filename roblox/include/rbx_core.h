@@ -70,6 +70,8 @@ uint64_t datamodel_cached();
 void     set_datamodel_cached(uint64_t dm);
 // v1.65: leitura por ReadProcessMemory (faz page-in); fallback do caminho fisico (CR3-walk).
 bool     rpm_read(uint64_t va, void* out, uint32_t n);
+// v1.66: place/universe do ultimo GameJoinLoadTime do log do cliente (fonte do anchored scan).
+bool     log_ids(uint64_t* place, uint64_t* game);
 
 // ---- log ----
 typedef void (*LogFn)(const char* line);
