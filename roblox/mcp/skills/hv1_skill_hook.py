@@ -84,7 +84,9 @@ def main():
     mode = "skipped"
     out = None
     try:
-        if msg.strip().startswith("#HV1_NOSKILL"):
+        if os.environ.get("HV1_SKILL_DISABLE") == "1":
+            mode = "skipped_env"
+        elif msg.strip().startswith("#HV1_NOSKILL"):
             mode = "skipped_marker"
         elif hit:
             SF = state_file(payload)
