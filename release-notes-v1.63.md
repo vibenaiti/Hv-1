@@ -218,5 +218,5 @@ Numeros medidos nesta rodada (reparo):
 - rodada canonica (run_tests.sh, arvore limpa, HEAD d363c68): EXIT=0 — 15 suites:
   224+41+30+35+38+49+43+55+38+26+38+32+20+18 pass, 0 fail; verify-mcp DENTRO do canonico:
   283 PASS / 0 FAIL / 0 SKIP (arvore limpa; o release positivo rodou); verify-all:
-  21 PASS / 0 FAIL / 0 SKIP (com build). bridge_target.exe reconstruido pelo build e RE-PINADO
+  21 PASS / 0 FAIL / 0 SKIP (com build) | 15 PASS / 0 FAIL / 0 SKIP (--no-build, pin estrito). bridge_target.exe reconstruido pelo build e RE-PINADO
   nesta secao (binario nao reproduzivel byte a byte; host/ui/dll/hv1_native inalterados).
