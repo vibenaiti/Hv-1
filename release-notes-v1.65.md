@@ -90,13 +90,17 @@ Backlog (workaround existente: `hv_release write=true` depois do build). Nada al
 
 ## Binários (sha256 do disco nesta entrega)
 
+O host e o hv1_native foram RECONSTRUÍDOS porque `rbx_core.cpp/.h` ganharam `set_datamodel_cached` e
+`rpm_read`; os hashes abaixo são os do disco depois do build do `verify-all` (host/ui determinísticos; o
+bridge_target não é, e o gate com build só exige presença + pin).
+
 | arquivo | sha256 |
 |---|---|
-| mo-rbx-host.exe | d2580e853ee281ad91766766291098beff28b12fa95b07854b5ac1f88ff5ec78 |
+| mo-rbx-host.exe | b8f9be67372dc8c6edfd518ba6f992d25611d4d018e7436ba89adf9c4dfed4ba |
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
-| hv1_native.dll | aa7636ad19cbee67be42734333ab188926c753af75b2dc4a972e87a9e312e135 |
-| bridge_target.exe | 3316e57069c6a22f11349e83254467e05d2da74debaf7c81c32cacc3d7036a2c |
+| hv1_native.dll | 6f84f93e92d6d1d432365d2c14c179cf22efdf0465ef4da4b0b034308508308f |
+| bridge_target.exe | 28a78a35de24cb3c7fe2558d6d87c8411c430248ba71d7d63468c389178e4d66 |
 
 `hv2ctl.exe` não entra na seção de binários do `hv_release`; o hash medido nesta entrega é
 `sha256sum C:/hv/hv2ctl.exe` = ver `C:/hv/hv2out/hv2ctl-v1.65.sha256`.
