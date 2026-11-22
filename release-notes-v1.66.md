@@ -126,10 +126,10 @@ precision 1.0, recall 1.0; full 8 493 chars, média **30,84 ms**; repetição na
 marcador `#HV1_NOSKILL` = 0 chars. Selftest `skill_hv2mcp_basics`: 5/5 seções, hook instalado,
 match 8 493 chars em 49 ms, não-match 0 chars.
 
-A/B em sessões Hermes one-shot (, mesma pergunta, rubrica de 12 itens):
-baseline  **9/12 em 20,0 s**; com skill **11/12 em 29,1 s**. Ganho de **+2 itens**
-( como primeira leitura,  e idades separadas), **sem ganho de tempo** (o contexto
-de 8,5 KB custa ~9 s neste n=1; ruído). Subagentes NÃO executam o  (log sem injeção), então
+A/B em sessões Hermes one-shot (`hermes --cli -z`, mesma pergunta, rubrica de 12 itens):
+baseline `HV1_SKILL_DISABLE=1` **9/12 em 20,0 s**; com skill **11/12 em 29,1 s**. Ganho de **+2 itens**
+(`hv_client status` como primeira leitura, `va:dm` e idades separadas), **sem ganho de tempo** (o contexto
+de 8,5 KB custa ~9 s neste n=1; ruído). Subagentes NÃO executam o `pre_llm_call` (log sem injeção), então
 o A/B válido é o de sessão one-shot.
 
 ## Gates (verdes, cliente pid 22128, place 70436455086277 — mmo2)
