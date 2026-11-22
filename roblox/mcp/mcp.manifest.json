@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-22T01:16:45.170Z",
+ "generated_at": "2026-11-22T01:44:51.672Z",
  "root": "mcp",
  "server_version": "2.9.0",
  "count": 30,
@@ -92,8 +92,8 @@
   },
   {
    "path": "bench_target.js",
-   "sha256": "672c7ef29c5bf336196322e259e64edf8dc1d81ad88d2c3fc2f5ab8bfdf43b7a",
-   "bytes": 19690,
+   "sha256": "542558cc92304df32c0d97a09a4d4859cb456fe24e16ad7f7779badf8d3c74f4",
+   "bytes": 19928,
    "version": "2.9.0",
    "deps": [
     "./modules.js",
@@ -244,8 +244,8 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "ab769497172c88ba6773f17cdf5decc2194a525796c3675cd515977420104dfa",
-   "bytes": 55033,
+   "sha256": "81fde5c56909083d5b5601fe1b6dc4fb918b52c417d462029792d8913503a916",
+   "bytes": 55055,
    "version": "2.9.0",
    "deps": [],
    "external": [
@@ -345,8 +345,8 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "9ee0227718e47f268182671d10f67f6cb99a0239a6539058c970bfedb24244df",
-   "bytes": 79666,
+   "sha256": "2b9f043efd862ec227f0e3d9647d6c225e699d25f12ec95b65132b5eff04c93d",
+   "bytes": 79770,
    "version": "2.9.0",
    "deps": [
     "./active_runs.js",

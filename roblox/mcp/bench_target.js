@@ -307,18 +307,23 @@ function cleanup(o) {
   return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_target', op: 'cleanup', bench_id: cur.bench_id, dir_removed: removed };
 }
 
-// list() -> ativos e encerrados (com estado medido agora, nao so' o registro)
+// list() -> ativos e encerrados (compacto: a lista nao pode estourar o teto de resposta do MCP)
 function list() {
   const all = fold();
   const act = activeTarget();
-  const items = all.map((b) => Object.assign({}, b, {
+  const items = all.map((b) => ({
+    bench_id: b.bench_id, pid: b.pid, phase: b.phase,
     alive: b.pid ? pidAlive(b.pid) : false,
     is_active: !!(act && act.bench_id === b.bench_id),
-    dir_exists: b.dir ? fs.existsSync(b.dir) : false,
+    exit_code: b.exit_code === undefined ? null : b.exit_code,
+    created_at: b.created_at, cleaned_at: b.cleaned_at || null,
   }));
+  const CAP = 40;
+  const shown = items.slice(0, CAP);
   return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_target', op: 'list',
     dir: BASE, registry: REG, active: act ? { bench_id: act.bench_id, target_id: act.target_id, pid: act.components.pid } : null,
-    n: items.length, active_n: items.filter((b) => b.alive).length, targets: items };
+    n: items.length, shown_n: shown.length, truncated: items.length > CAP,
+    active_n: items.filter((b) => b.alive).length, targets: shown };
 }
 
 // observeDeath(bench) -> evidencia do crash: pid morto + fase do state + exit code do registro

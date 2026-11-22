@@ -683,7 +683,7 @@ async function stage3(a) {
   // 9. crash temporal (sem contexto) -> low + requires_review
   add('crash_assoc_temporal_low', () => {
     const tg = 'tgt_' + crypto.randomBytes(12).toString('hex');
-    L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_tmp_' + Date.now().toString(16), ts: Date.now() - 5000 });
+    L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_tmp_' + Date.now().toString(16), ts: Date.now() - 5000, fixture: true, route_id: null, experiment_id: null });
     const r = POL.associate({ crash_ts: Date.now(), crash_id: 'crash_tmp', bugcheck: { code: '0x50' }, target_id: tg });
     return { ok: r.associated === true && r.association === 'temporal' && r.confidence === 'low' && r.requires_review === true,
       got: `${r.associated}/${r.association}/${r.confidence}/review=${r.requires_review}`, want: 'true/temporal/low/review=true' };
@@ -693,7 +693,7 @@ async function stage3(a) {
   add('crash_assoc_ambiguo', () => {
     const tg = 'tgt_' + crypto.randomBytes(12).toString('hex');
     for (const k of [1, 2]) {
-      L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_amb_' + k + '_' + Date.now().toString(16), ts: Date.now() - (4000 + k * 100) });
+      L.append({ kind: 'side_effect', tool: 'hv_probe', effect: 'probe', target_id: tg, attempt_id: 'att_amb_' + k + '_' + Date.now().toString(16), ts: Date.now() - (4000 + k * 100), fixture: true, route_id: null, experiment_id: null });
     }
     const r = POL.associate({ crash_ts: Date.now(), crash_id: 'crash_amb', bugcheck: { code: '0x50' }, target_id: tg });
     return { ok: r.ambiguous === true && r.quarantine === null && (r.candidates || []).length >= 2,

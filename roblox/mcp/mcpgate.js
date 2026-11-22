@@ -433,7 +433,7 @@ function proofOf(components, ts) {
   // side effects no ledger: hashes reais so' quando ha bytes (nunca sha256 de buffer vazio)
   const seRecs = (fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split(/\r?\n/).filter(Boolean) : [])
     .map((l) => { try { return JSON.parse(l); } catch (e) { return null; } })
-    .filter((r) => r && r.kind === 'side_effect' && Number(r.ts) >= GATE_T0);
+    .filter((r) => r && r.kind === 'side_effect' && Number(r.ts) >= GATE_T0 && r.fixture !== true);
   const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
   ck('side_effect: existe no ledger', seRecs.length > 0, true);
   ck('side_effect: sem bytes -> before/after null (nunca sha256 vazio)',
