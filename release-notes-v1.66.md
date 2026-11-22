@@ -107,7 +107,7 @@ ancorado de ~1,8 GB. Os casos de invalidação do selftest usam isso (rejeição
 varredura), eliminando as três varreduras que o selftest disparava. O cliente pid 20900 sobreviveu ao
 `verify-mcp` 278/0 com o servidor em bench.
 
-## Gates (verdes, cliente pid 20900, place 97927337336367)
+## Gates (verdes, cliente pid 22128, place 70436455086277 — mmo2)
 
 - `hv_selftest`: **ok=true**, negativos **79/79**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
   **stage5 18/18** (17 antigos + `client_status`). Wall ~62 s. JSON `C:/hv/hv2out/selftest166.json`,
