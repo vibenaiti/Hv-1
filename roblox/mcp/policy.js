@@ -152,6 +152,7 @@ D.hv_grab = def({ risk: 'observe', capabilities: ['memory_read'], modes: ALL, ra
 D.hv_probes = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, rate: { per_minute: 60 }, notes: 'probes python promovidos' });
 D.hv_compat_probe = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, rate: { per_minute: 20 }, notes: 'audita script externo no runner' });
 D.hv_batch = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, rate: { per_minute: 120 }, notes: 'cada item passa pela propria politica' });
+D.hv_client = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, rate: { per_minute: 30 }, reversible: true, rollback: 'hv_client op=start', notes: 'ciclo de vida do processo Roblox (status/start/stop/restart/wait_ready); nao toca memoria do alvo' });
 D.hv_watch = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, rate: { per_minute: 30 }, notes: 'spawna watcher; nao muda alvo' });
 D.hv_locks = def({ risk: 'read', capabilities: ['policy_read'], modes: ALL, rate: { per_minute: 120 }, exempt: 'operational_listener', notes: 'lista/renova/libera locks; release so do proprio owner' });
 D.hv_where = def({ risk: 'read', capabilities: ['memory_read'], modes: ALL, rate: { per_minute: 240 }, notes: 'composto: sessao + DataModel + offsets em uma chamada' });

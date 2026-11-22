@@ -1,6 +1,6 @@
 # HV-2 v1.66 — FECHAMENTO DOS 6 RISCOS RESIDUAIS DO v1.65
 
-Base: v1.65 / commit e9c781a. Produto 1.66; servidor MCP **2.11.0** (manifesto 32 módulos).
+Base: v1.65 / commit e9c781a. Produto 1.66; servidor MCP **2.12.0** (manifesto 32 módulos).
 
 ## Ganho medido (mcpbench166 antes/depois, mesma máquina/cliente pid 11256)
 
@@ -67,6 +67,32 @@ redecide no item). Selftest `batch_policy_preflight` cobre os dois caminhos.
 `page_in=true`; `--rwm` força RPM; se ambos falharem, `ERROR_READ_FISICA` + `fallback_tried=true` (nunca
 zero silencioso). Nenhum código novo (já coberto por `page_in_fallback`).
 
+## Ciclo de vida do cliente Roblox (`hv_client`) — bloqueio operacional crítico resolvido
+
+Ferramenta nova no MCP: `hv_client` com `op=status|start|stop|restart|wait_ready|join`.
+O processo é a fonte da verdade; `hv2ctl dm` decide se há DataModel.
+
+- `status`: `tasklist` + `hv2ctl dm` + logs. Devolve `pid/pids`, `alive`,
+  `state=closed|gamelib_or_loading|in_place`, `place_id/datamodel` quando em jogo, `build/session_age_s`,
+  `anchor`, `auth_403` (lê o log do player) e `last_crash_log`.
+- `start`: sobe o binário instalado com `RobloxPlayerBeta.exe --fast` (cai no gamelib) e espera o processo.
+- `stop`: WM_CLOSE (`taskkill /PID`) e, se o cliente ignorar, `taskkill /F`; confirma `pids_after=0`.
+- `restart`: stop + start.
+- `wait_ready`: faz polling de `hv2ctl dm` até `in_place` ou `timeout_ms` (o join manual no gamelib conta).
+- `join`: tenta o deep link `roblox-player:` do Fishstrap e, sem ticket (`gameinfo` vazio), devolve
+  `MANUAL_JOIN_REQUIRED`; o clique no tile do gamelib continua manual (o handler do Windows é
+  `Fishstrap.exe -player "%1"`, e sem ticket ele responde 403).
+
+Medido agora (`C:/hv/hv2out/client_lifecycle_v166.json`, servidor 2.12.0, cliente 23684):
+`status` 311 ms (gamelib) · `stop` 1 834 ms → `pids_after=[]` · `status` fechado 78 ms ·
+`start` 278 ms → pid 7796 · `restart` 3 133 ms → pid 9300 · `wait_ready` 3 557 ms → `WAIT_READY_TIMEOUT`
+(gamelib) · `join` 3 562 ms → `MANUAL_JOIN_REQUIRED` · `status` final 108 ms, `auth_403=false`.
+O teste marca `ok=true` em 9/9 checks (`status_before_gamelib`, `stop_zero`, `status_closed`,
+`start_pid`, `status_started_gamelib`, `restart_pid`, `wait_timeout`, `join_manual`, `final_state`).
+
+Ponto fraco declarado: `hv_client` NÃO clica no gamelib; o join continua manual e o gate de selftest
+completo ainda exige um cliente em jogo. `wait_ready` é o contrato para o operador clicar e o MCP seguir.
+
 ## Gates
 
 - `hv_selftest`: **ok=true**, negativos **78/78**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
@@ -95,7 +121,7 @@ zero silencioso). Nenhum código novo (já coberto por `page_in_fallback`).
 - `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
   `ORACLE_TRUNCATED` e default 8192.
 - `roblox/src/rbx_core.cpp/.h` — `log_ids` (place/universe do log).
-- `roblox/mcp/server.js` — cache de sessão, `proofOf` com target da sessão, tasklist por risco, dm compacto,
+- `roblox/mcp/server.js` — `hv_client` (ciclo de vida), cache de sessão, `proofOf` com target da sessão, tasklist por risco, dm compacto,
   `dry_run_all` + policy preflight, schema `hv_read`/`hv_dm`/`hv_batch`. Versão 2.11.0.
 - `roblox/mcp/ledger.js` — usa `s.target` quando presente.
 - `roblox/mcp/selftest.js` — stage5 17 casos.

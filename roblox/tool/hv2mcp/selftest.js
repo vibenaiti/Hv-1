@@ -32,6 +32,7 @@ const CURADOS = {
     { args: { op: 'attempt', family: 'vm_mem_cliente_direta' }, expect: /ERROR_NAO_HA_9A_CLASSE/ },
   ],
   hv_batch: [{ args: { calls: [] }, expect: /CALLS_VAZIO/ }],
+  hv_client: [{ args: { op: 'inventado' }, expect: /ARG_ENUM/ }],
   hv_place_run: [
     { args: {}, expect: /ARG_OBRIGATORIO: script/ },
     { args: { script: 'nao_existe_em_lugar_nenhum.lua' }, expect: /SCRIPT_NAO_ENCONTRADO/ },
@@ -1443,6 +1444,15 @@ async function stage5(a) {
       want: 'policy por item nega antes (POLICY_DRY_RUN_REQUIRED) e dry_run_all=true forca plano' };
   });
 
+  add('client_status', async () => {
+    const r = await callTool('hv_client', { op: 'status' });
+    const ok = !!(r && r.op === 'status' && ['closed', 'gamelib_or_loading', 'in_place'].includes(r.state)
+      && Array.isArray(r.pids) && typeof r.exe === 'string' && typeof r.auth_403 === 'boolean'
+      && (r.pid === null || r.pids.includes(r.pid)));
+    return { ok, got: `pid=${r && r.pid} state=${r && r.state} pids=${JSON.stringify(r && r.pids)} auth403=${r && r.auth_403} exe=${r && r.exe}`,
+      want: 'op=status; state closed|gamelib_or_loading|in_place; pid coerente com pids; auth_403 booleano' };
+  });
+
   add('idades_separadas', async () => {
     const w = await callTool('hv_where', {});
     const ok = !!(w && w.sess && w.sess.session_age_s !== undefined && Number.isFinite(w.cache_age_ms)
@@ -1530,7 +1540,7 @@ async function run(a) {
     stage4: { ok: s4.ok, n: s4.n, pass: s4.pass, fail: s4.fail, skipped: (s4.skipped || []).map((x) => x.id), teardown: s4.teardown || [] },
     stage5: { ok: s5.ok, n: s5.n, pass: s5.pass, fail: s5.fail, skipped: (s5.skipped || []).map((x) => x.id),
       casos: (s5.cases || []).map((x) => ({ id: x.id, ok: x.ok, got: x.got })) },
-    versao: '2.11.0',
+    versao: '2.12.0',
   };
 }
 

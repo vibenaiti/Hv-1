@@ -9,7 +9,7 @@
 //  - hv_batch: N comandos numa chamada (o MCP gasta 1 round-trip por tool).
 require('./silent.js');   // SEMPRE primeiro: nenhum filho abre console (silent.js)
 'use strict';
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.11.0' };
+const SERVER = { name: 'hv2', version: '2.12.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -130,6 +130,11 @@ const T = (name, description, props, required) => ({
 const TOOLS = [
   // ---- estado / sessao
   T('hv_status', 'Estado do executor vivo: pid, base, jogo, WS alvo, lock, overlay/painel, jogadores.'),
+  T('hv_client', 'CICLO DE VIDA DO CLIENTE ROBLOX (nao toca memoria): op=status devolve pid/pids, alive, state closed|gamelib_or_loading|in_place, place_id/datamodel quando em jogo, build/sessao, anchor, auth_403 e ultimo crash; op=start sobe o cliente instalado no gamelib (RobloxPlayerBeta.exe --fast) e espera o processo; op=stop fecha (WM_CLOSE e, se preciso, taskkill /F) e confirma pids_after=0; op=restart = stop+start; op=wait_ready espera o DataModel ficar legivel (join manual no gamelib conta) ate timeout_ms; op=join tenta o deep link do Fishstrap e, sem ticket, devolve MANUAL_JOIN_REQUIRED com a instrucao. O join por clique no gamelib e MANUAL (o deep link sem ticket da 403).',
+    { op: { type: 'string', enum: ['status', 'start', 'stop', 'restart', 'wait_ready', 'join'] },
+      timeout_ms: { type: 'integer', description: 'timeout de start/wait_ready/join (default 60s/120s/15s)' },
+      place_id: { type: 'string', description: 'place esperado no join/wait_ready (default C:/hv/live_place.txt)' },
+      force: { type: 'boolean', description: 'stop: pula o WM_CLOSE e usa taskkill /F direto' } }),
   T('hv_smap', 'MAPA DE SESSAO (barato, ~30 ms): base, build (PE TimeDateStamp+SizeOfImage), sid (FILETIME de criacao do processo), regioes, threads, MB commit/reserve/free, DataModel ja resolvido. Use ANTES de publicar qualquer numero: sid diferente = numero de outra sessao.'),
   T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. ANCORA PERSISTENTE (C:/hv/hv2mcp-dm-anchor.txt) revalidada por pid+sid+build_hash+conteudo (place_id + hash FNV de campos estaveis) e por idade (default 5 s; vencida -> revalida por log+hash e renova ts, sem varredura). cache.hit=true = 20-50 ms; refresh=true forca leitura nova. Codigos: ERROR_DM_CACHE (ancora rejeitada) x ERROR_CHAIN_DEAD (sem ancora e cadeia morta). Resposta COMPACTA: cache.hit/age_ms + cache_age_ms (idade da ancora) + session_age_s (uptime do processo) sao idades DIFERENTES; verbose=true devolve dm_cache, age_kind, source/captured_at/anchor e o caminho completo do exe.',
     { refresh: { type: 'boolean', description: 'ignora a ancora e remede o DataModel (reancora)' },
@@ -1033,8 +1038,161 @@ async function whereNow() {
   };
 }
 
+// ------------------------------------------------ v1.67: ciclo de vida do cliente Roblox
+// O bloqueio operacional medido: abrir/fechar/reabrir o cliente exigia sequencia manual e o MCP nao
+// sabia se o cliente estava fechado, no gamelib ou em jogo. Aqui o processo e' a fonte da verdade:
+// o cliente sobe com o MESMO caminho instalado (`--fast` cai no gamelib) e `hv_dm` decide se ha DataModel.
+// O join por clique no gamelib continua MANUAL (o deep link do Fishstrap sem ticket da 403); wait_ready
+// detecta o join e devolve in_place.
+const CLIENT_IMAGE = 'RobloxPlayerBeta.exe';
+const CLIENT_PLACE_FILE = process.env.HV2_LIVE_PLACE || path.join(HV_ROOT, 'live_place.txt');
+function clientExe() {
+  const env = process.env.RBX_PLAYER;
+  if (env && fs.existsSync(env)) return env;
+  const local = process.env.LOCALAPPDATA || 'C:/Users/Administrator/AppData/Local';
+  const root = path.join(local, 'Fishstrap', 'Versions');
+  try {
+    for (const d of fs.readdirSync(root)) {
+      const p = path.join(root, d, 'RobloxPlayerBeta.exe');
+      if (fs.existsSync(p)) return p;
+    }
+  } catch (e) { /* sem Fishstrap */ }
+  return path.join(local, 'Fishstrap', 'Versions', 'WindowsPlayer', 'RobloxPlayerBeta.exe');
+}
+function clientPids() {
+  try {
+    const out = execFileSync('tasklist', ['/fi', 'imagename eq ' + CLIENT_IMAGE, '/fo', 'csv', '/nh'],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    return out.split(/\r?\n/).map((l) => /^"([^"]+)","([0-9]+)"/.exec(l.trim()))
+      .filter(Boolean).map((m) => Number(m[2]));
+  } catch (e) { return []; }
+}
+function newestLog(re) {
+  const local = process.env.LOCALAPPDATA || 'C:/Users/Administrator/AppData/Local';
+  const dir = path.join(local, 'Roblox', 'logs');
+  let best = null;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (!re.test(f)) continue;
+      const p = path.join(dir, f); const st = fs.statSync(p);
+      if (!best || st.mtimeMs > best.mtimeMs) best = { path: p, mtimeMs: st.mtimeMs, file: f };
+    }
+  } catch (e) { /* sem logs */ }
+  return best;
+}
+function readTail(file, bytes) {
+  try {
+    const st = fs.statSync(file);
+    const n = Math.min(st.size, bytes || 262144);
+    const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(n);
+    fs.readSync(fd, buf, 0, n, st.size - n); fs.closeSync(fd);
+    return buf.toString('utf8');
+  } catch (e) { return ''; }
+}
+function expectedPlace(a) {
+  const x = String((a && a.place_id) || '').trim();
+  if (x) return x;
+  try { return fs.readFileSync(CLIENT_PLACE_FILE, 'utf8').trim() || null; } catch (e) { return null; }
+}
+function clientStatusSync() {
+  const pids = clientPids();
+  const pid = pids.length ? pids[0] : null;
+  let dm = null;
+  if (pid) { try { dm = ctl(['dm']); } catch (e) { dm = { ok: false, error: String((e && e.message) || e) }; } }
+  const dmOk = !!(dm && dm.ok !== false && dm.datamodel && dm.datamodel !== '0x0');
+  const state = !pid ? 'closed' : (dmOk ? 'in_place' : 'gamelib_or_loading');
+  const log = newestLog(/_Player_.*_last\.log$/i);
+  const crash = newestLog(/_CrashHandler_last\.log$/i);
+  const tail = log ? readTail(log.path, 262144) : '';
+  const auth403 = /Authentication Failed|Error Code:\s*403/i.test(tail);
+  return {
+    ok: true, op: 'status', pid, pids, alive: !!pid, state,
+    place_id: dmOk ? dm.place_id : null, game_id: dmOk ? dm.game_id : null,
+    datamodel: dmOk ? dm.datamodel : null,
+    build: dm && dm.sess ? dm.sess.build : null, session_age_s: dm && dm.sess ? dm.sess.age_s : null,
+    anchor: dm && dm.cache ? dm.cache : null,
+    auth_403: auth403,
+    last_player_log: log ? log.path : null, last_crash_log: crash ? crash.path : null,
+    expected_place: expectedPlace(null), exe: clientExe(),
+    manual_join_hint: 'no gamelib, clique no tile do lugar (Continue) ou use o app; o deep link do Fishstrap sem ticket da 403',
+  };
+}
+async function clientTool(a) {
+  const arg = a || {};
+  const op = String(arg.op || 'status');
+  const timeout = Number.isFinite(arg.timeout_ms) ? arg.timeout_ms : (op === 'wait_ready' ? 120000 : op === 'join' ? 15000 : 60000);
+  if (op === 'status') return clientStatusSync();
+  if (op === 'start') {
+    const cur = clientStatusSync();
+    if (cur.pid) return Object.assign(cur, { started: false, reason: 'cliente ja rodando' });
+    const exe = clientExe();
+    if (!fs.existsSync(exe)) return { ok: false, op: 'start', error: 'CLIENT_EXE_AUSENTE', exe };
+    const t0 = Date.now();
+    const ch = spawn(exe, ['--fast'], { detached: true, stdio: 'ignore', windowsHide: false });
+    ch.unref();
+    while (Date.now() - t0 < timeout) {
+      if (clientPids().length) return Object.assign(clientStatusSync(), { started: true, ms: Date.now() - t0, exe });
+      await sleep(500);
+    }
+    return { ok: false, op: 'start', error: 'CLIENT_START_TIMEOUT', exe, ms: Date.now() - t0 };
+  }
+  if (op === 'stop') {
+    const before = clientPids();
+    if (!before.length) return Object.assign(clientStatusSync(), { stopped: false, reason: 'cliente ja fechado', pids_before: [] });
+    let forced = false;
+    for (const pid of before) {
+      try { execFileSync('taskkill', arg.force === true ? ['/F', '/PID', String(pid)] : ['/PID', String(pid)], { windowsHide: true, timeout: 15000 }); } catch (e) { /* ja saiu */ }
+    }
+    await sleep(1500);
+    let left = clientPids();
+    if (left.length) {
+      forced = true;
+      for (const pid of left) { try { execFileSync('taskkill', ['/F', '/PID', String(pid)], { windowsHide: true, timeout: 15000 }); } catch (e) { /* ja saiu */ } }
+      await sleep(800); left = clientPids();
+    }
+    return Object.assign(clientStatusSync(), { op: 'stop', stopped: left.length === 0, pids_before: before, pids_after: left, forced });
+  }
+  if (op === 'restart') {
+    const st = await clientTool({ op: 'stop', force: arg.force, timeout_ms: timeout });
+    if (!st.stopped) return Object.assign(st, { ok: false, op: 'restart', error: 'CLIENT_STOP_FALHOU' });
+    const started = await clientTool({ op: 'start', timeout_ms: timeout });
+    return Object.assign(started, { op: 'restart', restarted: true, stop: { pids_before: st.pids_before, forced: st.forced } });
+  }
+  if (op === 'wait_ready') {
+    const t0 = Date.now(); let st = clientStatusSync(); const want = expectedPlace(arg);
+    while (Date.now() - t0 < timeout) {
+      st = clientStatusSync();
+      if (st.state === 'in_place') break;
+      await sleep(1000);
+    }
+    const ready = st.state === 'in_place';
+    const mismatch = !!(ready && want && String(st.place_id) !== String(want));
+    return Object.assign(st, { op: 'wait_ready', ready, waited_ms: Date.now() - t0, expected_place: want,
+      place_mismatch: mismatch, error: ready ? (mismatch ? 'PLACE_MISMATCH' : undefined) : 'WAIT_READY_TIMEOUT' });
+  }
+  if (op === 'join') {
+    const want = expectedPlace(arg);
+    if (!want) return { ok: false, op: 'join', error: 'PLACE_NAO_INFORMADO', destrava: 'place_id ou C:/hv/live_place.txt' };
+    const url = 'roblox-player:1+launchmode:play+gameinfo:+launchtime:' + Date.now()
+      + '+placelauncherurl:https%3A%2F%2Fassetgame.roblox.com%2Fgame%2FPlaceLauncher.ashx%3FplaceId%3D'
+      + encodeURIComponent(want) + '%26isPlayTogetherGame%3Dfalse';
+    try { spawn('cmd.exe', ['/c', 'start', '', '"' + url + '"'], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (e) { /* reporta abaixo */ }
+    const t0 = Date.now(); let st = clientStatusSync();
+    while (Date.now() - t0 < timeout) {
+      st = clientStatusSync();
+      if (st.state === 'in_place') return Object.assign(st, { op: 'join', joined: true, waited_ms: Date.now() - t0, expected_place: want });
+      await sleep(1000);
+    }
+    return Object.assign(st, { ok: false, op: 'join', joined: false, error: 'MANUAL_JOIN_REQUIRED',
+      waited_ms: Date.now() - t0, expected_place: want, deep_link_attempt: url,
+      destrava: 'no gamelib, clicar no tile do lugar (Continue) ou usar o app; o deep link sem ticket (gameinfo vazio) da 403' });
+  }
+  return { ok: false, op, error: 'OP_INVALIDA', aceitos: ['status', 'start', 'stop', 'restart', 'wait_ready', 'join'] };
+}
+
 const ALIAS = {
   hv_where: () => whereNow(),
+  hv_client: (a) => clientTool(a),
   hv_see: (a) => PRIM.hv_read_impl(a),
   hv_look: (a) => PRIM.hv_protmap(a),
   hv_poke: (a) => ctl(['write', a.va, a.hex]),
