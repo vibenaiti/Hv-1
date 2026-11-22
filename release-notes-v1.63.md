@@ -168,9 +168,9 @@ esta' publicado acima (0 FAIL). Licao registrada na skill do MCP.
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | abc84aca003aa8bb14e0e8c853ab320d848e855dc5439511348b4ee280284d30 |
-| bridge_target.exe | 0e713b1c9ce12c49335acbbaf45de48db69e3a0fb029f6ca51c91d08d09a0f58 |
+| bridge_target.exe | 10b103c6b92f1e2435f2cb0f537fb6088a569cd52651a8a3480957725e60e092 |
 
-medido em 2026-11-22T01:45:04.797Z · HEAD 526bc39 · tree limpa · versao 1.63
+medido em 2026-11-22T02:25:15.000Z · HEAD d363c68 · tree limpa · versao 1.63
 
 ## Reparo v1.63 — politica por risco (sem bloqueio generico por target_kind)
 
@@ -215,4 +215,8 @@ Numeros medidos nesta rodada (reparo):
   stage4 19/19.
 - verify-mcp (mcpgate, arvore em edicao): 282 PASS / 0 FAIL / 1 SKIP (SKIP = release positivo, que
   exige arvore limpa; rodada 1 do gate: 280/1/1, FAIL diagnosticado e corrigido no reparo-2).
-- rodada canonica + verify-all: numeros na secao de fechamento abaixo.
+- rodada canonica (run_tests.sh, arvore limpa, HEAD d363c68): EXIT=0 — 15 suites:
+  224+41+30+35+38+49+43+55+38+26+38+32+20+18 pass, 0 fail; verify-mcp DENTRO do canonico:
+  283 PASS / 0 FAIL / 0 SKIP (arvore limpa; o release positivo rodou); verify-all:
+  21 PASS / 0 FAIL / 0 SKIP (com build). bridge_target.exe reconstruido pelo build e RE-PINADO
+  nesta secao (binario nao reproduzivel byte a byte; host/ui/dll/hv1_native inalterados).
