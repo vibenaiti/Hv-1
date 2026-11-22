@@ -1,0 +1,15 @@
+LIBRARY ucrtbase.dll
+EXPORTS
+  __intrinsic_setjmp
+  longjmp
+  _dclass
+  memcpy
+  clock
+  _time64
+  _difftime64
+  _gmtime64_s
+  _localtime64_s
+  strftime
+  __stdio_common_vsprintf
+  __stdio_common_vsprintf_s
+  __stdio_common_vfprintf
