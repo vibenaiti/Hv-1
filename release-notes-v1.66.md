@@ -163,7 +163,7 @@ o A/B válido é o de sessão one-shot.
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 6f2d155a3c59b149151045fae1c070c717567745c9ef3cef0bff4250282e214b |
-| bridge_target.exe | 0b1c8ce43a6cb4b5373c8a4ff80122a8d83d26797ce686571335a40b79929539 |
+| bridge_target.exe | 783e1426d16c9270e55b6b957b7e0f34506b8efaedb202a32a8d733afdc62c3f |
 
 `hv2ctl.exe` desta entrega: `C:/hv/hv2out/hv2ctl-v1.66.sha256`.
 
