@@ -107,10 +107,29 @@ ancorado de ~1,8 GB. Os casos de invalidação do selftest usam isso (rejeição
 varredura), eliminando as três varreduras que o selftest disparava. O cliente pid 20900 sobreviveu ao
 `verify-mcp` 278/0 com o servidor em bench.
 
+## Skill hv2mcp-basics acoplada ao fluxo hv-1
+
+Arquivo: `roblox/mcp/skills/hv2mcp-basics.md` (QUANDO ATIVAR, ORDEM CANÔNICA, SEGURANÇA, DIAGNÓSTICO,
+CACHE, PADRÕES, ARMADILHAS, EXEMPLO, CRITÉRIO DE SUCESSO). Cobre `hv_client`, âncora do DM, dry-run,
+`va:dm`, bench do gate, idades, oráculo, page-in, crash e gates.
+
+Acoplamento real: hook `pre_llm_call` `roblox/mcp/skills/hv1_skill_hook.py` (instalado em
+`$HERMES_HOME/agent-hooks/hv1_skill.py`). Detecta `hv-1|hv2mcp|hv_*|roblox|datamodel|place_id|
+verify-mcp|hv_selftest` (forte) ou 2+ contextuais (`dm|crash|memória|mcp|cliente|place|bench|needle|
+oracle|offset|selftest`). Injeta o texto completo na 1ª mensagem hv-1 da sessão e um lembrete de 500
+chars depois; `#HV1_NOSKILL` desliga (A/B); log em `C:/hv/hv2out/hv1_skill_hook.jsonl`.
+Instalador idempotente: `bash roblox/mcp/skills/install-hv1-skill-hook.sh` (copia o hook, allowlist,
+`hermes config set hooks.pre_llm_call` com NOSTOP + skill). `hermes hooks list` mostra os dois.
+
+Medido (`C:/hv/hv2out/hv1_skill_bench.json`): 6/6 prompts hv-1 injetados, 6/6 não-hv pulados,
+precision 1.0, recall 1.0; full 8 493 chars, média **30,84 ms**; repetição na mesma sessão = 500 chars;
+marcador `#HV1_NOSKILL` = 0 chars. Selftest `skill_hv2mcp_basics`: 5/5 seções, hook instalado,
+match 8 493 chars em 49 ms, não-match 0 chars.
+
 ## Gates (verdes, cliente pid 22128, place 70436455086277 — mmo2)
 
 - `hv_selftest`: **ok=true**, negativos **79/79**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
-  **stage5 18/18** (17 antigos + `client_status`). Wall ~62 s. JSON `C:/hv/hv2out/selftest166.json`,
+  **stage5 19/19** (18 antigos + `client_status` + `skill_hv2mcp_basics`). Wall ~62 s. JSON `C:/hv/hv2out/selftest166.json`,
   log `C:/hv/hv2out/selftest166.log`.
 - `verify-mcp`: **279 PASS / 0 FAIL / 2 SKIP** (EXIT=0), com stage5 18/18 e os checks de cliente.
 - `verify-all` (com build): **21 PASS / 0 FAIL / 0 SKIP** (EXIT=0) após o commit da árvore.
@@ -121,6 +140,7 @@ varredura), eliminando as três varreduras que o selftest disparava. O cliente p
 - `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
   `ORACLE_TRUNCATED` e default 8192.
 - `roblox/src/rbx_core.cpp/.h` — `log_ids` (place/universe do log).
+- `roblox/mcp/skills/` — `hv2mcp-basics.md`, `hv1_skill_hook.py`, `install-hv1-skill-hook.sh` (novo).
 - `roblox/mcp/server.js` — `hv_client` (ciclo de vida), cache de sessão, `proofOf` com target da sessão, tasklist por risco, dm compacto,
   `dry_run_all` + policy preflight, schema `hv_read`/`hv_dm`/`hv_batch`. Versão 2.11.0.
 - `roblox/mcp/ledger.js` — usa `s.target` quando presente.

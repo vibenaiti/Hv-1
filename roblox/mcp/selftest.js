@@ -1455,6 +1455,35 @@ async function stage5(a) {
       want: 'op=status; state closed|gamelib_or_loading|in_place; pid coerente com pids; auth_403 booleano' };
   });
 
+  add('skill_hv2mcp_basics', async () => {
+    const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
+    const skills = path.join(REPO, 'roblox', 'mcp', 'skills');
+    const skill = path.join(skills, 'hv2mcp-basics.md');
+    const hookSrc = path.join(skills, 'hv1_skill_hook.py');
+    const installer = path.join(skills, 'install-hv1-skill-hook.sh');
+    const hook = process.env.HV1_SKILL_HOOK || path.join(process.env.HERMES_HOME || 'C:/Users/Administrator/AppData/Local/hermes', 'agent-hooks', 'hv1_skill.py');
+    if (!fs.existsSync(skill)) return { ok: false, skipped: true, got: 'skill ausente: ' + skill, want: 'arquivo da skill' };
+    const txt = fs.readFileSync(skill, 'utf8');
+    const secs = ['QUANDO ATIVAR', 'ORDEM CANÔNICA', 'ARMADILHAS', 'EXEMPLO DE FLUXO', 'CRITÉRIO DE SUCESSO'].filter((x) => txt.includes(x));
+    if (!fs.existsSync(hook)) return { ok: false, skipped: true, got: 'hook nao instalado: ' + hook, want: 'hook pre_llm_call' };
+    const { spawnSync } = require('node:child_process');
+    const py = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
+    const sid = 'selftest-skill-' + Date.now();
+    const call = (msg) => {
+      const t = Date.now();
+      const r = spawnSync(py, [hook], { input: JSON.stringify({ hook_event_name: 'pre_llm_call', session_id: sid, extra: { user_message: msg } }), encoding: 'utf8', timeout: 15000 });
+      let o = {}; try { o = JSON.parse(r.stdout || '{}'); } catch (e) { o = {}; }
+      return { ms: Date.now() - t, ctx: o.context || '' };
+    };
+    const hit = call('leia o DataModel do cliente Roblox e diagnostique um crash');
+    const miss = call('qual a capital da Franca?');
+    const ok = secs.length === 5 && fs.existsSync(hookSrc) && fs.existsSync(installer)
+      && hit.ctx.includes('HV2MCP BASICS') && hit.ctx.includes('va:dm') && hit.ctx.includes('hv_client')
+      && miss.ctx.length === 0 && hit.ms < 500;
+    return { ok, got: `secs=${secs.length}/5 hook=${fs.existsSync(hook)} hit=${hit.ctx.length}c/${hit.ms}ms miss=${miss.ctx.length}c`,
+      want: '5 secoes; hook instalado; match injeta skill (va:dm/hv_client); nao-match={}; <500ms' };
+  });
+
   add('idades_separadas', async () => {
     const w = await callTool('hv_where', {});
     const ok = !!(w && w.sess && w.sess.session_age_s !== undefined && Number.isFinite(w.cache_age_ms)
