@@ -139,6 +139,7 @@ const TOOLS = [
   T('hv_dm', 'DataModel/minimo: datamodel, place_id, game_id, workspace, job_id, servidor. ANCORA PERSISTENTE (C:/hv/hv2mcp-dm-anchor.txt) revalidada por pid+sid+build_hash+conteudo (place_id + hash FNV de campos estaveis) e por idade (default 5 s; vencida -> revalida por log+hash e renova ts, sem varredura). cache.hit=true = 20-50 ms; refresh=true forca leitura nova. Codigos: ERROR_DM_CACHE (ancora rejeitada) x ERROR_CHAIN_DEAD (sem ancora e cadeia morta). Resposta COMPACTA: cache.hit/age_ms + cache_age_ms (idade da ancora) + session_age_s (uptime do processo) sao idades DIFERENTES; verbose=true devolve dm_cache, age_kind, source/captured_at/anchor e o caminho completo do exe.',
     { refresh: { type: 'boolean', description: 'ignora a ancora e remede o DataModel (reancora)' },
       verbose: { type: 'boolean', description: 'inclui dm_cache, age_kind, cache.source/captured_at/anchor e o caminho completo do exe' },
+      validate_only: { type: 'boolean', description: 'valida a ancora (build/pid/sid/dhash/idade) SEM rescan ancorado; em rejeicao devolve ERROR_DM_CACHE + stale_reason e datamodel=0x0 (teste/diagnostico)' },
       max_age_ms: { type: 'integer', description: 'idade maxima da ancora antes de revalidar (default 5000)' } }),
   T('hv_probe', 'Cadeia completa do DataModel: place, game id, job, servidor, local player, posicao, Humanoid e camera (pode levar ~200 s na primeira vez: varredura ancorada).'),
   // ---- memoria
@@ -559,6 +560,7 @@ let DM_MEM = null;
 function dmNow(a) {
   const opt = a || {};
   const verbose = opt.verbose === true;
+  const validateOnly = opt.validate_only === true;
   const t0 = Date.now();
   // hook de TESTE (off por default): exercita os codigos distintos sem depender de cliente morto
   const force = process.env.HV2_DM_FORCE;
@@ -571,7 +573,7 @@ function dmNow(a) {
       destrava: code === 'ERROR_DM_CACHE' ? 'hv_dm refresh=true (reancora) ou hv_probe (varredura ancorada)'
         : 'hv_probe (varredura ancorada) uma vez; a ancora passa a ser reusada' };
   }
-  if (!verbose && !opt.refresh && DM_MEM && Date.now() - DM_MEM.at < 1000 && DM_MEM.pid && L.pidAlive(DM_MEM.pid)) {
+  if (!verbose && !validateOnly && !opt.refresh && DM_MEM && Date.now() - DM_MEM.at < 1000 && DM_MEM.pid && L.pidAlive(DM_MEM.pid)) {
     const b = Object.assign({}, DM_MEM.body);
     const memAge = Date.now() - DM_MEM.at;
     b.cache = Object.assign({}, b.cache || {}, { hit: true });
@@ -583,6 +585,7 @@ function dmNow(a) {
   const args = ['dm'];
   if (Number.isFinite(opt.max_age_ms)) args.push('--max-age-ms', String(opt.max_age_ms));
   if (verbose) args.push('--verbose');
+  if (validateOnly) args.push('--validate-only');
   const r = ctl(args);
   compactDm(r, verbose);
   if (r && r.ok !== false && r.datamodel && r.datamodel !== '0x0') {
@@ -1154,7 +1157,7 @@ async function clientTool(a) {
   }
   if (op === 'restart') {
     const st = await clientTool({ op: 'stop', force: arg.force, timeout_ms: timeout });
-    if (!st.stopped) return Object.assign(st, { ok: false, op: 'restart', error: 'CLIENT_STOP_FALHOU' });
+    if (!st.stopped && !(Array.isArray(st.pids_before) && st.pids_before.length === 0)) return Object.assign(st, { ok: false, op: 'restart', error: 'CLIENT_STOP_FALHOU' });
     const started = await clientTool({ op: 'start', timeout_ms: timeout });
     return Object.assign(started, { op: 'restart', restarted: true, stop: { pids_before: st.pids_before, forced: st.forced } });
   }

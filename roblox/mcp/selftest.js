@@ -1239,11 +1239,11 @@ async function stage5(a) {
     if (!d0 || d0.ok === false) return { ok: false, skipped: true, got: 'sem dm: ' + (d0 && (d0.error || d0.why)), want: 'cliente vivo' };
     try {
       fs.writeFileSync(AP, orig.replace(/^build=.*$/m, 'build=pe-SELFTEST-BUILD-1'));
-      const r = await callTool('hv_dm', { refresh: true });
-      const ok = !!(r && r.ok !== false && r.datamodel === d0.datamodel && r.cache && r.cache.stale_reason === 'build_changed');
-      return { ok, got: `dm=${r && r.datamodel} stale=${r && r.cache && r.cache.stale_reason} src=${r && r.dm_source}`, want: 'dm igual; stale_reason=build_changed; reancorado' };
+      const r = await callTool('hv_dm', { refresh: true, validate_only: true });
+      const ok = !!(r && r.ok === false && r.error === 'ERROR_DM_CACHE' && r.cache && r.cache.stale_reason === 'build_changed');
+      return { ok, got: `error=${r && r.error} stale=${r && r.cache && r.cache.stale_reason} dm=${r && r.datamodel}`, want: 'ERROR_DM_CACHE + stale_reason=build_changed SEM rescan (validate_only)' };
     } finally {
-      try { if (!/^build=pe-[0-9A-F]+-/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+      try { fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
     }
   });
 
@@ -1253,11 +1253,11 @@ async function stage5(a) {
     const d0 = await callTool('hv_dm', {});
     try {
       fs.writeFileSync(AP, orig.replace(/^place=.*$/m, 'place=1'));
-      const r = await callTool('hv_dm', { refresh: true });
-      const ok = !!(r && r.ok !== false && r.datamodel === d0.datamodel && r.cache && r.cache.stale_reason === 'content_mismatch');
-      return { ok, got: `dm=${r && r.datamodel} stale=${r && r.cache && r.cache.stale_reason}`, want: 'conteudo rejeitado (content_mismatch) e dm reancorado' };
+      const r = await callTool('hv_dm', { refresh: true, validate_only: true });
+      const ok = !!(r && r.ok === false && r.error === 'ERROR_DM_CACHE' && r.cache && r.cache.stale_reason === 'content_mismatch');
+      return { ok, got: `error=${r && r.error} stale=${r && r.cache && r.cache.stale_reason} dm=${r && r.datamodel}`, want: 'ERROR_DM_CACHE + stale_reason=content_mismatch SEM rescan' };
     } finally {
-      try { if (!/^place=\d+$/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+      try { fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
     }
   });
 
@@ -1403,17 +1403,17 @@ async function stage5(a) {
     if (!d0 || d0.ok === false || !d0.datamodel) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
     try {
       fs.writeFileSync(AP, orig.replace(/^ts=.*$/m, 'ts=1'));
-      const age = await callTool('hv_dm', { verbose: true });
+      const age = await callTool('hv_dm', { verbose: true, validate_only: true });
       const ageOk = !!(age && age.ok !== false && age.datamodel === d0.datamodel && age.cache
         && (age.cache.revalidated === true || age.cache.stale_reason === 'anchor_expired_log_unavailable'));
       fs.writeFileSync(AP, fs.readFileSync(AP, 'utf8').replace(/^dhash=.*$/m, 'dhash=0x1'));
-      const hv = await callTool('hv_dm', { verbose: true });
-      const hashOk = !!(hv && hv.ok !== false && hv.datamodel === d0.datamodel && hv.cache && hv.cache.stale_reason === 'content_hash_mismatch');
+      const hv = await callTool('hv_dm', { verbose: true, validate_only: true });
+      const hashOk = !!(hv && hv.ok === false && hv.error === 'ERROR_DM_CACHE' && hv.cache && hv.cache.stale_reason === 'content_hash_mismatch');
       return { ok: ageOk && hashOk,
-        got: `age=${age && age.cache && (age.cache.revalidated ? 'revalidated' : age.cache.stale_reason)} hash=${hv && hv.cache && hv.cache.stale_reason} dm=${hv && hv.datamodel}`,
-        want: 'idade vencida revalida (ou fail-closed) e dhash errado = content_hash_mismatch; dm igual' };
+        got: `age=${age && age.cache && (age.cache.revalidated ? 'revalidated' : age.cache.stale_reason)} hash=${hv && hv.error}/${hv && hv.cache && hv.cache.stale_reason}`,
+        want: 'idade vencida revalida (ou fail-closed) e dhash errado = ERROR_DM_CACHE/content_hash_mismatch SEM rescan' };
     } finally {
-      try { if (!/^dhash=0x[0-9A-F]+$/m.test(fs.readFileSync(AP, 'utf8'))) fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
+      try { fs.writeFileSync(AP, orig); } catch (e) { /* deixa */ }
     }
   });
 
@@ -1431,17 +1431,19 @@ async function stage5(a) {
 
   add('batch_policy_preflight', async () => {
     if (!dm) return { ok: false, skipped: true, got: 'sem dm', want: 'cliente vivo' };
-    const r1 = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }],
+    // v1.67: NAO mandar mutacao real ao cliente so' para testar preflight (bench permite e isso
+    // escreveria no DataModel). A negacao usa target_id divergente, que vale em lab E bench.
+    const r1 = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true, target_id: 'tgt_000000000000000000000000' } }],
       allow_confirm: true, dry_run_all: false });
     const it1 = (r1 && r1.results && r1.results[0]) || {};
     const a = !!(r1 && r1.dry_run_all === false && r1.preflight && r1.preflight.policy && r1.preflight.policy.denied === 1
-      && it1.preflight === true && it1.code === 'POLICY_DRY_RUN_REQUIRED' && it1.applied !== true);
+      && it1.preflight === true && it1.code === 'POLICY_TARGET_MISMATCH' && it1.applied !== true);
     const r2 = await callTool('hv_batch', { calls: [{ tool: 'hv_mem_write', args: { va: dm, hex: '00', dry_run: false, confirm: true } }],
       allow_confirm: true });
     const it2 = (r2 && r2.results && r2.results[0]) || {};
     const b = !!(r2 && r2.dry_run_all === true && it2.dry_run === true && it2.applied === false);
     return { ok: a && b, got: `policy_deny=${it1.code} denied=${r1 && r1.preflight && r1.preflight.policy && r1.preflight.policy.denied} default_dry=${it2.dry_run}`,
-      want: 'policy por item nega antes (POLICY_DRY_RUN_REQUIRED) e dry_run_all=true forca plano' };
+      want: 'policy por item nega antes (POLICY_TARGET_MISMATCH, vale em lab e bench) e dry_run_all=true forca plano' };
   });
 
   add('client_status', async () => {

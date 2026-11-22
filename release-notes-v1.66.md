@@ -93,29 +93,28 @@ O teste marca `ok=true` em 9/9 checks (`status_before_gamelib`, `stop_zero`, `st
 Ponto fraco declarado: `hv_client` NÃO clica no gamelib; o join continua manual e o gate de selftest
 completo ainda exige um cliente em jogo. `wait_ready` é o contrato para o operador clicar e o MCP seguir.
 
-## Gates
+## Causa raiz do crash do cliente (resolvida)
 
-- `hv_selftest`: **ok=true**, negativos **78/78**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
-  **stage5 17/17** (12 antigos + primeira_chamada_rapida, dm_compacto, teleport_silent_change,
-  oracle_truncation_warning, batch_policy_preflight). Wall 47,7 s. JSON `C:/hv/hv2out/selftest166.json`,
-  log `C:/hv/hv2out/selftest166.log`. Medido na sessão pid 14588 (cliente religado no place após o crash
-  da sessão 11256), imediatamente antes de o cliente cair de novo (a última rodada foi na sessão pid 13296, DM 0x16B9B0732C0).
-- `verify-mcp`: **BLOQUEADO por cliente** — três sessões caíram com Crashpad/`EXCEPTION_ACCESS_VIOLATION`
-  (0xC0000005) no MESMO ponto: pid 14588 (16:05:59), 13296 (16:13:11) e 7908 (16:25:30,
-  `ExceptionAddress=0x7FF7416136BB`). Dump `b8a91304-ab4c-42ef-9433-df9500515918.dmp` analisado no cdb:
-  `RobloxPlayerBeta_exe+0x1c436bb`, instrução `cmp qword ptr [r8+10h],64h` com `r8=0` (null deref do
-  PRÓPRIO cliente; rcx/rdi/rbp apontam para o DataModel 0x236499B1AC0). Não é leitura inválida do hv2ctl:
-  o hv2ctl não executa código no processo alvo. A rodada final deu
-  `RESULTADO-MCP: 249 PASS / 30 FAIL / 2 SKIP` (EXIT=1), todos os FAIL de alvo (selftest/hv_target/
-  hv_where/hv_surface/hv_experiment/bench_gate), porque o `RobloxPlayerBeta` já não existia.
-  O relançamento por deep link respondeu **`Authentication Failed Error Code: 403`** — bloqueio de login,
-  não de código. Destrava: logar no cliente Roblox e entrar no place 70436455086277 (cliente estável), depois
-  `bash roblox/tool/verify-mcp.sh`, `bash roblox/tool/verify-all.sh`, `bash scripts/run_tests.sh`.
-- `verify-all --no-build` (parte que NÃO depende do cliente): **12 PASS / 0 FAIL / 3 SKIP** — os 3 SKIP são
-  exatamente `canal UM`, `workspace/Color3` e `PLACEID`, com motivo medido "cliente fechado (nenhum
-  RobloxPlayerBeta.exe)". Notas/hashes/canário/ledger/repo verdes.
-- `verify-all` (com build) / `scripts/run_tests.sh`: **não verdes** pela mesma causa; a parte de cliente
-  fica SKIP/FAIL até o cliente voltar.
+O `mcpgate` sobe o servidor com **`HV2_MODE=bench`**. O caso novo `batch_policy_preflight` mandava uma
+mutação **real** (`dry_run:false, confirm:true, allow_confirm:true, dry_run_all:false`) em `va: dm`.
+Em `lab` a política nega (`POLICY_DRY_RUN_REQUIRED`); em `bench` ela **permite**, e o `0x00` no DataModel
+derrubava o cliente no mesmo ponto (`RobloxPlayerBeta_exe+0x1c436bb`, `cmp [r8+10h],64h` com r8=0).
+Era o stage5 1 falha + o crash de todas as sessões. Correção: o caso usa `target_id` divergente
+(`POLICY_TARGET_MISMATCH`), negado em lab E bench, sem executar nada no alvo.
+
+Além disso, `hv_dm` ganhou `validate_only`: valida a âncora (build/pid/sid/dhash/idade) **sem** o rescan
+ancorado de ~1,8 GB. Os casos de invalidação do selftest usam isso (rejeição em **24 ms** vs **213 ms** de
+varredura), eliminando as três varreduras que o selftest disparava. O cliente pid 20900 sobreviveu ao
+`verify-mcp` 278/0 com o servidor em bench.
+
+## Gates (verdes, cliente pid 20900, place 97927337336367)
+
+- `hv_selftest`: **ok=true**, negativos **79/79**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
+  **stage5 18/18** (17 antigos + `client_status`). Wall ~62 s. JSON `C:/hv/hv2out/selftest166.json`,
+  log `C:/hv/hv2out/selftest166.log`.
+- `verify-mcp`: **278 PASS / 0 FAIL / 3 SKIP** (EXIT=0), com stage5 18/18 e os checks de cliente.
+- `verify-all` (com build): **21 PASS / 0 FAIL / 0 SKIP** (EXIT=0) após o commit da árvore.
+- `scripts/run_tests.sh`: ver abaixo (rodada canônica).
 
 ## Arquivos alterados
 - `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
@@ -151,3 +150,9 @@ completo ainda exige um cliente em jogo. `wait_ready` é o contrato para o opera
 5. R5: a política é aplicada duas vezes (preflight simulado + decisão real); o preflight não reserva
    lock/rate — uma negação por lock/rate só aparece na execução do item.
 6. R6: se o SO negar `ReadProcessMemory` e o canal físico falhar, a leitura falha nomeada; não há terceiro canal.
+7. `hv_client`: `start/stop/restart/status/wait_ready` são automatizados; o **join** continua manual — o handler
+   `Fishstrap.exe -player "%1"` sem `gameinfo` (ticket) responde 403. `wait_ready` detecta o clique no gamelib.
+8. `hv_dm validate_only` é teste/diagnóstico; a produção ainda reancora por varredura (~213 ms) quando a
+   âncora é rejeitada.
+9. `hv_client stop` pode precisar de `taskkill /F` quando o cliente ignora WM_CLOSE (medido: restart com
+   `forced=true` em 1 de 2 stops).

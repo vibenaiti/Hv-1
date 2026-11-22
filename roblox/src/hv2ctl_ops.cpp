@@ -307,7 +307,7 @@ static unsigned long long dm_default_max_age_ms() {
 //        workspace_invalid | content_hash_missing | content_hash_mismatch | anchor_expired_log_unavailable |
 //        place_changed | corrupt | bad_pointer
 static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long long* captured_ms,
-                            unsigned long long max_age_ms, bool* revalidated) {
+                            unsigned long long max_age_ms, bool* revalidated, bool no_rescan) {
     static char whybuf[64];   // o rotulo tem de sobreviver ao retorno (a.reject e' local)
     if (why) *why = "anchor_missing";
     if (anchor_hit) *anchor_hit = false;
@@ -327,6 +327,9 @@ static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long lo
     } else if (a.existed) {
         if (why) *why = "corrupt";
     }
+    // v1.67: validacao PURA da ancora (teste/diagnostico). Nao dispara cadeia/varredura ancorada —
+    // o rescan de ~1,8 GB e' o que o selftest nao precisa fazer para provar build/hash/idade.
+    if (no_rescan) return 0;
     uint64_t c = rbx::datamodel_cached();
     if (rbx::is_ptr(c)) { anchor_save(c); if (captured_ms) *captured_ms = (unsigned long long)time(NULL) * 1000ULL; return c; }
     uint64_t d = rbx::datamodel();   // cadeia fixa + varredura ancorada com prova de conteudo
@@ -337,7 +340,7 @@ static uint64_t dm_cheap_ex(const char** why, bool* anchor_hit, unsigned long lo
     }
     return rbx::is_ptr(d) ? d : 0;
 }
-static uint64_t dm_cheap() { return dm_cheap_ex(NULL, NULL, NULL, dm_default_max_age_ms(), NULL); }
+static uint64_t dm_cheap() { return dm_cheap_ex(NULL, NULL, NULL, dm_default_max_age_ms(), NULL, false); }
 
 // ---------------------------------------------------------------- regioes
 struct Reg { uint64_t base, size; uint32_t state, type, prot; };
@@ -2014,7 +2017,8 @@ static int cmd_dm(int argc, char** argv) {
     const char* ma = flag(argc, argv, "--max-age-ms");
     if (ma && *ma) { unsigned long long v = _strtoui64(ma, NULL, 10); if (v) max_age = v; }
     bool verbose = has_flag(argc, argv, "--verbose");
-    uint64_t dm = dm_cheap_ex(&why, &hit, &captured, max_age, &reval);
+    bool validate_only = has_flag(argc, argv, "--validate-only");
+    uint64_t dm = dm_cheap_ex(&why, &hit, &captured, max_age, &reval, validate_only);
     if (!why) why = "anchor_missing";
     bool anchor_seen = strcmp(why, "anchor") && strcmp(why, "anchor_missing");
     unsigned long long now_ms = (unsigned long long)time(NULL) * 1000ULL;
