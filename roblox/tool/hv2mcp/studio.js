@@ -8,6 +8,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const L = require('./ledger.js');
+const TEL = require('./telemetry.js');   // v1.60 E1: ciclo de vida do listener vai para a telemetria
 
 const ROOT = process.env.HV_ROOT || 'C:\\hv';
 const OUTDIR = process.env.HV2OUT || path.join(ROOT, 'hv2out');
@@ -60,7 +61,11 @@ function httpHealth(port) {
 }
 function listenerInfo() {
   let rec = null;
-  try { rec = JSON.parse(fs.readFileSync(LISTENER_JSON, 'utf8')); } catch (e) { rec = null; }
+  let record_ts = null;
+  try {
+    rec = JSON.parse(fs.readFileSync(LISTENER_JSON, 'utf8'));
+    record_ts = fs.statSync(LISTENER_JSON).mtimeMs;
+  } catch (e) { rec = null; }
   let log_mtime = null, log_age_ms = null;
   try {
     const st = fs.statSync(EVENTS);
@@ -70,7 +75,13 @@ function listenerInfo() {
   const alive = !!(rec && L.pidAlive(rec.pid));
   return {
     port: (rec && rec.port) || PORT,
-    life: rec ? { pid: rec.pid, started: rec.started, life_s: rec.life_s, alive, left_s: Math.max(0, Math.round(rec.life_s - (L.nowMs() - rec.started_ts) / 1000)) } : null,
+    life: rec ? { pid: rec.pid, started: rec.started, started_ts: rec.started_ts, life_s: rec.life_s, alive,
+      left_s: rec.life_s && rec.started_ts ? Math.max(0, Math.round(rec.life_s - (L.nowMs() - rec.started_ts) / 1000)) : null } : null,
+    record_ts,
+    stopped: rec ? !!rec.stopped : false,
+    stopped_ts: rec ? rec.stopped_ts || null : null,
+    last_pid: rec ? rec.last_pid || null : null,
+    ttl_ms: rec && rec.life_s ? Number(rec.life_s) * 1000 : 1800000,
     log: { file: EVENTS, mtime: log_mtime, age_ms: log_age_ms },
     health: null, // preenchido async
   };
@@ -84,8 +95,16 @@ async function listenerHealth() {
 }
 async function listenerStart(a) {
   ensureDir();
-  const port = Number(a.port || PORT);
-  const life = Number(a.life_s || a.life || 3600);
+  const opt = a || {};
+  if (opt.port !== undefined && opt.port !== null) {
+    const p = Number(opt.port);
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'PORT_INVALIDO', port: opt.port,
+        destrava: 'porta TCP 1..65535 (default ' + PORT + ')' };
+    }
+  }
+  const port = Number(opt.port || PORT);
+  const life = Number(opt.life_s || opt.life || 3600);
   const cur = await listenerHealth();
   if (cur.ok) {
     return Object.assign({ ok: true, ja_rodando: true, tool: 'hv_listener' }, cur,
@@ -97,41 +116,75 @@ async function listenerStart(a) {
   });
   child.unref();
   fs.writeFileSync(LISTENER_JSON, JSON.stringify({ pid: child.pid, port, life_s: life, started: new Date(t0).toISOString(), started_ts: t0 }, null, 1));
-  // health check em vez de espera cega
+  // health check em vez de espera cega. 15 s (150 x 100 ms): medido que o python pode levar >4 s para
+// bindar a porta logo apos um stop (TIME_WAIT/reimport), e um "NAO_SUBIU" cedo deixava o listener morto
+// com o processo vivo — o restart do doctor falhava sem motivo real.
   let h = null;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 150; i++) {
     h = await listenerHealth();
     if (h.ok) break;
     await new Promise((r) => setTimeout(r, 100));
   }
   if (!h || !h.ok) {
+    try { process.kill(child.pid); } catch (e) { /* ja' morreu */ }   // nao deixa orfao sem registro
+    TEL.emit('listener_lifecycle', { action: 'start', state: 'dead', ok: false, error_code: 'LISTENER_NAO_SUBIU', port, pid: child.pid, duration_ms: L.nowMs() - t0 });
     return {
       ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'LISTENER_NAO_SUBIU',
       port, pid: child.pid, health: h && h.health, destrava: 'ver se o python do Blender existe em ' + HVPY + ' e se a porta ' + port + ' esta livre',
     };
   }
+  TEL.emit('listener_lifecycle', { action: 'start', state: 'running', ok: true, port, pid: child.pid, life_s: life, duration_ms: L.nowMs() - t0 });
   return Object.assign({ ok: true, tool: 'hv_listener', exit: 0, verdict: 'ok', started_ms: L.nowMs() - t0, pid: child.pid }, h);
 }
-async function listenerStop() {
+// tumulo: em vez de apagar listener.json (que apagava a EVIDENCIA de quando morreu), grava um
+// registro com stopped=true/stopped_ts. Sem isso o doctor so' podia dizer "unknown" apos um stop.
+function writeTombstone(info, pid, motivo) {
+  const t0 = L.nowMs();
+  const rec = { pid: null, last_pid: pid || (info.life && info.life.pid) || null, port: info.port,
+    life_s: info.life ? info.life.life_s : 1800, started: info.life ? info.life.started : null,
+    started_ts: info.life ? info.life.started_ts : null, stopped: true, stopped_ts: t0,
+    stopped_iso: new Date(t0).toISOString(), motivo: motivo || 'op=stop' };
+  try { fs.writeFileSync(LISTENER_JSON, JSON.stringify(rec, null, 1)); } catch (e) { /* sem registro */ }
+  return rec;
+}
+async function listenerStop(motivo) {
   const info = listenerInfo();
   if (!info.life || !info.life.alive) {
-    try { fs.rmSync(LISTENER_JSON, { force: true }); } catch (e) {}
+    writeTombstone(info, null, motivo || 'ja_parado');
+    TEL.emit('listener_lifecycle', { action: 'stop', state: 'dead', ok: true, ja_parado: true, port: info.port });
     return { ok: true, exit: 0, verdict: 'ok', ja_parado: true, port: info.port };
   }
   try { process.kill(info.life.pid); } catch (e) { /* ja' morto */ }
   let up = true;
   for (let i = 0; i < 20; i++) { up = await tcpUp(info.port); if (!up) break; await new Promise((r) => setTimeout(r, 100)); }
-  try { fs.rmSync(LISTENER_JSON, { force: true }); } catch (e) {}
+  writeTombstone(info, info.life.pid, motivo || 'op=stop');
+  TEL.emit('listener_lifecycle', { action: 'stop', state: up ? 'running' : 'dead', ok: !up, port: info.port, pid: info.life.pid, motivo: motivo || 'op=stop' });
   if (up) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'LISTENER_NAO_PAROU', pid: info.life.pid, port: info.port };
   return { ok: true, exit: 0, verdict: 'ok', pid: info.life.pid, port: info.port, parado: true };
+}
+// E1: restart EXPLICITO (nunca automatico). O doctor sugere; quem chama decide.
+async function listenerRestart(a) {
+  const before = listenerInfo();
+  const dead_for_ms = before.life && !before.life.alive
+    ? Math.max(0, L.nowMs() - Math.max(before.log && before.log.mtime ? Date.parse(before.log.mtime) : 0, before.life.started_ts || 0))
+    : null;
+  const st = await listenerStop('restart');
+  const started = await listenerStart(a || {});
+  TEL.emit('listener_lifecycle', { action: 'restart', state: started.ok ? 'running' : 'dead', ok: !!started.ok,
+    port: started.port || before.port, pid: started.pid || null, dead_for_ms, previous_pid: before.life ? before.life.pid : null });
+  return Object.assign({}, started, {
+    tool: 'hv_listener_restart', restarted: !!started.ok, previous: { pid: before.life ? before.life.pid : null, state: before.life && before.life.alive ? 'running' : 'dead', dead_for_ms },
+    stop: { ok: st.ok, parado: !!st.parado || !!st.ja_parado, error: st.error || null },
+  });
 }
 async function listenerCall(a) {
   const op = a.op || 'health';
   if (op === 'start') return listenerStart(a);
-  if (op === 'stop') return listenerStop();
+  if (op === 'stop') return listenerStop('op=stop');
+  if (op === 'restart') return listenerRestart(a);
   const h = await listenerHealth();
   return Object.assign({ ok: h.ok, exit: h.ok ? 0 : 3, verdict: h.ok ? 'ok' : 'sem_premissa',
-    error: h.ok ? undefined : 'ERROR_LISTENER_MORTO', destrava: h.ok ? undefined : 'hv_listener op=start' }, h);
+    error: h.ok ? undefined : 'ERROR_LISTENER_MORTO', destrava: h.ok ? undefined : 'hv_listener op=start (ou hv_listener_restart)' }, h);
 }
 
 // ---------------------------------------------------------------- place_run / clean
@@ -150,10 +203,16 @@ async function placeRun(a) {
   // premissa: sem listener o POST do lugar morre e o place_run devolveria events=0 (bug de leitura da v1.53).
   const lh = await listenerHealth();
   if (a.require_listener !== false && !lh.ok) {
+    const li = listenerInfo();
+    const deadFor = li.life && !li.life.alive
+      ? Math.max(0, L.nowMs() - Math.max(li.log && li.log.mtime ? Date.parse(li.log.mtime) : 0, li.life.started_ts || 0))
+      : null;
+    TEL.emit('policy_decision', { tool: 'hv_place_run', decision: 'denied', error_code: 'ERROR_LISTENER_MORTO',
+      listener_state: 'dead', listener_dead_for_ms: deadFor, port: lh.port });
     return {
       ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_LISTENER_MORTO',
-      listener: { port: lh.port, health: lh.health },
-      destrava: 'hv_listener op=start (ou --require-listener=false para medir so o canal do Studio)',
+      listener: { port: lh.port, health: lh.health, state: 'dead', dead_for_ms: deadFor, restart_allowed: true, restart_command: 'hv_listener --restart' },
+      destrava: 'hv_listener op=start (ou hv_listener_restart; ou --require-listener=false para medir so o canal do Studio)',
       target_touched: false,
     };
   }
@@ -411,6 +470,6 @@ function release(a) {
 
 module.exports = {
   HARNESS,
-  listenerCall, listenerHealth, listenerInfo, placeRun, placeClean, uiDelta,
+  listenerCall, listenerHealth, listenerInfo, listenerRestart, placeRun, placeClean, uiDelta,
   verify, release, verifyState, listenerStart, listenerStop, studioCached,
 };

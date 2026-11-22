@@ -84,6 +84,7 @@ async function capture(o) {
   return {
     at: new Date(t0).toISOString(), at_ms: t0,
     target_id: (target && target.target_id) || null,
+    target_kind: (target && target.kind) || null,
     target_present: !!(target && target.target_present),
     proof: { fresh: !!(target && target.identity_complete && target.target_present), age_ms: 0,
       identity_complete: !!(target && target.identity_complete), missing: (target && target.missing) || [] },
@@ -170,7 +171,7 @@ async function run(o) {
   if (snap.capture_error) { v.verdict = 'blocked'; v.blockers = (v.blockers || []).concat([{ code: 'GATE_CAPTURE_FAILED', detail: snap.capture_error }]); }
   const rec = {
     kind: 'gate', gate_id: gid, phase, experiment_id: opt.experiment_id || null, attempt_id: opt.attempt_id || null,
-    target_id: snap.target_id || null, verdict: v.verdict, blockers: v.blockers || [], deltas: d || {},
+    target_id: snap.target_id || null, target_kind: snap.target_kind || null, verdict: v.verdict, blockers: v.blockers || [], deltas: d || {},
     captured: snap, evidence_refs: [gid].concat(snap.minidumps && phase === 'post' ? (d.new_minidumps || []) : []),
     ts: nowMs(),
   };

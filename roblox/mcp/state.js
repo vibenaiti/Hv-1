@@ -69,10 +69,23 @@ function targetErr(tool, pid) {
     destrava: 'usar o pid do alvo (hv_target) ou reabrir a sessao no cliente desejado' };
 }
 function resolvePid(opts, tool) {
-  const pid = pickPid(opts.pid);
+  // E4: alvo de BANCADA declarado no proprio opts (__target) vale como alvo do pid — mesmo vinculo do alvo real
+  const bt = opts && opts.__target;
+  if (bt && bt.components && bt.components.pid) {
+    const want = (opts.pid === undefined || opts.pid === null) ? bt.components.pid : Number(opts.pid);
+    if (Number(bt.components.pid) !== want) return { err: targetErr(tool, want) };
+    return { pid: bt.components.pid, bench: bt.kind === 'bench' ? bt : null };
+  }
+  const tp = targetPid();   // alvo EFETIVO: bancada selecionada OU sessao de producao
+  if (opts.pid !== undefined && opts.pid !== null) {
+    const pid = Number(opts.pid);
+    if (tp && pid !== Number(tp)) return { err: targetErr(tool, pid) };
+    return { pid: pid || pickPid(undefined) };
+  }
+  // sem pid explicito: se ha' alvo efetivo, E' ele (producao usa a mesma sessao de sempre; bancada usa o pid da bancada)
+  if (tp) return { pid: Number(tp) };
+  const pid = pickPid(undefined);
   if (!pid) return { err: { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_TARGET_AUSENTE', tool, target_touched: false, destrava: 'abrir o cliente (Fishstrap)' } };
-  const tp = targetPid();
-  if (tp && Number(pid) !== Number(tp)) return { err: targetErr(tool, pid) };
   return { pid };
 }
 
@@ -127,7 +140,15 @@ function pstate(opts = {}) {
   const pid = pr.pid;
   const tg = curTarget();
   const r = { ok: true, hv_root: HV_ROOT, clients: clientPids(), pid, target_id: (tg && tg.target_id) || null, target_present: !!(tg && tg.target_present) };
-  r.modules = run(MEM, ['modules', pid]);
+  // E4: fonte CANONICA de modulos (EnumProcessModulesEx) — nunca lista parcial apresentada como completa
+  try {
+    const MODS = require('./modules.js');
+    const full = MODS.list(pid, { hash: false });
+    r.modules = { ok: !!full.ok, basis: full.basis, source: full.source,
+      total: full.total, returned: full.returned, truncated: full.truncated, truncation_reason: full.truncation_reason,
+      names: (full.modules || []).slice(0, 64).map((m) => m.name), names_shown: Math.min(64, (full.modules || []).length),
+      error: full.error || null };
+  } catch (e) { r.modules = { ok: false, error: String((e && e.message) || e).slice(0, 140) }; }
   r.entry = run(MEM, ['peek', pid, 'user32.dll!PeekMessageW']);
   r.proof = parseProof();
   r.ledger_tail = tailJsonl(LEDGER, 5);
@@ -152,9 +173,12 @@ function memRead(opts) {
   const pr = resolvePid(opts, 'hv_mem_read');
   if (pr.err) return pr.err;
   const pid = pr.pid;
-  if (opts.export) return Object.assign({ target_id: (curTarget() || {}).target_id || null }, run(MEM, ['peek', pid, opts.export]));
+  const bt = (pr && pr.bench) || null;
+  const tid = (bt && bt.target_id) || (curTarget() || {}).target_id || null;
+  const tkind = (bt && bt.kind) || null;
+  if (opts.export) return Object.assign({ target_id: tid, target_kind: tkind }, run(MEM, ['peek', pid, opts.export]));
   if (!opts.va) return { ok: false, error: 'informe va ou export' };
-  return Object.assign({ target_id: (curTarget() || {}).target_id || null }, run(MEM, ['read', pid, opts.va, opts.n || 32]));
+  return Object.assign({ target_id: tid, target_kind: tkind }, run(MEM, ['read', pid, opts.va, opts.n || 32]));
 }
 
 // escrita segura: dry-run por padrao; backup+verify+ledger quando confirm=true
@@ -167,7 +191,9 @@ function memWrite(opts) {
   if (opts.confirm === true) args.push('--confirm');
   const r = run(MEM, args);
   r.dry_run = opts.confirm !== true;
-  r.target_id = (curTarget() || {}).target_id || null;
+  const bt = (pr && pr.bench) || null;
+  r.target_id = (bt && bt.target_id) || (curTarget() || {}).target_id || null;
+  r.target_kind = (bt && bt.kind) || null;
   r.target_pid = pid;
   return r;
 }
@@ -216,14 +242,23 @@ function inject(opts) {
   }
   raw = r.raw || '';
   const parsed = parseHuman(raw);
-  const ok = r.ok !== false && !parsed.fail;
+  let ok = r.ok !== false && !parsed.fail;
+  let verdictBasis = r.ok === false ? (r.error === 'sem JSON' ? 'marcadores-raw' : 'erro-transporte') : 'json';
+  if (r.ok === false && r.error === 'sem JSON' && raw) {
+    // E4: hv_load NAO emite JSON (contrato humano). O veredito sai de marcadores MEDIDOS do injetor,
+    // nunca de "rodou sem exception": patch instalado + readback confirmado + sem FAIL/ABORTA.
+    ok = !parsed.fail && /PATCH instalado em 0x[0-9A-Fa-f]+/i.test(raw) && /readback patch:.*confirmado/i.test(raw) && !/ABORTA/i.test(raw);
+  }
   const rec = { at: new Date().toISOString(), pid, which, args: extra, ok, parsed, error: r.error, raw: raw.slice(0, 4000),
     target_id: (tg && tg.target_id) || null, target_present: !!(tg && tg.target_present) };
   try {
     fs.appendFileSync(INJLOG, JSON.stringify(rec) + '\n');
   } catch { }
   const proof = parseProof();
-  return { ok, parsed, injector_error: r.error, proof, target_id: (tg && tg.target_id) || null,
+  const tgt = opts.__target || tg || null;
+  return { ok, parsed, injector_verdict: { ok, basis: verdictBasis, fail: parsed.fail || null },
+    injector_error: r.error, proof, target_id: (tgt && tgt.target_id) || null,
+    target_kind: (tgt && tgt.kind) || null,
     entry_after: run(MEM, ['peek', pid, 'user32.dll!PeekMessageW']) };
 }
 

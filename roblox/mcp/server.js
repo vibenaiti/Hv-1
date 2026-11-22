@@ -23,7 +23,7 @@ const OUTDIR = process.env.HV2OUT || path.join(HV_ROOT, 'hv2out');
 const REPO = process.env.HV_REPO || 'C:\\Users\\Administrator\\work\\hv-1';
 const HVPY = process.env.HVPY || 'C:\\Program Files\\Blender Foundation\\Blender 5.3\\5.3\\python\\bin\\python.exe';
 const BASH = process.env.HVBASH || 'C:\\Program Files\\Git\\bin\\bash.exe';
-const SERVER = { name: 'hv2', version: '2.8.0' };
+const SERVER = { name: 'hv2', version: '2.9.0' };
 const L = require('./ledger.js');      // v1.55 D1/D2: offsets REFUTED, rotas, prova fresca
 const SST = require('./studio.js');    // v1.55 D4/D5/D6: place_run, listener, ui_delta, verify, release
 const DOC = require('./doctor.js');    // v1.55 D3 + v1.60 E1: hv_doctor com security snapshot e 4 estados
@@ -41,6 +41,9 @@ const EXP = require('./experiment.js'); // v1.62 E3: experimento como entidade (
 const BGT = require('./bench_gate.js'); // v1.62 E3: bench gate pre/post (inject|driver obrigatorio)
 const SURF = require('./surface.js');   // v1.62 E3: superficie do alvo (regioes/modulos/mitigacoes)
 const AR = require('./active_runs.js'); // v1.62 E3: registro de execucao ativa (build/test/experiment)
+const BT = require('./bench_target.js'); // v1.63 E4: alvo de bancada descartavel (nunca o cliente)
+const BSC = require('./bench_scenario.js'); // v1.63 E4: cenarios deterministicos da bancada
+const BENCH = require('./bench_run.js');    // v1.63 E4: execucao de cenario como experimento + relatorio
 const BIG = 48 * 1024;          // acima disto: grava arquivo e devolve preview
 const CAP_DEFAULT = 64;
 // E3 #9: allowlist de filesystem (escrita/delete) e teto de tamanho. Resolve .. e exige prefixo.
@@ -311,8 +314,24 @@ const TOOLS = [
   T('hv_bench_gate', 'BENCH GATE pre|post de experimento: captura target_id, prova, cliente, uptime, boot id, sha256 do binario, minidumps, bugchecks, drivers, listener, locks, suites em voo, hashes de artefatos e disco; no pos compara por DELTA. Novo minidump/bugcheck -> fail; cliente morto/boot trocado/binario trocado -> blocked. Obrigatorio para risk inject|driver.',
     { op: { type: 'string', enum: ['pre', 'post', 'capture', 'list'], default: 'capture' },
       experiment_id: { type: 'string' }, attempt_id: { type: 'string' }, pre_gate_id: { type: 'string' } }),
-  T('hv_surface', 'SUPERFICIE DO ALVO (read-only): mitigacoes efetivas (CFG/ACG/CIG/DEP/ASLR, basis measured|unavailable), regioes via VirtualQueryEx (base/size/state/protect/type), regioes writable+executable, modulos carregados, assinatura do exe e estatisticas de heap (proxy private+commit+rw). Nao escreve no alvo.',
+  T('hv_surface', 'SUPERFICIE DO ALVO (read-only): mitigacoes efetivas (CFG/ACG/CIG/DEP/ASLR, basis measured|unavailable), regioes via VirtualQueryEx (base/size/state/protect/type), regioes writable+executable, modulos (fonte canonica EnumProcessModulesEx com total/retornado/truncamento e hash quando viavel; signed unverified|verified|invalid|unavailable), assinatura do exe e heap_proxy explicito (private+commit+rw, method=virtual_query_proxy — NAO HeapWalk). Nao escreve no alvo.',
     { max_regions: { type: 'integer', default: 400 }, filter: { type: 'string', enum: ['all', 'commit', 'rwx', 'writable', 'exec'], default: 'all' } }),
+  // ---- v1.63 E4: bancada (alvo descartavel; NENHUMA escrita no cliente Roblox)
+  T('hv_bench_target', 'CICLO DE VIDA DO ALVO DE BANCADA (descartavel; NUNCA o cliente Roblox; binario proprio com marcador hv-bench-target): op=create {ttl_seconds} prepara um run dir com copia fresca do exe; op=start sobe detached e espera o state.json (health check com deadline de 10 s); op=inspect mede pid/base/build/hash de modulos; op=stop mata com taskkill /f e verifica a morte; op=cleanup remove os temporarios (exige processo morto); op=list lista ativos/encerrados. O target_id segue o MESMO formato do alvo real.',
+    { op: { type: 'string', enum: ['create', 'start', 'inspect', 'stop', 'cleanup', 'list'] },
+      bench_id: { type: 'string', description: 'id retornado por op=create (descartavel)' },
+      ttl_seconds: { type: 'integer', description: 'vida maxima do alvo (default 300; max 3600)' },
+      token: { type: 'string', description: 'token do run (default: gerado)' } }, ['op']),
+  T('hv_bench_scenario', 'CENARIOS DA BANCADA: op=list devolve os 8 cenarios deterministicos (memory_write_roundtrip|misaligned|out_of_range|proof_mismatch, inject_payload_roundtrip, inject_bad_payload, crash_simulation, surface_snapshot) com objetivo/pre-condicoes/passos/mutacao esperada/rollback/criterios/risco/artefatos; op=describe {scenario} detalha um. Metadado: NAO toca alvo.',
+    { op: { type: 'string', enum: ['list', 'describe'], default: 'list' }, scenario: { type: 'string' } }, []),
+  T('hv_bench_run', 'EXECUTA um cenario de bancada como EXPERIMENTO completo: alvo de bancada (cria/seleciona) -> target_id -> experimento -> attempt -> gate pre -> execucao -> side effects -> gate pos -> undo -> verificacao de restauracao -> encerra/limpa -> relatorio. Nenhum cenario mutante roda sem experimento/attempt/gate/lock/politica. Crash simulado gera crash_suspected + quarentena (nunca sucesso). NENHUMA escrita no cliente Roblox.',
+    { scenario: { type: 'string', description: 'cenario da bancada (ver hv_bench_scenario op=list)' },
+      bench_id: { type: 'string', description: 'reusar um alvo de bancada ativo (default: cria um novo)' },
+      ttl_seconds: { type: 'integer', description: 'vida do alvo criado por esta chamada' } }, ['scenario']),
+  T('hv_bench_report', 'RELATORIO baseado em EVIDENCIA da corrida de bancada: {experiment_id|attempt_id|run_id|since_min} devolve esperado/observado/delta/side effects/undo/crash/veredito + paridade declarada; op=list lista corridas recentes. passed SO com pre-run, execucao, pos-run e undo verificado (quando reversivel); crash_suspected nunca vira sucesso.',
+    { op: { type: 'string', enum: ['report', 'list'], default: 'report' },
+      experiment_id: { type: 'string' }, attempt_id: { type: 'string' }, run_id: { type: 'string' },
+      since_min: { type: 'integer' }, limit: { type: 'integer' } }, []),
 ];
 
 // v1.60 E1: TODA tool aceita target_id opcional (e todo retorno traz target_id/target_present).
@@ -341,6 +360,13 @@ for (const t of TOOLS) {
     description: 'opcional: modo de operacao DESTA chamada (sobrepoe sessao/env/config). Sem modo explicito, o servidor usa sessao > HV2_MODE > policy.config.json (default lab = dry-run em mutacao)' };
   MODE_ARG_TOOLS.add(t.name);
 }
+// E4: bench_id aceito por TODAS as tools (levantado em callToolImpl): roteia a chamada para o alvo de
+// bancada selecionado. Mutacao REAL entao so' roda em kind=bench — a producao continua negada na politica.
+for (const t of TOOLS) {
+  if (t.inputSchema.properties.bench_id) continue;
+  t.inputSchema.properties.bench_id = { type: 'string',
+    description: 'opcional (E4): rodar contra o alvo de BANCADA bench_<hex> (kind=bench). Mutacao real so existe nesse tipo de alvo; producao e negada' };
+}
 // tools com run_mode proprio: `mode` antigo entra no schema SEM default (compat) e o handler avisa
 for (const n of RUN_MODE_TOOLS) {
   const t = TOOLS.find((x) => x.name === n);
@@ -360,6 +386,8 @@ for (const [name, extra] of Object.entries({
   if (extra.includes('irreversible_ack')) t.inputSchema.properties.irreversible_ack = { type: 'boolean', default: false,
     description: 'acao IRREVERSIVEL: sem true a politica devolve require_approval (POLICY_APPROVAL_REQUIRED)' };
   if (name === 'hv_mem_write' && !t.inputSchema.properties.confirm) t.inputSchema.properties.confirm = { type: 'boolean', default: false };
+  if (name === 'hv_mem_write' && !t.inputSchema.properties.require_alignment) t.inputSchema.properties.require_alignment = { type: 'boolean', default: false,
+    description: 'E4: exige va 8-alinhado; desalinhado -> ERROR_ALINHAMENTO antes de tocar o alvo (o aviso padrao continua existindo sem esta flag)' };
 }
 
 // ---------------------------------------------------------------- execucao
@@ -721,6 +749,23 @@ function currentTargetCached() {
   const s = sessFast();
   return (s && s.target) || null;
 }
+// E4: durante uma chamada de bancada, o alvo EFETIVO e' o alvo de bancada selecionado (kind=bench);
+// fora dela, o alvo e' a sessao de producao. O tipo NUNCA se confunde: a selecao e' por chamada.
+const BENCH_TOOLS = new Set(['hv_bench_target', 'hv_bench_scenario', 'hv_bench_run', 'hv_bench_report']);
+function currentTargetEffective() {
+  const b = BT.selected();
+  if (b && b.target_id) return b;
+  return currentTargetCached();
+}
+// resolveBenchTarget(name, args): bench SO' quando EXPLICITO (bench_id) ou quando o pid E' o pid do
+// alvo de bancada ativo (nunca por semelhanca com o cliente)
+function resolveBenchTarget(name, a) {
+  const arg = a || {};
+  if (arg.bench_id) { const t = BT.targetFor({ bench_id: arg.bench_id }); if (t) return t; }
+  if (arg.pid) { const at = BT.activeTarget(); if (at && Number(at.components.pid) === Number(arg.pid)) return at; }
+  if (name === 'hv_bench_run') return BT.activeTarget() || null;
+  return null;
+}
 
 // v1.55 D7: alias e compostos (1 chamada no lugar de 3)
 async function whereNow() {
@@ -782,7 +827,61 @@ const NEW = {
   hv_experiment: (a) => experimentTool(a),
   hv_bench_gate: (a) => benchGateTool(a),
   hv_surface: (a) => surfaceTool(a),
+  hv_bench_target: (a) => benchTargetTool(a),
+  hv_bench_scenario: (a) => benchScenarioTool(a),
+  hv_bench_run: (a) => benchRunTool(a),
+  hv_bench_report: (a) => benchReportTool(a),
 };
+
+// ---------------------------------------------------------------- v1.63 E4: bancada
+function benchSessOf(t) {
+  return t && t.components ? { pid: t.components.pid, base: t.components.base, build: t.components.build,
+    exe: t.exe_path || null, sid: t.components.session_id } : {};
+}
+async function benchTargetTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'list';
+  if (op === 'create') return BT.create({ ttl_seconds: arg.ttl_seconds, token: arg.token, bench_id: arg.bench_id });
+  if (op === 'start') return BT.start({ bench_id: arg.bench_id });
+  if (op === 'inspect') return BT.inspect({ bench_id: arg.bench_id, regions: arg.regions });
+  if (op === 'stop') return BT.stop({ bench_id: arg.bench_id });
+  if (op === 'cleanup') return BT.cleanup({ bench_id: arg.bench_id });
+  if (op === 'list') return BT.list();
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'OP_DESCONHECIDA', op };
+}
+function benchScenarioTool(a) {
+  const arg = a || {};
+  const op = arg.op || 'list';
+  if (op === 'list') return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_scenario', op, n: BSC.list().length, scenarios: BSC.list() };
+  if (op === 'describe') {
+    const d = BSC.describe(arg.scenario);
+    if (!d) return { ok: false, exit: 3, verdict: 'sem_premissa', tool: 'hv_bench_scenario', error: 'SCENARIO_DESCONHECIDO', scenario: arg.scenario || null, aceitos: Object.keys(BSC.DEFS) };
+    return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_bench_scenario', op, scenario: d };
+  }
+  return { ok: false, exit: 5, verdict: 'instrumento_invalido', tool: 'hv_bench_scenario', error: 'OP_DESCONHECIDA', op };
+}
+async function benchRunTool(a) {
+  const arg = a || {};
+  const rid = (TEL.context() && TEL.context().request_id) || null;
+  let lh = null;
+  try { lh = await SST.listenerHealth(); } catch (e) { lh = null; }
+  return BENCH.run({ scenario: arg.scenario, bench_id: arg.bench_id, ttl_seconds: arg.ttl_seconds,
+    request_id: rid, listener: lh, rows: tasklistRowsCached(), client_ready: true,
+    decide: async (o) => {
+      const d = await POL.decide({ tool: o.tool, args: o.args || {}, mode: o.mode, request_id: o.request_id, target: o.target,
+        proof: o.target ? L.proofOf(benchSessOf(o.target), Date.now(), { target: o.target }) : null,
+        simulate: o.simulate === true,
+        ctl, tasklist_rows: tasklistRowsCached() });
+      POL.audit(d, { tool: 'hv_bench_run', action: o.simulate ? 'plan' : 'run', target_kind: o.target && o.target.kind || null, attempt_id: o.request_id });
+      return d;
+    } });
+}
+function benchReportTool(a) {
+  const arg = a || {};
+  if ((arg.op || 'report') === 'list') return BENCH.listRuns(arg.limit);
+  return BENCH.report({ experiment_id: arg.experiment_id, attempt_id: arg.attempt_id, run_id: arg.run_id,
+    since_min: arg.since_min, prod_target: currentTargetCached() });
+}
 
 // E3 #8: mapeia run_mode -> o argumento interno que o handler espera (mode server|client / schema|live)
 function withRunModeArg(name, a) {
@@ -948,7 +1047,7 @@ async function experimentTool(a) {
     if (!toolName) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'EXP_PRIMITIVE_OBRIGATORIO',
       motivo: 'risk=' + exp.risk + ' sem primitiva declarada: informe primitive no create' };
     const dec = await POL.decide({ tool: toolName, args: {}, mode: exp.mode, target,
-      proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
+      proof: target ? L.proofOf(target.kind === 'bench' ? benchSessOf(target) : sessFast(), Date.now(), { target }) : null, request_id: rid, simulate: true,
       ctl, tasklist_rows: tasklistRowsCached() });
     POL.audit(dec, { tool: 'hv_experiment', action: 'plan', experiment_id: exp.experiment_id, simulated: true });
     return EXP.plan(exp.experiment_id, dec);
@@ -966,7 +1065,7 @@ async function experimentTool(a) {
       client_ready: !!(target && target.target_present), client_place: null,
       decide: async (o) => {
         const d = await POL.decide({ tool: o.tool, args: o.args || {}, mode: o.mode, request_id: o.request_id, target: o.target,
-          proof: o.target ? L.proofOf(sessFast(), Date.now(), { target: o.target }) : null, ctl, tasklist_rows: tasklistRowsCached() });
+          proof: o.target ? L.proofOf(o.target.kind === 'bench' ? benchSessOf(o.target) : sessFast(), Date.now(), { target: o.target }) : null, ctl, tasklist_rows: tasklistRowsCached() });
         POL.audit(d, { tool: 'hv_experiment', action: 'run', experiment_id: exp.experiment_id, attempt_id: o.request_id });
         return d;
       } });
@@ -1025,7 +1124,7 @@ async function benchGateTool(a) {
 
 async function surfaceTool(a) {
   const arg = a || {};
-  return SURF.surface({ target: currentTargetCached(), max_regions: arg.max_regions, filter: arg.filter });
+  return SURF.surface({ target: currentTargetEffective(), max_regions: arg.max_regions, filter: arg.filter });
 }
 
 // execucao registrada (E3 #6): build/test/experiment que passa pelo MCP aparece em active_runs
@@ -1188,12 +1287,14 @@ async function callToolImpl(name, a) {
   const dep = rmArg.deprecated ? { arg: 'mode', use: 'run_mode', value: rmArg.value,
     motivo: 'mode= neste tool e o modo de EXECUCAO, nao o de politica; renomeado para run_mode (E3 #8)' } : null;
   if (dep) TEL.emit('deprecation', { tool: name, deprecated_arg: 'mode', use: 'run_mode', value: rmArg.value });
-  const target = currentTargetCached();
+  const benchSel = resolveBenchTarget(name, a);
+  const target = benchSel || currentTargetCached();
+  if (benchSel) BT.setSelected(benchSel);
   const reqId = (TEL.context() && TEL.context().request_id) || null;
   let dec;
   try {
     dec = await POL.decide({ tool: name, args: a, mode: MODE_ARG_TOOLS.has(name) ? a.mode : undefined, target,
-      proof: target ? L.proofOf(sessFast(), Date.now(), { target }) : null,
+      proof: target ? L.proofOf(target.kind === 'bench' ? benchSessOf(target) : sessFast(), Date.now(), { target }) : null,
       request_id: reqId, ctl, tasklist_rows: tasklistRowsCached() });
   } catch (e) {
     return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'POLICY_ENGINE_ERROR',
@@ -1224,8 +1325,16 @@ async function callToolImpl(name, a) {
     }
     if (out && typeof out === 'object') out.policy = policySummary(dec);
     if (out && typeof out === 'object' && dep) out.deprecation = dep;
+    // E4: chamada roteada para a bancada devolve a PROVA e o target_id da bancada (o envelope do
+    // handle nao pode sobrescrever com a producao: a selecao ja' foi limpa quando ele roda)
+    if (benchSel && out && typeof out === 'object') {
+      out.target_id = out.target_id && out.target_kind === 'bench' ? out.target_id : benchSel.target_id;
+      out.target_kind = out.target_kind || 'bench';
+      out.proof = L.proofOf(benchSessOf(benchSel), Date.now(), { target: benchSel });
+    }
     return out;
   } finally {
+    if (benchSel || name === 'hv_bench_run') BT.setSelected(null);
     if (dec.lock && dec.lock.acquired) {
       const rel = LK.release(dec.lock.resource, dec.lock.owner);
       TEL.emit('lock_release', { resource: dec.lock.resource, owner: dec.lock.owner, ok: !!rel.ok,
@@ -1237,12 +1346,12 @@ async function callToolImpl(name, a) {
 async function dispatchTool(name, a, dec) {
   // v1.61 E2: escrita/undo de memoria passam pelo pipeline (backup+verify+side_effect), nunca pelo primitivo cru
   if (name === 'hv_mem_write') {
-    const r = MUT.executeMemoryWrite({ args: a, target: currentTargetCached(), decision: dec, request_id: dec.request_id });
+    const r = MUT.executeMemoryWrite({ args: a, target: currentTargetEffective(), decision: dec, request_id: dec.request_id });
     r.side_effect_registered = true;
     return r;
   }
   if (name === 'hv_mem_undo') {
-    const r = MUT.undoMemoryWrite({ args: a, target: currentTargetCached(), decision: dec, request_id: dec.request_id });
+    const r = MUT.undoMemoryWrite({ args: a, target: currentTargetEffective(), decision: dec, request_id: dec.request_id });
     r.side_effect_registered = true;
     return r;
   }
@@ -1455,7 +1564,7 @@ async function handle(msg) {
         'hv_fs write tem allowlist + dry-run; hv_library fetch exige host na allowlist. IDENTIDADE: hv_target -> ' +
         'target_id=tgt_<sha256>; toda tool aceita target_id e devolve target_id/target_present; prova assinada com ' +
         'target_id/boot_id/exe_sha256/session_id. CRASH: hv_crash_analyze; cache com freshness; deploy por hv_manifest; ' +
-        'telemetria hv_telemetry com request_id herdado. Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.',
+        'telemetria hv_telemetry com request_id herdado. BANCADA (E4): hv_bench_target (create/start/inspect/stop/cleanup/list) cria alvo DESCARTÁVEL (nunca o cliente); hv_bench_scenario lista 8 cenários; hv_bench_run executa cenário como EXPERIMENTO completo (gate pré/pós, undo verificado, crash_simulado -> crash_suspected+quarentena); hv_bench_report gera relatório por EVIDÊNCIA (passed só com undo verificado). MUTAÇÃO REAL só em alvo kind=bench — alvo de produção é NEGADO (POLICY_TARGET_KIND_FORBIDDEN). Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.',
     });
     return;
   }
@@ -1468,13 +1577,15 @@ async function handle(msg) {
     const t0 = Date.now();
     const rid = TEL.newRequestId();
     let out = null;
+    let tgK = null;
     let status = 'ok', error_code = null, crash = null;
+    tgK = currentTargetEffective();
     try {
       const raw = await TEL.runWithContext({ request_id: rid, tool: name }, () => callTool(name, args));
       out = Object.assign({ tool: name, ms: Date.now() - t0 }, raw || {});
       // v1.55 D2: todo artefato carrega pid/base/build/mtime/age_ms da medicao desta chamada
       // v1.60 E1: e agora tambem target_id/boot_id/exe_sha256/session_id/signature
-      if (!out.proof) out.proof = L.proofOf(sessFast(), t0);
+      if (!out.proof) out.proof = L.proofOf(tgK && tgK.kind === 'bench' ? benchSessOf(tgK) : sessFast(), t0);
       out.proof.age_ms = Date.now() - (out.proof.ts || t0);
       if (out.exit === undefined) out.exit = out.ok === false ? 1 : 0;
       if (out.verdict === undefined) out.verdict = out.exit === 0 ? 'ok' : 'sem_premissa';
@@ -1484,7 +1595,7 @@ async function handle(msg) {
     }
     // E1: target_id em TODO retorno. Quando o corpo ja' tem prova, a prova manda (foi medida na mesma
     // sessao que a tool usou); senao, o alvo resolvido agora.
-    const tg = currentTargetCached();
+    const tg = currentTargetEffective();
     const bound = (out.proof && out.proof.target_id) || out.target_id || (tg && tg.target_id) || null;
     out.target_id = bound || null;
     out.target_present = !!(out.target_present || (tg && tg.target_present) || (out.proof && out.proof.target_present));
@@ -1514,6 +1625,8 @@ L.bindTarget(currentTargetCached);   // v1.60 E1: prova e consumidores comparam 
 require('./state.js').bindTarget(currentTargetCached);   // escrita/injecao: pid pedido tem de ser o do alvo
 EXP.bindDispatch((tool, args, dec) => dispatchTool(tool, args, dec));   // E3: experimento orquestra a primitiva
 DOC.bindCtl(ctl);
+require('./state.js').bindTarget(currentTargetEffective);   // E4: bancada selecionada vale como alvo do pid
+require('./ledger.js').bindTarget(currentTargetEffective);
 callTool.bindTools();
 
 let g_pending = 0;

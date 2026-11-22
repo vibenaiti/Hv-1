@@ -82,8 +82,12 @@ def modules_of(h):
                 continue
             nm = ctypes.create_unicode_buffer(260)
             psapi.GetModuleBaseNameW(h, ctypes.c_void_p(base), nm, 260)
-            out.append({"name": nm.value, "base": "0x%X" % int(base), "size": int(mi.SizeOfImage)})
-        return {"ok": True, "modules": out, "n": len(out)}
+            full = ctypes.create_unicode_buffer(1024)
+            path_ok = psapi.GetModuleFileNameExW(h, ctypes.c_void_p(base), full, 1024)
+            out.append({"name": nm.value, "base": "0x%X" % int(base), "size": int(mi.SizeOfImage),
+                        "path": full.value if path_ok else None})
+        return {"ok": True, "modules": out, "n": len(out), "n_total": n, "n_returned": len(out),
+                "truncated": n > 2048}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)[:160], "modules": []}
 
@@ -99,6 +103,7 @@ def main():
         return 2
     max_regions = 400
     filt = "all"
+    no_regions = "--no-regions" in sys.argv
     for i, a in enumerate(sys.argv):
         if a == "--max-regions" and i + 1 < len(sys.argv):
             max_regions = max(1, min(20000, int(sys.argv[i + 1])))
@@ -118,7 +123,7 @@ def main():
         counts = {"state": {}, "type": {}, "protect": {}}
         heap_regions = 0
         heap_bytes = 0
-        while addr < max_addr:
+        while (not no_regions) and addr < max_addr:
             mbi = MBI()
             got = k32.VirtualQueryEx(ctypes.c_void_p(h), ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi))
             if not got:
@@ -170,8 +175,12 @@ def main():
         "writable_executable": rwx[:200],
         "modules": mods.get("modules", []),
         "modules_n": mods.get("n", 0),
+        "modules_total": mods.get("n_total", None),
+        "modules_returned": mods.get("n_returned", None),
+        "modules_truncated": mods.get("truncated", None),
         "modules_basis": "measured" if mods.get("ok") else "unavailable",
         "modules_error": mods.get("error"),
+        "regions_skipped": no_regions,
         "counts": counts,
         "heap": {
             "regions": heap_regions,

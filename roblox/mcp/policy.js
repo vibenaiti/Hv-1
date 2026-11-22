@@ -31,8 +31,8 @@ const MODES = ['lab', 'bench', 'production'];
 
 // credenciais de modo: o que cada modo PODE conceder. Config/sessao so' REMOVEM (nunca adicionam).
 const MODE_CAPS = {
-  lab: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment'],
-  bench: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment', 'inject', 'exec', 'policy_admin'],
+  lab: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment', 'bench_target'],
+  bench: ['memory_read', 'observe', 'ledger', 'build', 'manifest', 'listener', 'place_run', 'memory_write', 'fs', 'fs.write', 'network.fetch', 'policy_read', 'experiment', 'inject', 'exec', 'policy_admin', 'bench_target'],
   production: ['memory_read', 'observe', 'policy_read'],
 };
 
@@ -246,6 +246,23 @@ D.hv_bench_gate = def({ risk: 'observe', capabilities: ['observe'], modes: ALL, 
   rate: { per_minute: 60 }, lock: null, notes: 'captura read-only + gate pre/post; nao toca o alvo' });
 D.hv_surface = def({ risk: 'read', capabilities: ['memory_read'], modes: ALL, default_dry_run: false, dry_run_supported: false,
   rate: { per_minute: 120 }, lock: null, notes: 'VirtualQueryEx + modulos + mitigacoes; read-only (nenhuma escrita no alvo)' });
+
+// ---- E4: bancada (alvo DESCARTAVEL; nenhuma escrita no cliente)
+D.hv_bench_target = def({ risk: 'mutate', capabilities: ['bench_target'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 30 }, lock: null, side_effect: null,
+  notes: 'ciclo de vida do alvo de bancada (create/start/inspect/stop/cleanup/list); opera NOSSO processo descartavel — nunca o cliente' });
+D.hv_bench_scenario = def({ risk: 'read', capabilities: ['observe'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 60 }, notes: 'descreve/valida cenarios deterministicos (metadado; nao toca o alvo)' });
+D.hv_bench_run = def({ risk: 'read', capabilities: ['bench_target'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 20 }, lock: null,
+  notes: 'ORQUESTRADOR (padrao hv_experiment): a decisao REAL roda dentro como hv_bench_exec (mutate) com lock do alvo de bancada; cenarios executam SO em kind=bench' });
+D.hv_bench_exec = def({ risk: 'mutate', capabilities: ['bench_target'], modes: ['bench'],
+  requires: ['target_bound', 'proof_fresh', 'binary_hash'], default_dry_run: false, dry_run_supported: false,
+  rate: { per_target_per_minute: 10 }, rollback: 'cenario declara (undo por token quando reversivel)', reversible: true,
+  lock: 'target', side_effect: 'bench.run', crash_sensitive: true,
+  notes: 'EXECUCAO de cenario na bancada (interna; disparada por hv_bench_run) — nunca no cliente; decisao real desta tool e a que adquire o lock' });
+D.hv_bench_report = def({ risk: 'read', capabilities: ['observe'], modes: ALL, default_dry_run: false, dry_run_supported: false,
+  rate: { per_minute: 60 }, notes: 'relatorio baseado em evidencia da corrida de bancada (nunca passed sem undo verificado)' });
 
 // riskOf(): risco EFETIVO por args (o mesmo tool pode ser read ou mutate)
 function riskOf(tool, args) {
@@ -797,6 +814,16 @@ async function decide(ctx) {
   }
   base.dry_run = false;
 
+  // 13b. E4: mutacao REAL DO PROCESSO-ALVO so' em kind=bench. Producao: NEGADA — a etapa proibe escrita real
+  // no cliente. Escopo: tools com target_bound (mem_write/inject/exec/...); lifecycle de bancada
+  // (hv_bench_target) e place_* (mutam o LUGAR via Studio, nao o processo) ficam fora.
+  if ((risk === 'mutate' || risk === 'inject' || risk === 'driver') && !d.exempt
+      && d.requires.includes('target_bound') && target && target.kind !== 'bench') {
+    return deny(base, 'POLICY_TARGET_KIND_FORBIDDEN', {
+      reason: 'mutacao real bloqueada em alvo kind=' + String(target.kind || 'production') + ' nesta etapa (a bancada e o unico alvo mutavel)',
+      kind: target.kind || 'production', destrava: 'hv_bench_target op=create + op=start; rodar o cenario via hv_bench_run' });
+  }
+
   // 14. rate limit (simulacao NAO consome cota de execucao)
   if (c.simulate) {
     base.rate_simulated = true;
@@ -841,6 +868,7 @@ function lockResourceFor(tool, risk, targetId, args) {
   if (tool === 'hv_manifest') return 'manifest';
   if (tool === 'hv_fs' || tool === 'hv_library') return 'fs';
   if (tool === 'hv_offsets' || tool === 'hv_route_ledger' || tool === 'hv_selftest') return 'ledger';
+  if (tool === 'hv_bench_target' || tool === 'hv_bench_run' || tool === 'hv_bench_report' || tool === 'hv_bench_scenario') return null;
   if (risk === 'mutate' || risk === 'inject' || risk === 'driver') return 'target:' + (targetId || 'sem-alvo');
   return null;
 }

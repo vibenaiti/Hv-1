@@ -28,8 +28,9 @@ function vaNumber(v) { try { return BigInt(String(v)); } catch (e) { return null
 
 // ---------------------------------------------------------------- validacao de argumentos da escrita
 // Tudo que o LLM manda e' validado aqui: endereco, hex, tamanho, alinhamento. Nunca "confia no argumento".
-function validateWriteArgs(args) {
+function validateWriteArgs(args, opts) {
   const a = args || {};
+  const o = opts || {};
   const problems = [];
   if (!a.va) problems.push('va obrigatorio');
   else if (!isVa(a.va)) problems.push('va nao e hex 0x... nem decimal: ' + String(a.va).slice(0, 40));
@@ -39,10 +40,16 @@ function validateWriteArgs(args) {
   const bytes = hex.length / 2;
   if (bytes < 1) problems.push('bytes tem de ser >= 1');
   if (bytes > 4096) problems.push('bytes > 4096 (limite de escrita desta etapa)');
-  let aligned = null, warn = null;
+  let aligned = null, warn = null, align_error = false;
   const n = vaNumber(a.va);
-  if (n !== null) { aligned = (n % 8n) === 0n; if (!aligned) warn = 'va nao e 8-alinhado (permitido, mas leitura/escrita parciais podem cruzar pagina)'; }
-  return { ok: problems.length === 0, problems, hex, bytes, aligned, warning: warn };
+  if (n !== null) {
+    aligned = (n % 8n) === 0n;
+    if (!aligned) {
+      if (o.require_alignment === true) { align_error = true; problems.push('va nao e 8-alinhado (require_alignment=true)'); }
+      else warn = 'va nao e 8-alinhado (permitido, mas leitura/escrita parciais podem cruzar pagina)';
+    }
+  }
+  return { ok: problems.length === 0, problems, hex, bytes, aligned, warning: warn, align_error, require_alignment: o.require_alignment === true };
 }
 
 function backupCount() {
@@ -52,13 +59,14 @@ function backupCount() {
 // ---------------------------------------------------------------- PLANO (dry-run): nao toca o alvo
 function planMemoryWrite(o) {
   const opt = o || {};
-  const v = validateWriteArgs(opt.args);
+  const v = validateWriteArgs(opt.args, { require_alignment: (opt.args && opt.args.require_alignment) === true });
   const target = opt.target || null;
   const plan = {
     tool: 'hv_mem_write', dry_run: true, applied: false, target_touched: false,
     target_id: (target && target.target_id) || null, target_pid: (target && target.components && target.components.pid) || null,
+    target_kind: (opt.target && opt.target.kind) || null,
     would: { va: opt.args && opt.args.va, hex: v.hex, bytes: v.bytes, aligned: v.aligned },
-    validation: { ok: v.ok, problems: v.problems, warning: v.warning },
+    validation: { ok: v.ok, problems: v.problems, warning: v.warning, align_error: v.align_error || false },
     requires: ['target_bound', 'proof_fresh', 'binary_hash', 'backup', 'undo_token', 'confirm:true', 'mode:bench'],
     rollback: 'hv_mem_undo (token devolvido pela escrita)',
     policy: { audit_ref: opt.decision && opt.decision.audit_ref, decision: opt.decision && opt.decision.decision, mode: opt.decision && opt.decision.mode, reason: opt.decision && opt.decision.reason },
@@ -69,7 +77,7 @@ function planMemoryWrite(o) {
   if (!target || !target.target_id) return Object.assign(plan, { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_TARGET_NOT_BOUND' });
   // dry-run do BINARIO: le before/after/protect sem gravar (sem --confirm). Prova de que nao haver backup novo.
   const b0 = backupCount();
-  const r = ST.memWrite({ pid: target.components.pid, va: opt.args.va, hex: v.hex, confirm: false });
+  const r = ST.memWrite({ pid: target.components.pid, va: opt.args.va, hex: v.hex, confirm: false, __target: target });
   const b1 = backupCount();
   plan.readback = { ok: !!r.ok, before: r.before || null, after: r.after || null, n: r.n || null, protect: r.protect, error: r.error || null };
   plan.backups_before = b0; plan.backups_after = b1; plan.backup_created = b1 !== b0;
@@ -87,9 +95,10 @@ function executeMemoryWrite(o) {
   const target = opt.target || null;
   const decision = opt.decision || {};
   const requestId = opt.request_id || decision.request_id || null;
-  const v = validateWriteArgs(opt.args);
+  const v = validateWriteArgs(opt.args, { require_alignment: (opt.args && opt.args.require_alignment) === true });
 
-  if (!v.ok) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_ARG_INVALIDO', problems: v.problems, target_touched: false };
+  if (!v.ok) return { ok: false, exit: 3, verdict: 'sem_premissa', error: v.align_error ? 'ERROR_ALINHAMENTO' : 'ERROR_ARG_INVALIDO',
+    problems: v.problems, target_touched: false };
   if (decision.decision !== 'allow') return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_NOT_ALLOWED', decision: decision.decision, denial_code: decision.denial_code || null, target_touched: false };
   if (!target || !target.target_id) return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'POLICY_TARGET_NOT_BOUND', target_touched: false };
   if (decision.target_id && decision.target_id !== target.target_id) {
@@ -104,13 +113,13 @@ function executeMemoryWrite(o) {
   // io injetavel: o teste unitario exercita o pipeline sem escrever em processo nenhum
   const io = opt.io || { read: ST.memRead, write: ST.memWrite };
   // 1. leitura ANTES (fonte do before_sha256; independente do que o binario reporta)
-  const before = io.read({ pid, va: opt.args.va, n: v.bytes });
+  const before = io.read({ pid, va: opt.args.va, n: v.bytes, __target: target });
   if (!before || before.ok === false || !before.hex) {
     return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'ERROR_LEITURA_ANTES',
       motivo: String((before && before.error) || 'sem hex'), target_touched: false };
   }
   // 2. escrita com backup (o binario grava backups/<id>.bin e o ledger dele)
-  const w = io.write({ pid, va: opt.args.va, hex: v.hex, confirm: true });
+  const w = io.write({ pid, va: opt.args.va, hex: v.hex, confirm: true, __target: target });
   const backupOk = !!(w && w.id && w.backup && fs.existsSync(w.backup));
   if (!w || w.ok === false) {
     return { ok: false, exit: 4, verdict: 'falso_positivo', error: 'ERROR_WRITE_FALHOU', write: w, target_touched: false,
@@ -119,8 +128,8 @@ function executeMemoryWrite(o) {
   // 3. backup/undo OBRIGATORIOS: sem eles a escrita nao pode ser considerada segura
   if (!backupOk) {
     const se = recordSideEffect({
-      tool: 'hv_mem_write', effect: 'memory.write', target_id: target.target_id, request_id: requestId,
-      attempt_id: decision.attempt_id || null, address: opt.args.va, bytes: v.bytes,
+      tool: 'hv_mem_write', effect: 'memory.write', target_id: target.target_id, target_kind: (target && target.kind) || null,
+      request_id: requestId, attempt_id: decision.attempt_id || null, address: opt.args.va, bytes: v.bytes,
       before_hex: before.hex, after_hex: w.after || null, undo_token: null, reversible: false, backup: null,
       extra: { backup_missing: true, write_ok: !!w.ok, verified: !!w.verified, mode: decision.mode },
     });
@@ -130,13 +139,13 @@ function executeMemoryWrite(o) {
       applied: true, reversible: false, side_effect_ref: se && se.ref, target_touched: true };
   }
   // 4. leitura DEPOIS
-  const after = io.read({ pid, va: opt.args.va, n: v.bytes });
+  const after = io.read({ pid, va: opt.args.va, n: v.bytes, __target: target });
   const afterHex = after && after.hex ? after.hex : null;
   const matches = !!afterHex && normHex(afterHex) === v.hex;
   // 5. side effect (hashes, nunca conteudo)
   const se = recordSideEffect({
-    tool: 'hv_mem_write', effect: 'memory.write', target_id: target.target_id, request_id: requestId,
-    attempt_id: decision.attempt_id || null, address: opt.args.va, bytes: v.bytes,
+    tool: 'hv_mem_write', effect: 'memory.write', target_id: target.target_id, target_kind: (target && target.kind) || null,
+    request_id: requestId, attempt_id: decision.attempt_id || null, address: opt.args.va, bytes: v.bytes,
     before_hex: before.hex, after_hex: afterHex || w.after || null, undo_token: w.id, reversible: true,
     backup: w.backup, extra: { verified: !!w.verified, post_read_ok: matches, mode: decision.mode,
       policy_audit_ref: decision.audit_ref || null, duration_ms: Date.now() - t0 },
@@ -173,6 +182,7 @@ function undoMemoryWrite(o) {
   }
   const se = recordSideEffect({
     tool: 'hv_mem_undo', effect: 'memory.undo', target_id: (orig && orig.target_id) || (opt.target && opt.target.target_id) || null,
+    target_kind: (orig && orig.target_kind) || (opt.target && opt.target.kind) || null,
     request_id: opt.request_id || null, attempt_id: (opt.decision && opt.decision.attempt_id) || null,
     address: r.va || null, bytes: r.n || null, before_hex: null, after_hex: null, undo_token: id,
     reversible: true, backup: 'C:/hv/backups/' + id + '.bin',
@@ -198,6 +208,7 @@ function recordSideEffect(f) {
     before_sha256: beforeBuf && beforeBuf.length ? sha256Bytes(beforeBuf) : null,
     after_sha256: afterBuf && afterBuf.length ? sha256Bytes(afterBuf) : (x.payload_sha256 || null),
     undo_token: x.undo_token === undefined ? null : x.undo_token,
+    target_kind: x.target_kind || null,
     reversible: !!x.reversible, route_id: x.route_id || null, experiment_id: x.experiment_id || null,
     backup: x.backup || null, ts: Date.now(),
   };
@@ -221,6 +232,7 @@ function genericSideEffect(o) {
   else if (typeof args.url === 'string') { payload = sha256Text(args.url); bytes = Buffer.byteLength(args.url); }
   const rec = recordSideEffect({
     tool: opt.tool, effect: decl.side_effect || 'effect.generic', target_id: (target && target.target_id) || null,
+    target_kind: (target && target.kind) || null,
     request_id: opt.request_id || null, attempt_id: (opt.decision && opt.decision.attempt_id) || null,
     address: args.va || null, bytes, before_hex: null, after_hex: null, payload_sha256: payload,
     undo_token: null, reversible: !!decl.reversible, route_id: null,

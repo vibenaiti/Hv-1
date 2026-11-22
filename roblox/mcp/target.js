@@ -215,10 +215,11 @@ function targetFor(sess, opts) {
   const b = bootId();
   const x = s.exe ? exeSha256(s.exe) : { value: null, available: false, why: 'sessao sem exe' };
   const d = deriveTarget({ machine_id: m.value, boot_id: b.value, pid, base: s.base, build: s.build, exe_sha256: x.value, session_id: s.sid });
+  const kind = o.kind || 'production';   // E4: production (cliente) | bench (bancada) — NUNCA confundidos
   if (!pid) {
     return {
       target_present: false, target_id: null, why: 'sem pid de sessao (cliente fechado ou nunca medido)',
-      identity_complete: false, components: d.components, missing: d.missing,
+      identity_complete: false, components: d.components, missing: d.missing, kind,
     };
   }
   const alive = o.pid_alive === undefined ? pidAlive(pid) : !!o.pid_alive;
@@ -227,6 +228,7 @@ function targetFor(sess, opts) {
   if (!b.value) why.push('boot_id nao medido');
   if (!x.value) why.push('exe_sha256 indisponivel (' + (x.why || '?') + ')');
   const out = Object.assign({}, d, {
+    kind,
     target_present: alive,
     alive,
     exe_path: s.exe || null,   // caminho do binario (fora do canonico: nao entra no target_id)

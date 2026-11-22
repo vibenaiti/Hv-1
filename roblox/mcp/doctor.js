@@ -156,6 +156,10 @@ async function doctor(a) {
   });
   const listener = security.listener;   // ja' no formato de ciclo de vida (state/dead_for_ms/restart)
   const g = gitState();
+  // E4: CIM medido (custo + cache TTL) com impacto EXPLICITO — se cair, inject/driver negam e o doctor
+  // diz exatamente qual evidencia falta (nunca degrada em silencio para ok)
+  let cimField = null;
+  try { cimField = require('./active_runs.js').cimProbe(); } catch (e) { cimField = { ok: false, ms: null, error: String((e && e.message) || e).slice(0, 140), cached: false, ttl_ms: null }; }
 
   const cliente = {
     pid: cpid, base: sess.base || null, build: sess.build || null,
@@ -204,8 +208,18 @@ async function doctor(a) {
         age_ms: c.age_ms, ttl_ms: c.ttl_ms });
     }
   }
+  if (cimField && cimField.ok === false) {
+    v.warnings = (v.warnings || []).concat([{ code: 'CIM_INDISPONIVEL',
+      message: 'CIM nao respondeu (' + String(cimField.error || '?').slice(0, 90) + '): deteccao de suite em voo fica PARTIAL; inject/driver negam',
+      missing_evidence: 'Get-CimInstance (filhos de runs ativos) — evidencia indisponivel' }]);
+    if (v.actions && v.actions.inject && v.actions.inject.state === 'ok') {
+      v.actions.inject = { state: 'degraded', reasons: ['CIM_INDISPONIVEL'],
+        missing_evidence: 'CIM indisponivel: nao ha como medir suite em voo com confianca (inject/driver exigem deteccao full)' };
+    }
+  }
   TEL.emit('policy_decision', { tool: 'hv_doctor', decision: v.verdict, reasons: v.reasons,
     warnings: (v.warnings || []).map((x) => x.code),
+    cim: cimField ? { ok: cimField.ok, ms: cimField.ms, cached: !!cimField.cached } : null,
     actions: Object.keys(v.actions).reduce((acc, k) => { acc[k] = v.actions[k].state; return acc; }, {}) });
 
   return {
@@ -217,6 +231,9 @@ async function doctor(a) {
     listener: Object.assign({ port: lst.port, life: lst.life, health: lst.health, log: lst.log }, listener),
     studio, security, actions: v.actions, warnings: v.warnings, facts: v.facts,
     tree_clean: g.clean, git: g, proximo_passo: nextStep(v.verdict, v.actions, v.warnings, cpid),
+    cim: cimField ? { ok: cimField.ok, ms: cimField.ms, cached: !!cimField.cached, ttl_ms: cimField.ttl_ms,
+      error: cimField.error || null, n_processes: cimField.n_processes || null,
+      impact: cimField.ok ? null : 'inject/driver ficam negados (deteccao de suite em voo partial); mutate leva warning' } : null,
     wall_ms: L.nowMs() - t0,
   };
 }

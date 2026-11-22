@@ -224,6 +224,8 @@ async function run(o) {
     return { ok: false, exit: 3, verdict: 'sem_premissa', error: 'EXP_DRY_RUN', decision: dec,
       motivo: 'modo ' + dec.mode + ' devolveu plano; experimento exige execucao real (mode=bench, dry_run=false)' };
   }
+  // a tentativa CANONICA e' a do experimento: side effects/undo passam a citar ESTE attempt_id
+  dec.attempt_id = aid;
   // lock efetivo = o que a decisao adquiriu (owner = attempt_id)
   const lock = dec.lock && dec.lock.acquired ? { resource: dec.lock.resource, owner: dec.lock.owner, ttl_ms: dec.lock.ttl_ms, expires_at: dec.lock.expires_at } : null;
   if (gated && !lock) {
@@ -270,9 +272,18 @@ async function run(o) {
     AR.start({ run_id: ownRun, resource: 'experiment', command: 'experiment ' + cur.experiment_id + ' -> ' + opt.tool,
       lock_ref: lock ? lock.resource : null, owner: aid, pid: process.pid });
     // 2. EXECUCAO (dispatcher injetado; a politica/dono do lock ja' foram resolvidos aqui)
-    try { result = await DISPATCH(String(opt.tool), opt.args || {}, dec); }
+    // E4: opt.executor permite cenario multi-passo (bancada) mantendo attempt/lock/gates no MESMO lugar.
+    try {
+      if (typeof opt.executor === 'function') {
+        const estep = (t, a2) => DISPATCH(String(t), a2 || {}, dec);
+        result = await opt.executor({ step: estep, attempt_id: aid, decision: dec, target });
+      } else {
+        result = await DISPATCH(String(opt.tool), opt.args || {}, dec);
+      }
+    }
     catch (e) { error = String((e && e.message) || e); result = { ok: false, exit: 1, error }; }
     const seRefs = [];
+    if (result && Array.isArray(result.side_effect_refs)) for (const rr of result.side_effect_refs) if (!seRefs.includes(rr)) seRefs.push(rr);
     const decl = opt.decl || null;
     if (decl && decl.side_effect && result && result.ok !== false && result.side_effect_registered !== true) {
       const se = MUT.genericSideEffect({ tool: String(opt.tool), decl, args: opt.args || {}, target, decision: dec, result, request_id: aid });
@@ -286,7 +297,30 @@ async function run(o) {
       append({ kind: 'attempt', op: 'gate', attempt_id: aid, side_effect_refs: seRefs, post_run_ref: post.gate_id,
         crash_refs: (post.blockers || []).filter((b) => /BUGCHECK|MINIDUMP/.test(b.code)).map((b) => b.code) });
       if (post.verdict !== 'pass') {
-        const crashRefs = (post.blockers || []).filter((b) => /BUGCHECK|MINIDUMP/.test(b.code)).map((b) => b.code);
+        const codes0 = (post.blockers || []).map((b) => b.code);
+        const crashRefs0 = codes0.filter((c2) => /BUGCHECK|MINIDUMP/.test(c2));
+        if (opt.expect_crash === true && codes0.length > 0 && codes0.every((c2) => c2 === 'GATE_CLIENT_DIED') && crashRefs0.length === 0) {
+          // E4 crash SIMULADO: o gate pos viu o processo de BANCADA morto = evidencia ESPERADA.
+          // Nunca e' sucesso: status crash_suspected + quarentena + relatorio.
+          finish('crash_suspected', { side_effect_refs: seRefs, crash_refs: codes0, error: 'CRASH_SIMULADO' });
+          let quar = null;
+          try {
+            const P2 = require('./policy.js');
+            quar = P2.quarantineRecord({ attempt_id: aid, experiment_id: cur.experiment_id, tool: 'hv_bench_exec',
+              target_id: cur.target_id, crash_id: 'bench_crash_' + aid, mechanism: 'bench-crash-simulation',
+              association: 'context', confidence: 'high',
+              evidence: { gate_post: post.gate_id, client_died: true, crash: (result && result.crash) || null },
+              note: 'crash SIMULADO de bancada (deliberado): quarentena para revisao humana; nao e atribuicao de causa' });
+            TEL.emit('crash_quarantine', { action: 'quarantine', tool: 'hv_bench_exec', attempt_id: aid, target_id: cur.target_id, bench: true });
+          } catch (e2) { /* quarentena best-effort; o fato fica no attempt/relatorio */ }
+          setStatus('quarantined', 'refuted', 'CRASH_SIMULADO: GATE_CLIENT_DIED (esperado) — crash_suspected + quarentena',
+            ['hv_bench_report', 'hv_policy op=quarantine_release {attempt_id, justification}']);
+          return { ok: false, exit: 4, verdict: 'crash_suspected', experiment_id: cur.experiment_id,
+            attempt: { attempt_id: aid, status: 'crash_suspected' }, gates: { pre, post }, blockers: post.blockers,
+            crash: (result && result.crash) || { detected: true, mechanism: 'bench-crash-simulation' },
+            quarantined: !!quar, result, target_touched: true };
+        }
+        const crashRefs = crashRefs0;
         finish(post.verdict === 'fail' ? 'crash_suspected' : 'aborted', { error: 'GATE_POST_' + String(post.verdict).toUpperCase(), side_effect_refs: seRefs, crash_refs: crashRefs });
         setStatus(post.verdict === 'fail' ? 'quarantined' : 'aborted', post.verdict === 'fail' ? 'refuted' : 'blocked',
           'GATE_POST_' + String(post.verdict).toUpperCase() + ': ' + (post.blockers || []).map((b) => b.code).join(','),
@@ -294,6 +328,15 @@ async function run(o) {
         return { ok: false, exit: post.verdict === 'fail' ? 4 : 3, verdict: post.verdict === 'fail' ? 'falso_positivo' : 'sem_premissa',
           error: 'GATE_POST_' + String(post.verdict).toUpperCase(), attempt: { attempt_id: aid, status: 'finished' },
           gates: { pre, post }, blockers: post.blockers, result, target_touched: true };
+      }
+    }
+    // E4: fase pos-gates (undo + verificacao de restauracao + encerramento do alvo) — DEPOIS do gate pos.
+    if (typeof opt.afterGate === 'function') {
+      try {
+        const ag = await opt.afterGate({ out: result, step: (t, a2) => DISPATCH(String(t), a2 || {}, dec), attempt_id: aid, target });
+        if (ag && ag.update && result && typeof result === 'object') Object.assign(result, ag.update);
+      } catch (e3) {
+        if (result && typeof result === 'object') { result.after_gate_error = String((e3 && e3.message) || e3).slice(0, 200); }
       }
     }
     const ok = !!(result && result.ok !== false && (result.exit === undefined || result.exit === 0));

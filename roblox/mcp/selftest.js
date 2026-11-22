@@ -47,6 +47,10 @@ const CURADOS = {
   hv_manifest: [{ args: { op: 'inventado' }, expect: /ARG_ENUM/ }],
   hv_listener_restart: [{ args: { port: 0 }, expect: /ARG_TIPO|LISTENER|porta/ }],
   hv_target: [{ args: { target_id: 'tgt_inventado_000000000000' }, expect: /ERROR_TARGET_MISMATCH|ERROR_TARGET_AUSENTE/ }],
+  hv_bench_target: [{ args: { op: 'inventado' }, expect: /ARG_ENUM/ }],
+  hv_bench_scenario: [{ args: { op: 'describe', scenario: 'nao_existe' }, expect: /SCENARIO_DESCONHECIDO/ }],
+  hv_bench_run: [{ args: { scenario: 'nao_existe' }, expect: /SCENARIO_DESCONHECIDO/ }],
+  hv_bench_report: [{ args: { run_id: 'brun_nao_existe_000' }, expect: /BENCH_RUN_DESCONHECIDO/ }],
 };
 
 // caso derivado do schema: garante UM negativo por tool (tool nova incluida).
@@ -421,12 +425,15 @@ async function stage2(a) {
   });
 
   // 8. lock impede a SEGUNDA escrita concorrente no mesmo alvo
+  // (E4: alvo kind=bench — a regra de kind nega mutacao real em producao ANTES de chegar ao lock)
   add('lock_segunda_escrita', async () => {
-    const res = 'target:' + target.target_id;
+    const tb = TG.targetFor({ pid: process.pid, base: '0x7FF000000000', build: 'pe-TESTE-E2', exe: process.execPath, sid: 'SID_E2_LOCK' },
+      { pid_alive: true, kind: 'bench' });
+    const res = 'target:' + tb.target_id;
     const got = LK.acquire(res, { owner: 'req_dono', ttl_ms: 5000, meta: { tool: 'selftest' } });
     try {
       const d = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: '90', dry_run: false }, mode: 'bench',
-        target, request_id: 'req_outro', proof: { age_ms: 10 }, injected: INJ, simulate: false });
+        target: tb, request_id: 'req_outro', proof: { age_ms: 10 }, injected: INJ, simulate: false });
       return { ok: got.ok && d.denial_code === 'POLICY_LOCK_HELD' && d.holder === 'req_dono' && d.remaining_ms > 0,
         got: `lock=${got.ok} ${d.denial_code} holder=${d.holder} rem=${d.remaining_ms}`, want: 'lock=true POLICY_LOCK_HELD holder=req_dono rem>0' };
     } finally { LK.release(res, 'req_dono'); }
@@ -509,10 +516,11 @@ async function stage2(a) {
     const r = await callTool('hv_policy', { op: 'explain', tool: 'hv_mem_write', args: { va, hex: '90', dry_run: false }, mode: 'bench' });
     const afterLock = LK.list().locks.filter((l) => l.resource === res).length;
     const afterSe = L.readAll().filter((r) => r.kind === 'side_effect').length;
-    const okAll = r.executed === false && r.simulated === true && r.decision === 'allow' && r.target_touched === false
+    // E4: com alvo de producao o explain devolve deny (POLICY_TARGET_KIND_FORBIDDEN) — e continua NAO executando.
+    const okAll = r.executed === false && r.simulated === true && ['allow', 'deny'].includes(r.decision) && r.target_touched === false
       && afterLock === beforeLock && afterSe === beforeSe;
-    return { ok: !!okAll, got: `executed=${r.executed} simulated=${r.simulated} decision=${r.decision} locks=${beforeLock}->${afterLock} se=${beforeSe}->${afterSe}`,
-      want: 'executed=false simulated=true decision=allow locks iguais se iguais' };
+    return { ok: !!okAll, got: `executed=${r.executed} simulated=${r.simulated} decision=${r.decision}/${r.denial_code || '-'} locks=${beforeLock}->${afterLock} se=${beforeSe}->${beforeSe}`,
+      want: 'executed=false simulated=true decision=allow|deny locks iguais se iguais' };
   });
 
   // 15. hv_locks NAO libera lock de outro owner
@@ -828,6 +836,273 @@ async function stage3(a) {
   return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out };
 }
 
+// ================================================================ STAGE4 (v1.63 E4)
+// Casos da BANCADA: alvo descartavel (cria/expira/kill), cenarios deterministicos com roundtrip+undo,
+// crash com quarentena, relatorio por evidencia, paridade declarada, modulos/heap honestos e a regra
+// de kind (mutacao real SO' em bench; producao NEGADA). Cada caso compara codigo/campo/efeito medido.
+function stage4Lib() {
+  return { POL: require('./policy.js'), LK: require('./locks.js'), BT: require('./bench_target.js'),
+    BSC: require('./bench_scenario.js'), BENCH: require('./bench_run.js'), PAR: require('./bench_parity.js'),
+    GATE: require('./bench_gate.js'), SURF: require('./surface.js'), MUT: require('./mutate.js') };
+}
+
+async function stage4(a) {
+  const opt = a || {};
+  const { L, TG } = stage1Lib();
+  const { POL, LK, BT, BSC, BENCH, PAR, GATE, SURF } = stage4Lib();
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const cases = [];
+  const add = (id, fn) => cases.push({ id, fn });
+  const shared = { benches: [] };
+  async function benchUp(ttl) {
+    const c = BT.create({ ttl_seconds: ttl || 120 });
+    if (!c.ok) return null;
+    const st = await BT.start({ bench_id: c.bench_id });
+    if (!st.ok) return null;
+    shared.benches.push(c.bench_id);
+    return { bench_id: c.bench_id, target: st.target };
+  }
+  const INJ = { bugcheck: { ok: true, n_recent: 0, latest_age_ms: null }, suites: { n_active: 0, detection: 'full', active: [], compilers: [] } };
+  const fakeProd = TG.targetFor({ pid: process.pid, base: '0x7FF000000000', build: 'pe-PROD-TESTE', exe: process.execPath, sid: 'SID_PROD' }, { pid_alive: true });
+
+  // 1. bench target e' criado e encerrado (via caminho COMPLETO do MCP)
+  add('bench_target_cria_encerra', async () => {
+    const c = await callTool('hv_bench_target', { op: 'create', ttl_seconds: 60, mode: 'bench' });
+    if (!c.ok) return { ok: false, got: 'create: ' + JSON.stringify(c).slice(0, 200), want: 'create ok' };
+    const st = await callTool('hv_bench_target', { op: 'start', bench_id: c.bench_id, mode: 'bench' });
+    if (!st.ok) return { ok: false, got: 'start: ' + JSON.stringify(st).slice(0, 220), want: 'start ok' };
+    shared.benches.push(c.bench_id);
+    const aliveBefore = BT.pidAlive(st.pid);
+    const stop = await callTool('hv_bench_target', { op: 'stop', bench_id: c.bench_id, mode: 'bench' });
+    const aliveAfter = BT.pidAlive(st.pid);
+    const clean = await callTool('hv_bench_target', { op: 'cleanup', bench_id: c.bench_id, mode: 'bench' });
+    const dirGone = !fs.existsSync(c.dir);
+    return { ok: !!(aliveBefore && stop.ok && !aliveAfter && clean.ok && dirGone && /^tgt_[0-9a-f]{24}$/.test(String(st.target_id || ''))),
+      got: `alive ${aliveBefore}->${aliveAfter} stop=${stop.ok} clean=${clean.ok} dir_removido=${dirGone} tid=${st.target_id}`,
+      want: 'alive true->false stop=true clean=true dir=false tid=tgt_<24hex>' };
+  });
+
+  // 2. bench target EXPIRA por timeout (TTL do proprio alvo)
+  add('bench_target_expira_timeout', async () => {
+    const c = BT.create({ ttl_seconds: 5 });
+    if (!c.ok) return { ok: false, got: c.error, want: 'create ok' };
+    const st = await BT.start({ bench_id: c.bench_id });
+    if (!st.ok) return { ok: false, got: st.error, want: 'start ok' };
+    const wd = await BT.waitDeath(c.bench_id, 15000);
+    const state = BT.readState(c.dir) || {};
+    const d = BT.observeDeath({ bench_id: c.bench_id });
+    BT.cleanup({ bench_id: c.bench_id });
+    const exitEv = BT.stateOf(c.bench_id);
+    return { ok: !!(wd.died === true && d.died === true && state.phase === 'ttl-expired' && (exitEv.exit_code === 0 || exitEv.exit_code === null)),
+      got: `died=${wd.died} phase=${state.phase} exit=${exitEv.exit_code}`, want: 'died=true phase=ttl-expired exit=0' };
+  });
+
+  // 3. bench target NUNCA pode ser o cliente Roblox
+  add('bench_nao_e_cliente', () => {
+    const a = BT.assertNotClient({ exe: 'C:/x/RobloxPlayerBeta.exe' });
+    const b = BT.assertNotClient({ pid: 4242, client_pid: 4242 });
+    const ok = a.ok === false && a.code === 'BENCH_TARGET_E_CLIENTE' && b.ok === false && b.code === 'BENCH_TARGET_E_CLIENTE';
+    return { ok, got: `${a.code}/${b.code}`, want: 'BENCH_TARGET_E_CLIENTE nos dois' };
+  });
+
+  // 4. target_id de bancada e' valido, deterministico e kind=bench
+  add('bench_target_id_valido', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const cur = BT.stateOf(up.bench_id);
+    const st = BT.readState(cur.dir);
+    const t1 = BT.targetForState(up.bench_id, cur.dir, st);
+    const t2 = BT.targetForState(up.bench_id, cur.dir, st);
+    const ok = /^tgt_[0-9a-f]{24}$/.test(t1.target_id) && t1.target_id === t2.target_id && t1.identity_complete === true
+      && t1.kind === 'bench' && t1.components.pid === st.pid && t1.components.build === st.build;
+    return { ok, got: `tid=${t1.target_id} det=${t1.target_id === t2.target_id} complete=${t1.identity_complete} kind=${t1.kind} pid=${t1.components.pid}`,
+      want: 'tgt_<24hex> deterministico completo kind=bench pid do state' };
+  });
+
+  // 5. cenario de escrita faz roundtrip + undo (pipeline REAL na bancada, via MCP)
+  add('bench_roundtrip_undo', async () => {
+    const up = await benchUp(120);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const pat = BigInt(up.target.pattern_addr);
+    const va = '0x' + (pat + 16n).toString(16).toUpperCase();
+    const before = await callTool('hv_mem_read', { va, n: 16, bench_id: up.bench_id });
+    const w = await callTool('hv_mem_write', { va, hex: 'b0b1b2b3b4b5b6b7b8b9babbbcbdbebf', confirm: true, dry_run: false, mode: 'bench', bench_id: up.bench_id });
+    const after = await callTool('hv_mem_read', { va, n: 16, bench_id: up.bench_id });
+    const undo = w && w.undo_token ? await callTool('hv_mem_undo', { id: w.undo_token }) : null;
+    const restored = await callTool('hv_mem_read', { va, n: 16, bench_id: up.bench_id });
+    const norm = (h) => String(h || '').replace(/\s+/g, '').toLowerCase();
+    const ok = !!(w && w.ok && w.post_read_ok === true && norm(after.hex) === 'b0b1b2b3b4b5b6b7b8b9babbbcbdbebf'
+      && undo && undo.restored === true && norm(restored.hex) === norm(before.hex) && w.target_kind === 'bench');
+    return { ok, got: `write=${w && w.ok} post=${w && w.post_read_ok} after=${norm(after && after.hex)} undo_restored=${undo && undo.restored} restored=${norm(restored && restored.hex)} antes=${norm(before && before.hex)} kind=${w && w.target_kind}`,
+      want: 'write ok post ok after=padrao undo restaurado restored==antes kind=bench' };
+  });
+
+  // 6. cenario invalido e' recusado
+  add('bench_scenario_invalido', () => {
+    const v = BSC.validate('nao_existe');
+    return { ok: v.ok === false && v.error === 'SCENARIO_DESCONHECIDO' && (v.aceitos || []).length === 8,
+      got: `${v.error} aceitos=${(v.aceitos || []).length}`, want: 'SCENARIO_DESCONHECIDO com 8 aceitos' };
+  });
+
+  // 7. cenario de CRASH gera quarentena + crash_suspected (nunca sucesso)
+  add('bench_crash_quarentena', async () => {
+    const r = await callTool('hv_bench_run', { scenario: 'crash_simulation', ttl_seconds: 60 }, 120000);
+    const q = POL.quarantineState().find((x) => x.active && x.tool === 'hv_bench_exec'
+      && (!r.attempt || x.attempt_id === r.attempt.attempt_id));
+    const okVerdict = r.verdict === 'crash_suspected';
+    const okQuar = !!q;
+    if (q) { try { POL.releaseQuarantine(q.attempt_id, 'quarentena de fixture do selftest E4 (crash simulado), liberada apos o caso', 'selftest'); } catch (e) { /* ok */ } }
+    return { ok: okVerdict && okQuar && r.ok !== true, got: `verdict=${r.verdict} ok=${r.ok} quarantena=${okQuar} attempt=${r.attempt && r.attempt.attempt_id}`,
+      want: 'verdict=crash_suspected ok!=true quarantena=true' };
+  });
+
+  // 8. gate PRE bloqueia com bugcheck recente
+  add('bench_gate_pre_bugcheck', () => {
+    const v = GATE.verdictOf('pre', { target_id: 'tgt_x', target_present: true, proof: { fresh: true }, client: { alive: true },
+      bugchecks: { ok: true, n: 1, refs: ['e'], latest_age_ms: 5 * 60 * 1000, basis: 'measured' }, suites: { n: 0, detection: 'full' } });
+    return { ok: v.verdict === 'blocked' && v.blockers.some((b) => b.code === 'GATE_BUGCHECK_RECENTE'),
+      got: v.verdict + ':' + v.blockers.map((b) => b.code).join(','), want: 'blocked:GATE_BUGCHECK_RECENTE' };
+  });
+
+  // 9. gate POS detecta novo crash
+  add('bench_gate_post_novo_crash', () => {
+    const pre = { client: { alive: true }, minidumps: { ids: [] }, bugchecks: { refs: [] }, boot_id: 'b', exe_sha256: 'x' };
+    const post = { client: { alive: true }, minidumps: { ids: ['novo.dmp'] }, bugchecks: { refs: ['ev'] }, boot_id: 'b', exe_sha256: 'x' };
+    const v = GATE.verdictOf('post', pre, post);
+    return { ok: v.verdict === 'fail' && v.blockers.some((b) => b.code === 'GATE_NEW_MINIDUMP') && v.blockers.some((b) => b.code === 'GATE_NEW_BUGCHECK'),
+      got: v.verdict + ':' + v.blockers.map((b) => b.code).join(','), want: 'fail:GATE_NEW_MINIDUMP,GATE_NEW_BUGCHECK' };
+  });
+
+  // 10. relatorio NAO permite passed sem undo verificado (fixture de evidencia + controle positivo)
+  add('bench_report_sem_undo_nao_passa', () => {
+    const eid = 'exp_sel_' + Date.now().toString(16);
+    const aid = 'att_sel_' + Date.now().toString(16);
+    const rid = 'brun_sel_' + Date.now().toString(16);
+    const tgid = 'tgt_' + 'b'.repeat(24);
+    fs.mkdirSync(path.dirname(BENCH.RUNS), { recursive: true });
+    fs.appendFileSync(BENCH.RUNS, JSON.stringify({ kind: 'bench_run', run_id: rid, scenario: 'memory_write_roundtrip', risk: 'mutate',
+      reversible: true, bench_id: 'bench_sel_fix', pid: 1234, target_id: tgid, experiment_id: eid, attempt_id: aid,
+      result: { verdict: 'ok', result: { ok: true, expected: {}, observed: {}, side_effect_refs: [] } }, at: new Date().toISOString(), ts: Date.now() }) + '\n');
+    L.append({ kind: 'side_effect', tool: 'hv_mem_write', effect: 'memory.write', target_id: tgid, target_kind: 'bench',
+      attempt_id: aid, undo_token: 'tok_sel', reversible: true, before_sha256: 'a', after_sha256: 'b', ts: Date.now(),
+      fixture: true, request_id: 'req_sel_fix', address: '0x1000', bytes: 16, route_id: null, experiment_id: null, backup: null });
+    fs.appendFileSync(GATE.FILE, JSON.stringify({ kind: 'gate', gate_id: 'gate_sel_pre_' + aid, phase: 'pre', experiment_id: eid, attempt_id: aid,
+      target_id: tgid, target_kind: 'bench', verdict: 'pass', blockers: [], captured: { target_kind: 'bench' }, ts: Date.now() }) + '\n');
+    fs.appendFileSync(GATE.FILE, JSON.stringify({ kind: 'gate', gate_id: 'gate_sel_post_' + aid, phase: 'post', experiment_id: eid, attempt_id: aid,
+      target_id: tgid, target_kind: 'bench', verdict: 'pass', blockers: [], deltas: {}, captured: { target_kind: 'bench' }, ts: Date.now() }) + '\n');
+    const r1 = BENCH.report({ experiment_id: eid });
+    const semUndo = r1.verdict !== 'passed' && r1.evidence && r1.evidence.undo_restored !== true;
+    const rid2 = rid + 'b';
+    fs.appendFileSync(BENCH.RUNS, JSON.stringify({ kind: 'bench_run', run_id: rid2, scenario: 'memory_write_roundtrip', risk: 'mutate',
+      reversible: true, bench_id: 'bench_sel_fix', pid: 1234, target_id: tgid, experiment_id: eid + 'b', attempt_id: aid + 'b',
+      result: { verdict: 'ok', result: { ok: true, expected: {}, observed: {}, side_effect_refs: [],
+        undo: { executed: true, restored: true, verified: true } } }, at: new Date().toISOString(), ts: Date.now() }) + '\n');
+    fs.appendFileSync(GATE.FILE, JSON.stringify({ kind: 'gate', gate_id: 'gate_sel2_pre_' + aid, phase: 'pre', experiment_id: eid + 'b', attempt_id: aid + 'b',
+      target_id: tgid, target_kind: 'bench', verdict: 'pass', blockers: [], captured: { target_kind: 'bench' }, ts: Date.now() }) + '\n');
+    fs.appendFileSync(GATE.FILE, JSON.stringify({ kind: 'gate', gate_id: 'gate_sel2_post_' + aid, phase: 'post', experiment_id: eid + 'b', attempt_id: aid + 'b',
+      target_id: tgid, target_kind: 'bench', verdict: 'pass', blockers: [], deltas: {}, captured: { target_kind: 'bench' }, ts: Date.now() }) + '\n');
+    const r2 = BENCH.report({ experiment_id: eid + 'b' });
+    const comUndo = r2.verdict === 'passed';
+    return { ok: semUndo && comUndo, got: `sem_undo=${r1.verdict} com_undo=${r2.verdict}`,
+      want: 'sem_undo!=passed (failed) com_undo=passed (controle)' };
+  });
+
+  // 11. paridade detecta gap (declarado, nunca silencioso) + decide real nos dois kinds
+  add('bench_paridade_gaps', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const par = await PAR.runAsync({ bench_target: up.target, prod_target: fakeProd });
+    const gaps = (par.parity_gaps || []).map((g) => g.code);
+    const ok = par.ok === true && gaps.includes('PROD_MUTATION_FORBIDDEN') && gaps.includes('BENCH_CRASH_EVIDENCE_USERMODE')
+      && (par.checks || []).some((c) => c.id === 'policy_real_bench_allow' && c.ok === true)
+      && (par.checks || []).some((c) => c.id === 'policy_real_prod_deny' && c.ok === true)
+      && (par.checks || []).every((c) => c.ok !== false);
+    return { ok, got: `ok=${par.ok} gaps=${gaps.join(',')} checks_fail=${(par.checks || []).filter((c) => c.ok === false).map((c) => c.id).join(',') || 'nenhum'}`,
+      want: 'ok=true gaps inclui PROD_MUTATION_FORBIDDEN+BENCH_CRASH_EVIDENCE_USERMODE; bench allow; prod deny' };
+  });
+
+  // 12. modulo sem hash e' unverified/unavailable COM explicacao (nunca null seco)
+  add('bench_modulo_sem_hash', () => {
+    const en = SURF.enrichModules([
+      { name: 'sem_path.dll', base: '0x1', size: 4096, path: null },
+      { name: 'arquivo_morto.dll', base: '0x2', size: 4096, path: 'C:/nao/existe.dll' }]);
+    const m1 = en.modules[0], m2 = en.modules[1];
+    const ok = m1.signed === 'unavailable' && m1.hash === null && !!m1.signed_basis
+      && m2.signed === 'unverified' && m2.hash === null && !!m2.hash_why;
+    return { ok, got: `m1=${m1.signed}/${m1.hash}/${String(m1.signed_basis).slice(0, 30)} m2=${m2.signed}/${m2.hash}/${String(m2.hash_why).slice(0, 40)}`,
+      want: 'sem path=unavailable com basis; path morto=unverified com hash_why' };
+  });
+
+  // 13. heap e' identificado como PROXY (method=virtual_query_proxy; nunca HeapWalk)
+  add('bench_heap_e_proxy', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const sf = await callTool('hv_surface', { max_regions: 5, bench_id: up.bench_id }, 120000);
+    const hp = sf.heap_proxy || {};
+    const ok = hp.method === 'virtual_query_proxy' && /NAO e HeapWalk/i.test(String(hp.note || '')) && hp.regions >= 0;
+    return { ok, got: `method=${hp.method} regions=${hp.regions} bytes=${hp.private_commit_rw_bytes}`, want: 'method=virtual_query_proxy com regions/bytes e nota NAO HeapWalk' };
+  });
+
+  // 14. lista parcial de modulos e' MARCADA como parcial (nunca completa)
+  add('bench_lista_parcial_marcada', () => {
+    const mods = SURF.modulesOf(4242, { ok: true, modules: [{ name: 'a.dll', base: '0x1', size: 1, path: null }],
+      modules_total: 3000, modules_returned: 1, modules_truncated: true });
+    const ok = mods.truncated === true && mods.total === 3000 && mods.returned === 1 && !!mods.truncation_reason;
+    return { ok, got: `trunc=${mods.truncated} total=${mods.total} ret=${mods.returned} motivo=${!!mods.truncation_reason}`,
+      want: 'truncated=true total=3000 returned=1 truncation_reason presente' };
+  });
+
+  // 15. segundo experimento no MESMO alvo continua bloqueado por lock
+  add('bench_lock_segundo_bloqueia', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const res = 'target:' + up.target.target_id;
+    const got = LK.acquire(res, { owner: 'att_dono_e4', ttl_ms: 5000 });
+    try {
+      const d = await POL.decide({ tool: 'hv_bench_exec', args: { scenario: 'memory_write_roundtrip' }, mode: 'bench', target: up.target,
+        request_id: 'req_e4_lk', proof: { age_ms: 10 },
+        injected: Object.assign({ binary: { value: up.target.components.exe_sha256, source: 'inj' } }, INJ) });
+      return { ok: got.ok && d.denial_code === 'POLICY_LOCK_HELD' && d.holder === 'att_dono_e4', got: `lock=${got.ok} ${d.denial_code} holder=${d.holder}`, want: 'lock=true POLICY_LOCK_HELD holder=att_dono_e4' };
+    } finally { LK.release(res, 'att_dono_e4'); }
+  });
+
+  // 16. politica impede mutacao real em alvo de PRODUCAO (e permite na bancada)
+  add('bench_kind_rule', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const dProd = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, mode: 'bench', target: fakeProd,
+      request_id: 'req_e4_prod', proof: { age_ms: 10 }, simulate: true,
+      injected: Object.assign({ binary: { value: fakeProd.components.exe_sha256, source: 'inj' } }, INJ) });
+    const dBench = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, mode: 'bench', target: up.target,
+      request_id: 'req_e4_bench', proof: { age_ms: 10 }, simulate: true,
+      injected: Object.assign({ binary: { value: up.target.components.exe_sha256, source: 'inj' } }, INJ) });
+    const ok = dProd.denial_code === 'POLICY_TARGET_KIND_FORBIDDEN' && dProd.kind === 'production'
+      && dBench.decision === 'allow' && dBench.target_id === up.target.target_id;
+    return { ok, got: `prod=${dProd.denial_code || dProd.decision}(${dProd.kind}) bench=${dBench.decision} tid=${dBench.target_id === up.target.target_id}`,
+      want: 'prod=POLICY_TARGET_KIND_FORBIDDEN(production) bench=allow tid ok' };
+  });
+
+  const out = [];
+  for (const c of cases) {
+    let r;
+    try { r = await c.fn(); } catch (e) { r = { ok: false, got: 'EXCEPTION: ' + String((e && e.message) || e), want: 'sem exception + contrato' }; }
+    out.push({ id: c.id, ok: !!r.ok, skipped: !!r.skipped, got: r.got, want: r.want });
+  }
+  // teardown: encerra e limpa qualquer bancada que ficou de pe
+  const teardown = [];
+  for (const bid of shared.benches) {
+    const b = BT.stateOf(bid);
+    if (b && b.pid && BT.pidAlive(b.pid)) { try { BT.stop({ bench_id: bid }); } catch (e) { /* ok */ } }
+    try { BT.cleanup({ bench_id: bid }); } catch (e) { /* ok */ }
+    const b2 = BT.stateOf(bid);
+    teardown.push({ bench_id: bid, alive: !!(b2 && b2.pid && BT.pidAlive(b2.pid)) });
+  }
+  const fail = out.filter((x) => !x.ok && !x.skipped);
+  const skipped = out.filter((x) => x.skipped);
+  return { ok: fail.length === 0, n: out.length, pass: out.length - fail.length - skipped.length, fail, skipped, cases: out, teardown };
+}
+
 async function run(a) {
   const opt = a || {};
   if (!TOOLS || !callTool) return { ok: false, exit: 5, verdict: 'instrumento_invalido', error: 'SELFTEST_SEM_BIND' };
@@ -873,7 +1148,12 @@ async function run(a) {
   try { s3 = await stage3(opt); } catch (e) {
     s3 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage3_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
   }
-  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok && s3.ok;
+  // v1.63 E4: stage4 SEMPRE roda (bancada e' gate, nao opcao)
+  let s4;
+  try { s4 = await stage4(opt); } catch (e) {
+    s4 = { ok: false, n: 0, pass: 0, fail: [{ id: 'stage4_exception', got: String((e && e.message) || e), want: 'sem exception' }], skipped: [] };
+  }
+  const ok = posFail.length === 0 && negFail.length === 0 && semCaso.length === 0 && s1.ok && s2.ok && s3.ok && s4.ok;
   return {
     ok, exit: ok ? 0 : 4, verdict: ok ? 'ok' : 'falso_positivo', tool: 'hv_selftest',
     n_tools: TOOLS.length, n_casos_negativos: cases.length, n_curados: cases.filter((c) => c.how === 'curado').length,
@@ -882,8 +1162,9 @@ async function run(a) {
     stage1: { ok: s1.ok, n: s1.n, pass: s1.pass, fail: s1.fail, skipped: s1.skipped || null },
     stage2: { ok: s2.ok, n: s2.n, pass: s2.pass, fail: s2.fail, skipped: (s2.skipped || []).map((x) => x.id) },
     stage3: { ok: s3.ok, n: s3.n, pass: s3.pass, fail: s3.fail, skipped: (s3.skipped || []).map((x) => x.id) },
-    versao: '2.8.0',
+    stage4: { ok: s4.ok, n: s4.n, pass: s4.pass, fail: s4.fail, skipped: (s4.skipped || []).map((x) => x.id), teardown: s4.teardown || [] },
+    versao: '2.9.0',
   };
 }
 
-module.exports = { bind, run, stage1, stage2, stage3, CURADOS, derived, fakeTarget, proofFor };
+module.exports = { bind, run, stage1, stage2, stage3, stage4, CURADOS, derived, fakeTarget, proofFor };

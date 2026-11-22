@@ -110,10 +110,11 @@ function proofOf(components, ts) {
   ck('hv_manifest op=check: cobre todos os modulos', String(hm.checks && hm.checks.n_manifest), String(diskJs.length));
   for (const n of ['hv_doctor', 'hv_route_ledger', 'hv_place_run', 'hv_place_clean', 'hv_listener', 'hv_ui_delta',
     'hv_verify', 'hv_release', 'hv_selftest', 'hv_where', 'hv_see', 'hv_look', 'hv_poke', 'hv_run', 'hv_grab', 'hv_ps',
-    'hv_target', 'hv_crash_analyze', 'hv_listener_restart', 'hv_manifest', 'hv_telemetry']) {
+    'hv_target', 'hv_crash_analyze', 'hv_listener_restart', 'hv_manifest', 'hv_telemetry',
+    'hv_bench_target', 'hv_bench_scenario', 'hv_bench_run', 'hv_bench_report']) {
     if (!names.includes(n)) { F++; console.log('FAIL tool ausente: ' + n); }
   }
-  ck('tools/list >= 66', names.length >= 66, true);
+  ck('tools/list >= 75 (E4: +4 de bancada)', names.length >= 75, true);
   ck('toda tool declara target_id no schema', list.filter((t) => !(t.inputSchema.properties || {}).target_id).length, 0);
 
   // negativo do manifesto: modulo novo e hash divergente (fixtures em temp dir)
@@ -147,6 +148,10 @@ function proofOf(components, ts) {
   ck('selftest: stage3 >= 18 casos obrigatorios', (st.stage3 && st.stage3.n) >= 18, true);
   ck('selftest: stage3 falhas', ((st.stage3 && st.stage3.fail) || []).length, 0);
   ck('selftest: stage3 sem skip', ((st.stage3 && st.stage3.skipped) || []).length, 0);
+  ck('selftest: stage4 ok (bancada)', st.stage4 && st.stage4.ok, true);
+  ck('selftest: stage4 >= 16 casos obrigatorios', (st.stage4 && st.stage4.n) >= 16, true);
+  ck('selftest: stage4 falhas', ((st.stage4 && st.stage4.fail) || []).length, 0);
+  ck('selftest: stage4 sem skip', ((st.stage4 && st.stage4.skipped) || []).length, 0);
 
   console.log('== D1 ledger de rejeicao ==');
   const before = fs.existsSync(LEDGER) ? fs.readFileSync(LEDGER, 'utf8').split('\n').length : 0;
@@ -340,7 +345,9 @@ function proofOf(components, ts) {
 
   console.log('== E2 politica de execucao (contrato + dry-run + locks) ==');
   const polList = await call('hv_policy', { op: 'list' });
-  ck('hv_policy: contrato de TODAS as tools', polList.n_tools, names.length);
+  // E4: hv_bench_exec e' declaracao INTERNA (executor de cenario, disparado por hv_bench_run) — por isso +1
+  ck('hv_policy: contrato cobre TODAS as tools (+1 interna de bancada)', polList.n_tools, names.length + 1);
+  ck('hv_policy: interna de bancada declarada', (polList.tools || []).some((t) => t.tool === 'hv_bench_exec' && t.risk === 'mutate'), true);
   const noDecl = names.filter((n) => !(polList.tools || []).some((t) => t.tool === n));
   ck('politica: tool sem declaracao', noDecl.length, 0);
   const polRisks = [...new Set((polList.tools || []).map((t) => t.risk))].sort();
@@ -456,7 +463,7 @@ function proofOf(components, ts) {
     (sf.regions || []).filter((r) => r.base && r.size > 0 && r.state && r.protect && r.type).length, (sf.regions || []).length);
   ck('hv_surface: regioes medidas (>100)', sf.regions_total > 100, true);
   ck('hv_surface: modulos medidos (>10)', (sf.modules || []).length > 10, true);
-  ck('hv_surface: heap com regions/bytes', !!(sf.heap && sf.heap.regions >= 0 && sf.heap.committed_bytes >= 0), true);
+  ck('hv_surface: heap_proxy explicito (proxy, NAO HeapWalk)', !!(sf.heap_proxy && sf.heap_proxy.regions >= 0 && sf.heap_proxy.private_commit_rw_bytes >= 0 && sf.heap_proxy.method === 'virtual_query_proxy'), true);
   ck('hv_surface: lista writable+executable', Array.isArray(sf.writable_executable), true);
   // --- hv_experiment: create sem target -> erro nomeado
   const exSem = await call('hv_experiment', { op: 'create' });
@@ -547,6 +554,62 @@ function proofOf(components, ts) {
   ck('attempts orfaos: reap fecha todos', EXM.orphans().length, 0);
   ck('attempts orfaos: reap reportou quantos fechou', typeof reaped.n, 'number');
 
+  console.log('== E4 bancada (alvo descartavel, cenarios, relatorio, paridade) ==');
+  ck('tools: 4 tools de bancada presentes', ['hv_bench_target', 'hv_bench_scenario', 'hv_bench_run', 'hv_bench_report'].filter((n) => names.includes(n)).length, 4);
+  const bsc = await call('hv_bench_scenario', { op: 'list' });
+  ck('bench_scenario: 8 cenarios deterministicos', bsc.n, 8);
+  const BTg = require(path.join(MCPDIR, 'bench_target.js'));
+  const guard = BTg.assertNotClient({ exe: 'C:/x/RobloxPlayerBeta.exe' });
+  ck('bench_target: cliente Roblox NUNCA e alvo de bancada', guard.code, 'BENCH_TARGET_E_CLIENTE');
+  const bl = await call('hv_bench_target', { op: 'list' });
+  ck('bench_target list: responde com n medido', typeof bl.n, 'number');
+  const br = await call('hv_bench_run', { scenario: 'memory_write_roundtrip' }, 300000);
+  ck('bench_run roundtrip: verdict ok', br.verdict, 'ok');
+  ck('bench_run roundtrip: undo executado + restaurado', `${br.undo && br.undo.executed}/${br.undo && br.undo.restored}`, 'true/true');
+  ck('bench_run roundtrip: gates pre+pos pass', `${br.gates && br.gates.pre && br.gates.pre.verdict}/${br.gates && br.gates.post && br.gates.post.verdict}`, 'pass/pass');
+  ck('bench_run roundtrip: alvo encerrado e limpo', `${br.target_lifecycle && br.target_lifecycle.stopped}/${br.target_lifecycle && br.target_lifecycle.cleaned}`, 'true/true');
+  const brep = await call('hv_bench_report', { run_id: br.run_id });
+  ck('bench_report: verdict passed com evidencia completa', brep.verdict, 'passed');
+  ck('bench_report: evidencias pre/exec/pos/undo verificadas', `${brep.evidence && brep.evidence.gates_pass}/${brep.evidence && brep.evidence.undo_restored}`, 'true/true');
+  ck('bench_report: separa expected/observed/delta', !!(brep.expected && brep.observed && brep.delta), true);
+  ck('bench_report: side effects marcados target_kind=bench', (brep.side_effects || []).length >= 1 && (brep.side_effects || []).every((x) => x.target_kind === 'bench'), true);
+  ck('bench_report: paridade com gap declarado (nunca silencioso)', ((brep.parity && brep.parity.parity_gaps) || []).some((g) => g.code === 'PROD_MUTATION_FORBIDDEN' && g.declared === true), true);
+  // gate de bancada registra target_kind
+  let gateRecs = [];
+  try { gateRecs = fs.readFileSync('C:/hv/hv2mcp-gates.jsonl', 'utf8').split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { gateRecs = []; }
+  const gpreB = gateRecs.find((g) => g.gate_id === (br.gates && br.gates.pre && br.gates.pre.gate_id));
+  ck('bench gate: registra target_kind=bench', gpreB && gpreB.captured && gpreB.captured.target_kind, 'bench');
+  // crash simulado: crash_suspected + quarentena + relatorio (NUNCA sucesso)
+  const bc = await call('hv_bench_run', { scenario: 'crash_simulation' }, 300000);
+  ck('bench_run crash: verdict crash_suspected (nunca sucesso)', bc.verdict, 'crash_suspected');
+  ck('bench_run crash: detectado com exit code medido', !!(bc.crash && bc.crash.detected === true && typeof bc.crash.exit_code === 'number'), true);
+  ck('bench_run crash: quarentena registrada', bc.quarantined, true);
+  const bcrep = await call('hv_bench_report', { run_id: bc.run_id });
+  ck('bench_report crash: verdict crash_suspected', bcrep.verdict, 'crash_suspected');
+  ck('bench_report crash: crash.detected com fase/exit', !!(bcrep.crash && bcrep.crash.detected === true && bcrep.crash.phase === 'crash-begin'), true);
+  const ql2 = await call('hv_policy', { op: 'quarantine_list' });
+  const qAct = (ql2.quarantines || []).find((q) => q.active && q.attempt_id === (bc.attempt && bc.attempt.attempt_id));
+  ck('bench crash: quarentena ativa na lista', !!qAct, true);
+  if (qAct) {
+    const rel = await call('hv_policy', { op: 'quarantine_release', attempt_id: qAct.attempt_id, justification: 'gate mcpgate E4: crash simulado de bancada, liberado apos verificacao' });
+    ck('bench crash: quarentena liberavel com justificativa', rel.ok, true);
+  }
+  // mutacao real em PRODUCAO negada (e dry-run continua permitido)
+  if (pva) {
+    const prodDeny = await call('hv_mem_write', { va: pva, hex: '90', dry_run: false, confirm: true, mode: 'bench' });
+    ck('E4: mutacao real em producao NEGADA por kind', prodDeny.error, 'POLICY_TARGET_KIND_FORBIDDEN');
+    ck('E4: negacao por kind nao tocou o alvo', prodDeny.target_touched, false);
+    const prodDry = await call('hv_mem_write', { va: pva, hex: '90' });
+    ck('E4: dry-run em producao continua permitido (plano)', prodDry.dry_run, true);
+  } else sk('E4 prod deny: sem alvo vivo (regra coberta no stage4 com alvo sintetico)');
+  // modulos/heap honestos na superficie do alvo vivo
+  if (hasTarget) {
+    const sf2 = await call('hv_surface', { max_regions: 5 }, 180000);
+    ck('E4 superficie: modulos com total/retornado/truncamento', typeof sf2.modules_total === 'number' && typeof sf2.modules_n === 'number' && 'modules_truncated' in sf2, true);
+    ck('E4 superficie: signed distinguivel (unverified/unavailable/verified/invalid)', (sf2.modules || []).length === 0 || (sf2.modules || []).every((m) => ['unverified', 'unavailable', 'verified', 'invalid'].includes(String(m.signed))), true);
+  } else sk('E4 superficie modulos: sem alvo vivo');
+  ck('E4 doctor: CIM medido com custo + TTL (impacto explicito se cair)', !!(doc.cim && doc.cim.ok !== undefined && doc.cim.ttl_ms !== undefined), true);
+
   console.log('== E1 hv_crash_analyze ==');
   const cr = await call('hv_crash_analyze', { since_min: 43200, kd_timeout_ms: 90000 }, 300000);
   ck('crash_analyze: analysis_status em {ok,partial,unavailable}', ['ok', 'partial', 'unavailable'].includes(cr.analysis_status), true);
@@ -570,7 +633,9 @@ function proofOf(components, ts) {
   // da rodada) — perguntar por tipo e' deterministico e pequeno o bastante para nao virar spill.
   const wantKinds = ['tool_invocation', 'proof_validation', 'target_mismatch', 'crash_analysis', 'listener_lifecycle', 'manifest_verify', 'policy_decision', 'cache_staleness',
     'dry_run', 'lock_acquire', 'lock_release', 'side_effect', 'undo', 'binary_hash', 'rate_limit', 'crash_quarantine',
-    'experiment', 'bench_gate', 'deprecation'];
+    'experiment', 'bench_gate', 'deprecation',
+    'bench_target_create', 'bench_target_start', 'bench_target_stop', 'bench_target_cleanup', 'bench_scenario_start',
+    'bench_scenario_complete', 'bench_run_start', 'bench_run_complete', 'bench_report_generated', 'parity_gap_detected'];
   const byKind = {};
   for (const k of wantKinds) {
     const r = await call('hv_telemetry', { kind: k, tail: 20 });

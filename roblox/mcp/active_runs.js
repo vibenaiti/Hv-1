@@ -94,14 +94,18 @@ function active() {
   return { active: out.filter((r) => r.pid_alive), stale: out.filter((r) => !r.pid_alive) };
 }
 
-// CIM: filhos dos pids registrados (uma chamada, cache 5 s). Falha -> detection partial.
+// CIM: filhos dos pids registrados (uma chamada, cache curto com TTL DECLARADO). Falha -> detection partial.
+// E4: o custo e' MEDIDO (ms) e o cache tem TTL configuravel; o consumidor (doctor/policy) explica a
+// evidencia que falta quando o CIM cai — nunca degrada em silencio para ok.
+const CIM_TTL_MS = Number(process.env.HV2_CIM_TTL_MS || 5000);
 let CIM_CACHE = { at: 0, value: null };
-function childrenOf(pids) {
-  const want = (pids || []).filter((p) => Number.isFinite(Number(p)) && Number(p) > 0);
-  if (!want.length) return { ok: true, children: [], skipped: 'sem pid registrado' };
-  if (CIM_CACHE.value && nowMs() - CIM_CACHE.at < 5000) {
-    return { ok: CIM_CACHE.value.ok, children: CIM_CACHE.value.children.filter((c) => want.includes(Number(c.parent))), error: CIM_CACHE.value.error };
+function cimQuery(o) {
+  const opt = o || {};
+  if (CIM_CACHE.value && (nowMs() - CIM_CACHE.at) < CIM_TTL_MS && opt.force !== true) {
+    return { ok: CIM_CACHE.value.ok, children: CIM_CACHE.value.children, error: CIM_CACHE.value.error,
+      ms: 0, cached: true, ttl_ms: CIM_TTL_MS, n: CIM_CACHE.value.children.length };
   }
+  const t0 = nowMs();
   try {
     const ps = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name | ConvertTo-Json -Compress';
     const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps],
@@ -111,12 +115,23 @@ function childrenOf(pids) {
     if (txt) { const j = JSON.parse(txt); arr = Array.isArray(j) ? j : [j]; }
     const value = { ok: true, children: arr.map((p) => ({ pid: p.ProcessId, parent: p.ParentProcessId, name: p.Name })), error: null };
     CIM_CACHE = { at: nowMs(), value };
-    return { ok: true, children: value.children.filter((c) => want.includes(Number(c.parent))), error: null };
+    return { ok: true, children: value.children, error: null, ms: nowMs() - t0, cached: false, ttl_ms: CIM_TTL_MS, n: value.children.length };
   } catch (e) {
     const value = { ok: false, children: [], error: String((e && e.message) || e).slice(0, 160) };
     CIM_CACHE = { at: nowMs(), value };
-    return value;
+    return { ok: false, children: [], error: value.error, ms: nowMs() - t0, cached: false, ttl_ms: CIM_TTL_MS, n: 0 };
   }
+}
+// cimProbe(): mede CUSTO/estado do CIM mesmo sem runs registrados (evidencia para o doctor)
+function cimProbe(o) { const q = cimQuery(o); return { ok: q.ok, ms: q.ms, cached: !!q.cached, ttl_ms: q.ttl_ms, error: q.error || null, n_processes: q.n || null }; }
+function childrenOf(pids, o) {
+  const want = (pids || []).filter((p) => Number.isFinite(Number(p)) && Number(p) > 0);
+  if (!want.length) {
+    if (o && o.probe === true) { const q = cimProbe(o); return { ok: q.ok, children: [], error: q.error, ms: q.ms, cached: q.cached, ttl_ms: q.ttl_ms, probed: true }; }
+    return { ok: true, children: [], skipped: 'sem pid registrado', ms: 0, cached: true, ttl_ms: CIM_TTL_MS };
+  }
+  const q = cimQuery(o);
+  return { ok: q.ok, children: q.children.filter((c) => want.includes(Number(c.parent))), error: q.error, ms: q.ms, cached: q.cached, ttl_ms: q.ttl_ms };
 }
 
 const LK = require('./locks.js');
@@ -140,10 +155,15 @@ function detect(o) {
   const detection = ch.ok ? 'full' : 'partial';
   return {
     ok: true, detection,
+    partial_reason: ch.ok ? null : 'CIM indisponivel: nao foi possivel verificar filhos dos runs registrados',
     n_active: runs.length, active: runs, stale: reg.stale.map((r) => ({ run_id: r.run_id, pid: r.pid, resource: r.resource, age_ms: r.age_ms })),
-    compilers, children: ch.children, sources: { registry: 'ok', compilers: 'tasklist', cim: ch.ok ? 'ok' : 'unavailable:' + ch.error },
+    compilers, children: ch.children,
+    cim: { ok: ch.ok, ms: ch.ms === undefined ? null : ch.ms, cached: !!ch.cached, ttl_ms: ch.ttl_ms || CIM_TTL_MS,
+      error: ch.error || null,
+      impact: ch.ok ? null : 'deteccao partial: inject/driver ficam NEGADOS (POLICY_SUITE_DETECTION_UNCERTAIN); mutate leva warning' },
+    sources: { registry: 'ok', compilers: 'tasklist', cim: ch.ok ? 'ok' : 'unavailable:' + ch.error },
     ms: nowMs() - t0,
   };
 }
 
-module.exports = { FILE, start, finish, stateOf, all, active, detect, childrenOf, newRunId, readAll, COMPILERS };
+module.exports = { FILE, CIM_TTL_MS, start, finish, stateOf, all, active, detect, childrenOf, cimQuery, cimProbe, newRunId, readAll, COMPILERS };
