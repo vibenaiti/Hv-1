@@ -1,8 +1,8 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-22T01:16:45.170Z",
- "root": "mcp",
+ "generated_at": "2026-11-22T02:12:09.089Z",
+ "root": "hv2mcp",
  "server_version": "2.9.0",
  "count": 30,
  "files": [
@@ -42,8 +42,8 @@
   },
   {
    "path": "bench_parity.js",
-   "sha256": "00a55161300218ab389535933510bd8391751be2367d5e9dd535b0bcb407f639",
-   "bytes": 8379,
+   "sha256": "988a6d113e0bfb479b55f643e689253ecec27b1539f1176ec1f92b3b9bc15e4a",
+   "bytes": 8724,
    "version": "2.9.0",
    "deps": [
     "./ledger.js",
@@ -58,8 +58,8 @@
   },
   {
    "path": "bench_run.js",
-   "sha256": "8ed0f5035145b5cf9493ce7183c4bb5df071ce52fe8a20bb4b11ef78e30a394f",
-   "bytes": 16519,
+   "sha256": "995d4cbf36f960a470820710f8d4b926c3ecaca1e1b1a5e3c0a57984d7ff8965",
+   "bytes": 16603,
    "version": "2.9.0",
    "deps": [
     "./bench_gate.js",
@@ -92,8 +92,8 @@
   },
   {
    "path": "bench_target.js",
-   "sha256": "672c7ef29c5bf336196322e259e64edf8dc1d81ad88d2c3fc2f5ab8bfdf43b7a",
-   "bytes": 19690,
+   "sha256": "542558cc92304df32c0d97a09a4d4859cb456fe24e16ad7f7779badf8d3c74f4",
+   "bytes": 19928,
    "version": "2.9.0",
    "deps": [
     "./modules.js",
@@ -244,8 +244,8 @@
   },
   {
    "path": "mcpgate.js",
-   "sha256": "ab769497172c88ba6773f17cdf5decc2194a525796c3675cd515977420104dfa",
-   "bytes": 55033,
+   "sha256": "35c60b6f819f68bedd1e1c5b362872ed670cf6e44b0291f58b9e08e585aed671",
+   "bytes": 55811,
    "version": "2.9.0",
    "deps": [],
    "external": [
@@ -308,8 +308,8 @@
   },
   {
    "path": "policy.js",
-   "sha256": "34796cb1fac1ae3196da76da40dd131d6bcd69d273ccdd1f35e41df761ac6fbb",
-   "bytes": 57497,
+   "sha256": "b4e08d6535aea28909a0247b8e9da3ac1e07a23c7ea1e4771acb8b6626aec75f",
+   "bytes": 57837,
    "version": "2.9.0",
    "deps": [
     "./active_runs.js",
@@ -345,8 +345,8 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "9ee0227718e47f268182671d10f67f6cb99a0239a6539058c970bfedb24244df",
-   "bytes": 79666,
+   "sha256": "4385eeb257dc56c4870e30fc5c8b00d09dcd7578bc9b356117a3502ddd42d4de",
+   "bytes": 85979,
    "version": "2.9.0",
    "deps": [
     "./active_runs.js",
@@ -378,8 +378,8 @@
   },
   {
    "path": "server.js",
-   "sha256": "20c0197c33aa861d34016c08df81f4a20f8cc339b7caccf94768d186c5f9c5e4",
-   "bytes": 108111,
+   "sha256": "3d1a7c47a7168fa8aba3e380968c58a9770ea0dfa1f90493ae43f7410218ac9e",
+   "bytes": 109666,
    "version": "2.9.0",
    "deps": [
     "./active_runs.js",

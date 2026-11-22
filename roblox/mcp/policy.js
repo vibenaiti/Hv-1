@@ -7,6 +7,9 @@
 //
 // Modo NUNCA e' inferido do comportamento: arg explicito > sessao (arquivo) > env HV2_MODE > config local
 // versionada > default 'lab'. Cada decisao carrega mode_source para a auditoria provar de onde veio.
+// v1.63 repair: a execucao real e' decidida por RISCO + capability + target binding + prova + hash +
+// crash + suite + dry-run/approval + rate + lock — nunca por rotulo de target_kind. O registro da
+// decisao carrega target_kind/dry_run/target_touched; nenhum deles bloqueia por si (auditoria).
 'use strict';
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -588,7 +591,7 @@ function verifyDecisionToken(token, o) {
   return { ok: true, iat: payload.iat, exp: payload.exp, h: payload.h };
 }
 
-// Intencao de PLANO (dry-run): usada para NAO negar um plano por precondicao de execucao — o plano
+// Plano (dry-run): usada para NAO negar um plano por precondicao de execucao — o plano
 // REPORTA o bloqueio (plan_blockers); so' a execucao real e' negada.
 function dryRunIntent(decl, risk, args, mode) {
   const mutating = (risk === 'mutate' || risk === 'inject' || risk === 'driver');
@@ -615,9 +618,10 @@ async function decide(ctx) {
   const base = {
     policy_version: POLICY_VERSION, tool, risk: d ? (riskOf(tool, args) || d.risk) : null,
     mode: rm.mode, mode_source: rm.source, target_id: (target && target.target_id) || null,
+    target_kind: target ? String(target.kind || 'production') : null,
     required_actions: [], denial_code: null, audit_ref, request_id: c.request_id || null,
     capabilities: d ? d.capabilities : [], requires: d ? d.requires : [],
-    dry_run: null, lock: null, attempt_id: null, simulate: !!c.simulate,
+    dry_run: null, target_touched: false, lock: null, attempt_id: null, simulate: !!c.simulate,
   };
   if (!d) return deny(base, 'POLICY_TOOL_DESCONHECIDA', { reason: 'tool sem declaracao de politica', exit: 5 });
   const risk = base.risk;
@@ -814,15 +818,10 @@ async function decide(ctx) {
   }
   base.dry_run = false;
 
-  // 13b. E4: mutacao REAL DO PROCESSO-ALVO so' em kind=bench. Producao: NEGADA — a etapa proibe escrita real
-  // no cliente. Escopo: tools com target_bound (mem_write/inject/exec/...); lifecycle de bancada
-  // (hv_bench_target) e place_* (mutam o LUGAR via Studio, nao o processo) ficam fora.
-  if ((risk === 'mutate' || risk === 'inject' || risk === 'driver') && !d.exempt
-      && d.requires.includes('target_bound') && target && target.kind !== 'bench') {
-    return deny(base, 'POLICY_TARGET_KIND_FORBIDDEN', {
-      reason: 'mutacao real bloqueada em alvo kind=' + String(target.kind || 'production') + ' nesta etapa (a bancada e o unico alvo mutavel)',
-      kind: target.kind || 'production', destrava: 'hv_bench_target op=create + op=start; rodar o cenario via hv_bench_run' });
-  }
+  // 13b. (v1.63 repair) A execucao REAL ja' passou por risk + capability + target binding + prova + hash +
+  // crash + suite + dry-run/approval + rate (e ainda passa por lock). NAO existe bloqueio por rotulo
+  // de target_kind: o valor e' registrado na decisao (target_kind/dry_run/target_touched) para auditoria,
+  // e nenhum deles decide sozinho.
 
   // 14. rate limit (simulacao NAO consome cota de execucao)
   if (c.simulate) {
@@ -855,6 +854,9 @@ async function decide(ctx) {
 
   base.decision = 'allow';
   base.reason = 'POLICY_ALLOW_' + risk.toUpperCase() + '_' + rm.mode.toUpperCase();
+  // execucao real toca o PROCESSO-alvo quando a capability mutante e' ligada ao alvo (rollback incluso).
+  base.target_touched = (risk === 'mutate' || risk === 'inject' || risk === 'driver')
+    && (d.requires.includes('target_bound') || d.exempt === 'rollback');
   return base;
 }
 
@@ -880,7 +882,9 @@ function audit(decision, extra) {
     ts: new Date().toISOString(), kind: 'policy_decision', audit_ref: decision.audit_ref,
     tool: decision.tool, risk: decision.risk, mode: decision.mode, mode_source: decision.mode_source,
     decision: decision.decision, denial_code: decision.denial_code || null, reason: decision.reason || null,
-    target_id: decision.target_id || null, policy_version: decision.policy_version,
+    target_id: decision.target_id || null, target_kind: decision.target_kind || null,
+    dry_run: decision.dry_run === true, target_touched: decision.target_touched === true,
+    policy_version: decision.policy_version,
     required_actions: decision.required_actions || [], lock: decision.lock ? { resource: decision.lock.resource, acquired: !!decision.lock.acquired } : null,
     request_id: decision.request_id || undefined,
   }, extra || {});

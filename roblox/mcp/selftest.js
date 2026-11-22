@@ -516,7 +516,8 @@ async function stage2(a) {
     const r = await callTool('hv_policy', { op: 'explain', tool: 'hv_mem_write', args: { va, hex: '90', dry_run: false }, mode: 'bench' });
     const afterLock = LK.list().locks.filter((l) => l.resource === res).length;
     const afterSe = L.readAll().filter((r) => r.kind === 'side_effect').length;
-    // E4: com alvo de producao o explain devolve deny (POLICY_TARGET_KIND_FORBIDDEN) — e continua NAO executando.
+    // E4 (repair v1.63): com alvo de producao o explain devolve a decisao VIGENTE (allow, sem bloqueio por
+    // kind) — e continua NAO executando.
     const okAll = r.executed === false && r.simulated === true && ['allow', 'deny'].includes(r.decision) && r.target_touched === false
       && afterLock === beforeLock && afterSe === beforeSe;
     return { ok: !!okAll, got: `executed=${r.executed} simulated=${r.simulated} decision=${r.decision}/${r.denial_code || '-'} locks=${beforeLock}->${afterLock} se=${beforeSe}->${beforeSe}`,
@@ -1014,12 +1015,12 @@ async function stage4(a) {
     if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
     const par = await PAR.runAsync({ bench_target: up.target, prod_target: fakeProd });
     const gaps = (par.parity_gaps || []).map((g) => g.code);
-    const ok = par.ok === true && gaps.includes('PROD_MUTATION_FORBIDDEN') && gaps.includes('BENCH_CRASH_EVIDENCE_USERMODE')
+    const ok = par.ok === true && gaps.includes('PROD_MUTATION_GATED') && gaps.includes('BENCH_CRASH_EVIDENCE_USERMODE')
       && (par.checks || []).some((c) => c.id === 'policy_real_bench_allow' && c.ok === true)
-      && (par.checks || []).some((c) => c.id === 'policy_real_prod_deny' && c.ok === true)
+      && (par.checks || []).some((c) => c.id === 'policy_real_prod_gated' && c.ok === true)
       && (par.checks || []).every((c) => c.ok !== false);
     return { ok, got: `ok=${par.ok} gaps=${gaps.join(',')} checks_fail=${(par.checks || []).filter((c) => c.ok === false).map((c) => c.id).join(',') || 'nenhum'}`,
-      want: 'ok=true gaps inclui PROD_MUTATION_FORBIDDEN+BENCH_CRASH_EVIDENCE_USERMODE; bench allow; prod deny' };
+      want: 'ok=true gaps inclui PROD_MUTATION_GATED+BENCH_CRASH_EVIDENCE_USERMODE; bench allow; prod allow-gated' };
   });
 
   // 12. modulo sem hash e' unverified/unavailable COM explicacao (nunca null seco)
@@ -1067,20 +1068,95 @@ async function stage4(a) {
     } finally { LK.release(res, 'att_dono_e4'); }
   });
 
-  // 16. politica impede mutacao real em alvo de PRODUCAO (e permite na bancada)
-  add('bench_kind_rule', async () => {
+  // 16. (repair v1.63) MATRIZ por RISCO: sem bloqueio por target_kind — decisao por risk/capability/prova/lock/backup/undo
+  add('policy_matrix_risk_kind', async () => {
     const up = await benchUp(60);
     if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
-    const dProd = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, mode: 'bench', target: fakeProd,
-      request_id: 'req_e4_prod', proof: { age_ms: 10 }, simulate: true,
-      injected: Object.assign({ binary: { value: fakeProd.components.exe_sha256, source: 'inj' } }, INJ) });
-    const dBench = await POL.decide({ tool: 'hv_mem_write', args: { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, mode: 'bench', target: up.target,
-      request_id: 'req_e4_bench', proof: { age_ms: 10 }, simulate: true,
-      injected: Object.assign({ binary: { value: up.target.components.exe_sha256, source: 'inj' } }, INJ) });
-    const ok = dProd.denial_code === 'POLICY_TARGET_KIND_FORBIDDEN' && dProd.kind === 'production'
-      && dBench.decision === 'allow' && dBench.target_id === up.target.target_id;
-    return { ok, got: `prod=${dProd.denial_code || dProd.decision}(${dProd.kind}) bench=${dBench.decision} tid=${dBench.target_id === up.target.target_id}`,
-      want: 'prod=POLICY_TARGET_KIND_FORBIDDEN(production) bench=allow tid ok' };
+    const mk = (tool, args, target, mode) => POL.decide({ tool, args, mode, target, request_id: 'req_mtx_' + tool + '_' + target.kind,
+      proof: { age_ms: 10 }, simulate: true,
+      injected: Object.assign({ binary: { value: target.components.exe_sha256, source: 'inj' } }, INJ) });
+    const dProd = await mk('hv_mem_write', { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, fakeProd, 'bench');
+    const dBench = await mk('hv_mem_write', { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, up.target, 'bench');
+    const dDry = await mk('hv_mem_write', { va: '0x1000', hex: 'a1a2', dry_run: true }, fakeProd, 'bench');
+    const dInjProd = await mk('hv_inject', { irreversible_ack: true }, fakeProd, 'bench');
+    const dInjBench = await mk('hv_inject', { irreversible_ack: true }, up.target, 'bench');
+    const reads = [];
+    for (const t of ['hv_status', 'hv_modules', 'hv_surface', 'hv_mem_read']) {
+      reads.push(await POL.decide({ tool: t, args: t === 'hv_mem_read' ? { va: '0x1000', size: 8 } : {}, mode: 'production', target: fakeProd,
+        request_id: 'req_rd_' + t, simulate: true, injected: INJ }));
+    }
+    const campos = (d) => !!d.risk && d.policy_version === POL.POLICY_VERSION && !!d.reason
+      && d.target_kind !== undefined && d.dry_run !== undefined && d.target_touched !== undefined;
+    const ok = dProd.decision === 'allow' && dProd.risk === 'mutate' && dProd.target_kind === 'production' && dProd.dry_run === false
+        && dProd.target_touched === true && (dProd.required_actions || []).includes('backup') && (dProd.required_actions || []).includes('undo_token')
+      && dBench.decision === 'allow' && dBench.target_touched === true && dBench.target_id === up.target.target_id
+      && dDry.decision === 'dry_run' && dDry.dry_run === true && dDry.target_touched === false && !dDry.denial_code
+      && dInjProd.decision === 'allow' && dInjProd.target_kind === 'production' && dInjProd.target_touched === true
+      && dInjBench.decision === 'allow' && dInjBench.target_touched === true
+      && reads.every((d) => d.decision === 'allow' && d.target_kind === 'production' && campos(d));
+    return { ok, got: `prod_mut=${dProd.decision}/${dProd.denial_code || '-'}/touched=${dProd.target_touched} bench=${dBench.decision} dry=${dDry.decision}/${dDry.target_touched} inj_prod=${dInjProd.decision} inj_bench=${dInjBench.decision} reads=${reads.map((d) => d.decision).join(',')}`,
+      want: 'prod_mut=allow touched=true; bench=allow; dry=dry_run/false; inj prod+bench=allow; 4 reads=allow' };
+  });
+
+  // 17. (repair v1.63) risco DRIVER (sem tool declarada hoje): matriz de kind com declaracao temporaria — allow nos dois kinds
+  add('policy_risk_driver_sintetico', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const prev = POL.D.hv_driver_probe;
+    POL.D.hv_driver_probe = { risk: 'driver', capabilities: ['inject'], requires: ['target_bound', 'proof_fresh', 'binary_hash'],
+      modes: POL.MODES.slice(), default_dry_run: false, dry_run_supported: true, rate: null, rollback: null, reversible: true,
+      irreversible_reason: null, lock: 'target', side_effect: null, crash_sensitive: false, exempt: null, notes: 'fixture do selftest: declaracao temporaria de risco driver' };
+    try {
+      const mk = (args, target) => POL.decide({ tool: 'hv_driver_probe', args, mode: 'bench', target, request_id: 'req_drv_' + target.kind,
+        proof: { age_ms: 10 }, simulate: true,
+        injected: Object.assign({ binary: { value: target.components.exe_sha256, source: 'inj' } }, INJ) });
+      const dProd = await mk({ dry_run: false }, fakeProd);
+      const dDry = await mk({ dry_run: true }, fakeProd);
+      const dBench = await mk({ dry_run: false }, up.target);
+      const ok = dProd.decision === 'allow' && dProd.risk === 'driver' && dProd.target_touched === true && dProd.target_kind === 'production'
+        && dDry.decision === 'dry_run' && dDry.target_touched === false
+        && dBench.decision === 'allow' && dBench.target_touched === true;
+      return { ok, got: `prod=${dProd.decision}/${dProd.denial_code || '-'} dry=${dDry.decision} bench=${dBench.decision} touched=${dProd.target_touched}/${dBench.target_touched}`,
+        want: 'prod=allow; dry=dry_run; bench=allow; touched=true/true (sem bloqueio por kind)' };
+    } finally {
+      if (prev === undefined) delete POL.D.hv_driver_probe; else POL.D.hv_driver_probe = prev;
+    }
+  });
+
+  // 18. (repair v1.63) CONTINUIDADE: patch no PROJETO BASE (fs/manifesto) e patch no ALVO (mem_write com
+  // backup+undo; rollback sempre permitido) — ALLOW na politica, com os gates por chamada exigidos.
+  add('policy_continuity_patch', async () => {
+    const up = await benchUp(60);
+    if (!up) return { ok: false, got: 'benchUp falhou', want: 'bancada viva' };
+    const mk = (tool, args, target, mode) => POL.decide({ tool, args, mode, target, request_id: 'req_cont_' + tool,
+      proof: { age_ms: 10 }, simulate: true,
+      injected: Object.assign({ binary: { value: target.components.exe_sha256, source: 'inj' } }, INJ) });
+    const dFs = await mk('hv_fs', { op: 'write', path: 'gate_continuidade.txt', data: 'x', dry_run: false }, fakeProd, 'bench');
+    const dMan = await mk('hv_manifest', { op: 'write' }, fakeProd, 'bench');
+    const dPatch = await mk('hv_mem_write', { va: '0x1000', hex: '9090', dry_run: false, confirm: true }, fakeProd, 'bench');
+    const dUndo = await mk('hv_mem_undo', { id: 'tok_continuidade' }, fakeProd, 'production');
+    const ok = dFs.decision === 'allow' && dFs.risk === 'mutate'
+      && dMan.decision === 'allow' && dMan.risk === 'release'
+      && dPatch.decision === 'allow' && dPatch.target_touched === true && (dPatch.required_actions || []).includes('backup')
+      && dUndo.decision === 'allow' && dUndo.target_kind === 'production';
+    return { ok, got: `fs=${dFs.decision}/${dFs.risk} manifest=${dMan.decision}/${dMan.risk} patch=${dPatch.decision} undo=${dUndo.decision} backup=${(dPatch.required_actions || []).includes('backup')}`,
+      want: 'fs=allow; manifest=allow; patch alvo=allow(backup); undo=allow (rollback sempre)' };
+  });
+
+  // 19. (repair v1.63) LINGUAGEM TECNICA: nenhum termo moral/subjetivo nos artefatos que emitem
+  // erro/log/dossie da politica (termos montados por FRAGMENTOS: o checker nao contem os literais).
+  add('policy_linguagem_tecnica', () => {
+    const termos = [['mo', 'ral'], ['imo', 'ral'], ['mor', 'almente'], ['éti', 'co'], ['eti', 'camente'], ['indevi', 'do'], ['finali', 'dade do usuario'], ['intenção', ' do usuário']]
+      .map((p) => p.join(''));
+    const arquivos = ['policy.js', 'server.js', 'mutate.js', 'policy.config.json'];
+    const hits = [];
+    for (const f of arquivos) {
+      let txt = '';
+      try { txt = fs.readFileSync(path.join(__dirname, f), 'utf8').toLowerCase(); } catch (e) { continue; }
+      for (const w of termos) if (txt.includes(w.toLowerCase())) hits.push(f + ':' + w);
+    }
+    return { ok: hits.length === 0, got: `arquivos=${arquivos.length} hits=${hits.join(',') || 'nenhum'}`,
+      want: '0 termos morais/subjetivos em policy/server/mutate/policy.config.json' };
   });
 
   const out = [];

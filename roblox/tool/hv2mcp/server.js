@@ -296,7 +296,7 @@ const TOOLS = [
   T('hv_telemetry', 'TELEMETRIA append-only (JSONL): ultimos eventos estruturados (tool_invocation, policy_decision, proof_validation, target_mismatch, crash_analysis, cache_staleness, listener_lifecycle, manifest_verify, lock_*, side_effect, dry_run, undo, backup, binary_hash, crash_quarantine), correlacionaveis por request_id. Conteudo de memoria/hex/payload e caminhos completos sao redigidos na origem.',
     { tail: { type: 'integer', default: 50 }, kind: { type: 'string' }, full: { type: 'boolean', default: false } }),
   // ---- v1.61 E2: politica e locks
-  T('hv_policy', 'POLITICA DE EXECUCAO: op=list devolve o contrato das 68 tools (risk, capabilities, requires, modes, dry_run padrao, rate limit, rollback, lock); op=explain SIMULA decide() para {tool,args,mode} SEM executar (nao pega lock nem consome rate); op=quarantine_list lista quarentenas 1-strike; op=quarantine_release {attempt_id, justification} libera (exige bench+justificativa >=10 chars).',
+  T('hv_policy', 'POLITICA DE EXECUCAO: op=list devolve o contrato das 68 tools (risk, capabilities, requires, modes, dry_run padrao, rate limit, rollback, lock); op=explain SIMULA decide() para {tool,args,mode} SEM executar (nao pega lock nem consome rate); op=quarantine_list lista quarentenas 1-strike (visao COMPACTA: ativos sempre presentes e inativos capados; evidencia completa no arquivo); op=quarantine_release {attempt_id, justification} libera (exige bench+justificativa >=10 chars).',
     { op: { type: 'string', enum: ['list', 'explain', 'quarantine_list', 'quarantine_release'], default: 'list' },
       tool: { type: 'string' }, args: { type: 'object' }, mode: { type: 'string', enum: ['lab', 'bench', 'production'] },
       attempt_id: { type: 'string' }, justification: { type: 'string' } }),
@@ -361,11 +361,12 @@ for (const t of TOOLS) {
   MODE_ARG_TOOLS.add(t.name);
 }
 // E4: bench_id aceito por TODAS as tools (levantado em callToolImpl): roteia a chamada para o alvo de
-// bancada selecionado. Mutacao REAL entao so' roda em kind=bench — a producao continua negada na politica.
+// bancada selecionado. A decisao de mutacao segue a POLITICA POR RISCO (capability/prova/lock/backup/
+// undo/gate) por chamada — sem bloqueio por target_kind (v1.63 repair).
 for (const t of TOOLS) {
   if (t.inputSchema.properties.bench_id) continue;
   t.inputSchema.properties.bench_id = { type: 'string',
-    description: 'opcional (E4): rodar contra o alvo de BANCADA bench_<hex> (kind=bench). Mutacao real so existe nesse tipo de alvo; producao e negada' };
+    description: 'opcional (E4): rodar contra o alvo de BANCADA bench_<hex> (kind=bench). Roteia a chamada para a bancada; mutacao real passa pela politica por risco (prova/lock/backup/undo) em qualquer kind' };
 }
 // tools com run_mode proprio: `mode` antigo entra no schema SEM default (compat) e o handler avisa
 for (const n of RUN_MODE_TOOLS) {
@@ -928,12 +929,23 @@ async function policyTool(a) {
       : null;
     return Object.assign({ ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op, simulated: true, executed: false,
       target_touched: false, note: 'SIMULACAO: nada foi executado, nenhum lock foi pego, nenhuma cota consumida' },
-      tok || {}, dec);
+      tok || {}, dec, { target_touched: false });   // explain e' SIMULACAO: o campo de topo nunca reflete toque
   }
   if (op === 'quarantine_list') {
+    // v1.63 repair-2: visao COMPACTA. O retorno com a evidencia completa passou de 48 KB (crescimento
+    // do arquivo ao longo das rodadas) e virava spill sem o array `quarantines` — o gate/operador nao
+    // achavam o attempt. Ativos NUNCA sao omitidos; inativos entram capados (max/cap, default 60).
     const q = POL.quarantineState();
+    const KEEP = ['kind', 'attempt_id', 'experiment_id', 'tool', 'target_id', 'crash_id', 'mechanism',
+      'association', 'confidence', 'requires_review', 'ts', 'justification', 'by'];
+    const slim = (r) => { const o = {}; for (const k of KEEP) if (r[k] !== undefined) o[k] = r[k]; o.active = !!r.active; return o; };
+    const active = q.filter((x) => x.active);
+    const max = capOf(arg, 60);
+    const inativos = q.filter((x) => !x.active).slice(0, max);
     return { ok: true, exit: 0, verdict: 'ok', tool: 'hv_policy', op, file: POL.QUAR_FILE, n: q.length,
-      active: q.filter((x) => x.active).length, quarantines: q };
+      active: active.length, capped: active.length + inativos.length < q.length, max_inativos: max,
+      note: 'visao compacta (evidencia completa por attempt no arquivo `file`); ativos nunca sao omitidos',
+      quarantines: active.map(slim).concat(inativos.map(slim)) };
   }
   if (op === 'quarantine_release') {
     const mode = arg.mode || (TEL.context() && null) || POL.resolveMode({}).mode;
@@ -1154,7 +1166,8 @@ function policySummary(dec) {
   return { decision: dec.decision, reason: dec.reason || null, policy_version: dec.policy_version,
     mode: dec.mode, mode_source: dec.mode_source, risk: dec.risk, audit_ref: dec.audit_ref,
     attempt_id: dec.attempt_id || null, required_actions: dec.required_actions || [],
-    lock: dec.lock ? dec.lock.resource : null, dry_run: dec.dry_run === true };
+    lock: dec.lock ? dec.lock.resource : null, dry_run: dec.dry_run === true,
+    target_kind: dec.target_kind || null, target_touched: dec.target_touched === true };
 }
 
 // Falha de politica NUNCA vira excecao generica: volta com codigo nomeado + referencia de auditoria.
@@ -1166,8 +1179,8 @@ function policyFailure(dec) {
     error: dec.denial_code || 'POLICY_DENIED', denial_code: dec.denial_code || null,
     decision: dec.decision, reason: dec.reason || null, policy_version: dec.policy_version,
     tool: dec.tool, risk: dec.risk, mode: dec.mode, mode_source: dec.mode_source,
-    target_id: dec.target_id || null, required_actions: dec.required_actions || [],
-    audit_ref: dec.audit_ref, target_touched: false,
+    target_id: dec.target_id || null, target_kind: dec.target_kind || null, dry_run: dec.dry_run === true,
+    required_actions: dec.required_actions || [], audit_ref: dec.audit_ref, target_touched: false,
   };
   for (const k of ['retry_after_ms', 'limit', 'window_ms', 'used', 'resource', 'holder', 'remaining_ms', 'ttl_ms',
     'since', 'missing', 'irreversible_reason', 'quarantined', 'attempt_id', 'quarantine_ts', 'release_hint', 'modes', 'aceitos',
@@ -1564,7 +1577,7 @@ async function handle(msg) {
         'hv_fs write tem allowlist + dry-run; hv_library fetch exige host na allowlist. IDENTIDADE: hv_target -> ' +
         'target_id=tgt_<sha256>; toda tool aceita target_id e devolve target_id/target_present; prova assinada com ' +
         'target_id/boot_id/exe_sha256/session_id. CRASH: hv_crash_analyze; cache com freshness; deploy por hv_manifest; ' +
-        'telemetria hv_telemetry com request_id herdado. BANCADA (E4): hv_bench_target (create/start/inspect/stop/cleanup/list) cria alvo DESCARTÁVEL (nunca o cliente); hv_bench_scenario lista 8 cenários; hv_bench_run executa cenário como EXPERIMENTO completo (gate pré/pós, undo verificado, crash_simulado -> crash_suspected+quarentena); hv_bench_report gera relatório por EVIDÊNCIA (passed só com undo verificado). MUTAÇÃO REAL só em alvo kind=bench — alvo de produção é NEGADO (POLICY_TARGET_KIND_FORBIDDEN). Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.',
+        'telemetria hv_telemetry com request_id herdado. BANCADA (E4): hv_bench_target (create/start/inspect/stop/cleanup/list) cria alvo DESCARTÁVEL (nunca o cliente); hv_bench_scenario lista 8 cenários; hv_bench_run executa cenário como EXPERIMENTO completo (gate pré/pós, undo verificado, crash_simulado -> crash_suspected+quarentena); hv_bench_report gera relatório por EVIDÊNCIA (passed só com undo verificado). MUTAÇÃO REAL (v1.63 repair): decidida por risk+capability+prova+lock+backup/undo+gate POR CHAMADA, sem bloqueio por target_kind (mode=bench concede memory_write/inject; mode=production concede leitura/observacao). Exit: 0=ok 3=sem_premissa 4=falso_positivo 5=instrumento_invalido.',
     });
     return;
   }

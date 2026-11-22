@@ -171,3 +171,48 @@ esta' publicado acima (0 FAIL). Licao registrada na skill do MCP.
 | bridge_target.exe | 0e713b1c9ce12c49335acbbaf45de48db69e3a0fb029f6ca51c91d08d09a0f58 |
 
 medido em 2026-11-22T01:45:04.797Z · HEAD 526bc39 · tree limpa · versao 1.63
+
+## Reparo v1.63 — politica por risco (sem bloqueio generico por target_kind)
+
+Contexto: a E4 introduziu `POLICY_TARGET_KIND_FORBIDDEN` como suposicao conservadora (bloqueio generico de
+mutate/inject/driver quando `target.kind != bench`). O reparo REMOVE esse bloqueio: a decisao volta a ser
+TECNICA, por chamada — risk + capability + target binding + prova fresca + hash de binario + crash + suite
+em voo + dry-run/approval + rate + lock + backup/undo + gate + auditoria. `target_kind`, `dry_run` e
+`target_touched` passam a ser REGISTRADOS na decisao (base, audit, policySummary, policyFailure); nenhum
+deles bloqueia por si.
+
+Matriz implementada (medida no stage4 com alvos sinteticos, simulate=true):
+```
+production | read/observe          -> allow
+production | mutate/inject/driver  | dry_run=true  -> dry_run (plano permitido; target_touched=false)
+production | mutate/inject/driver  | dry_run=false -> allow se politica, prova, lock, backup/undo e gate ok
+bench      | mutate/inject/driver  | dry_run=false -> allow se politica, prova, lock, backup/undo e gate ok
+production | release               -> deny POLICY_MODE_FORBIDDEN (contrato de MODO: production concede
+                                      somente memory_read/observe/policy_read)
+```
+
+`POLICY_TARGET_KIND_FORBIDDEN` deixa de existir como decisao de politica. O gate verifica por
+`hv_policy op=explain` que a decisao de producao NAO carrega mais esse codigo; o gate NAO executa escrita
+real no cliente — a execucao real e' coberta pela bancada (MESMO pipeline, alvo descartavel) e pelos
+casos de decisao do stage4.
+
+Selftest stage4 (16 -> 19 casos): `policy_matrix_risk_kind` (matriz por risco: reads/dry-run/mutate/
+inject reais nos dois kinds + campos auditaveis), `policy_risk_driver_sintetico` (risco driver sem tool
+declarada, declaracao temporaria), `policy_continuity_patch` (patch no projeto base: fs/manifesto; patch
+no alvo: mem_write com backup+undo exigidos; rollback sempre permitido), `policy_linguagem_tecnica`
+(0 termos morais/subjetivos em policy/server/mutate/policy.config.json). `bench_paridade_gaps` passa a
+exigir o gap declarado `PROD_MUTATION_GATED` (substitui `PROD_MUTATION_FORBIDDEN`).
+
+Reparo-2 (medido, nao suposto): `hv_policy op=quarantine_list` estourava o teto de 48 KB — arquivo com
+123 folds / 48018 B de registros -> resposta 49212 B -> spill (preview sem `quarantines`) e o check
+"quarentena ativa na lista" falhava por INSTRUMENTO, nao por politica. Visao COMPACTA: ativos SEMPRE
+presentes (55 medidos) + inativos capados (max=60); resposta medida: 40711 B < 49152.
+
+Numeros medidos nesta rodada (reparo):
+- probe da matriz (repo + implantado, simulate): 16/16 casos, 0 FAIL; nenhuma decisao carrega
+  POLICY_TARGET_KIND_FORBIDDEN (14 decisoes, kinds production+bench).
+- hv_selftest (implantado): 75 tools, 78/78 negativos, stage1 15/15, stage2 17/17, stage3 19/19,
+  stage4 19/19.
+- verify-mcp (mcpgate, arvore em edicao): 282 PASS / 0 FAIL / 1 SKIP (SKIP = release positivo, que
+  exige arvore limpa; rodada 1 do gate: 280/1/1, FAIL diagnosticado e corrigido no reparo-2).
+- rodada canonica + verify-all: numeros na secao de fechamento abaixo.

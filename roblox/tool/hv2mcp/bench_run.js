@@ -6,9 +6,10 @@
 // a decisão REAL é tomada dentro do EXPERIMENTO (tool hv_bench_exec, contrato mutate), com o lock do
 // alvo de bancada — a mesma maquinaria da E3.
 //
-// Regra central: NENHUMA ESCRITA REAL NO CLIENTE ROBLOX. Toda mutação acontece no processo de bancada;
-// o relatório separa esperado/observado/delta/side effects/undo/crash/veredito e só permite `passed`
-// com evidência de pré-run, execução, pós-run e undo VERIFICADO quando o cenário é reversível.
+// Escopo do run: toda mutação acontece no processo de bancada (o cliente nunca e' alvo do run); escrita
+// real em qualquer alvo passa pela POLITICA POR CHAMADA (prova/lock/backup/undo). O relatório separa
+// esperado/observado/delta/side effects/undo/crash/veredito e só permite `passed` com evidência de
+// pré-run, execução, pós-run e undo VERIFICADO quando o cenário é reversível.
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');

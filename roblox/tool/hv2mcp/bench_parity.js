@@ -37,7 +37,7 @@ function run(o) {
   out.checks.push({ id: 'contract_args', ok: sha(JSON.stringify(vBen)) === sha(JSON.stringify(vProd)),
     basis: 'validateWriteArgs usada pelos dois caminhos (mesma funcao)', evidence: sha(JSON.stringify(vBen)) });
 
-  // 2. politica: MESMA declaracao; kind decide o allow real (regra da etapa)
+  // 2. politica: MESMA declaracao; a decisao por chamada NAO depende do kind (v1.63 repair)
   const decl = POL.declOf('hv_mem_write');
   const declInj = POL.declOf('hv_inject');
   out.checks.push({ id: 'policy_decl', ok: !!decl && !!declInj && decl.risk === 'mutate' && declInj.risk === 'inject',
@@ -74,8 +74,8 @@ function run(o) {
   out.checks.push(Object.assign({ id: 'proof_format' }, proofCmp));
 
   // 7. gaps declarados (por desenho da etapa — nunca silenciosos)
-  out.parity_gaps.push(gap('PROD_MUTATION_FORBIDDEN',
-    'mutacao REAL em alvo de producao e negada na E4 (POLICY_TARGET_KIND_FORBIDDEN): o fluxo de execucao real so existe para kind=bench'));
+  out.parity_gaps.push(gap('PROD_MUTATION_GATED',
+    'mutacao REAL em alvo de producao passa pela MESMA politica por chamada (capability/prova/lock/backup/undo/gate), sem bloqueio por kind; diferenca de paridade: o alvo da bancada e DESCARTÁVEL, o alvo real exige undo por token verificado'));
   out.parity_gaps.push(gap('BENCH_CRASH_EVIDENCE_USERMODE',
     'crash de bancada e user-mode (exit code + fase do alvo); analise de crash real usa bugcheck + kd sobre dump'));
   out.parity_gaps.push(gap('BENCH_NO_ROBLOX_STRUCTS',
@@ -100,14 +100,14 @@ async function runAsync(o) {
   let dP = null;
   if (pt) {
     dP = await decide('hv_mem_write', { va: '0x1000', hex: 'a1a2', dry_run: false, confirm: true }, pt, 'bench');
-    base.checks.push({ id: 'policy_real_prod_deny', ok: dP.denial_code === 'POLICY_TARGET_KIND_FORBIDDEN',
-      basis: 'decide() real contra alvo de producao', evidence: (dP.denial_code || dP.decision) });
+    base.checks.push({ id: 'policy_real_prod_gated', ok: dP.decision === 'allow' && dP.target_kind === 'production' && dP.target_touched === true && dP.dry_run === false,
+      basis: 'decide() real contra alvo de producao (gates injetados: prova/hash/suite/bugcheck)', evidence: `${dP.decision}/${dP.denial_code || '-'}/${dP.target_kind}/${dP.target_touched}` });
   } else {
-    base.checks.push({ id: 'policy_real_prod_deny', ok: true, basis: 'unavailable: sem alvo de producao vivo; regra verificada no selftest com alvo sintetico', evidence: 'skipped-basis' });
+    base.checks.push({ id: 'policy_real_prod_gated', ok: true, basis: 'unavailable: sem alvo de producao vivo; matriz coberta no selftest com alvo sintetico', evidence: 'skipped-basis' });
   }
   // B) dry-run nos dois (plano nao toca; fluxo identico)
   const dryB = await decide('hv_mem_write', { va: '0x1000', hex: 'a1a2' }, bt, 'lab');
-  base.checks.push({ id: 'dry_run_bench', ok: dryB.decision === 'dry_run' || dryB.decision === 'allow', basis: 'decide() real (lab)', evidence: dryB.decision });
+  base.checks.push({ id: 'dry_run_bench', ok: (dryB.decision === 'dry_run' || dryB.decision === 'allow') && dryB.target_touched === false, basis: 'decide() real (lab)', evidence: dryB.decision + '/touched=' + dryB.target_touched });
   // C) undo em producao: exemption de rollback mantida
   const dU = await decide('hv_mem_undo', { id: 'tok_x' }, pt, 'production');
   base.checks.push({ id: 'undo_prod_allowed', ok: dU.decision === 'allow', basis: 'decide() real (production)', evidence: dU.decision + '/' + (dU.denial_code || '-') });

@@ -409,6 +409,7 @@ function proofOf(components, ts) {
     ck('hv_policy explain: nao executa (executed/simulated)', `${ex.executed}/${ex.simulated}`, 'false/true');
     ck('hv_policy explain: devolve decisao simulada', ['allow', 'deny', 'dry_run', 'require_approval'].includes(ex.decision), true);
     ck('hv_policy explain: target_touched=false', ex.target_touched, false);
+    ck('hv_policy explain: registra risk/target_kind/dry_run/target_touched', ['risk', 'target_kind', 'dry_run', 'target_touched'].every((k) => k in ex), true);
   } else {
     sk('politica: sem alvo vivo para os casos de dry-run/explain');
   }
@@ -573,7 +574,7 @@ function proofOf(components, ts) {
   ck('bench_report: evidencias pre/exec/pos/undo verificadas', `${brep.evidence && brep.evidence.gates_pass}/${brep.evidence && brep.evidence.undo_restored}`, 'true/true');
   ck('bench_report: separa expected/observed/delta', !!(brep.expected && brep.observed && brep.delta), true);
   ck('bench_report: side effects marcados target_kind=bench', (brep.side_effects || []).length >= 1 && (brep.side_effects || []).every((x) => x.target_kind === 'bench'), true);
-  ck('bench_report: paridade com gap declarado (nunca silencioso)', ((brep.parity && brep.parity.parity_gaps) || []).some((g) => g.code === 'PROD_MUTATION_FORBIDDEN' && g.declared === true), true);
+  ck('bench_report: paridade com gap declarado (nunca silencioso)', ((brep.parity && brep.parity.parity_gaps) || []).some((g) => g.code === 'PROD_MUTATION_GATED' && g.declared === true), true);
   // gate de bancada registra target_kind
   let gateRecs = [];
   try { gateRecs = fs.readFileSync('C:/hv/hv2mcp-gates.jsonl', 'utf8').split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l); } catch (e) { return null; } }).filter(Boolean); } catch (e) { gateRecs = []; }
@@ -594,14 +595,19 @@ function proofOf(components, ts) {
     const rel = await call('hv_policy', { op: 'quarantine_release', attempt_id: qAct.attempt_id, justification: 'gate mcpgate E4: crash simulado de bancada, liberado apos verificacao' });
     ck('bench crash: quarentena liberavel com justificativa', rel.ok, true);
   }
-  // mutacao real em PRODUCAO negada (e dry-run continua permitido)
+  // mutacao real em PRODUCAO: sem bloqueio por kind (v1.63 repair). O gate NAO executa escrita real no
+  // cliente: verifica a DECISAO por explain (simulado) e o plano dry-run. A execucao real gated (prova+
+  // lock+backup+undo) e' coberta pelo stage4 com alvos sinteticos.
   if (pva) {
-    const prodDeny = await call('hv_mem_write', { va: pva, hex: '90', dry_run: false, confirm: true, mode: 'bench' });
-    ck('E4: mutacao real em producao NEGADA por kind', prodDeny.error, 'POLICY_TARGET_KIND_FORBIDDEN');
-    ck('E4: negacao por kind nao tocou o alvo', prodDeny.target_touched, false);
+    const prodExp = await call('hv_policy', { op: 'explain', tool: 'hv_mem_write', args: { va: pva, hex: '90', dry_run: false }, mode: 'bench' });
+    ck('E4: mutacao real em producao SEM bloqueio por kind (explain)', prodExp.denial_code !== 'POLICY_TARGET_KIND_FORBIDDEN', true);
+    ck('E4: explain de producao carrega risk/target_kind/dry_run/target_touched', prodExp.risk === 'mutate' && prodExp.target_kind === 'production'
+      && 'dry_run' in prodExp && 'target_touched' in prodExp, true);
+    ck('E4: explain NUNCA executa nem toca o alvo', `${prodExp.executed}/${prodExp.target_touched}`, 'false/false');
     const prodDry = await call('hv_mem_write', { va: pva, hex: '90' });
     ck('E4: dry-run em producao continua permitido (plano)', prodDry.dry_run, true);
-  } else sk('E4 prod deny: sem alvo vivo (regra coberta no stage4 com alvo sintetico)');
+    ck('E4: plano em producao nao tocou o alvo', prodDry.target_touched, false);
+  } else sk('E4 prod: sem alvo vivo (matriz coberta no stage4 com alvos sinteticos)');
   // modulos/heap honestos na superficie do alvo vivo
   if (hasTarget) {
     const sf2 = await call('hv_surface', { max_regions: 5 }, 180000);
