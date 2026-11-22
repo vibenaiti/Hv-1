@@ -154,3 +154,15 @@ run_tests (canonico).. {{RUN_TESTS}}
    mas builds do exe nao sao reproduziveis byte a byte (declarado).
 10. **`hv_bench_exec` e' declaracao de politica INTERNA** (nao aparece em tools/list): o gate confere
     o contrato dela via `hv_policy op=list`.
+
+## Binarios (hashes medidos nesta entrega)
+
+| arquivo | sha256 |
+|---|---|
+| mo-rbx-host.exe | b6efdd83d892a515433186d2259aa165ac557c8aa54c0813320e3f2c45c5ca95 |
+| mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
+| mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
+| hv1_native.dll | abc84aca003aa8bb14e0e8c853ab320d848e855dc5439511348b4ee280284d30 |
+| bridge_target.exe | a077de5fc0c6546d854b7ff444db0c1b743da4fe2155e604dceede8d1d4d85d5 |
+
+medido em 2026-11-22T01:31:21.718Z · HEAD e57f687 · tree limpa · versao 1.63
