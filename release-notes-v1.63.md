@@ -125,9 +125,14 @@ BENCH_NO_ROBLOX_STRUCTS; decisao real: bench=allow, producao=POLICY_TARGET_KIND_
 
 ```
 hv_selftest .......... 75 tools, 78/78 negativos, stage1 15/15, stage2 17/17, stage3 19/19, stage4 16/16
-verify-mcp ........... {{VERIFY_MCP}}
-verify-all ........... {{VERIFY_ALL}}
-run_tests (canonico).. {{RUN_TESTS}}
+verify-mcp ........... 280 PASS / 0 FAIL / 0 SKIP (foreground, arvore limpa)
+verify-all ........... 21 PASS / 0 FAIL / 0 SKIP (com build) | 15 PASS / 0 FAIL / 0 SKIP (--no-build, pin estrito)
+run_tests (canonico).. EXIT=0 — 15 suites: 224+41+30+35+38+49+43+55+38+26+38+32+20+18 pass, 0 fail
+                      (verify-mcp 280/0/0 e verify-all 21/0/0 dentro do canonico; deploy 30/30 no manifesto)
+
+Nota de execucao: uma rodada anterior do gate rodou com DOIS mcpgate sobrepostos (twin em background)
+e produziu 6 falsos FAIL (locks build/listener colididos) — o rerun limpo, sem concorrencia, e' o que
+esta' publicado acima (0 FAIL). Licao registrada na skill do MCP.
 ```
 
 ## 5. PONTOS FRACOS (auto-declarados)
