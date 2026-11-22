@@ -163,6 +163,6 @@ run_tests (canonico).. {{RUN_TESTS}}
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | abc84aca003aa8bb14e0e8c853ab320d848e855dc5439511348b4ee280284d30 |
-| bridge_target.exe | a077de5fc0c6546d854b7ff444db0c1b743da4fe2155e604dceede8d1d4d85d5 |
+| bridge_target.exe | 0e713b1c9ce12c49335acbbaf45de48db69e3a0fb029f6ca51c91d08d09a0f58 |
 
-medido em 2026-11-22T01:31:21.718Z · HEAD e57f687 · tree limpa · versao 1.63
+medido em 2026-11-22T01:45:04.797Z · HEAD 526bc39 · tree limpa · versao 1.63
