@@ -79,8 +79,10 @@ Backlog (workaround existente: `hv_release write=true` depois do build). Nada al
   **stage5 12/12** (dm persistente, invalidação por build_hash, content mismatch, códigos distintos, batch
   com mem_write, cap 64, confirm bloqueado, oráculo positivo, oráculo sem match, paginação, page-in,
   idades separadas). Wall 32,8 s.
-- `verify-mcp`: **278 PASS / 0 FAIL / 3 SKIP** (EXIT=0), incluindo os 3 checks novos do stage5.
+- `verify-mcp`: **279 PASS / 0 FAIL / 2 SKIP** (EXIT=0), incluindo os 3 checks novos do stage5.
 - `verify-all` (com build): **21 PASS / 0 FAIL / 0 SKIP** (EXIT=0); `--no-build`: 15/0/0.
+- `bash scripts/run_tests.sh` (suíte canônica, 15 gates + verify-all): **EXIT=0** — verify-prod 224/0/2,
+  verify-mcp 279/0/2, verify-all 21/0/0.
 
 ## Arquivos alterados
 - `roblox/src/hv2ctl_ops.cpp` — âncora do dm, códigos distintos, oráculo, range e paginação do needle, spill JSON válido.
@@ -105,7 +107,7 @@ bridge_target não é, e o gate com build só exige presença + pin).
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 6f84f93e92d6d1d432365d2c14c179cf22efdf0465ef4da4b0b034308508308f |
-| bridge_target.exe | 28a78a35de24cb3c7fe2558d6d87c8411c430248ba71d7d63468c389178e4d66 |
+| bridge_target.exe | 7c4c8608d2e79dff18e09b406248b32788e65dbed5c7c2e0f646c7aec31b7dc0 |
 
 `hv2ctl.exe` não entra na seção de binários do `hv_release`; o hash medido nesta entrega é
 `sha256sum C:/hv/hv2ctl.exe` = ver `C:/hv/hv2out/hv2ctl-v1.65.sha256`.
