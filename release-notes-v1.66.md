@@ -112,9 +112,10 @@ varredura), eliminando as três varreduras que o selftest disparava. O cliente p
 - `hv_selftest`: **ok=true**, negativos **79/79**; stage1 15/15, stage2 17/17, stage3 19/19, stage4 19/19,
   **stage5 18/18** (17 antigos + `client_status`). Wall ~62 s. JSON `C:/hv/hv2out/selftest166.json`,
   log `C:/hv/hv2out/selftest166.log`.
-- `verify-mcp`: **278 PASS / 0 FAIL / 3 SKIP** (EXIT=0), com stage5 18/18 e os checks de cliente.
+- `verify-mcp`: **279 PASS / 0 FAIL / 2 SKIP** (EXIT=0), com stage5 18/18 e os checks de cliente.
 - `verify-all` (com build): **21 PASS / 0 FAIL / 0 SKIP** (EXIT=0) após o commit da árvore.
-- `scripts/run_tests.sh`: ver abaixo (rodada canônica).
+- `scripts/run_tests.sh` (canônica, 15 gates): **EXIT=0** — verify-prod 224/0/2, verify-wave 41/0/1,
+  verify-mcp 279/0/2, **verify-all 21/0/0**. Cliente pid 22128 (mmo2) sobreviveu a suíte inteira (~18 min).
 
 ## Arquivos alterados
 - `roblox/src/hv2ctl_ops.cpp` — dhash/idade máxima da âncora, `--max-age-ms/--verbose` no dm, cache compacto,
@@ -136,7 +137,7 @@ varredura), eliminando as três varreduras que o selftest disparava. O cliente p
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 6f2d155a3c59b149151045fae1c070c717567745c9ef3cef0bff4250282e214b |
-| bridge_target.exe | 7c4c8608d2e79dff18e09b406248b32788e65dbed5c7c2e0f646c7aec31b7dc0 |
+| bridge_target.exe | 0b1c8ce43a6cb4b5373c8a4ff80122a8d83d26797ce686571335a40b79929539 |
 
 `hv2ctl.exe` desta entrega: `C:/hv/hv2out/hv2ctl-v1.66.sha256`.
 
