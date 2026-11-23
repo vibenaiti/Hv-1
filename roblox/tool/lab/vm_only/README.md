@@ -11,6 +11,15 @@ Carrega scripts .lua externos e roda na VM NO PROCESSO DO CLIENTE; efeitos lidos
   - deltas v8 -> fix16: MORREU 11 -> 0.
 - CLIENTE pid 11256: script de 17 KB (ex-MORREU) roda inteiro, pcall_ret=0, prints=24, cliente VIVO, 0 dump.
 
+## Corrida no cliente vivo pid 22128 (2026-11-22 21:49, re-prova)
+
+Mesmo comando: `cd C:/hv && ./hv_load.exe 22128 C:/hv/vm-only.dll "user32.dll!PeekMessageW" --stage 3`
+
+- A: script de prova 345 B -> bytecode 470, `load_ret=0/pcall_ret=0`, `lua_num=4242`, prints=73 B.
+- B: script externo real de 17 451 B -> `pcall_ret=0`, prints=24 B ("on fait un test de plus").
+- Cliente VIVO e in_place (uptime 4h20m), entry restaurado ao prologo original, 0 dump novo.
+- Evidencia: `roblox/tool/lab/evidencia_vm_incleint_20261122.txt` (VM: img 1 134 592 B, 79 imports 0 faltando, .pdata 2678 entradas).
+
 ## Build (nocrt)
 
 - Luau recompilado (build_luau_nocrt.sh): `/O2 /GS- /EHs-c- /D_USE_STD_VECTOR_ALGORITHMS=0
