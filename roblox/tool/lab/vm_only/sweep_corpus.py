@@ -33,12 +33,16 @@ def main():
     ap.add_argument('--hook', default='user32.dll!PeekMessageW')
     ap.add_argument('--sleep', type=float, default=5.4)
     ap.add_argument('--out', default='C:/hv/corpus/results_nocrt_v168.json')
+    ap.add_argument('--list', default='')
     a = ap.parse_args()
     pid = client_pid(a.pid or None)
     if not pid:
         print('SEM CLIENTE'); return 2
-    scripts = [l.split(None, 1)[1].strip() for l in open('C:/hv/corpus/list.txt', encoding='utf-8') if l.strip()]
-    scripts += ['req_pai.lua', 'c1_prod.lua']   # mesmo conjunto do fix16 (21)
+    if a.list:
+        scripts = [l.strip() for l in open(a.list, encoding='utf-8') if l.strip()]
+    else:
+        scripts = [l.split(None, 1)[1].strip() for l in open('C:/hv/corpus/list.txt', encoding='utf-8') if l.strip()]
+        scripts += ['req_pai.lua', 'c1_prod.lua']   # mesmo conjunto do fix16 (21)
     proof = 'C:/hv/vm-proof.log'
     res = []
     for name in scripts:
@@ -49,6 +53,10 @@ def main():
         shutil.copyfile(src, 'C:/hv/vm_in.lua')
         t0 = time.time()
         r = sh('C:/hv/hv_load.exe %d %s "%s" --stage 3 --prot-after' % (pid, a.dll, a.hook))
+        if r.returncode != 0 and 'RIP-relativo' in (r.stdout or ''):
+            # v1.69: entrada envenenada por um run anterior sem auto-cura -> devolve o original e retenta 1x
+            sh('C:/hv/hv_mem.exe write %d 0x7FFEBE90A150 48895C240848896C2410488974241857 --confirm' % pid)
+            r = sh('C:/hv/hv_load.exe %d %s "%s" --stage 3 --prot-after' % (pid, a.dll, a.hook))
         time.sleep(a.sleep)
         try:
             ptxt = open(proof, encoding='utf-8', errors='replace').read()

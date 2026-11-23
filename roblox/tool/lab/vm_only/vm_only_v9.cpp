@@ -130,6 +130,9 @@ static int l_require(lua_State* L) {
    Nada aqui toca o processo do cliente; isto e' convencao de compatibilidade, e o log diz o que e' fake. */
 static int g_gapn2 = 0;
 static void push_stub(lua_State* L, const char* label);
+static void push_instance(lua_State* L, const char* cls);  // v1.69b (fwd: usado antes da definicao)
+static void push_service(lua_State* L, const char* name);   // v1.69b (fwd: usado antes da definicao)
+static int l_game_GetObjects(lua_State* L);                  // v1.69b (fwd)
 static int l_stub_tostr(lua_State* L) {
     lua_pushstring(L, "__hv_label"); lua_rawget(L, 1);
     const char* base = lua_tolstring(L, -1, NULL);
@@ -262,12 +265,13 @@ static int l_HttpGet(lua_State* L) {
 static int l_GetService(lua_State* L) {
     int ai = (lua_type(L, 1) == LUA_TSTRING) ? 1 : 2;   // aceita game:GetService("X") e dot/self
     const char* name = (lua_type(L, ai) == LUA_TSTRING) ? lua_tolstring(L, ai, NULL) : "?";
-    char lbl[130]; int n = 0; const char* pre = "svc:";
+    char lbl[130]; int n = 0; const char* pre = "GetService:";
     while (*pre && n < 20) lbl[n++] = *pre++;
-    int i = 0; while (name[i] && n < 118) lbl[n++] = name[i++];
+    { int i = 0; while (name[i] && n < 118) lbl[n++] = name[i++]; }
     lbl[n] = 0;
-    gapp2("GetService-stub", lbl);
-    push_stub(L, lbl);
+    gapp2("GetService", lbl);
+    if (!strcmp(name, "CoreGui")) { push_instance(L, "CoreGui"); return 1; }
+    push_service(L, name);
     return 1;
 }
 // v1.68 2.x: loadstring/load — o Luau standalone nao registra `loadstring`; hubs externos chamam.
@@ -420,29 +424,54 @@ static int hv2_children_n(lua_State* L, int children_idx) {
     lua_pop(L, 1);
     return n;
 }
-static void hv2_set_parent(lua_State* L, int obj_idx, int parent_idx) {
-    obj_idx = (obj_idx > 0) ? obj_idx : (lua_gettop(L) + obj_idx + 1);
-    parent_idx = (parent_idx > 0) ? parent_idx : (lua_gettop(L) + parent_idx + 1);
-    if (lua_type(L, parent_idx) == LUA_TTABLE) {
-        lua_pushstring(L, "__hv_children");
-        lua_rawget(L, parent_idx);
-        if (lua_type(L, -1) == LUA_TTABLE) {
-            int n = hv2_children_n(L, -1) + 1;
-            lua_pushvalue(L, obj_idx);
-            lua_rawseti(L, -2, n);
-            lua_pushstring(L, "__n");
-            lua_pushinteger(L, n);
-            lua_rawset(L, -3);
-        }
+static void hv2_append_child(lua_State* L, int parent_abs, int child_abs) {
+    int top0 = lua_gettop(L);
+    {   char pc[48], cc[48];
+        hv2_cls_copy(L, parent_abs, pc, sizeof(pc));
+        hv2_cls_copy(L, child_abs, cc, sizeof(cc));
+        char lbl[120]; int m = 0; const char* pre = "append:"; while (*pre && m < 20) lbl[m++] = *pre++;
+        { int i = 0; while (pc[i] && m < 60) lbl[m++] = pc[i++]; }
+        lbl[m++] = '>'; { int i = 0; while (cc[i] && m < 110) lbl[m++] = cc[i++]; }
+        lbl[m] = 0;
+        gapp2(lbl, NULL);
+    }
+    lua_pushstring(L, "__hv_children");
+    lua_rawget(L, parent_abs);
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        int ch = lua_gettop(L);
+        int n = 0;
+        lua_pushstring(L, "__n"); lua_rawget(L, ch);
+        n = (int)lua_tonumber(L, -1);
         lua_pop(L, 1);
+        for (;;) {
+            lua_pushinteger(L, n + 1);
+            lua_rawget(L, ch);
+            if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
+            lua_pop(L, 1);
+            n++;
+        }
+        lua_pushinteger(L, n + 1);
+        lua_pushvalue(L, child_abs);
+        lua_rawset(L, ch);
+        lua_pushstring(L, "__n"); lua_pushinteger(L, n + 1); lua_rawset(L, ch);
+    }
+    lua_settop(L, top0);
+}
+static void hv2_set_parent(lua_State* L, int obj_idx, int parent_idx) {
+    int top0 = lua_gettop(L);
+    obj_idx = (obj_idx > 0) ? obj_idx : (top0 + obj_idx + 1);
+    parent_idx = (parent_idx > 0) ? parent_idx : (top0 + parent_idx + 1);
+    if (lua_type(L, parent_idx) == LUA_TTABLE) {
+        hv2_append_child(L, parent_idx, obj_idx);
     }
     lua_pushstring(L, "Parent");
     lua_pushvalue(L, parent_idx);
     lua_rawset(L, obj_idx);
+    lua_settop(L, top0);
 }
 static void ensure_inst_mt(lua_State* L) {
     lua_getglobal(L, "_HVINSTMT");
-    if (lua_type(L, -1) == LUA_TTABLE) { lua_pop(L, 1); return; }
+    if (lua_type(L, -1) == LUA_TTABLE) return;   // deixa o mt NA PILHA (bug v69a: pop deixava push_instance com -2 errado)
     lua_pop(L, 1);
     lua_newtable(L);
     lua_pushcfunction(L, l_inst_index, "__index");      lua_setfield(L, -2, "__index");
@@ -462,6 +491,7 @@ static void push_instance(lua_State* L, const char* cls) {
     lua_remove(L, -2);
 }
 static int l_instance_new(lua_State* L) {
+    int nargs = lua_gettop(L);   // ★ ANTES de qualquer push: com 1 arg, o OBJ ocuparia o slot 2 e se auto-parentearia (bug v69b)
     const char* cls = (lua_type(L, 1) == LUA_TSTRING) ? lua_tolstring(L, 1, NULL) : "Instance";
     char lbl[110]; int n = 0; const char* pre = "Instance.new:";
     while (*pre && n < 40) lbl[n++] = *pre++;
@@ -469,7 +499,7 @@ static int l_instance_new(lua_State* L) {
     lbl[n] = 0;
     gapp2(lbl, "objeto virtual (sintetico)");
     push_instance(L, cls);
-    if (lua_type(L, 2) == LUA_TTABLE) hv2_set_parent(L, -1, 2);
+    if (nargs >= 2 && lua_type(L, 2) == LUA_TTABLE) hv2_set_parent(L, -1, 2);
     return 1;
 }
 static int l_inst_tostring(lua_State* L) {
@@ -523,24 +553,27 @@ static int l_inst_index(lua_State* L) {
 }
 static int l_inst_FindFirstChild(lua_State* L) {
     const char* name = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    int top0 = lua_gettop(L);
     lua_pushstring(L, "__hv_children");
     lua_rawget(L, 1);
     if (lua_type(L, -1) == LUA_TTABLE) {
-        int n = hv2_children_n(L, -1);
+        int ch = lua_gettop(L);
+        int n = 0;
+        lua_pushstring(L, "__n"); lua_rawget(L, ch); n = (int)lua_tonumber(L, -1); lua_pop(L, 1);
         for (int i = 1; i <= n; i++) {
-            lua_rawgeti(L, -1, i);
+            lua_rawgeti(L, ch, i);
             if (lua_type(L, -1) == LUA_TTABLE) {
                 lua_pushstring(L, "Name");
                 lua_rawget(L, -2);
                 const char* cn = lua_tolstring(L, -1, NULL);
                 int hit = cn && name && !strcmp(cn, name);
                 lua_pop(L, 1);
-                if (hit) { lua_remove(L, -2); return 1; }
+                if (hit) { lua_replace(L, top0 + 1); lua_settop(L, top0 + 1); return 1; }
             }
             lua_pop(L, 1);
         }
     }
-    lua_pop(L, 1);
+    lua_settop(L, top0);
     {   char lbl[120]; int n = 0; const char* pre = "FindFirstChild:";
         while (*pre && n < 30) lbl[n++] = *pre++;
         { int i = 0; while (name && name[i] && n < 110) lbl[n++] = name[i++]; }
@@ -551,84 +584,112 @@ static int l_inst_FindFirstChild(lua_State* L) {
 }
 static int l_inst_FindFirstChildOfClass(lua_State* L) {
     const char* cls = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    int top0 = lua_gettop(L);
     lua_pushstring(L, "__hv_children");
     lua_rawget(L, 1);
     if (lua_type(L, -1) == LUA_TTABLE) {
-        int n = hv2_children_n(L, -1);
+        int ch = lua_gettop(L);
+        int n = 0;
+        lua_pushstring(L, "__n"); lua_rawget(L, ch); n = (int)lua_tonumber(L, -1); lua_pop(L, 1);
         for (int i = 1; i <= n; i++) {
-            lua_rawgeti(L, -1, i);
+            lua_rawgeti(L, ch, i);
             if (lua_type(L, -1) == LUA_TTABLE) {
                 char c2[64]; hv2_cls_copy(L, -1, c2, sizeof(c2));
-                int hit = cls && !strcmp(c2, cls);
-                if (hit) { lua_remove(L, -2); return 1; }
+                if (cls && !strcmp(c2, cls)) { lua_replace(L, top0 + 1); lua_settop(L, top0 + 1); return 1; }
             }
             lua_pop(L, 1);
         }
     }
-    lua_pop(L, 1);
+    lua_settop(L, top0);
     gapp2("FindFirstChildOfClass", "nao existe -> ghost");
     push_stub(L, "ffcc-ghost");
     return 1;
 }
 static int l_inst_WaitForChild(lua_State* L) { return l_inst_FindFirstChild(L); }
-static void hv2_collect(lua_State* L, int obj_abs, int out_abs) {
-    lua_pushstring(L, "__hv_children"); lua_rawget(L, obj_abs);
+static void hv2_collect(lua_State* L, int obj_abs, int out_abs, int* on) {
+    static int depth = 0;
+    if (depth > 6) return;                       // guard: nunca recursao infinita (stack overflow v69a)
+    depth++;
+    int top0 = lua_gettop(L);
+    lua_pushstring(L, "__hv_children");
+    lua_rawget(L, obj_abs);
     if (lua_type(L, -1) == LUA_TTABLE) {
-        int n = hv2_children_n(L, -1);
-        int cabs = lua_gettop(L);
+        int ch = lua_gettop(L);
+        int n = 0;
+        lua_pushstring(L, "__n"); lua_rawget(L, ch); n = (int)lua_tonumber(L, -1); lua_pop(L, 1);
         for (int i = 1; i <= n; i++) {
-            lua_rawgeti(L, cabs, i);
+            lua_rawgeti(L, ch, i);
             if (lua_type(L, -1) == LUA_TTABLE) {
-                lua_pushstring(L, "__n"); lua_rawget(L, out_abs);
-                int on = (int)lua_tonumber(L, -1);
-                lua_pop(L, 1);
-                on += 1;
-                lua_pushvalue(L, -1);
-                lua_rawseti(L, out_abs, on);
-                lua_pushstring(L, "__n"); lua_pushinteger(L, on); lua_rawset(L, out_abs);
-                hv2_collect(L, lua_gettop(L), out_abs);
+                int cur = lua_gettop(L);
+                *on += 1;
+                lua_pushvalue(L, cur);
+                lua_rawseti(L, out_abs, *on);
+                hv2_collect(L, cur, out_abs, on);
             }
             lua_pop(L, 1);
         }
     }
     lua_pop(L, 1);
+    lua_settop(L, top0);
+    depth--;
 }
 static int l_inst_GetChildren(lua_State* L) {
-    int out = lua_gettop(L) + 1;
+    int top0 = lua_gettop(L);
     lua_newtable(L);
-    lua_pushstring(L, "__n"); lua_pushinteger(L, 0); lua_rawset(L, out);
+    int out = top0 + 1;
     lua_pushstring(L, "__hv_children"); lua_rawget(L, 1);
     if (lua_type(L, -1) == LUA_TTABLE) {
-        int n = hv2_children_n(L, -1);
-        int cabs = lua_gettop(L);
+        int ch = lua_gettop(L);
+        int n = 0;
+        lua_pushstring(L, "__n"); lua_rawget(L, ch); n = (int)lua_tonumber(L, -1); lua_pop(L, 1);
         for (int i = 1; i <= n; i++) {
-            lua_rawgeti(L, cabs, i);
-            if (lua_type(L, -1) == LUA_TTABLE) {
-                lua_pushstring(L, "__n"); lua_rawget(L, out);
-                int on = (int)lua_tonumber(L, -1);
-                lua_pop(L, 1);
-                on += 1;
-                lua_pushvalue(L, -1);
-                lua_rawseti(L, out, on);
-                lua_pushstring(L, "__n"); lua_pushinteger(L, on); lua_rawset(L, out);
-            }
-            lua_pop(L, 1);
+            lua_rawgeti(L, ch, i);
+            if (lua_type(L, -1) == LUA_TTABLE) lua_rawseti(L, out, i);
+            else lua_pop(L, 1);
         }
     }
-    lua_pop(L, 1);
+    lua_settop(L, out);
     return 1;
 }
 static int l_inst_GetDescendants(lua_State* L) {
-    int out = lua_gettop(L) + 1;
+    int top0 = lua_gettop(L);
     lua_newtable(L);
-    lua_pushstring(L, "__n"); lua_pushinteger(L, 0); lua_rawset(L, out);
-    hv2_collect(L, 1, out);
+    int out = top0 + 1;
+    int on = 0;
+    hv2_collect(L, 1, out, &on);
+    lua_settop(L, out);
     return 1;
 }
 static int l_inst_Destroy(lua_State* L) {
-    lua_pushstring(L, "__hv_children");
-    lua_newtable(L);
-    lua_rawset(L, 1);
+    int top0 = lua_gettop(L);
+    // tira a si mesmo da lista do Parent (best effort) e limpa os proprios filhos
+    lua_pushstring(L, "Parent"); lua_rawget(L, 1);
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        int par = lua_gettop(L);
+        lua_pushstring(L, "__hv_children"); lua_rawget(L, par);
+        if (lua_type(L, -1) == LUA_TTABLE) {
+            int ch = lua_gettop(L);
+            int n = 0;
+            lua_pushstring(L, "__n"); lua_rawget(L, ch); n = (int)lua_tonumber(L, -1); lua_pop(L, 1);
+            lua_newtable(L);
+            int nw = lua_gettop(L);
+            int nn = 0;
+            for (int i = 1; i <= n; i++) {
+                lua_rawgeti(L, ch, i);
+                if (lua_type(L, -1) == LUA_TTABLE && !lua_rawequal(L, -1, 1)) {
+                    nn += 1;
+                    lua_pushvalue(L, -1);
+                    lua_rawseti(L, nw, nn);
+                }
+                lua_pop(L, 1);
+            }
+            lua_pushstring(L, "__n"); lua_pushinteger(L, nn); lua_rawset(L, nw);
+            lua_pushstring(L, "__hv_children"); lua_pushvalue(L, nw); lua_rawset(L, par);
+        }
+    }
+    lua_settop(L, top0);
+    lua_pushstring(L, "Parent"); lua_pushnil(L); lua_rawset(L, 1);
+    lua_pushstring(L, "__hv_children"); lua_newtable(L); lua_rawset(L, 1);
     lua_pushnil(L);
     return 1;
 }
@@ -650,17 +711,76 @@ static int l_inst_SetAttribute(lua_State* L) { gapp2("inst:SetAttribute", "no-op
 static int l_inst_GetAttribute(lua_State* L) { gapp2("inst:GetAttribute", "nil sintetico"); lua_pushnil(L); return 1; }
 static int l_game_index(lua_State* L) {
     const char* key = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    if (key && !strcmp(key, "GetObjects")) { lua_pushcfunction(L, l_game_GetObjects, "GetObjects"); return 1; }
     if (key && !strcmp(key, "CoreGui")) { gapp2("game.CoreGui", "instancia virtual"); push_instance(L, "CoreGui"); return 1; }
     if (key && key[0] >= 'A' && key[0] <= 'Z') {
-        char lbl[110]; int n = 0; const char* pre = "svc:"; while (*pre && n < 20) lbl[n++] = *pre++;
-        { int i = 0; while (key[i] && n < 100) lbl[n++] = key[i++]; }
-        lbl[n] = 0;
         gapp2("game.servico", key);
-        push_stub(L, lbl);
+        push_service(L, key);
         return 1;
     }
     if (key) gapp2("game.membro", key);
     push_stub(L, "game.membro");
+    return 1;
+}
+static int l_ret_false(lua_State* L) { (void)L; lua_pushboolean(L, 0); return 1; }
+static int l_ret_true(lua_State* L) { (void)L; lua_pushboolean(L, 1); return 1; }
+static int l_players_empty(lua_State* L) { (void)L; gapp2("Players:GetPlayers", "{} sintetico"); lua_newtable(L); return 1; }
+static int l_svc_index(lua_State* L);
+static void ensure_svc_mt(lua_State* L) {
+    lua_getglobal(L, "_HVSVCMT");
+    if (lua_type(L, -1) == LUA_TTABLE) return;
+    lua_pop(L, 1);
+    lua_newtable(L);
+    lua_pushcfunction(L, l_svc_index, "__index");
+    lua_setfield(L, -2, "__index");
+    lua_pushvalue(L, -1);
+    lua_setglobal(L, "_HVSVCMT");
+}
+static void push_service(lua_State* L, const char* name) {
+    ensure_svc_mt(L);
+    lua_newtable(L);
+    lua_pushstring(L, name); lua_setfield(L, -2, "ClassName");
+    lua_pushstring(L, name); lua_setfield(L, -2, "Name");
+    lua_pushstring(L, name); lua_setfield(L, -2, "__hv_name");
+    lua_pushvalue(L, -2);
+    lua_setmetatable(L, -2);
+    lua_remove(L, -2);
+}
+static int l_svc_index(lua_State* L) {
+    const char* key = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    char nm[80]; int n = 0;
+    lua_pushstring(L, "__hv_name");
+    lua_rawget(L, 1);
+    const char* sname = lua_tolstring(L, -1, NULL);
+    { int i = 0; while (sname && sname[i] && n < 70) nm[n++] = sname[i++]; }
+    nm[n] = 0;
+    lua_pop(L, 1);
+    if (key) {
+        if (!strcmp(nm, "RunService")) {
+            if (!strcmp(key, "IsStudio")) { lua_pushcfunction(L, l_ret_false, "IsStudio"); return 1; }
+            if (!strcmp(key, "IsServer")) { lua_pushcfunction(L, l_ret_false, "IsServer"); return 1; }
+            if (!strcmp(key, "IsClient")) { lua_pushcfunction(L, l_ret_true, "IsClient"); return 1; }
+            if (!strcmp(key, "IsRunning")) { lua_pushcfunction(L, l_ret_true, "IsRunning"); return 1; }
+            if (!strcmp(key, "IsEdit")) { lua_pushcfunction(L, l_ret_false, "IsEdit"); return 1; }
+        }
+        if (!strcmp(nm, "Players")) {
+            if (!strcmp(key, "GetPlayers")) { lua_pushcfunction(L, l_players_empty, "GetPlayers"); return 1; }
+        }
+        {   char lbl[170]; int m = 0; const char* pre = "svc:"; while (*pre && m < 10) lbl[m++] = *pre++;
+            { int i = 0; while (nm[i] && m < 60) lbl[m++] = nm[i++]; }
+            lbl[m++] = '.'; { int i = 0; while (key[i] && m < 150) lbl[m++] = key[i++]; }
+            lbl[m] = 0;
+            gapp2(lbl, NULL); }
+    }
+    push_stub(L, "svc-ghost");
+    return 1;
+}
+static int l_game_GetObjects(lua_State* L) {
+    const char* url = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : "?";
+    gapp2("game:GetObjects", url);
+    lua_newtable(L);
+    push_instance(L, "Folder");
+    lua_rawseti(L, -2, 1);
     return 1;
 }
 static int l_gethui(lua_State* L) { (void)L; gapp2("gethui", "CoreGui virtual (sintetico)"); push_instance(L, "CoreGui"); return 1; }
@@ -702,6 +822,13 @@ static void setup_game(lua_State* L) {
     lua_setmetatable(L, -2);
     lua_setglobal(L, "Enum");
     gapp2("Instance/gethui/Enum", "registration v1.69 (sintetico, logado)");
+    // v1.69b: global `script` virtual (Script com Parent Folder) — libs de UI usam script.Parent
+    push_instance(L, "Folder");
+    push_instance(L, "Script");
+    hv2_set_parent(L, -1, -2);
+    lua_pushvalue(L, -1); lua_setglobal(L, "script");
+    lua_pop(L, 2);
+    gapp2("script", "instancia virtual (Script em Folder) — sintetico");
     lua_newtable(L);
     lua_pushcfunction(L, l_task_spawn, "spawn"); lua_setfield(L, -2, "spawn");
     lua_pushcfunction(L, l_task_spawn, "defer"); lua_setfield(L, -2, "defer");
