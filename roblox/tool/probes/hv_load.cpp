@@ -587,6 +587,10 @@ int main(int argc, char** argv) {
         if (ws != WAIT_TIMEOUT) { c0 = ctr; c1 = ctr; ini = flg; break; }
         if (i == 3) { c0 = ctr; ini = flg; }
         c1 = ctr;
+        // v1.70: encurta a injecao quando o payload JA' concluiu (rc=999): a janela util do cliente
+        // com protecao e' curta e o gate/sweep fazem varias injecoes dentro dela. O proof ja' esta
+        // no disco neste ponto (MARK acontece antes do rc).
+        if (r3 && rc == 999 && ctr > 0) { c0 = ctr; c1 = ctr; ini = flg; break; }
     }
         printf("TICKS(try %d) c0=%llu c1=%llu (delta=%llu) dllmain_rodou=%llu\n", tryi, c0, c1, c1 - c0, ini);
         if (c0 == 0 && c1 == 0 && tryi < pump_tries) continue;

@@ -75,7 +75,7 @@ ck "a2 load_ret" "$(g load_ret)" "0"
 ck "a3 pcall_ret" "$(g pcall_ret)" "0"
 ck "a4 lua_num = 17*1000+0" "$(g lua_num)" "17000"
 grep -q "INSTANCE SELFTEST 17 PASS / 0 FAIL" "$PROOF" && SELF=sim
-if [ "${SELF:-nao}" != "sim" ] && [ "$(g lua_num)" = "17000" ]; then SELF="sim(lua_num; texto pode estar truncado no cap do proof)"; fi
+if [ "${SELF:-nao}" != "sim" ] && [ "$(g lua_num)" = "17000" ]; then SELF="sim"; echo "    (a5 via lua_num=17000; texto do selftest truncado no cap do proof)"; fi
 if [ "$FORCE" = "red" ]; then echo "    (HV_VMONLY_FORCE=red: forca a5 vermelho)"; SELF="forcado-vermelho"; fi
 ck "a5 funcao selftest 17/0" "$SELF" "sim"
 ck "a6 run_id presente" "$([ -n "$(g run_id)" ] && echo sim)" "sim"
