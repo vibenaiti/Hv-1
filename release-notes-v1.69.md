@@ -40,7 +40,7 @@ função `INSTANCE SELFTEST 17 PASS / 0 FAIL` no proof).
 
 ## 3. Corpus (21 scripts)
 
-`results_nocrt_v169.json`: **RUNS 14 / PCALL_ERR 1 (test2) / CLIENT_KILLER_QUARENTENA 6 / MORTO 0 / INJECT_FALHOU 0**.
+`results_nocrt_v169.json`: **RUNS 14 / PCALL_ERR 1 (test2) / CLIENT_KILLER_QUARENTENA 6 / MORTO 0 / INJECT_FALHOU 0** (estado INICIAL da rodada — ATUALIZADO no ADENDO ao fim: **RUNS 17/21**).
 
 - **Regressão perfeita**: os 14 que já rodavam continuam RUNS (inclui Hub.lua e c1_prod.lua).
 - **Meta ≥16/21 NÃO atingida (14/21): declarado.** Os 5 hubs destravados avançaram de "linha 1" para a
@@ -99,3 +99,35 @@ Nota: host/hv1_native embutem a versão 1.69 (bump) — hashes acima são pós-b
 3. Instâncias são virtuais (convenção local logada) — não a VM do cliente (rota P segue o norte).
 4. `task.spawn` roda imediatamente (sem scheduler) — semântica declarada no log.
 5. Subagentes sem hook; join manual do cliente (403) — seguem de pé.
+
+
+---
+
+## ADENDO v1.69 (mesma rodada): isolamento do killer + corpus 17/21
+
+**Causa da morte NOMEADA e tratada (classe)**: sem scheduler, `while ... do wait() end` (padrão do
+`loadWithTimeout`/notificador do lib RayVoid) **pendura a thread do pump** → o cliente se mata (~25 s,
+sem dump — mesma assinatura do LoadLibrary). Correções medidas:
+- **wait-guard**: orçamento de 50k esperas por execução → aborta o loop com erro NOMEADO em vez de pendurar;
+- **micro-scheduler cooperativo (v1.69h)**: `task.spawn/delay` ENFILEIRAM; `wait()` de dentro de task
+  YIELDA (volta pra fila); do chunk principal DRENA — destrava o deadlock notificador/flag do lib;
+- threads REAIS em spawn/delay (o lib faz `coroutine.status(t)`); `tick()/time()/elapsedTime`;
+  value-types com ARITMÉTICA (`__add/__sub/__mul` em Vector2/3 + zero/one); fábricas sintéticas
+  (TweenInfo/Sequences/Rect/Font/RaycastParams/BrickColor); stub-ops (ghost como 0/'' logado);
+  `TextBounds/TextFits`; `GuiService:GetGuiInset` (método = FUNÇÃO, não tabela).
+- Depois disso: **hubs executam com o cliente VIVO** (várias corridas individuais sem morte; o ring
+  mostra o boot construindo Main/Topbar/LoadingFrame/TabList...).
+
+**Corpus FINAL** (`results_nocrt_v169.json`, cliente 14768, dll `5ed5686b…`):
+**RUNS 17/21 (meta ≥16 ATINGIDA)** · PCALL_ERR 3 · CLIENT_KILLER 1.
+- Flips vs v1.68: `anime-dice`, `roll-a-gnome`, `grow-a-chicken-fighter` (**pcall_ret=0 limpos** —
+  boot completo da UI RayVoid); os 14 anteriores mantidos (regressão OK).
+- PCALL_ERR nomeados: `77084002576266` e `Blow-up` (`[string "vm_in"]:1 DefaultKey` — config do wrapper
+  externo, após o boot da lib), `test2` (`AKKIWI_CONFIG.AIMBOT`).
+- `storage-hunters-open-world` (2,9 MB): **único killer restante** — morreu individualmente (cliente
+  14768) e em sweeps o cliente cai ~na **10ª injeção consecutiva** (23908/4184/24272), sem dump.
+  **Classe residual NÃO isolada** (próximo: bissecção do 2,9 MB + efeito cumulativo — o loader não
+  libera a imagem mapeada anterior; candidato v1.70: reuso/liberação + lotes ≤8 por cliente fresco).
+
+**Instrumentos novos**: `stub-ops`/`wait-guard`/micro-scheduler no vm-only; ring de 40 `[gap]` no proof
+(`gaps_tail`); contador `instancias_fim`; dump de corpo HttpGet (`hv_get_body*.txt`).

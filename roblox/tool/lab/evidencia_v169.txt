@@ -30,3 +30,13 @@ EVIDENCIA — v1.69 (2026-11-22/23): grafo de instancias/UI virtual na VM in-cli
 
 [F] HASHES: host 459708b4 | native 4b40edbd | ui dc25710c | dll a46c86d1 | bridge 75e1d539(pin)
   vm-only 5fc5f57b (1 103 872 B) | hv_load 424a2d40 | hv2ctl 6f3f1ec3 (sidecar v1.68, sem rebuild)
+
+
+[G] ADENDO: ISOLAMENTO DO KILLER + CORPUS 17/21 (cliente 14768, dll 5ed5686b)
+  morte NOMEADA: wait-loop sem scheduler pendura o pump -> cliente se mata ~25s sem dump;
+  fixes: wait-guard 50k, micro-scheduler (spawn/delay fila; wait yield/drain), threads reais,
+  tick/time, __add/__sub/__mul vetores + zero/one, fabricas sinteticas, stub-ops, TextBounds,
+  GetGuiInset fn. Ring: boot da UI (Main/Topbar/LoadingFrame/TabList) no gaps_tail.
+  individually: anime-dice/roll-a-gnome/grow RUNS pcall=0 | 770+Blow-up PCALL_ERR DefaultKey (config wrapper)
+  | storage-hunters CLIENT_KILLER (individual; sweep morre ~#10 sem dump — residual NAO isolado)
+  RESULTS: results_nocrt_v169.json = RUNS 17/21, PCALL_ERR 3, CLIENT_KILLER 1

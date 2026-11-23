@@ -7,6 +7,7 @@
 #include "luacode.h"
 #include <wininet.h>   // v1.68: HttpGet real (wininet.dll ja' carregada no processo do cliente)
 #include <math.h>      // sqrt (import de ucrtbase via ucrt_extra.def)
+#include <time.h>      // clock (import de ucrtbase) -> tick()/time() sinteticos v1.69g
 #pragma section(".CRT$XCA", read)
 #pragma section(".CRT$XCZ", read)
 
@@ -129,10 +130,27 @@ static int l_require(lua_State* L) {
    - GameId/PlaceId/JobId = SINTETICOS (0/0/""), marcados no log — a VM e' standalone (sem canal p/ o jogo).
    Nada aqui toca o processo do cliente; isto e' convencao de compatibilidade, e o log diz o que e' fake. */
 static int g_gapn2 = 0;
+static char g_gaps[40][150];
+static int g_gaps_n = 0, g_gaps_i = 0;
 static void push_stub(lua_State* L, const char* label);
+static int l_stub_op(lua_State* L);
+static void gapp2(const char* a, const char* b);   // fwd (l_stub_op usa antes da definicao)
 static void push_instance(lua_State* L, const char* cls);  // v1.69b (fwd: usado antes da definicao)
 static void push_service(lua_State* L, const char* name);   // v1.69b (fwd: usado antes da definicao)
 static int l_game_GetObjects(lua_State* L);                  // v1.69b (fwd)
+// v1.69j: operadores do ghost (stub como 0/'' sintetico, logado 1x por op) — mata a classe de
+// paredes "arith on table" de propriedades desconhecidas; o log guarda a honestidade.
+static int l_stub_op(lua_State* L) {
+    int which = (int)lua_tointeger(L, lua_upvalueindex(1));
+    gapp2("stub-op", which == 0 ? "+" : which == 1 ? "-" : which == 2 ? "*" : which == 3 ? "lt" : "cmp");
+    /* 0=add 1=sub 2=mul 3=lt 4=concat */
+    if (which == 4) { lua_pushstring(L, ""); return 1; }
+    if (which == 3) { lua_pushboolean(L, 1); return 1; }
+    if (lua_type(L, 1) == LUA_TNUMBER) { lua_pushvalue(L, 1); return 1; }
+    if (lua_type(L, 2) == LUA_TNUMBER) { lua_pushvalue(L, 2); return 1; }
+    lua_pushnumber(L, 0);
+    return 1;
+}
 static int l_stub_tostr(lua_State* L) {
     lua_pushstring(L, "__hv_label"); lua_rawget(L, 1);
     const char* base = lua_tolstring(L, -1, NULL);
@@ -143,12 +161,17 @@ static int l_stub_tostr(lua_State* L) {
     return 1;
 }
 static void gapp2(const char* a, const char* b) {
-    if (g_gapn2 < 24) {
-        char line[220]; char* q = line; q = put(q, "[gap] ");
+    {   char line[220]; char* q = line; q = put(q, "[gap] ");
         while (*a && q < line + 180) *q++ = *a++;
         if (b) { *q++ = '.'; while (*b && q < line + 200) *q++ = *b++; }
         *q = 0;
-        pbuf(line, (int)(q - line));
+        {   int n2 = (int)(q - line); if (n2 > 148) n2 = 148;
+            for (int i = 0; i < n2; i++) g_gaps[g_gaps_i][i] = line[i];
+            g_gaps[g_gaps_i][n2] = 0;
+            g_gaps_i = (g_gaps_i + 1) % 40;
+            if (g_gaps_n < 40) g_gaps_n++;
+        }
+        if (g_gapn2 < 24) pbuf(line, (int)(q - line));   // pbuf limitado; o RING guarda SEMPRE
     }
     g_gapn2++;
 }
@@ -184,6 +207,11 @@ static void push_stub(lua_State* L, const char* label) {
         lua_pushcfunction(L, l_stub_index, "__index");    lua_setfield(L, -2, "__index");
         lua_pushcfunction(L, l_stub_call, "__call");      lua_setfield(L, -2, "__call");
         lua_pushcfunction(L, l_stub_tostr, "__tostring"); lua_setfield(L, -2, "__tostring");
+        lua_pushinteger(L, 0); lua_pushcclosurek(L, l_stub_op, "op_add", 1, NULL); lua_setfield(L, -2, "__add");
+        lua_pushinteger(L, 1); lua_pushcclosurek(L, l_stub_op, "op_sub", 1, NULL); lua_setfield(L, -2, "__sub");
+        lua_pushinteger(L, 2); lua_pushcclosurek(L, l_stub_op, "op_mul", 1, NULL); lua_setfield(L, -2, "__mul");
+        lua_pushinteger(L, 3); lua_pushcclosurek(L, l_stub_op, "op_lt", 1, NULL); lua_setfield(L, -2, "__lt");
+        lua_pushinteger(L, 4); lua_pushcclosurek(L, l_stub_op, "op_cat", 1, NULL); lua_setfield(L, -2, "__concat");
         lua_pushvalue(L, -1);
         lua_setglobal(L, "_HVSTUBMT");
     }
@@ -303,21 +331,96 @@ static int l_push_xyz(lua_State* L, double x, double y, double z, const char* wh
     lua_pushnumber(L, m2 > 0 ? sqrt(m2) : 0.0); lua_setfield(L, -2, "Magnitude");
     return 1;
 }
-static int l_v3_new(lua_State* L) {
-    return l_push_xyz(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0), "Vector3");
+static void vec_read2(lua_State* L, int idx, double* x, double* y) {
+    *x = 0; *y = 0;
+    if (lua_type(L, idx) == LUA_TNUMBER) { *x = *y = lua_tonumber(L, idx); return; }
+    if (lua_type(L, idx) != LUA_TTABLE) return;
+    lua_pushstring(L, "X"); lua_rawget(L, idx < 0 ? idx : idx); *x = lua_tonumber(L, -1); lua_pop(L, 1);
+    lua_pushstring(L, "Y"); lua_rawget(L, idx < 0 ? idx : idx); *y = lua_tonumber(L, -1); lua_pop(L, 1);
 }
-static int l_v3_zerovec(lua_State* L) { (void)L; return l_push_xyz(L, 0, 0, 0, "Vector3.zero"); }
+static void vec_read3(lua_State* L, int idx, double* x, double* y, double* z) {
+    vec_read2(L, idx, x, y);
+    *z = 0;
+    if (lua_type(L, idx) == LUA_TNUMBER) { *z = lua_tonumber(L, idx); return; }
+    if (lua_type(L, idx) != LUA_TTABLE) return;
+    lua_pushstring(L, "Z"); lua_rawget(L, idx); *z = lua_tonumber(L, -1); lua_pop(L, 1);
+}
+static void vec_settm(lua_State* L, int tbl_idx, const char* mtname) {
+    lua_getglobal(L, mtname);
+    if (lua_type(L, -1) != LUA_TTABLE) { lua_pop(L, 1); return; }
+    lua_pushvalue(L, -1);
+    lua_setmetatable(L, tbl_idx - 1);
+    lua_pop(L, 1);
+}
+static int l_v2_add(lua_State* L) {
+    double ax, ay, bx, by; vec_read2(L, 1, &ax, &ay); vec_read2(L, 2, &bx, &by);
+    double x = ax + bx, y = ay + by;
+    gapp2("Vector2.__add", "aritmetica sintetica");
+    lua_newtable(L);
+    lua_pushnumber(L, x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, sqrt(x * x + y * y)); lua_setfield(L, -2, "Magnitude");
+    vec_settm(L, lua_gettop(L) + 1, "_HVV2MT");
+    return 1;
+}
+static int l_v2_sub(lua_State* L) {
+    double ax, ay, bx, by; vec_read2(L, 1, &ax, &ay); vec_read2(L, 2, &bx, &by);
+    double x = ax - bx, y = ay - by;
+    lua_newtable(L);
+    lua_pushnumber(L, x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, sqrt(x * x + y * y)); lua_setfield(L, -2, "Magnitude");
+    vec_settm(L, lua_gettop(L) + 1, "_HVV2MT");
+    return 1;
+}
+static int l_v2_mul(lua_State* L) {
+    double ax, ay, bx, by; vec_read2(L, 1, &ax, &ay); vec_read2(L, 2, &bx, &by);
+    double x = ax * bx, y = ay * by;
+    lua_newtable(L);
+    lua_pushnumber(L, x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, sqrt(x * x + y * y)); lua_setfield(L, -2, "Magnitude");
+    vec_settm(L, lua_gettop(L) + 1, "_HVV2MT");
+    return 1;
+}
+static void ensure_vec_mts(lua_State* L) {
+    lua_getglobal(L, "_HVV2MT");
+    if (lua_type(L, -1) != LUA_TTABLE) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushcfunction(L, l_v2_add, "__add"); lua_setfield(L, -2, "__add");
+        lua_pushcfunction(L, l_v2_sub, "__sub"); lua_setfield(L, -2, "__sub");
+        lua_pushcfunction(L, l_v2_mul, "__mul"); lua_setfield(L, -2, "__mul");
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "_HVV2MT");
+    } else lua_pop(L, 1);
+}
 static int l_v2_new(lua_State* L) {
     double x = luaL_optnumber(L, 1, 0), y = luaL_optnumber(L, 2, 0);
     gapp2("Vector2", "sintetico (tabela de campos)");
     lua_newtable(L);
     lua_pushnumber(L, x); lua_setfield(L, -2, "X");
     lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
-    double m2 = x * x + y * y;
-    lua_pushnumber(L, m2 > 0 ? sqrt(m2) : 0.0); lua_setfield(L, -2, "Magnitude");
+    lua_pushnumber(L, sqrt(x * x + y * y)); lua_setfield(L, -2, "Magnitude");
+    vec_settm(L, lua_gettop(L) + 1, "_HVV2MT");
     return 1;
 }
-static void push_color3(lua_State* L, double r, double g, double b) {
+static int l_v2_new_impl(lua_State* L, double x2, double y2) {
+    gapp2("Vector2", "constante sintetica");
+    lua_newtable(L);
+    lua_pushnumber(L, x2); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y2); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, sqrt(x2 * x2 + y2 * y2)); lua_setfield(L, -2, "Magnitude");
+    vec_settm(L, lua_gettop(L) + 1, "_HVV2MT");
+    return 1;
+}
+static int l_v2_const0(lua_State* L) { (void)L; return l_v2_new_impl(L, 0, 0); }
+static int l_v2_const1(lua_State* L) { (void)L; return l_v2_new_impl(L, 1, 1); }
+static int l_v3_new(lua_State* L) {
+    return l_push_xyz(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0), "Vector3");
+}
+static int l_v3_zerovec(lua_State* L) { (void)L; return l_push_xyz(L, 0, 0, 0, "Vector3.zero"); }
+static int l_v3_onevec(lua_State* L) { (void)L; return l_push_xyz(L, 1, 1, 1, "Vector3.one"); }static void push_color3(lua_State* L, double r, double g, double b) {
     gapp2("Color3", "sintetico (tabela de campos)");
     lua_newtable(L);
     lua_pushnumber(L, r); lua_setfield(L, -2, "R");
@@ -354,18 +457,63 @@ static int l_udim2_new(lua_State* L) {
     lua_setfield(L, -2, "Y");
     return 1;
 }
-static int l_task_spawn(lua_State* L) {
-    gapp2("task.spawn", "execucao imediata (sem scheduler nesta VM)");
+// v1.69h: MICRO-SCHEDULER cooperativo. spawn/delay ENFILEIRAM uma thread; wait() de dentro de task
+// YIELDA (volta pra fila), de dentro do chunk principal DRENA uma task. Sem isto o padrao do lib
+// RayVoid (spawn de notificador que espera Notify definido depois + while not flag do fetch) trava.
+static lua_State* g_q[64];
+static int g_qy[64];
+static int g_qn = 0, g_draining = 0, g_yield_budget_hit = 0;
+static lua_State* g_mainL = NULL;
+static lua_State* g_sched_th = NULL;
+static int l_task_enqueue(lua_State* L, const char* what) {
+    gapp2(what, "fila cooperativa (micro-scheduler v1.69h)");
+    lua_State* th = lua_newthread(L);
     if (lua_type(L, 1) == LUA_TFUNCTION) {
         lua_pushvalue(L, 1);
-        int r = lua_pcall(L, 0, 0, 0);
-        lua_pushinteger(L, r == 0 ? 1 : 0);
-        return 1;
+        lua_xmove(L, th, 1);
+        if (g_qn < 64) { g_q[g_qn] = th; g_qy[g_qn] = 0; g_qn++; }
+        else gapp2(what, "fila cheia (64) — descartado");
     }
-    lua_pushnil(L);
     return 1;
 }
-static int l_task_wait(lua_State* L) { (void)L; gapp2("task.wait", "retorno imediato (sem scheduler)"); return 0; }
+static int l_task_spawn(lua_State* L) { return l_task_enqueue(L, "task.spawn"); }
+static int l_task_delay(lua_State* L) { return l_task_enqueue(L, "task.delay"); }
+static void drain_one(void) {
+    if (g_qn <= 0) return;
+    lua_State* th = g_q[0];
+    int yc = g_qy[0];
+    for (int i = 1; i < g_qn; i++) { g_q[i - 1] = g_q[i]; g_qy[i - 1] = g_qy[i]; }
+    g_qn--;
+    int st = lua_status(th);
+    if (st != 0 && st != LUA_YIELD) return;
+    g_sched_th = th;
+    int rr = lua_resume(th, g_mainL, 0);
+    g_sched_th = NULL;
+    if (rr == LUA_YIELD) {
+        yc++;
+        if (yc > 20000) { gapp2("task-drop", "task esperou demais (20k yields) — condicao nunca satisfeita"); g_yield_budget_hit++; return; }
+        if (g_qn < 64) { g_q[g_qn] = th; g_qy[g_qn] = yc; g_qn++; }
+    } else if (rr != 0) {
+        const char* em = lua_tolstring(th, -1, NULL);
+        gapp2("thread-erro", em ? em : "(sem mensagem)");
+    }
+}
+static int g_hv_waitn = 0;
+// v1.69c: sem scheduler, `while ... do wait() end` pendura a thread do pump (cliente se mata ~25 s, sem
+// dump — classe medida). O guard conta as esperas por execucao e ABORTA com erro nomeado no 50 000o,
+// devolvendo o controle ao pcall (o HvBoot retorna e o pump volta a viver).
+static int l_task_wait(lua_State* L) {
+    g_hv_waitn++;
+    if (g_hv_waitn > 50000) {
+        gapp2("wait-guard", "orcamento de esperas esgotado (loop principal sem fim)");
+        lua_pushstring(L, "wait-guard: orcamento de esperas esgotado (loop principal sem fim; boot completo se instancias>0)");
+        lua_error(L);
+        return 0;
+    }
+    if (L == g_sched_th) return lua_yield(L, 0);            // dentro de task: cede
+    if (!g_draining && g_qn > 0) { g_draining = 1; drain_one(); g_draining = 0; }
+    return 0;
+}
 static int l_task_noop(lua_State* L) { (void)L; gapp2("task.noop", "chamada registrada"); return 0; }
 static int l_gtrace(lua_State* L) {
     const char* k = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
@@ -480,7 +628,9 @@ static void ensure_inst_mt(lua_State* L) {
     lua_pushvalue(L, -1);
     lua_setglobal(L, "_HVINSTMT");
 }
+static int g_instn = 0;   // v1.69g: instancias virtuais criadas (evidencia de boot de UI)
 static void push_instance(lua_State* L, const char* cls) {
+    g_instn++;
     ensure_inst_mt(L);
     lua_newtable(L);
     lua_pushstring(L, cls); lua_setfield(L, -2, "ClassName");
@@ -528,6 +678,44 @@ static int l_inst_newindex(lua_State* L) {
 static int l_inst_index(lua_State* L) {
     const char* key = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
     if (key) {
+        // v1.69d: props NUMERICAS/VETORIAIS com defaults reais (evita "compare table < number" nos hubs)
+        if (!strcmp(key, "AbsoluteSize")) {
+            lua_newtable(L);
+            lua_pushnumber(L, 1920); lua_setfield(L, -2, "X");
+            lua_pushnumber(L, 1080); lua_setfield(L, -2, "Y");
+            lua_pushnumber(L, 2203); lua_setfield(L, -2, "Magnitude");
+            return 1;
+        }
+        if (!strcmp(key, "TextBounds") || !strcmp(key, "CursorPosition")) {
+            lua_newtable(L);
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "X");
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "Y");
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "Magnitude");
+            return 1;
+        }
+        if (!strcmp(key, "TextFits")) { lua_pushboolean(L, 1); return 1; }
+        if (!strcmp(key, "AbsolutePosition") || !strcmp(key, "Position")) {
+            lua_newtable(L);
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "X");
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "Y");
+            lua_pushnumber(L, 0); lua_setfield(L, -2, "Magnitude");
+            return 1;
+        }
+        if (!strcmp(key, "Size")) {
+            lua_newtable(L);
+            lua_pushnumber(L, 100); lua_setfield(L, -2, "X");
+            lua_pushnumber(L, 100); lua_setfield(L, -2, "Y");
+            lua_pushnumber(L, 141); lua_setfield(L, -2, "Magnitude");
+            return 1;
+        }
+        if (!strcmp(key, "ZIndex") || !strcmp(key, "DisplayOrder") || !strcmp(key, "Rotation")
+         || !strcmp(key, "Transparency") || !strcmp(key, "BackgroundTransparency")
+         || !strcmp(key, "TextTransparency") || !strcmp(key, "BorderSizePixel")
+         || !strcmp(key, "TextSize") || !strcmp(key, "Font") == 0 && 0) {
+            lua_pushnumber(L, 0);
+            return 1;
+        }
+        if (!strcmp(key, "Visible")) { lua_pushboolean(L, 1); return 1; }
         if (!strcmp(key, "FindFirstChild")) { lua_pushcfunction(L, l_inst_FindFirstChild, "FindFirstChild"); return 1; }
         if (!strcmp(key, "FindFirstChildOfClass")) { lua_pushcfunction(L, l_inst_FindFirstChildOfClass, "FindFirstChildOfClass"); return 1; }
         if (!strcmp(key, "WaitForChild")) { lua_pushcfunction(L, l_inst_WaitForChild, "WaitForChild"); return 1; }
@@ -725,7 +913,31 @@ static int l_game_index(lua_State* L) {
 static int l_ret_false(lua_State* L) { (void)L; lua_pushboolean(L, 0); return 1; }
 static int l_ret_true(lua_State* L) { (void)L; lua_pushboolean(L, 1); return 1; }
 static int l_players_empty(lua_State* L) { (void)L; gapp2("Players:GetPlayers", "{} sintetico"); lua_newtable(L); return 1; }
+static int l_v2_new_impl(lua_State* L, double x2, double y2);
 static int l_svc_index(lua_State* L);
+static int l_guiservice_inset(lua_State* L) { return l_v2_new_impl(L, 0, 0); }
+// v1.69i: fabricas de classes comuns (campos posicionais reais; SINTETICO logado)
+static int l_generic_new(lua_State* L) {
+    int n = lua_gettop(L);
+    gapp2("class.new", "(fabrica sintetica)");
+    lua_newtable(L);
+    for (int i = 1; i <= n && i <= 6; i++) {
+        lua_pushinteger(L, (long long)i);
+        lua_pushvalue(L, i);
+        lua_rawset(L, -3);
+    }
+    return 1;
+}
+static int l_brickcolor_new(lua_State* L) {
+    gapp2("BrickColor", "sintetico (Number=0 + Color)");
+    lua_newtable(L);
+    lua_pushinteger(L, 0); lua_setfield(L, -2, "Number");
+    lua_pushstring(L, "Synthetic"); lua_setfield(L, -2, "Name");
+    push_color3(L, 0.5, 0.5, 0.5);
+    lua_setfield(L, -2, "Color");
+    return 1;
+}
+static int l_uis_mouseloc(lua_State* L) { return l_v2_new_impl(L, 0, 0); }
 static void ensure_svc_mt(lua_State* L) {
     lua_getglobal(L, "_HVSVCMT");
     if (lua_type(L, -1) == LUA_TTABLE) return;
@@ -766,6 +978,17 @@ static int l_svc_index(lua_State* L) {
         if (!strcmp(nm, "Players")) {
             if (!strcmp(key, "GetPlayers")) { lua_pushcfunction(L, l_players_empty, "GetPlayers"); return 1; }
         }
+        if (!strcmp(nm, "GuiService")) {
+            if (!strcmp(key, "GetGuiInset")) { lua_pushcfunction(L, l_guiservice_inset, "GetGuiInset"); return 1; }
+        }
+        if (!strcmp(nm, "UserInputService")) {
+            if (!strcmp(key, "TouchEnabled")) { lua_pushcfunction(L, l_ret_false, "TouchEnabled"); return 1; }
+            if (!strcmp(key, "KeyboardEnabled")) { lua_pushcfunction(L, l_ret_true, "KeyboardEnabled"); return 1; }
+            if (!strcmp(key, "MouseEnabled")) { lua_pushcfunction(L, l_ret_true, "MouseEnabled"); return 1; }
+            if (!strcmp(key, "GamepadEnabled")) { lua_pushcfunction(L, l_ret_false, "GamepadEnabled"); return 1; }
+            if (!strcmp(key, "GetFocusedTextBox")) { lua_pushcfunction(L, l_ret_false, "GetFocusedTextBox"); return 1; }
+            if (!strcmp(key, "GetMouseLocation")) { lua_pushcfunction(L, l_uis_mouseloc, "GetMouseLocation"); return 1; }
+        }
         {   char lbl[170]; int m = 0; const char* pre = "svc:"; while (*pre && m < 10) lbl[m++] = *pre++;
             { int i = 0; while (nm[i] && m < 60) lbl[m++] = nm[i++]; }
             lbl[m++] = '.'; { int i = 0; while (key[i] && m < 150) lbl[m++] = key[i++]; }
@@ -775,6 +998,7 @@ static int l_svc_index(lua_State* L) {
     push_stub(L, "svc-ghost");
     return 1;
 }
+static int l_tick(lua_State* L) { (void)L; ((void)0); lua_pushnumber(L, (double)clock() / 1000.0); return 1; }
 static int l_game_GetObjects(lua_State* L) {
     const char* url = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : "?";
     gapp2("game:GetObjects", url);
@@ -822,6 +1046,7 @@ static void setup_game(lua_State* L) {
     lua_setmetatable(L, -2);
     lua_setglobal(L, "Enum");
     gapp2("Instance/gethui/Enum", "registration v1.69 (sintetico, logado)");
+    g_mainL = L;   // v1.69h
     // v1.69b: global `script` virtual (Script com Parent Folder) — libs de UI usam script.Parent
     push_instance(L, "Folder");
     push_instance(L, "Script");
@@ -833,15 +1058,37 @@ static void setup_game(lua_State* L) {
     lua_pushcfunction(L, l_task_spawn, "spawn"); lua_setfield(L, -2, "spawn");
     lua_pushcfunction(L, l_task_spawn, "defer"); lua_setfield(L, -2, "defer");
     lua_pushcfunction(L, l_task_wait, "wait");   lua_setfield(L, -2, "wait");
-    lua_pushcfunction(L, l_task_noop, "delay");  lua_setfield(L, -2, "delay");
+    lua_pushcfunction(L, l_task_delay, "delay"); lua_setfield(L, -2, "delay");
     lua_pushcfunction(L, l_task_noop, "cancel"); lua_setfield(L, -2, "cancel");
     lua_setglobal(L, "task");
+    lua_pushcfunction(L, l_task_wait, "wait"); lua_setglobal(L, "wait");   // v1.69c (mesmo guard)
+    lua_pushcfunction(L, l_tick, "tick"); lua_setglobal(L, "tick");        // v1.69g (RayVoid UI-ready real)
+    lua_pushcfunction(L, l_tick, "time"); lua_setglobal(L, "time");
+    lua_pushcfunction(L, l_tick, "elapsedTime"); lua_setglobal(L, "elapsedTime");
+    ensure_vec_mts(L);
+    {   const char* CLS[] = { "TweenInfo", "NumberSequence", "ColorSequence", "NumberSequenceKeypoint",
+                              "ColorSequenceKeypoint", "NumberRange", "Rect", "Font", "RaycastParams",
+                              "OverlapParams", "PhysicalProperties", "Symbol", "CatalogSearchParams" };
+        for (int ci = 0; ci < (int)(sizeof(CLS) / sizeof(CLS[0])); ci++) {
+            lua_newtable(L);
+            lua_pushcfunction(L, l_generic_new, "new");
+            lua_setfield(L, -2, "new");
+            lua_setglobal(L, CLS[ci]);
+        }
+        lua_newtable(L);
+        lua_pushcfunction(L, l_brickcolor_new, "new"); lua_setfield(L, -2, "new");
+        lua_pushcfunction(L, l_brickcolor_new, "fromRGB"); lua_setfield(L, -2, "fromRGB");
+        lua_setglobal(L, "BrickColor");
+    }
     lua_newtable(L);
     lua_pushcfunction(L, l_v3_new, "new"); lua_setfield(L, -2, "new");
     lua_pushcfunction(L, l_v3_zerovec, "zero"); lua_setfield(L, -2, "zero");
+    lua_pushcfunction(L, l_v3_onevec, "one"); lua_setfield(L, -2, "one");
     lua_setglobal(L, "Vector3");
     lua_newtable(L);
     lua_pushcfunction(L, l_v2_new, "new"); lua_setfield(L, -2, "new");
+    lua_pushcfunction(L, l_v2_const0, "zero"); lua_setfield(L, -2, "zero");
+    lua_pushcfunction(L, l_v2_const1, "one"); lua_setfield(L, -2, "one");
     lua_setglobal(L, "Vector2");
     lua_newtable(L);
     lua_pushcfunction(L, l_c3_fromRGB, "fromRGB"); lua_setfield(L, -2, "fromRGB");
@@ -876,6 +1123,8 @@ __declspec(allocate(".CRT$XCZ")) void (__cdecl* __hv_xcz)(void) = 0;
 extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     if (g_ran) return 1;
     g_ran = 1;
+    g_hv_waitn = 0;   // v1.69c: orcamento de esperas por execucao
+    g_qn = 0; g_draining = 0; g_yield_budget_hit = 0; g_sched_th = NULL;   // v1.69h
     shim_tls_init();
     hv_register_pdata();
     // micro-init do CRT: roda os static initializers da .CRT (FastFlags/globais do Luau).
@@ -930,7 +1179,8 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
                         lua_pushcfunction(L, l_loadstring_impl, "loadstring"); lua_setglobal(L, "loadstring");
                         // v1.68 PARTE 2: surface minima de jogo (game/HttpGet/GetService + workspace stub)
                         setup_game(L);
-                        p = put(p, "surface=game(HttpGet=real/wininet; GetService/workspace=stub-logado; GameId/PlaceId=sinteticos)\r\n"); MARK();
+                        p = put(p, "surface=game(HttpGet=real/wininet; GetService/workspace=stub-logado; GameId/PlaceId=sinteticos)\r\n");
+                        p = put(p, "instancias="); p = puti(p, (long long)g_instn); p = put(p, "\r\n"); MARK();
                         int ld = luau_load(L, "vm_in", bc, bc_n, 0);
                         p = put(p, "load_ret="); p = puti(p, ld); p = put(p, "\r\n"); MARK();
                         if (ld != 0) {
@@ -939,9 +1189,21 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
                         } else {
                             int r = lua_pcall(L, 0, 1, 0);
                             p = put(p, "pcall_ret="); p = puti(p, r); p = put(p, "\r\n"); MARK();
+                            {   // v1.69f: anel das ultimas 40 linhas de [gap] (contexto da parada)
+                                p = put(p, "gaps_tail:\r\n");
+                                int start = (g_gaps_n < 40) ? 0 : g_gaps_i;
+                                for (int gi = 0; gi < g_gaps_n && p < e; gi++) {
+                                    int idx = (start + gi) % 40;
+                                    p = put(p, "  "); 
+                                    for (int ci = 0; g_gaps[idx][ci] && p < e; ci++) *p++ = g_gaps[idx][ci];
+                                    p = put(p, "\r\n");
+                                }
+                                MARK();
+                            }
                             if (r != 0) {
                                 p = put(p, "pcall_err="); const char* m = lua_tolstring(L, -1, NULL); if (m) p = put(p, m);
                                 p = put(p, "\r\n");
+                                p = put(p, "instancias_fim="); p = puti(p, (long long)g_instn); p = put(p, "\r\n");
                             } else {
                                 int t = lua_type(L, -1);
                                 p = put(p, "lua_type="); p = puti(p, t); p = put(p, "\r\n");
