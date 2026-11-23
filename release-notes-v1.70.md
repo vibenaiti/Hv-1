@@ -59,7 +59,7 @@ mede o que falta); killer conhecido (`storage-hunters`) forçado para o FIM.
 
 **DEPOIS, no cliente:** a 1ª injeção em QUALQUER cliente medido funcionou 100% (4888, 15816, 4832, 22524,
 16848, 24412) e o REUSO funcionou quando o cliente ainda aceitava hooks (FX2/FX3 no 4832; z2 no 16848;
-2 scripts consecutivos do corpus com reuso no 23948 — ver `v170_victim1.json`). **Depois disso o cliente
+2 scripts consecutivos do corpus com reuso no cliente 23948 — medido em 2026-11-23 02:08-02:10 (i1 `109123260298300.lua` RUNS/reuse=0/run_id=48; i2 `114234929420007.lua` RUNS/reuse=1/run_id=49; congelou no i3; MORTO no i10 ~105 s depois; artefato reconstruido em `C:/hv/hv2out/v170_client_23948.json` — o `v170_victim1.json` foi sobrescrito por uma re-execucao de instrumento ja corrigido). **Depois disso o cliente
 para de entregar hooks (0 hits com 3 tentativas de pump por load) e é morto com `0xC0000409` (__fastfail)
 ~105–165 s após a última execução estrangeira bem-sucedida** (medidos: 129,5 s; 129,8 s; 131,5 s; 163 s; ~105 s),
 **sem dump** (WER LocalDumps foi configurado para RobloxPlayerBeta e ainda assim não saiu dump) — assinatura de
