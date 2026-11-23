@@ -16,8 +16,11 @@ HV=C:/hv
 OUT="$HV/hv2out/$TAG.log"
 JOUT="$HV/hv2out/$TAG.json"
 mkdir -p "$HV/hv2out"
-PID=$(MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "IMAGENAME eq RobloxPlayerBeta.exe" /FO CSV /NH 2>/dev/null | sed -n '1s/^"[^"]*","\([0-9]*\)".*/\1/p')
-if [ -z "$PID" ]; then echo "SEM CLIENTE"; exit 2; fi
+PID=${HV_SEQ_PID:-}
+if [ -z "$PID" ]; then
+  PID=$(MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "IMAGENAME eq RobloxPlayerBeta.exe" /FO CSV /NH 2>/dev/null | sed -n '1s/^"[^"]*","\([0-9]*\)".*/\1/p')
+fi
+if [ -z "${PID:-}" ]; then echo "SEM CLIENTE"; exit 2; fi
 printf '6' > "$HV/vm_stage.txt"
 
 alive() { MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "PID eq $1" /FO CSV /NH 2>/dev/null | grep -qi RobloxPlayerBeta; }
@@ -42,8 +45,8 @@ while IFS= read -r NAME; do
   RC=$?
   sleep "$SLP"
   P_PID=$(g pid); LOAD=$(g load_ret); PCALL=$(g pcall_ret); PRINTS=$(g prints)
-  PROT=$(sed -n 's/.*protect pos-load: .*final=\(0x[0-9A-Fa-f]*\).*/\1/p' "$HV/vm_load_out.log" | head -1)
-  REUSE=$(sed -n 's/^REUSE=//p' "$HV/vm_load_out.log" | head -1 | tr -d '\r')
+  PROT=$(sed -n 's/.*protect pos-load: .*final=\(0x[0-9A-Fa-f]*\).*/\1/p' "$HV/vm_load_$TAG-$I.log" | head -1)
+  REUSE=$(sed -n 's/^REUSE=//p' "$HV/vm_load_$TAG-$I.log" | head -1 | tr -d '\r')
   A=nao; alive "$PID" && A=sim
   if [ "$A" = nao ]; then V=MORTO; MORTES=$((MORTES+1)); elif [ "$RC" != 0 ] || [ "$P_PID" != "$PID" ] || [ -z "$LOAD" ]; then V=INJECT_FALHOU; FALHOU=$((FALHOU+1)); elif [ "$PCALL" != 0 ]; then V=PCALL_ERR; ERR=$((ERR+1)); else V=RUNS; RUNS=$((RUNS+1)); fi
   M=$(mem_k "$PID"); T1=$(date +%s)
