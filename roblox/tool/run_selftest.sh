@@ -25,7 +25,7 @@ lines.append('SELFTEST ok=%s wall=%sms neg=%s/%s stage1=%s(%s/%s) stage2=%s(%s/%
     d.get('stage5', {}).get('ok'), d.get('stage5', {}).get('pass'), d.get('stage5', {}).get('n')))
 for st in ('stage1', 'stage2', 'stage3', 'stage4', 'stage5'):
     for c in d.get(st, {}).get('casos', []):
-        lines.append('  %s %s %s :: %s' % (st, c.get('name'), 'OK' if c.get('ok') else 'FAIL', str(c.get('got'))[:220]))
+        lines.append('  %s %s %s :: %s' % (st, c.get('id'), 'OK' if c.get('ok') else 'FAIL', str(c.get('got'))[:220]))
 open(dst, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
 print('\n'.join(lines[:8]))
 print('WROTE', dst)

@@ -23,7 +23,7 @@ fi
 if [ -z "${PID:-}" ]; then echo "SEM CLIENTE"; exit 2; fi
 printf '6' > "$HV/vm_stage.txt"
 
-alive() { MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "PID eq $1" /FO CSV /NH 2>/dev/null | grep -qi RobloxPlayerBeta; }
+alive() { MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "PID eq $1" /FO CSV /NH 2>/dev/null | grep -q "\"$1\""; }
 mem_k() { MSYS2_ARG_CONV_EXCL='*' tasklist.exe /FI "PID eq $1" /FO CSV /NH 2>/dev/null | sed -n '1s/.*","\([0-9,]*\) K.*/\1/p' | tr -d ','; }
 dumps() { ls "$HV/crash" 2>/dev/null | wc -l; }
 
