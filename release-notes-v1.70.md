@@ -121,8 +121,57 @@ do cliente após detectar código estrangeiro [EXTERNO, declarado]**.
 | hv1_native.dll | 6bc66b7426e5bec9894cf8c06831d4e5c298f580187fc1a996b2ece0516e16bd |
 | bridge_target.exe (pin) | 95e3a61ce7e71397e2b105f25b058a32d3583a74eede4608717d51f261ccae28 |
 | vm-only.dll (in-client, v1.70) | d5f8eb562484c0457796e2cb620e526fa98aa771199108e1f62524947161ec42 |
-| hv_load.exe (lab, v1.70) | 21d9616cf3ebf2b308a61b194a1f09381f628909d3e6fe086fb5594f2a3c9fd9 |
+| hv_load.exe (lab, v1.70; saida antecipada rc=999) | 8f58f56eefa4d99bc578ca232aa63e26932b01a0a1a2ccf8b56e001197c5b3bd |
 | hv2ctl.exe | 6f3f1ec3b417a1ce18319ab43aa8e0af41d7f20ab355d2ece0a05a95c90499df (sidecar v1.68; sem rebuild) |
 
 Nota: host/ui/client/native embutem a versão 1.70 (bump) — hashes pós-build (`verify-prod` 220/0/3 rc=0);
 o canônico reconstrói e confere.
+
+## Binarios (hashes medidos nesta entrega)
+
+| arquivo | sha256 |
+|---|---|
+| mo-rbx-host.exe | 3ecaf5f93c2bd19c79d9cfe8c9c349d130b1f0f2de514d8ebfffad8f47ed2b04 |
+| mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
+| mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
+| hv1_native.dll | 6bc66b7426e5bec9894cf8c06831d4e5c298f580187fc1a996b2ece0516e16bd |
+| bridge_target.exe | b7bb9fc52ed038e20e1a444f6653ab1f7ff5e9f74d8acabfe1293b1215f3d227 |
+
+medido em 2026-11-23T06:34:09.481Z · HEAD d3f07ac · tree limpa · versao 1.70
+
+---
+
+## ADENDO v1.70 — rodadas canônicas medidas + corpus final
+
+### run_tests.sh (com verify-vmonly no canonico)
+
+- Rodada #1 (gate com `sleep 3` fixo; cliente congelou pós-1ª injeção): 15/16 blocos verdes; **vmonly 8 pass/18 fail**
+  (b-block sem proof com 3 retries por script; d: cliente morto pós-kill) ⇒ **run_tests rc=1** — a
+  propagação exigida (verify-vmonly vermelho ⇒ EXIT != 0) fica MEDIDA aqui.
+- Rodada #2 (gate com poll de proof em vez de sleep fixo): verify-all 18/0/3 (2 hashes stale da nota
+  corrigidos); vmonly 17/9 (a ✓ + Hub ✓ + c2 protect ✓ + d ✓; freeze na 3ª injeção).
+- Rodada #3 (loader v1.70 com **saída antecipada em rc=999**: injeção de ~4 s → **0,183 s** medidos):
+  **verify-vmonly 26 PASS / 0 FAIL / 0 SKIP** (a 6/6, b 12/12 — Hub/c1_prod/2.lua, c 2/2, d 3/3),
+  **verify-mcp 277/0/4**; único FAIL do verify-all = árvore suja (2 scripts novos).
+- **Rodada #4 (definitiva): `run_tests` EXIT=0 — TODOS os 17 blocos verdes**: verify-prod 220/0/3,
+  verify-mcp **278 PASS / 0 FAIL / 3 SKIP**, **verify-vmonly 26 PASS / 0 FAIL / 0 SKIP**,
+  **verify-all 21 PASS / 0 FAIL / 0 SKIP**, cliente `in_place` durante toda a rodada.
+  Log: `C:/hv/hv2out/run_tests170.log` (e `run_tests_vmonly.txt` para o bloco novo).
+- Hook de teste `HV_VMONLY_FORCE=red` (falha forçada) embutido no gate; a rodada #1 já demonstrou a
+  propagação vermelha→EXIT!=0 com evidência real de cliente.
+
+### Corpus final (`C:/hv/corpus/results_nocrt_v170.json`, dll `d5f8eb56…`)
+
+**RUNS 17 / PCALL_ERR 3 / MORTO 1 / INJECT_FALHOU 0 — 21/21 com status por script** (meta ≥16 ATINGIDA,
+igual à v1.69 e com o mecanismo de retry/resume no lugar):
+- PCALL_ERR nomeados: `77084002576266` (`DefaultKey`), `Blow-up` (`DefaultKey`) e `test2` (`AKKIWI_CONFIG.AIMBOT`)
+  — os mesmos do v169 (regressão consistente).
+- `storage-hunters-open-world` = MORTO (killer individual conhecido; residual §4).
+- Medição em janelas de cliente fresco (o sweep agora roda com **lotes ≤8 + retry + --resume**: `corpus_resume_loop.sh`
+  usou 4 clientes; `INJECT_FALHOU` transitórios foram re-medidos até fecharem — 0 sobraram).
+- Instrumento: cada injeção com proof-fresco + run_id; injeção ~0,2 s (loader com saída antecipada).
+
+### Estado do cliente ao final
+
+Ver mensagem de fechamento (cliente remanescente vivo após o corpus; o ambiente mata o cliente ~2 min
+após a última injeção bem-sucedida — declarado em Riscos residuais §1).
