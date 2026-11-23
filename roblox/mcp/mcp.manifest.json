@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "node roblox/mcp/manifest.js --write",
- "generated_at": "2026-11-22T21:19:33.900Z",
+ "generated_at": "2026-11-23T01:18:13.413Z",
  "root": "mcp",
  "server_version": "2.12.0",
  "count": 32,
@@ -369,8 +369,8 @@
   },
   {
    "path": "selftest.js",
-   "sha256": "ba992475f12aa79910da039226a3bbc25ded7de358686ad7baa66322a4dcf61e",
-   "bytes": 108568,
+   "sha256": "af734e352823137152aa7de8aa8aaef10dc94041f1c052a0bf0ab0353e65cfd5",
+   "bytes": 110543,
    "version": "2.12.0",
    "deps": [
     "./active_runs.js",
@@ -402,8 +402,8 @@
   },
   {
    "path": "server.js",
-   "sha256": "af4216db201f99598c06c61f82e3cb2e557443a081a87deca882600c3781e75d",
-   "bytes": 135925,
+   "sha256": "fa30474fbf1582ce9cffde80b3bdea7a04ee2c0d36d90fb7a95a16c49c56c1a6",
+   "bytes": 139545,
    "version": "2.12.0",
    "deps": [
     "./active_runs.js",

@@ -1477,11 +1477,13 @@ async function stage5(a) {
     };
     const hit = call('leia o DataModel do cliente Roblox e diagnostique um crash');
     const miss = call('qual a capital da Franca?');
+    // v1.68 (#0.5): 'roblox' solto NAO dispara mais — mensagem de arte com Roblox fica fora.
+    const miss2 = call('Revisar o asset do ActionMMO dentro do Roblox Studio: medir tri count e escala');
     const ok = secs.length === 5 && fs.existsSync(hookSrc) && fs.existsSync(installer)
       && hit.ctx.includes('HV2MCP BASICS') && hit.ctx.includes('va:dm') && hit.ctx.includes('hv_client')
-      && miss.ctx.length === 0 && hit.ms < 500;
-    return { ok, got: `secs=${secs.length}/5 hook=${fs.existsSync(hook)} hit=${hit.ctx.length}c/${hit.ms}ms miss=${miss.ctx.length}c`,
-      want: '5 secoes; hook instalado; match injeta skill (va:dm/hv_client); nao-match={}; <500ms' };
+      && miss.ctx.length === 0 && miss2.ctx.length === 0 && hit.ms < 500;
+    return { ok, got: `secs=${secs.length}/5 hook=${fs.existsSync(hook)} hit=${hit.ctx.length}c/${hit.ms}ms miss=${miss.ctx.length}c miss_art_roblox=${miss2.ctx.length}c`,
+      want: '5 secoes; match injeta skill; nao-match={} e roblox-solto={}; <500ms' };
   });
 
   add('idades_separadas', async () => {
@@ -1491,6 +1493,31 @@ async function stage5(a) {
       && w.dm_cache && w.dm_cache.hit === true);
     return { ok, got: `session_age_s=${w && w.sess && w.sess.session_age_s} cache_age_ms=${w && w.cache_age_ms} dm_cache.hit=${w && w.dm_cache && w.dm_cache.hit}`,
       want: 'session_age_s (uptime) e cache_age_ms (medicao) em campos distintos, com age_kind' };
+  });
+
+  // v1.68: contrato de execucao integro (#0.1/#0.2/#0.3)
+  add('va_invalido_nao_coage', async () => {
+    const r = await callTool('hv_read', { va: 'dm', n: 8 });
+    const ok = !!(r && r.ok === false && r.error === 'VA_INVALIDO');
+    return { ok, got: `error=${r && r.error} va_token=${r && r.va_token} exit=${r && r.exit}`,
+      want: "hv_read va='dm' -> VA_INVALIDO (com token), nunca 0xD/ERROR_READ_FISICA" };
+  });
+
+  add('exec_offline_fail_closed', async () => {
+    const stt = await callTool('hv_status', {});
+    if (stt && stt.ok === true) return { ok: false, skipped: true, got: `executor online (${stt.executor || '?'} ${stt.version || '?'})`, want: 'executor offline para exercitar o fail-closed' };
+    const r = await callTool('hv_exec', { code: 'return 1', mode: 'bench', irreversible_ack: true });
+    const ok = !!(r && r.ok === false && r.exit === 1 && r.verdict === 'executor_offline' && r.error);
+    return { ok, got: `ok=${r && r.ok} exit=${r && r.exit} verdict=${r && r.verdict} err=${String(r && r.error).slice(0, 60)}`,
+      want: 'executor offline -> ok:false / exit:1 / verdict=executor_offline no TOPO' };
+  });
+
+  add('batch_allowlist_listada', async () => {
+    const r = await callTool('hv_batch', { calls: [{ tool: 'hv_client', args: { op: 'status' } }], budget_ms: 5000 });
+    const it = (r && r.results && r.results[0]) || {};
+    const ok = !!(it.ok === false && it.code === 'BATCH_TOOL_NAO_PERMITIDA' && Array.isArray(it.permitidas) && it.permitidas.length > 0);
+    return { ok, got: `code=${it.code} permitidas=${Array.isArray(it.permitidas) ? it.permitidas.length : 'sem-lista'}`,
+      want: 'BATCH_TOOL_NAO_PERMITIDA com a lista de permitidas no corpo (nao so na doc)' };
   });
 
   const out = [];

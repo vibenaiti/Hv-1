@@ -3,7 +3,41 @@ EXPORTS
   __intrinsic_setjmp
   longjmp
   _dclass
+  _dsign
   memcpy
+  memmove
+  memset
+  memcmp
+  memchr
+  strlen
+  strcmp
+  strncmp
+  strchr
+  strcspn
+  strncat
+  strncpy
+  strpbrk
+  strspn
+  strstr
+  strtod
+  strtoll
+  strtoull
+  strtoul
+  atoi
+  _errno
+  tolower
+  toupper
+  isspace
+  isalpha
+  isupper
+  islower
+  isdigit
+  isxdigit
+  ispunct
+  isalnum
+  isgraph
+  iscntrl
+  abort
   clock
   _time64
   _difftime64
@@ -13,3 +47,29 @@ EXPORTS
   __stdio_common_vsprintf
   __stdio_common_vsprintf_s
   __stdio_common_vfprintf
+  ceil
+  ceilf
+  floor
+  floorf
+  pow
+  sqrt
+  sqrtf
+  sin
+  cos
+  tan
+  sinh
+  cosh
+  tanh
+  asin
+  acos
+  atan
+  atan2
+  exp
+  log
+  log10
+  log2
+  fmod
+  frexp
+  modf
+  ldexp
+  round

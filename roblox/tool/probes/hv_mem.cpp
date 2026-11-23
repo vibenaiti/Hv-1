@@ -21,6 +21,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+// v1.68 (#0.2): token de VA nao-hex nao vira endereco silencioso (base 0 aceitava 'dm' -> 0).
+// Falha fechada e nomeada: VA_INVALIDO com o token e o motivo, sem tocar o alvo.
+static int mem_va_token_ok(const char* s) {
+    if (!s || !*s) return 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (!*s) return 0;
+    size_t n = 0;
+    for (const char* p = s; *p; p++, n++) {
+        char c = *p;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return n >= 1 && n <= 16;
+}
+static int mem_va_invalido(const char* cmd, const char* tok) {
+    printf("{\"ok\":false,\"exit\":5,\"verdict\":\"instrumento_invalido\",\"error\":\"VA_INVALIDO\",\"cmd\":\"%s\",\"va_token\":\"%s\",\"motivo\":\"token nao-hex (esperado [0x]hex de 1..16 digitos); nenhum byte foi lido/escrito\",\"target_touched\":false}\n", cmd, tok ? tok : "");
+    return 5;
+}
+
 static DWORD find_pid(const char* name) {
     HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (s == INVALID_HANDLE_VALUE) return 0;
@@ -98,6 +116,7 @@ int main(int argc, char** argv) {
 
     if (!strcmp(cmd, "region")) {
         if (argc < 4) { printf("{\"ok\":false,\"error\":\"falta va\"}\n"); return 2; }
+        if (!mem_va_token_ok(argv[3])) return mem_va_invalido("region", argv[3]);
         unsigned long long va = _strtoui64(argv[3], NULL, 0);
         HANDLE h = open_target(pid, PROCESS_QUERY_INFORMATION);
         if (!h) { printf("{\"ok\":false,\"error\":\"OpenProcess err=%lu\"}\n", GetLastError()); return 1; }
@@ -115,6 +134,7 @@ int main(int argc, char** argv) {
         unsigned long long va = 0; int n = 16;
         if (!strcmp(cmd, "read")) {
             if (argc < 5) { printf("{\"ok\":false,\"error\":\"falta va/size\"}\n"); return 2; }
+            if (!mem_va_token_ok(argv[3])) return mem_va_invalido("read", argv[3]);
             va = _strtoui64(argv[3], NULL, 0);
             n = atoi(argv[4]); if (n <= 0 || n > 4096) { printf("{\"ok\":false,\"error\":\"size invalido\"}\n"); return 2; }
         } else {
@@ -158,6 +178,7 @@ int main(int argc, char** argv) {
 
     if (!strcmp(cmd, "write")) {
         if (argc < 5) { printf("{\"ok\":false,\"error\":\"falta va/hex\"}\n"); return 2; }
+        if (!mem_va_token_ok(argv[3])) return mem_va_invalido("write", argv[3]);
         unsigned long long va = _strtoui64(argv[3], NULL, 0);
         unsigned char nb[4096]; int n = unhex(argv[4], nb, sizeof(nb));
         int confirm = 0;

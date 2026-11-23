@@ -34,8 +34,10 @@ COMPACT = (
     "Armadilhas: bench permite mutacao, dry_run nao escreve, session_age_s != cache_age_ms, join do cliente e manual (403)."
 )
 
+# v1.68 (#0.5): 'roblox' solto nao e' mais gatilho FORTE (disparava FULL em mensagem de arte do
+# ActionMMO). 'robloxplayerbeta'/'fishstrap' seguem fortes; sem termo forte, exige 2+ contextuais.
 STRONG = re.compile(
-    r"\b(?:hv-?1|hv2mcp|hv2\b|hv_[a-z0-9_]+|roblox|datamodel|data\s*model|place_id|verify-mcp|hv_selftest)\b",
+    r"\b(?:hv-?1|hv2mcp|hv2\b|hv_[a-z0-9_]+|robloxplayerbeta|fishstrap|datamodel|data\s*model|place_id|verify-mcp|hv_selftest)\b",
     re.IGNORECASE,
 )
 CTX = re.compile(

@@ -5,6 +5,8 @@
 #include "lua.h"
 #include "lualib.h"
 #include "luacode.h"
+#include <wininet.h>   // v1.68: HttpGet real (wininet.dll ja' carregada no processo do cliente)
+#include <math.h>      // sqrt (import de ucrtbase via ucrt_extra.def)
 #pragma section(".CRT$XCA", read)
 #pragma section(".CRT$XCZ", read)
 
@@ -120,6 +122,302 @@ static int l_require(lua_State* L) {
 }
 
 
+/* ---------------- v1.68 (PARTE 2): camada minima de JOGO para o corpus ----------------
+   Medido (fix16): 9 dos 21 scripts param por surface ausente (game=nil). Aqui:
+   - game:HttpGet/HttpGetAsync = fetch REAL via WinINet (wininet.dll carregada no cliente);
+   - game:GetService/FindService + workspace = stub POR SERVICO, com [gap] LOGADO (nunca silencioso);
+   - GameId/PlaceId/JobId = SINTETICOS (0/0/""), marcados no log — a VM e' standalone (sem canal p/ o jogo).
+   Nada aqui toca o processo do cliente; isto e' convencao de compatibilidade, e o log diz o que e' fake. */
+static int g_gapn2 = 0;
+static void push_stub(lua_State* L, const char* label);
+static int l_stub_tostr(lua_State* L) {
+    lua_pushstring(L, "__hv_label"); lua_rawget(L, 1);
+    const char* base = lua_tolstring(L, -1, NULL);
+    char o2[140]; char* q = o2; q = put(q, "<HV2-stub:");
+    if (base) { int n = 0; while (base[n] && n < 100) { *q++ = base[n++]; } }
+    *q++ = '>'; *q = 0;
+    lua_pushstring(L, o2);
+    return 1;
+}
+static void gapp2(const char* a, const char* b) {
+    if (g_gapn2 < 24) {
+        char line[220]; char* q = line; q = put(q, "[gap] ");
+        while (*a && q < line + 180) *q++ = *a++;
+        if (b) { *q++ = '.'; while (*b && q < line + 200) *q++ = *b++; }
+        *q = 0;
+        pbuf(line, (int)(q - line));
+    }
+    g_gapn2++;
+}
+static int l_stub_index(lua_State* L) {
+    lua_pushstring(L, "__hv_label"); lua_rawget(L, 1);
+    const char* base = lua_tolstring(L, -1, NULL);
+    const char* key = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    char lbl[170]; int n = 0;
+    if (base) { while (*base && n < 70) lbl[n++] = *base++; }
+    if (key)  { lbl[n++] = '.'; while (*key && n < 160) lbl[n++] = *key++; }
+    lbl[n] = 0;
+    gapp2(lbl, NULL);
+    lua_pop(L, 1);
+    push_stub(L, lbl);
+    return 1;
+}
+static int l_stub_call(lua_State* L) {
+    lua_pushstring(L, "__hv_label"); lua_rawget(L, 1);
+    const char* base = lua_tolstring(L, -1, NULL);
+    char lbl[140]; int n = 0;
+    if (base) { while (*base && n < 110) lbl[n++] = *base++; }
+    lbl[n] = 0;
+    gapp2(lbl, "()");
+    lua_pop(L, 1);
+    lua_pushvalue(L, 1);   // devolve o proprio stub (encadeavel)
+    return 1;
+}
+static void push_stub(lua_State* L, const char* label) {
+    lua_getglobal(L, "_HVSTUBMT");
+    if (lua_type(L, -1) != LUA_TTABLE) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushcfunction(L, l_stub_index, "__index");    lua_setfield(L, -2, "__index");
+        lua_pushcfunction(L, l_stub_call, "__call");      lua_setfield(L, -2, "__call");
+        lua_pushcfunction(L, l_stub_tostr, "__tostring"); lua_setfield(L, -2, "__tostring");
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "_HVSTUBMT");
+    }
+    lua_newtable(L);
+    lua_pushstring(L, label); lua_setfield(L, -2, "__hv_label");
+    lua_pushvalue(L, -2);
+    lua_setmetatable(L, -2);
+    lua_remove(L, -2);
+}
+typedef HINTERNET (WINAPI* hv_pInternetOpenA)(LPCSTR, DWORD, LPCSTR, LPCSTR, DWORD);
+typedef HINTERNET (WINAPI* hv_pInternetOpenUrlA)(HINTERNET, LPCSTR, LPCSTR, DWORD, DWORD, DWORD_PTR);
+typedef BOOL (WINAPI* hv_pInternetReadFile)(HINTERNET, LPVOID, DWORD, LPDWORD);
+typedef BOOL (WINAPI* hv_pInternetCloseHandle)(HINTERNET);
+typedef BOOL (WINAPI* hv_pInternetSetOptionA)(HINTERNET, DWORD, LPVOID, DWORD);
+typedef BOOL (WINAPI* hv_pHttpQueryInfoA)(HINTERNET, DWORD, LPVOID, LPDWORD, LPDWORD);
+static HMODULE g_wi_mod = NULL;
+static hv_pInternetOpenA g_wi_open = NULL;
+static hv_pInternetOpenUrlA g_wi_openurl = NULL;
+static hv_pInternetReadFile g_wi_read = NULL;
+static hv_pInternetCloseHandle g_wi_close = NULL;
+static hv_pInternetSetOptionA g_wi_setopt = NULL;
+static hv_pHttpQueryInfoA g_wi_query = NULL;
+// v1.68: wininet e' resolvido LAZY por GetModuleHandle+GetProcAddress (NAO importado estaticamente;
+// sem LoadLibrary — o cliente nao carrega DLL de disco). Alvo sem wininet -> [gap] e "" (fail-closed).
+static int wi_load(void) {
+    if (g_wi_mod) return 1;
+    HMODULE m = GetModuleHandleA("wininet.dll");
+    if (!m) return 0;
+    g_wi_open = (hv_pInternetOpenA)GetProcAddress(m, "InternetOpenA");
+    g_wi_openurl = (hv_pInternetOpenUrlA)GetProcAddress(m, "InternetOpenUrlA");
+    g_wi_read = (hv_pInternetReadFile)GetProcAddress(m, "InternetReadFile");
+    g_wi_close = (hv_pInternetCloseHandle)GetProcAddress(m, "InternetCloseHandle");
+    g_wi_setopt = (hv_pInternetSetOptionA)GetProcAddress(m, "InternetSetOptionA");
+    g_wi_query = (hv_pHttpQueryInfoA)GetProcAddress(m, "HttpQueryInfoA");
+    if (!g_wi_open || !g_wi_openurl || !g_wi_read || !g_wi_close || !g_wi_setopt || !g_wi_query) return 0;
+    g_wi_mod = m;
+    return 1;
+}
+static int l_HttpGet(lua_State* L) {
+    int ai = (lua_type(L, 1) == LUA_TTABLE) ? 2 : 1;   // aceita game:HttpGet(url) e game.HttpGet(game,url)
+    const char* url = luaL_checkstring(L, ai);
+    DWORD cap = 8u << 20; char* buf = NULL; DWORD total = 0; DWORD status = 0;
+    if (!wi_load()) { gapp2("HttpGet", "wininet ausente no alvo (sem LoadLibrary por desenho)"); lua_pushstring(L, ""); return 1; }
+    HINTERNET hi = g_wi_open("HV2-VM/1.68", INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
+    if (!hi) { gapp2("HttpGet", "InternetOpen-falhou"); lua_pushstring(L, ""); return 1; }
+    DWORD to = 20000;
+    g_wi_setopt(hi, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+    g_wi_setopt(hi, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+    HINTERNET hu = g_wi_openurl(hi, url, NULL, 0,
+        INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
+    if (hu) {
+        DWORD sl = sizeof(status);
+        g_wi_query(hu, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &status, &sl, NULL);
+        buf = (char*)malloc(cap + 1);
+        if (buf) {
+            DWORD got = 0;
+            while (total < cap && g_wi_read(hu, buf + total, cap - total, &got) && got > 0) total += got;
+            buf[total] = 0;
+        }
+        g_wi_close(hu);
+    } else { gapp2("HttpGet", "InternetOpenUrl-falhou"); }
+    g_wi_close(hi);
+    {   char line[280]; char* q = line; q = put(q, "[HttpGet] status="); q = puti(q, (long long)status);
+        q = put(q, " bytes="); q = puti(q, (long long)total); q = put(q, " url=");
+        int i = 0; while (url[i] && i < 180 && q < line + 260) *q++ = url[i++];
+        *q = 0; pbuf(line, (int)(q - line)); }
+    if (!buf) { lua_pushstring(L, ""); return 1; }
+    lua_pushlstring(L, buf, total); free(buf);
+    return 1;
+}
+static int l_GetService(lua_State* L) {
+    int ai = (lua_type(L, 1) == LUA_TSTRING) ? 1 : 2;   // aceita game:GetService("X") e dot/self
+    const char* name = (lua_type(L, ai) == LUA_TSTRING) ? lua_tolstring(L, ai, NULL) : "?";
+    char lbl[130]; int n = 0; const char* pre = "svc:";
+    while (*pre && n < 20) lbl[n++] = *pre++;
+    int i = 0; while (name[i] && n < 118) lbl[n++] = name[i++];
+    lbl[n] = 0;
+    gapp2("GetService-stub", lbl);
+    push_stub(L, lbl);
+    return 1;
+}
+// v1.68 2.x: loadstring/load — o Luau standalone nao registra `loadstring`; hubs externos chamam.
+// Port honesto: luau_compile -> luau_load; devolve funcao | (nil, msg) — mesma convencao do Lua 5.1.
+static int l_loadstring_impl(lua_State* L) {
+    size_t n = 0;
+    const char* s = lua_tolstring(L, 1, &n);
+    if (!s) { lua_pushnil(L); lua_pushstring(L, "loadstring: argumento nao e' string"); return 2; }
+    size_t bc_n = 0;
+    char* bc = luau_compile(s, n, NULL, &bc_n);
+    if (!bc) { lua_pushnil(L); lua_pushstring(L, "loadstring: compile falhou"); return 2; }
+    int r = luau_load(L, "=loadstring", bc, bc_n, 0);
+    free(bc);
+    if (r != 0) {
+        lua_pushnil(L);
+        lua_insert(L, -2);   // (nil, msg) na convencao
+        return 2;
+    }
+    return 1;
+}
+// v1.68 2.x: value types sinteticos (tabelas com campos reais; SINTETICO logado 1x por tipo)
+static int l_push_xyz(lua_State* L, double x, double y, double z, const char* what) {
+    gapp2(what, "sintetico (tabela de campos)");
+    lua_newtable(L);
+    lua_pushnumber(L, x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
+    lua_pushnumber(L, z); lua_setfield(L, -2, "Z");
+    double m2 = x * x + y * y + z * z;
+    lua_pushnumber(L, m2 > 0 ? sqrt(m2) : 0.0); lua_setfield(L, -2, "Magnitude");
+    return 1;
+}
+static int l_v3_new(lua_State* L) {
+    return l_push_xyz(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0), "Vector3");
+}
+static int l_v3_zerovec(lua_State* L) { (void)L; return l_push_xyz(L, 0, 0, 0, "Vector3.zero"); }
+static int l_v2_new(lua_State* L) {
+    double x = luaL_optnumber(L, 1, 0), y = luaL_optnumber(L, 2, 0);
+    gapp2("Vector2", "sintetico (tabela de campos)");
+    lua_newtable(L);
+    lua_pushnumber(L, x); lua_setfield(L, -2, "X");
+    lua_pushnumber(L, y); lua_setfield(L, -2, "Y");
+    double m2 = x * x + y * y;
+    lua_pushnumber(L, m2 > 0 ? sqrt(m2) : 0.0); lua_setfield(L, -2, "Magnitude");
+    return 1;
+}
+static void push_color3(lua_State* L, double r, double g, double b) {
+    gapp2("Color3", "sintetico (tabela de campos)");
+    lua_newtable(L);
+    lua_pushnumber(L, r); lua_setfield(L, -2, "R");
+    lua_pushnumber(L, g); lua_setfield(L, -2, "G");
+    lua_pushnumber(L, b); lua_setfield(L, -2, "B");
+}
+static int l_c3_fromRGB(lua_State* L) {
+    push_color3(L, luaL_checknumber(L, 1) / 255.0, luaL_checknumber(L, 2) / 255.0, luaL_checknumber(L, 3) / 255.0);
+    return 1;
+}
+static int l_c3_new(lua_State* L) {
+    push_color3(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
+    return 1;
+}
+static int l_c3_fromHSV(lua_State* L) {
+    double h = luaL_optnumber(L, 1, 0), s = luaL_optnumber(L, 2, 0), v = luaL_optnumber(L, 3, 0);
+    push_color3(L, h, s, v);   // guarda H/S/V nos mesmos campos (rotulado sintetico)
+    return 1;
+}
+static int l_ud_new(lua_State* L) {
+    gapp2("UDim", "sintetico");
+    lua_newtable(L);
+    lua_pushnumber(L, luaL_optnumber(L, 1, 0)); lua_setfield(L, -2, "Scale");
+    lua_pushnumber(L, luaL_optnumber(L, 2, 0)); lua_setfield(L, -2, "Offset");
+    return 1;
+}
+static int l_udim2_new(lua_State* L) {
+    gapp2("UDim2", "sintetico");
+    double sx = luaL_optnumber(L, 1, 0), ox = luaL_optnumber(L, 2, 0), sy = luaL_optnumber(L, 3, 0), oy = luaL_optnumber(L, 4, 0);
+    lua_newtable(L);
+    lua_newtable(L); lua_pushnumber(L, sx); lua_setfield(L, -2, "Scale"); lua_pushnumber(L, ox); lua_setfield(L, -2, "Offset");
+    lua_setfield(L, -2, "X");
+    lua_newtable(L); lua_pushnumber(L, sy); lua_setfield(L, -2, "Scale"); lua_pushnumber(L, oy); lua_setfield(L, -2, "Offset");
+    lua_setfield(L, -2, "Y");
+    return 1;
+}
+static int l_task_spawn(lua_State* L) {
+    gapp2("task.spawn", "execucao imediata (sem scheduler nesta VM)");
+    if (lua_type(L, 1) == LUA_TFUNCTION) {
+        lua_pushvalue(L, 1);
+        int r = lua_pcall(L, 0, 0, 0);
+        lua_pushinteger(L, r == 0 ? 1 : 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+static int l_task_wait(lua_State* L) { (void)L; gapp2("task.wait", "retorno imediato (sem scheduler)"); return 0; }
+static int l_task_noop(lua_State* L) { (void)L; gapp2("task.noop", "chamada registrada"); return 0; }
+static int l_gtrace(lua_State* L) {
+    const char* k = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
+    if (k) gapp2("global-faltante", k);
+    lua_pushnil(L);
+    return 1;
+}
+// v1.68 2.x: com C:/hv/vm_trace.txt presente, _G ganha __index que LOGA os globais faltantes
+// (diagnostico do corpus; sem o arquivo, nada muda).
+static void maybe_trace_env(lua_State* L) {
+    unsigned long n = 0;
+    char* s = rfile("C:\\hv\\vm_trace.txt", &n);
+    if (!s) return;
+    free(s);
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_newtable(L);
+    lua_pushcfunction(L, l_gtrace, "__index"); lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+    lua_pop(L, 1);
+    gapp2("vm_trace", "ligado (globais faltantes serao logados)");
+}
+static void setup_game(lua_State* L) {
+    lua_newtable(L);
+    lua_pushstring(L, "DataModel"); lua_setfield(L, -2, "ClassName");
+    lua_pushstring(L, "Game");      lua_setfield(L, -2, "Name");
+    lua_pushinteger(L, 0);          lua_setfield(L, -2, "GameId");
+    lua_pushinteger(L, 0);          lua_setfield(L, -2, "PlaceId");
+    lua_pushinteger(L, 0);          lua_setfield(L, -2, "CreatorId");
+    lua_pushstring(L, "");          lua_setfield(L, -2, "JobId");
+    lua_pushcfunction(L, l_HttpGet, "HttpGet");        lua_setfield(L, -2, "HttpGet");
+    lua_pushcfunction(L, l_HttpGet, "HttpGetAsync");   lua_setfield(L, -2, "HttpGetAsync");
+    lua_pushcfunction(L, l_GetService, "GetService");  lua_setfield(L, -2, "GetService");
+    lua_pushcfunction(L, l_GetService, "FindService"); lua_setfield(L, -2, "FindService");
+    lua_setglobal(L, "game");
+    gapp2("game.sintetico", "GameId=0 PlaceId=0 JobId='' (VM standalone; sem canal p/ o jogo)");
+    push_stub(L, "workspace"); lua_setglobal(L, "workspace");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_task_spawn, "spawn"); lua_setfield(L, -2, "spawn");
+    lua_pushcfunction(L, l_task_spawn, "defer"); lua_setfield(L, -2, "defer");
+    lua_pushcfunction(L, l_task_wait, "wait");   lua_setfield(L, -2, "wait");
+    lua_pushcfunction(L, l_task_noop, "delay");  lua_setfield(L, -2, "delay");
+    lua_pushcfunction(L, l_task_noop, "cancel"); lua_setfield(L, -2, "cancel");
+    lua_setglobal(L, "task");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_v3_new, "new"); lua_setfield(L, -2, "new");
+    lua_pushcfunction(L, l_v3_zerovec, "zero"); lua_setfield(L, -2, "zero");
+    lua_setglobal(L, "Vector3");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_v2_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "Vector2");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_c3_fromRGB, "fromRGB"); lua_setfield(L, -2, "fromRGB");
+    lua_pushcfunction(L, l_c3_new, "new"); lua_setfield(L, -2, "new");
+    lua_pushcfunction(L, l_c3_fromHSV, "fromHSV"); lua_setfield(L, -2, "fromHSV");
+    lua_setglobal(L, "Color3");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_ud_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "UDim");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_udim2_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "UDim2");
+    maybe_trace_env(L);
+}
+
 /* F14: registra a .pdata da nossa imagem no carregador (RtlUnwindEx/RtlLookupFunctionEntry passam a ver os frames) */
 extern "C" unsigned char __ImageBase;
 static void hv_register_pdata(void) {
@@ -190,6 +488,10 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
                         lua_pushcfunction(L, l_getgenv, "getgenv"); lua_setglobal(L, "getgenv");
                         lua_pushcfunction(L, l_readfile, "readfile"); lua_setglobal(L, "readfile");
                         lua_pushcfunction(L, l_require, "require"); lua_setglobal(L, "require");
+                        lua_pushcfunction(L, l_loadstring_impl, "loadstring"); lua_setglobal(L, "loadstring");
+                        // v1.68 PARTE 2: surface minima de jogo (game/HttpGet/GetService + workspace stub)
+                        setup_game(L);
+                        p = put(p, "surface=game(HttpGet=real/wininet; GetService/workspace=stub-logado; GameId/PlaceId=sinteticos)\r\n"); MARK();
                         int ld = luau_load(L, "vm_in", bc, bc_n, 0);
                         p = put(p, "load_ret="); p = puti(p, ld); p = put(p, "\r\n"); MARK();
                         if (ld != 0) {

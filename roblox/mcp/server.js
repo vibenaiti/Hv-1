@@ -789,6 +789,10 @@ const BATCH_ALLOW = new Set([...Object.keys(PRIM), 'hv_read', 'hv_players', 'hv_
   'hv_modules', 'hv_status', 'hv_log', 'hv_pstate', 'hv_mem_read', 'hv_mem_write', 'hv_report', 'hv_probe']);
 const BATCH_FORBID = new Set(['hv_exec', 'hv_exec_file', 'hv_exec_url', 'hv_write', 'hv_poke', 'hv_inject', 'hv_canon', 'hv_batch', 'hv_test_run']);
 const BATCH_MUT = new Set(['hv_mem_write']);
+// v1.68 (#0.3): a allowlist do lote fica VISIVEL no schema (antes so' se descobria pelo erro).
+{ const tb = TOOLS.find((t) => t.name === 'hv_batch');
+  if (tb) tb.description += ' Allowlist: ' + [...BATCH_ALLOW].sort().join(', ')
+    + ' (+ primitivas PRIM). Proibidas: ' + [...BATCH_FORBID].sort().join(', ') + '.'; }
 
 // v1.66 (R5): decisao de politica SIMULADA por item, ANTES de qualquer execucao do lote.
 // `simulate:true` nao adquire lock nem consome rate (policy.js), entao esta fase e' read-only.
@@ -818,7 +822,8 @@ async function batch(a) {
     const args = Object.assign({}, (it && it.args) || {});
     let p;
     if (BATCH_FORBID.has(tool) || (!BATCH_ALLOW.has(tool) && !PROBES[tool.replace(/^hv_probes:/, '')])) {
-      p = { ok: false, tool, exit: 5, code: 'BATCH_TOOL_NAO_PERMITIDA', error: 'tool nao permitida em lote: ' + tool };
+      p = { ok: false, tool, exit: 5, code: 'BATCH_TOOL_NAO_PERMITIDA', error: 'tool nao permitida em lote: ' + tool,
+        permitidas: [...BATCH_ALLOW].sort(), proibidas: [...BATCH_FORBID].sort() };
     } else {
       const bad = validateArgs(tool, args);
       if (bad) p = { ok: false, tool, exit: bad.exit || 5, code: 'BATCH_ARGS_INVALIDOS', error: bad.error };
@@ -862,7 +867,8 @@ async function batch(a) {
     const p = pre[i];
     if (!p.ok) {
       results.push({ tool: p.tool, ok: false, exit: p.exit, verdict: 'sem_premissa', error: p.error,
-        preflight: true, code: p.code, policy_reason: p.policy_reason || null });
+        preflight: true, code: p.code, policy_reason: p.policy_reason || null,
+        permitidas: p.permitidas || undefined, proibidas: p.proibidas || undefined });   // v1.68 (#0.3)
       continue;
     }
     if (Date.now() - t0 > budget) { stopped = 'budget_ms'; break; }
@@ -1807,16 +1813,24 @@ async function dispatchTool(name, a, dec) {
     case 'hv_exec': {
       const q = ui({ cmd: 'exec', code: a.code });
       await sleep(a.wait_ms ?? 1200);
+      // v1.68 (#0.1): executor offline NAO pode sair com verdict "ok" — falha fechada no topo.
+      if (q.ok !== true) return { ok: false, exit: 1, verdict: 'executor_offline', executor_offline: true,
+        error: q.error || 'pipe hv2-ctl indisponivel (executor nao esta rodando)',
+        destrava: 'subir o executor (C:/hv/mo-rbx-ui.exe) e repetir', queued: q, log: '' };
       return { queued: q, log: ui({ cmd: 'log', n: 60 }).log || '' };
     }
     case 'hv_exec_file': {
       const q = ui({ cmd: 'execfile', path: a.path });
       await sleep(a.wait_ms ?? 1500);
+      if (q.ok !== true) return { ok: false, exit: 1, verdict: 'executor_offline', executor_offline: true,
+        error: q.error || 'pipe hv2-ctl indisponivel (executor nao esta rodando)', queued: q, log: '' };
       return { queued: q, log: ui({ cmd: 'log', n: 80 }).log || '' };
     }
     case 'hv_exec_url': {
       const q = ui({ cmd: 'execurl', url: a.url });
       await sleep(a.wait_ms ?? 2000);
+      if (q.ok !== true) return { ok: false, exit: 1, verdict: 'executor_offline', executor_offline: true,
+        error: q.error || 'pipe hv2-ctl indisponivel (executor nao esta rodando)', queued: q, log: '' };
       return { queued: q, log: ui({ cmd: 'log', n: 80 }).log || '' };
     }
     case 'hv_log': {
@@ -1954,6 +1968,8 @@ async function dispatchTool(name, a, dec) {
       if (a.path) q = ui({ cmd: 'execfile', path: a.path });
       else if (a.code) q = ui({ cmd: 'exec', code: a.code });
       else return { ok: false, error: 'informe code ou path' };
+      if (q.ok !== true) return { ok: false, exit: 1, verdict: 'executor_offline', executor_offline: true,
+        error: q.error || 'pipe hv2-ctl indisponivel (executor nao esta rodando)', queued: q, new_log: '' };
       await sleep(a.wait_ms ?? 4000);
       const after = ui({ cmd: 'log', n: 400 }).log ?? '';
       const fresh = after.length > before.length ? after.slice(before.length) : after;

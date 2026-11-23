@@ -369,8 +369,11 @@ int main(int argc, char** argv) {
     // A pagina fica GRAVAVEL de proposito: no cliente o anti-tamper nega NtProtectVirtualMemory
     // DENTRO do processo (medido: boot:vprotect=0), e tanto o payload quanto o MinHook precisam
     // escrever ali depois. Deixamos como o injetor achou - o payload e o MinHook leem st+64.
-    int restore_prot = 0;
+    int restore_prot = 0, prot_after = 0;
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--restore-prot")) restore_prot = 1;
+    // v1.68 (1.1): --prot-after devolve a protecao ORIGINAL da pagina do hook DEPOIS que o payload
+    // concluiu (rc=999) e os bytes originais voltaram; sem a flag o comportamento historico fica intacto.
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--prot-after")) prot_after = 1;
     if (restore_prot) {
         VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oldp, &oldp);
         unsigned long long zero64 = 0;
@@ -445,6 +448,29 @@ int main(int argc, char** argv) {
         if (ReadProcessMemory(hp, (char*)state + 56, &rc, 8, NULL))
             printf("minhook_rc=%llu %s\n", rc, rc == 999 ? "(instalou)" : "(FALHOU)");
         else printf("minhook_rc=LEITURA-FALHOU (alvo morto antes de gravar)\n");
+    }
+
+    // v1.68 (1.1): higiene do hook — restaura a protecao original da pagina quando a entrada ja
+    // voltou ao prologo (medido por readback), nunca com a entrada ainda patchada.
+    if (prot_after) {
+        unsigned char rb2[32] = {0}; SIZE_T rq = 0;
+        int same = 0;
+        if (ReadProcessMemory(hp, (void*)(ULONG_PTR)target, rb2, stolen, &rq) && rq == (SIZE_T)stolen)
+            same = memcmp(rb2, theirs, stolen) == 0;
+        unsigned long long rc9 = 0;
+        ReadProcessMemory(hp, (char*)state + 56, &rc9, 8, NULL);
+        if (same) {
+            DWORD np2 = 0;
+            // v1.68 (1.1): pino em PAGE_EXECUTE_READ (0x20) — prologo de codigo; valor pristino medido
+            // na 1a injecao (old=0x20). Rodadas antigas (sem --prot-after) deixaram 0x40; nao herdar isso.
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, 0x20, &np2);
+            MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+            VirtualQueryEx(hp, (void*)(ULONG_PTR)target, &mbi, sizeof(mbi));
+            printf("protect pos-load: entrada RESTAURADA (== original), rc=%llu; protect anterior=0x%lX -> final=0x%lX (pin 0x20)\n",
+                   rc9, (unsigned long)np2, (unsigned long)mbi.Protect);
+        } else {
+            printf("protect pos-load: entrada AINDA PATCHADA (rc=%llu): protecao NAO restaurada\n", rc9);
+        }
     }
 
     // prova material: o log escrito pela DLL mapeada, de dentro do alvo

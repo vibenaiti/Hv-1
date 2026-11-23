@@ -37,6 +37,24 @@ static void out(const char* fmt, ...) {
 }
 #define SAY(...) out(__VA_ARGS__)
 
+// v1.68 (#0.2): token de VA nao-hex nao pode virar 0xD silencioso (medido: 'dm' -> 0xD ->
+// ERROR_READ_FISICA). Falha fechada e nomeada: VA_INVALIDO com o token e o motivo, sem tocar o alvo.
+static int va_token_ok(const char* s) {
+    if (!s || !*s) return 0;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (!*s) return 0;
+    size_t n = 0;
+    for (const char* p = s; *p; p++, n++) {
+        char c = *p;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return n >= 1 && n <= 16;
+}
+static int say_va_invalido(const char* tok) {
+    SAY("{\"ok\":false,\"exit\":5,\"verdict\":\"instrumento_invalido\",\"error\":\"VA_INVALIDO\",\"va_token\":\"%s\",\"motivo\":\"token nao-hex (esperado [0x]hex de 1..16 digitos); nenhum byte foi lido/escrito\",\"target_touched\":false}\n", tok ? tok : "");
+    return 5;
+}
+
 static const char* hexstr(const unsigned char* b, int n, char* dst, int dstsz) {
     int o = 0;
     for (int i = 0; i < n && o + 3 < dstsz; i++) o += _snprintf_s(dst + o, dstsz - o, _TRUNCATE, "%02X", b[i]);
@@ -166,6 +184,7 @@ static int cmd_probe() {
 
 static int cmd_read(const char* vahex, int n, int as_text, int force_rpm) {
     if (n <= 0 || n > 4096) { SAY("{\"ok\":false,\"error\":\"n fora de 1..4096\"}\n"); return 2; }
+    if (!va_token_ok(vahex)) return say_va_invalido(vahex);
     uint64_t va = _strtoui64(vahex, NULL, 16);
     unsigned char* buf = (unsigned char*)malloc((size_t)n + 1);
     if (!buf) { SAY("{\"ok\":false,\"error\":\"sem memoria\"}\n"); return 2; }
@@ -196,6 +215,7 @@ static int cmd_read(const char* vahex, int n, int as_text, int force_rpm) {
 }
 
 static int cmd_write(const char* vahex, const char* hex) {
+    if (!va_token_ok(vahex)) return say_va_invalido(vahex);
     uint64_t va = _strtoui64(vahex, NULL, 16);
     size_t hl = strlen(hex);
     if (hl % 2 || hl == 0 || hl / 2 > 4096) { SAY("{\"ok\":false,\"error\":\"hex invalido\"}\n"); return 2; }
@@ -340,7 +360,7 @@ static void walk_scripts(uint64_t inst, int depth, int maxdepth) {
 
 static int cmd_scripts(const char* roothex, int depth) {
     uint64_t root = 0;
-    if (roothex) root = _strtoui64(roothex, NULL, 16);
+    if (roothex) { if (!va_token_ok(roothex)) return say_va_invalido(roothex); root = _strtoui64(roothex, NULL, 16); }
     else {
         uint64_t lp = local_player();
         root = rbx::is_ptr(lp) ? child_by_name(lp, "PlayerScripts") : 0;
@@ -354,6 +374,7 @@ static int cmd_scripts(const char* roothex, int depth) {
 }
 
 static int cmd_child(const char* vahex, const char* name) {
+    if (!va_token_ok(vahex)) return say_va_invalido(vahex);
     uint64_t va = _strtoui64(vahex, NULL, 16);
     uint64_t c = child_by_name(va, name);
     SAY("{\"ok\":%s,\"parent\":\"0x%llX\",\"name\":\"%s\",\"va\":\"0x%llX\"}\n",
@@ -362,6 +383,7 @@ static int cmd_child(const char* vahex, const char* name) {
 }
 
 static int cmd_class(const char* vahex) {
+    if (!va_token_ok(vahex)) return say_va_invalido(vahex);
     uint64_t va = _strtoui64(vahex, NULL, 16);
     char cls[64] = {0}, nm[64] = {0};
     rbx::read_classname(va, cls, sizeof(cls));
@@ -387,6 +409,7 @@ static void tree_walk(uint64_t inst, int depth, int maxdepth, int* first) {
 }
 
 static int cmd_tree(const char* vahex, int depth) {
+    if (!va_token_ok(vahex)) return say_va_invalido(vahex);
     uint64_t va = _strtoui64(vahex, NULL, 16);
     int first = 1;
     SAY("{\"ok\":true,\"root\":\"0x%llX\",\"nodes\":[", (unsigned long long)va);
