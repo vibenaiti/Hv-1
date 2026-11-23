@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.68"   // release do produto (v1.68 = contrato de execucao integro + higiene do hook + surface de jogo na VM in-client)
-#define RBX_CLI_VERSION      "1.68"
+#define RBX_EXECUTOR_VERSION "1.69"   // release do produto (v1.69 = grafo de instancias/UI virtual na VM in-client + quarentena dos hubs client-killer)
+#define RBX_CLI_VERSION      "1.69"

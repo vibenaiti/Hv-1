@@ -443,6 +443,19 @@ int main(int argc, char** argv) {
         c1 = ctr;
     }
     printf("TICKS c0=%llu c1=%llu (delta=%llu) dllmain_rodou=%llu\n", c0, c1, c1 - c0, ini);
+    // v1.69: AUTO-CURA — se o detour NUNCA disparou (nenhum hit do pump), o payload nao rodou e o
+    // patch ficaria armado (envenenando o proximo load com "prologo RIP-relativo"). Devolve os bytes
+    // originais imediatamente; comportamento com hits NAO muda.
+    if (c0 == 0 && c1 == 0) {
+        DWORD oz = 0;
+        VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &oz);
+        WriteProcessMemory(hp, (void*)(ULONG_PTR)target, theirs, stolen, &bw);
+        VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oz, &oz);
+        unsigned char rb0[16] = {0}; SIZE_T rq0 = 0;
+        ReadProcessMemory(hp, (void*)(ULONG_PTR)target, rb0, stolen, &rq0);
+        printf("SEM-HIT: patch devolvido ao original (auto-cura) ok=%d\n",
+               (rq0 == (SIZE_T)stolen && memcmp(rb0, theirs, stolen) == 0) ? 1 : 0);
+    }
     {   // codigo de retorno do MinHook gravado pelo payload (999 = ok)
         unsigned long long rc = 0;
         if (ReadProcessMemory(hp, (char*)state + 56, &rc, 8, NULL))
