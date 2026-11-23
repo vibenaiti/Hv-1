@@ -52,14 +52,19 @@ Implementado em `vm_only_v9.cpp` (+ `shims.cpp` reconstruído e `build_vm_only.s
 
 | arquivo | sha256 |
 |---|---|
-| mo-rbx-host.exe | 888395dc11314ee103d0cc0266310fc8a01735a0bd0e6aea95c8595c248da383 |
+| mo-rbx-host.exe | 46a4cf2c08f299de7d50426191d07f035ce2de3350989def24a1b410244da066 |
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
-| hv1_native.dll | 6f2d155a3c59b149151045fae1c070c717567745c9ef3cef0bff4250282e214b |
-| bridge_target.exe (pin) | c224a37d0b4679b1ef2bc9f0d20c3306306656a5ce0580da778f03ff3f59037b |
+| hv1_native.dll | 59cd4a1b0fd49e1aa6df2c93123aafe398e4e1a570ec4be17575d949cdd76629 |
+| bridge_target.exe (pin) | 00036d5a06fae76fbf7fc21444bdb22f391c88a381e0e6dafb75c1b674fdfc51 |
 | hv_load.exe (lab) | c13f3f1b449071cf287a0ae9ca3aaac836cfecf2d22e0249ed2381c7ec7253fb |
 | hv_mem.exe (lab) | 6b71089372edfc7fd75f5b148cb9d67bad7153279235f65c6f8924b3f6a94067 |
 | vm-only.dll (in-client) | d7a57f96402f962c20bcaee6ea4b6cd77fe4e4e6d23b7e93114abfc1b289662c |
+
+
+Nota pós-build (rodada canônica): `mo-rbx-host.exe` e `hv1_native.dll` embutem `RBX_EXECUTOR_VERSION`
+(1.68) — o bump muda o hash deles; ambos os rebuilds são determinísticos (`/Brepro`, reconferido com
+build-host/build-native). O pin do `bridge_target.exe` é pós-run (não determinístico por desenho).
 
 `hv2ctl.exe` desta entrega: `C:/hv/hv2out/hv2ctl-v1.68.sha256` (6f3f1ec3…).
 
