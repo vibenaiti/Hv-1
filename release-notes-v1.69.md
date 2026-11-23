@@ -56,7 +56,11 @@ função `INSTANCE SELFTEST 17 PASS / 0 FAIL` no proof).
 
 - `hv_selftest` (selftest169.json/log): ok=true wall 79 874 ms, neg **79/79**, stage1 15/15, stage2 17/17,
   stage3 19/19, stage4 19/19, **stage5 22/22** (client_status pid 24272; contratos v1.68 OK).
-- `scripts/run_tests.sh` (canônica): `C:/hv/hv2out/run_tests169.log` — ver seção de gates atualizada após o run.
+- `scripts/run_tests.sh` (canônica): **EXIT=0** — 16/16 blocos verdes; `verify-mcp` **279 PASS / 0 FAIL / 2 SKIP**
+  (log `C:/hv/hv2out/verify-mcp169.log`); `verify-all` **21 PASS / 0 FAIL / 0 SKIP** (tree limpa,
+  HEAD==origin/main 3a0ffe9); log `C:/hv/hv2out/run_tests169.log`.
+- Cliente ao final: pid **24272** vivo (o pid 22128 do brief morreu de causa não isolada às ~23:08 —
+  §3; o cliente foi religado (23908→4184→24272) e ficou in_place durante a canônica).
 - Regressão HttpGet real: `[HttpGet] status=200 bytes=13 "Hello World!"` no cliente 24272.
 
 ## 5. Próximo passo (núcleo aberto)
