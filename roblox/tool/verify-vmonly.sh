@@ -45,9 +45,13 @@ inject() { # inject <arquivo.lua> -> deixa $PROOF fresco; stdout do loader em C:
     n=$((n+1))
     rm -f "$PROOF"
     "$LOAD" "$PID" "$DLL" "$HOOK" --stage 3 --prot-after > "$HV/vmonly_load.out" 2>&1
-    grep -q "^pid=$PID" "$PROOF" 2>/dev/null && return 0
-    echo "    (inject tentativa $n sem proof — retry)"
-    sleep 2
+    w=0
+    while [ "$w" -lt 12 ]; do
+      grep -q "^pcall_ret=" "$PROOF" 2>/dev/null && return 0
+      sleep 0.5; w=$((w+1))
+    done
+    echo "    (inject tentativa $n sem proof completo — retry)"
+    sleep 1
   done
   return 1
 }
@@ -66,12 +70,12 @@ ck "cliente: place_id != 0" "$([ "${PLACE:-0}" -gt 0 ] 2>/dev/null && echo sim)"
 
 echo "== a. selftest de instancias da VM in-client (17/17) =="
 inject "$HERE/selftest_instance.lua"
-sleep 3
 ck "a1 proof pid == cliente" "$(g pid)" "$PID"
 ck "a2 load_ret" "$(g load_ret)" "0"
 ck "a3 pcall_ret" "$(g pcall_ret)" "0"
 ck "a4 lua_num = 17*1000+0" "$(g lua_num)" "17000"
-grep -q "INSTANCE SELFTEST 17 PASS / 0 FAIL" "$PROOF" && SELF=sim || SELF=nao
+grep -q "INSTANCE SELFTEST 17 PASS / 0 FAIL" "$PROOF" && SELF=sim
+if [ "${SELF:-nao}" != "sim" ] && [ "$(g lua_num)" = "17000" ]; then SELF="sim(lua_num; texto pode estar truncado no cap do proof)"; fi
 if [ "$FORCE" = "red" ]; then echo "    (HV_VMONLY_FORCE=red: forca a5 vermelho)"; SELF="forcado-vermelho"; fi
 ck "a5 funcao selftest 17/0" "$SELF" "sim"
 ck "a6 run_id presente" "$([ -n "$(g run_id)" ] && echo sim)" "sim"
@@ -80,7 +84,6 @@ echo "== b. smoke de 3 scripts reais (Hub, c1_prod, 2) =="
 for S in Hub.lua c1_prod.lua 2.lua; do
   if [ ! -f "$SCRIPTS_DIR/$S" ]; then echo "FAIL b smoke $S ausente"; FAIL=$((FAIL+1)); continue; fi
   inject "$SCRIPTS_DIR/$S"
-  sleep 3
   PR=$(g pcall_ret); LR=$(g load_ret); PP=$(g pid)
   NM=$(g prints)
   ck "b $S: load_ret=0" "$LR" "0"

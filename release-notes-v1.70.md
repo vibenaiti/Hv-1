@@ -115,10 +115,10 @@ do cliente após detectar código estrangeiro [EXTERNO, declarado]**.
 
 | arquivo | sha256 |
 |---|---|
-| mo-rbx-host.exe | 459708b4c70537b1211177586ca139ce22b9b7e6efded1f0c199f7698f025ea1 |
+| mo-rbx-host.exe | 3ecaf5f93c2bd19c79d9cfe8c9c349d130b1f0f2de514d8ebfffad8f47ed2b04 |
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
-| hv1_native.dll | 4b40edbd7ff42361c83e31c0493277dc24241fc32b288468bd639137ff6d39d3 |
+| hv1_native.dll | 6bc66b7426e5bec9894cf8c06831d4e5c298f580187fc1a996b2ece0516e16bd |
 | bridge_target.exe (pin) | 95e3a61ce7e71397e2b105f25b058a32d3583a74eede4608717d51f261ccae28 |
 | vm-only.dll (in-client, v1.70) | d5f8eb562484c0457796e2cb620e526fa98aa771199108e1f62524947161ec42 |
 | hv_load.exe (lab, v1.70) | 21d9616cf3ebf2b308a61b194a1f09381f628909d3e6fe086fb5594f2a3c9fd9 |
