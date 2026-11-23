@@ -119,7 +119,7 @@ do cliente após detectar código estrangeiro [EXTERNO, declarado]**.
 | mo-rbx-ui.exe | dc25710c7489ccd1f37f325dc0983a688e642ad49821f61198af2aee573507e0 |
 | mo-client.dll | a46c86d16e1bb3537c65748c3e10e8653584f0e9fff5bdda7a4ee7119cf63bb3 |
 | hv1_native.dll | 6bc66b7426e5bec9894cf8c06831d4e5c298f580187fc1a996b2ece0516e16bd |
-| bridge_target.exe (pin) | 95e3a61ce7e71397e2b105f25b058a32d3583a74eede4608717d51f261ccae28 |
+| bridge_target.exe (pin) | b7bb9fc52ed038e20e1a444f6653ab1f7ff5e9f74d8acabfe1293b1215f3d227 |
 | vm-only.dll (in-client, v1.70) | d5f8eb562484c0457796e2cb620e526fa98aa771199108e1f62524947161ec42 |
 | hv_load.exe (lab, v1.70; saida antecipada rc=999) | 8f58f56eefa4d99bc578ca232aa63e26932b01a0a1a2ccf8b56e001197c5b3bd |
 | hv2ctl.exe | 6f3f1ec3b417a1ce18319ab43aa8e0af41d7f20ab355d2ece0a05a95c90499df (sidecar v1.68; sem rebuild) |
