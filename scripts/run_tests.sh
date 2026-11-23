@@ -121,9 +121,16 @@ echo "== verify-mcp (v1.55: ledger de rejeicao, prova fresca, doctor, place_run,
 bash roblox/tool/verify-mcp.sh $NB > "$MCP_OUT" 2>&1; MCP=$?
 grep -E '^TOTAL' "$MCP_OUT" || tail -3 "$MCP_OUT"
 
+# v1.70: cobertura da VM in-client (vm-only) no canonico — selftest de instancias 17/17 + smoke de 3
+# scripts + protect 0x20 + liveness in_place. Nao-opcional: falha => run_tests falha.
+VMONLY_OUT=${VMONLY_OUT:-C:/hv/run_tests_vmonly.txt}
+echo "== verify-vmonly (v1.70: VM in-client — selftest 17/17, smoke 3, protect 0x20, liveness) =="
+bash roblox/tool/verify-vmonly.sh > "$VMONLY_OUT" 2>&1; VMONLY=$?
+grep -E '^TOTAL' "$VMONLY_OUT" || tail -3 "$VMONLY_OUT"
+
 echo "== verify-all (canonica: build, notas, canario, repo) =="
 NOTES="$NOTES_FILE" bash roblox/tool/verify-all.sh $NB > "$ALL_OUT" 2>&1; ALL=$?
 grep -E '^RESULTADO' "$ALL_OUT" || tail -3 "$ALL_OUT"
 
-echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM native=$NATIVE smoke=$SMOKE dedupe=$DEDUPE mcp=$MCP all=$ALL notas=$NOTES_FILE"
-[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$NATIVE" -eq 0 ] && [ "$SMOKE" -eq 0 ] && [ "$DEDUPE" -eq 0 ] && [ "$MCP" -eq 0 ] && [ "$ALL" -eq 0 ]
+echo "run_tests: version=$VERSION prod=$PROD wave=$WAVE composer=$COMP secure=$SEC dist=$DIST integ=$INT harden=$HARD compat=$COMPAT bridge=$BRIDGE master=$MASTER platform=$PLATFORM native=$NATIVE smoke=$SMOKE dedupe=$DEDUPE mcp=$MCP vmonly=$VMONLY all=$ALL notas=$NOTES_FILE"
+[ "$PROD" -eq 0 ] && [ "$WAVE" -eq 0 ] && [ "$COMP" -eq 0 ] && [ "$SEC" -eq 0 ] && [ "$DIST" -eq 0 ] && [ "$INT" -eq 0 ] && [ "$HARD" -eq 0 ] && [ "$COMPAT" -eq 0 ] && [ "$BRIDGE" -eq 0 ] && [ "$MASTER" -eq 0 ] && [ "$PLATFORM" -eq 0 ] && [ "$NATIVE" -eq 0 ] && [ "$SMOKE" -eq 0 ] && [ "$DEDUPE" -eq 0 ] && [ "$MCP" -eq 0 ] && [ "$VMONLY" -eq 0 ] && [ "$ALL" -eq 0 ]

@@ -8,5 +8,5 @@
 #pragma once
 
 #define RBX_EXECUTOR         "HV-2"
-#define RBX_EXECUTOR_VERSION "1.69"   // release do produto (v1.69 = grafo de instancias/UI virtual na VM in-client + quarentena dos hubs client-killer)
-#define RBX_CLI_VERSION      "1.69"
+#define RBX_EXECUTOR_VERSION "1.70"   // release do produto (v1.70 = verify-vmonly no canonico + reuso/liberacao da imagem mapeada + sweep em lotes<=8 com retry)
+#define RBX_CLI_VERSION      "1.70"

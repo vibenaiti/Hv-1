@@ -42,6 +42,76 @@ static int module_range(DWORD pid, const char* dll, unsigned long long* lo, unsi
     return found;
 }
 
+// ---------- v1.70: registro da imagem mapeada (reuso/liberacao no proximo load) ----------
+// Antes (v1.69): cada load alocava imagem+pagina+estado NOVOS e a imagem anterior ficava no alvo
+// (vazamento medido: +3,2 MB por injecao, 14 injecoes = +44,9 MB). Agora: mesmo pid -> valida a
+// imagem anterior e REUSA a regiao (reescreve a imagem); se nao validar, LIBERA e aloca nova.
+struct Reg { DWORD pid; unsigned long long base, page, state; unsigned int imgsz; unsigned int run;
+             unsigned long long hook; unsigned char orig[24]; unsigned int nbytes; };
+static void reg_read(Reg* r) {
+    memset(r, 0, sizeof(*r));
+    HANDLE f = CreateFileA("C:\\hv\\hv_load-reg.txt", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    char b[1024] = {0}; DWORD got = 0;
+    if (!ReadFile(f, b, sizeof(b) - 1, &got, NULL)) got = 0;
+    CloseHandle(f);
+    b[got] = 0;
+    char orighex[64] = {0};
+    sscanf(b, "pid=%lu base=0x%llX page=0x%llX state=0x%llX imgsz=%u run=%u hook=0x%llX nbytes=%u orig=%48s",
+           &r->pid, &r->base, &r->page, &r->state, &r->imgsz, &r->run, &r->hook, &r->nbytes, orighex);
+    if (r->nbytes > 24) r->nbytes = 24;
+    for (unsigned i = 0; i < r->nbytes; i++) {
+        unsigned v = 0;
+        if (sscanf(orighex + i * 2, "%2X", &v) != 1) break;
+        r->orig[i] = (unsigned char)v;
+    }
+}
+static void reg_write(const Reg* r) {
+    char oh[64] = {0};
+    for (unsigned i = 0; i < r->nbytes && i < 24; i++) sprintf(oh + i * 2, "%02X", r->orig[i]);
+    char b[1024];
+    int n = sprintf(b, "pid=%lu base=0x%llX page=0x%llX state=0x%llX imgsz=%u run=%u hook=0x%llX nbytes=%u orig=%s\n",
+                    (unsigned long)r->pid, r->base, r->page, r->state, r->imgsz, r->run, r->hook, r->nbytes, oh);
+    HANDLE f = CreateFileA("C:\\hv\\hv_load-reg.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0; WriteFile(f, b, (DWORD)n, &w, NULL); CloseHandle(f);
+}
+// a regiao em `base` ainda contem a NOSSA imagem? MZ + PE + SizeOfImage + fingerprint de 64 bytes da .text.
+static int img_valid(HANDLE hp, unsigned long long base, unsigned int imgsz, const unsigned char* img, unsigned int fp_va) {
+    MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+    if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)base, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) return 0;
+    if ((unsigned long long)(ULONG_PTR)mbi.AllocationBase != base || (unsigned long long)mbi.RegionSize < imgsz) return 0;
+    unsigned char hd[0x200] = {0}; SIZE_T r = 0;
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)base, hd, 0x200, &r) || r != 0x200) return 0;
+    if (hd[0] != 'M' || hd[1] != 'Z') return 0;
+    int e_lfanew = *(int*)(hd + 0x3C);
+    if (e_lfanew <= 0 || e_lfanew > 0x100) return 0;
+    unsigned char sig[4] = {0}, soimg[4] = {0};
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(base + e_lfanew), sig, 4, &r) || r != 4) return 0;
+    if (sig[0] != 'P' || sig[1] != 'E' || sig[2] || sig[3]) return 0;
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(base + e_lfanew + 0x50), soimg, 4, &r) || r != 4) return 0;
+    if (*(unsigned int*)soimg != imgsz) return 0;
+    unsigned char fp[64] = {0}, tgt[64] = {0};
+    memcpy(fp, img + fp_va, 64);
+    if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)(base + fp_va), tgt, 64, &r) || r != 64) return 0;
+    return memcmp(fp, tgt, 64) == 0;
+}
+// liberacao explicita: so' solta regiao PRIVATE/COMMIT cujo BaseAddress e' exatamente `addr` (nunca as cegas).
+static int free_region(HANDLE hp, unsigned long long addr, int require_pe) {
+    if (!addr) return 0;
+    MEMORY_BASIC_INFORMATION mbi; memset(&mbi, 0, sizeof(mbi));
+    if (!VirtualQueryEx(hp, (void*)(ULONG_PTR)addr, &mbi, sizeof(mbi))) return 0;
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE) return 0;
+    if ((unsigned long long)(ULONG_PTR)mbi.BaseAddress != addr) return 0;
+    if (require_pe) {
+        unsigned char mz[2] = {0}; SIZE_T r = 0;
+        if (!ReadProcessMemory(hp, (void*)(ULONG_PTR)addr, mz, 2, &r) || r != 2) return 0;
+        if (mz[0] != 'M' || mz[1] != 'Z') return 0;
+    }
+    return VirtualFreeEx(hp, (void*)(ULONG_PTR)addr, 0, MEM_RELEASE) ? 1 : 0;
+}
+
 struct Emit {
     unsigned char b[2048]; int n;
     void u8(unsigned v) { b[n++] = (unsigned char)v; }
@@ -102,20 +172,67 @@ int main(int argc, char** argv) {
     HANDLE hp = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pid);
     if (!hp) { printf("FAIL OpenProcess err=%lu\n", GetLastError()); return 1; }
 
-    // base do alvo: aloca imagem inteira RWX (prova primeiro; endurecer depois)
-    void* tbase = VirtualAllocEx(hp, NULL, imgsz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tbase) { printf("FAIL VirtualAllocEx imagem err=%lu\n", GetLastError()); return 1; }
-    unsigned long long base = (unsigned long long)(ULONG_PTR)tbase;
-    unsigned long long delta = base - prefbase;
-    printf("imagem no alvo: 0x%llX (delta=0x%llX)\n", base, delta);
-
+    // v1.70: imagem local montada ANTES da decisao de base (o fingerprint da .text valida o reuso)
     unsigned char* img = (unsigned char*)calloc(1, imgsz);
     memcpy(img, raw, nt->OptionalHeader.SizeOfHeaders);
     IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    unsigned int fp_va = 0;
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; i++) {
         if (sec[i].SizeOfRawData)
             memcpy(img + sec[i].VirtualAddress, raw + sec[i].PointerToRawData, sec[i].SizeOfRawData);
+        if (!fp_va && (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) && sec[i].SizeOfRawData >= 64)
+            fp_va = sec[i].VirtualAddress;
     }
+    if (!fp_va) fp_va = 0x1000;
+
+    // v1.70: REUSO/LIBERACAO da imagem mapeada anterior (mesmo pid) via hv_load-reg.txt
+    Reg reg; reg_read(&reg);
+    unsigned int run = reg.run + 1;
+    // v1.70: AUTO-CURA da entrada — se o registro tem o prologoro original e a entrada atual e' o NOSSO
+    // jmp (FF 25) de um load anterior interrompido (SEM-HIT nao passou / payload nao completou), devolve
+    // o original AQUI, antes de qualquer leitura/decidiao. Sem isso o proximo load falha com
+    // "prologo RIP-relativo" e a entrada fica apontando para pagina morta.
+    if (reg.pid == pid && reg.hook && reg.nbytes >= 5) {
+        unsigned char cur[32] = {0}; SIZE_T rr = 0;
+        if (ReadProcessMemory(hp, (void*)(ULONG_PTR)reg.hook, cur, 32, &rr) && rr == 32
+            && memcmp(cur, reg.orig, reg.nbytes) != 0 && cur[0] == 0xFF && cur[1] == 0x25) {
+            DWORD oo = 0; SIZE_T bw2 = 0;
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)reg.hook, 16, PAGE_EXECUTE_READWRITE, &oo);
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)reg.hook, reg.orig, reg.nbytes, &bw2);
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)reg.hook, 16, oo, &oo);
+            printf("HOOK: entrada ENVENENADA (FF25) -> prologoro original devolvido pelo registro (%u bytes)\n",
+                   reg.nbytes);
+        }
+    }
+    int reuse = 0, freed_base = 0, freed_ps = 0;
+    if (reg.pid == pid && reg.base) {
+        if (img_valid(hp, reg.base, imgsz, img, fp_va)) {
+            reuse = 1;
+            // v1.70: NAO liberar page/state antigos AQUI (a entrada pode ainda referenciar/apontar para
+            // eles numa tentativa que falhou; um thread pode estar preso la dentro). O free e' DEFERIDO
+            // para o fim, SO' depois do rc=999 do payload novo.
+        } else {
+            freed_base = free_region(hp, reg.base, 1);
+            freed_ps = free_region(hp, reg.page, 0) + free_region(hp, reg.state, 0);
+        }
+        printf("REG: pid confere (%lu); validacao %s; liberadas base=%d page/state=%d (page/state deferidos no reuso)\n",
+               (unsigned long)pid, reuse ? "OK (reuso)" : "FALHOU (aloca nova)", freed_base, freed_ps);
+    } else if (reg.pid && reg.pid != pid) {
+        printf("REG: pid %lu != alvo %lu (cliente trocou) — nada liberado\n", (unsigned long)reg.pid, (unsigned long)pid);
+    } else {
+        printf("REG: sem registro anterior (primeira injecao desta sessao)\n");
+    }
+
+    unsigned long long base = 0;
+    if (reuse) {
+        base = reg.base;
+    } else {
+        void* tbase = VirtualAllocEx(hp, NULL, imgsz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!tbase) { printf("FAIL VirtualAllocEx imagem err=%lu\n", GetLastError()); return 1; }
+        base = (unsigned long long)(ULONG_PTR)tbase;
+    }
+    unsigned long long delta = base - prefbase;
+    printf("REUSE=%d imagem no alvo: 0x%llX (delta=0x%llX) RUN_ID=%u\n", reuse, base, delta, run);
 
     // ---------- 2. relocations ----------
     int nrel = 0;
@@ -172,7 +289,7 @@ int main(int argc, char** argv) {
 
     // ---------- 4. escreve a imagem ----------
     SIZE_T bw = 0;
-    if (!WriteProcessMemory(hp, tbase, img, imgsz, &bw) || bw != (SIZE_T)imgsz) {
+    if (!WriteProcessMemory(hp, (void*)(ULONG_PTR)base, img, imgsz, &bw) || bw != (SIZE_T)imgsz) {
         printf("FAIL WriteProcessMemory imagem (bw=%llu/%u) err=%lu\n", (unsigned long long)bw, imgsz, GetLastError());
         return 1;
     }
@@ -202,6 +319,9 @@ int main(int argc, char** argv) {
     unsigned long long zero = 0;
     WriteProcessMemory(hp, state, &zero, 8, NULL);            // [0]  = contador de ticks
     WriteProcessMemory(hp, (char*)state + 8, &zero, 8, NULL); // [8]  = flag init do DllMain
+    WriteProcessMemory(hp, (char*)state + 88, &zero, 8, NULL); // [88] = reservado (zero em imagem nova)
+    {   unsigned long long rid = (unsigned long long)run;
+        WriteProcessMemory(hp, (char*)state + 96, &rid, 8, NULL); } // [96] = RUN_ID do payload (proof)
 
     // hook: prologo do export do alvo
     unsigned long long tlo = 0, thi = 0;
@@ -420,9 +540,35 @@ int main(int argc, char** argv) {
             }
             return TRUE;
         }, (LPARAM)&pp);
+        // v1.70: alem das janelas, posta WM_NULL na fila de TODAS as threads do alvo — qualquer thread que
+        // faca PeekMessageW/GetMessage (main, IME, input, webview) retira a mensagem e dispara o hook,
+        // sem depender de existir janela top-level ativa.
+        HANDLE ts = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (ts != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te; memset(&te, 0, sizeof(te)); te.dwSize = sizeof(te);
+            if (Thread32First(ts, &te)) do {
+                if (te.th32OwnerProcessID == pid_) {
+                    PostThreadMessageA(te.th32ThreadID, WM_NULL, 0, 0);
+                    PostThreadMessageA(te.th32ThreadID, WM_PAINT, 0, 0);
+                }
+            } while (Thread32Next(ts, &te));
+            CloseHandle(ts);
+        }
     };
-    pump(pid);
+    int pump_tries = 3;
+    for (int i = 1; i < argc - 1; i++) if (!strcmp(argv[i], "--pump-tries")) pump_tries = atoi(argv[i + 1]);
+    if (pump_tries < 1) pump_tries = 1;
+    if (pump_tries > 8) pump_tries = 8;
     unsigned long long c0 = 0, c1 = 0, ini = 0;
+    for (int tryi = 1; tryi <= pump_tries; tryi++) {
+        if (tryi > 1) {
+            // v1.70: SEM-HIT da tentativa anterior ja devolveu o prologoro; re-arma IDENTICO e re-pumpa.
+            DWORD oz2 = 0; SIZE_T bw2 = 0;
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &oz2);
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)target, patch, 14, &bw2);
+            printf("PUMP retry %d/%d: patch re-armado\n", tryi, pump_tries);
+        }
+        pump(pid);
     // MEDICAO INSTRUMENTADA: o delta=0 do handoff era ambiguo (nunca disparou x morreu no 1o disparo).
     // Amostra a cada 100 ms com (a) RPM ok/falhou, (b) contador, (c) flag, (d) rc do MinHook,
     // (e) vivo/morto e exit code. So assim "0 ticks" vira fato, nao inferencia.
@@ -441,6 +587,10 @@ int main(int argc, char** argv) {
         if (ws != WAIT_TIMEOUT) { c0 = ctr; c1 = ctr; ini = flg; break; }
         if (i == 3) { c0 = ctr; ini = flg; }
         c1 = ctr;
+    }
+        printf("TICKS(try %d) c0=%llu c1=%llu (delta=%llu) dllmain_rodou=%llu\n", tryi, c0, c1, c1 - c0, ini);
+        if (c0 == 0 && c1 == 0 && tryi < pump_tries) continue;
+        break;
     }
     printf("TICKS c0=%llu c1=%llu (delta=%llu) dllmain_rodou=%llu\n", c0, c1, c1 - c0, ini);
     // v1.69: AUTO-CURA — se o detour NUNCA disparou (nenhum hit do pump), o payload nao rodou e o
@@ -495,12 +645,61 @@ int main(int argc, char** argv) {
             printf("--- inject-proof.log (%lu bytes) ---\n%s\n", got, buf);
         } else printf("AVISO: inject-proof.log nao existe (dll mapeada nao rodou HvTick)\n"); }
 
+    {   // v1.70: LOAD INCOMPLETO? (o detour disparou mas o payload nao gravou rc=999) -> NAO deixar a
+        // entrada armada: devolve o prologoro original e invalida a imagem no registro (proximo load
+        // aloca NOVA). Sinaliza retry via exit code 3.
+        unsigned long long rc2 = 0;
+        int read_ok = ReadProcessMemory(hp, (char*)state + 56, &rc2, 8, NULL) ? 1 : 0;
+        int alive = (WaitForSingleObject(hp, 0) == WAIT_TIMEOUT);
+        // "comecou?" = o proof tem a linha pid=<alvo> (HvBoot grava no inicio). Sem proof = payload
+        // nunca rodou (o caso a tratar). Script LONGO (proof presente, rc ainda 0) NAO e' incompleto.
+        int started = 0;
+        {   HANDLE pf = CreateFileA("C:\\hv\\vm-proof.log", GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (pf != INVALID_HANDLE_VALUE) {
+                char pb[4096] = {0}; DWORD gp = 0;
+                ReadFile(pf, pb, sizeof(pb) - 1, &gp, NULL); CloseHandle(pf);
+                char needle[64]; sprintf(needle, "pid=%lu", (unsigned long)pid);
+                if (strstr(pb, needle)) started = 1;
+            }
+        }
+        if (read_ok && alive && rc2 == 999 && reg.pid == pid && reg.page) {
+            // v1.70 (defer): agora sim — o payload novo completou; os page/state ANTERIORES podem sair.
+            if ((unsigned long long)(ULONG_PTR)page != reg.page || (unsigned long long)(ULONG_PTR)state != reg.state) {
+                int f1 = free_region(hp, reg.page, 0), f2 = free_region(hp, reg.state, 0);
+                if (f1 || f2) printf("DEFER: page/state anteriores liberados (%d/%d)\n", f1, f2);
+            }
+        }
+        if (read_ok && alive && rc2 != 999 && !started) {
+            DWORD oo = 0; SIZE_T bw3 = 0;
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &oo);
+            WriteProcessMemory(hp, (void*)(ULONG_PTR)target, theirs, stolen, &bw3);
+            VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, oo, &oo);
+            printf("INCOMPLETO: payload nao gravou rc=999 (rc=%llu) — entrada devolvida; imagem invalidada para o proximo load\n", rc2);
+            Reg wr; memset(&wr, 0, sizeof(wr));
+            wr.pid = pid; wr.run = run; wr.imgsz = 0;   // base=0 -> proximo load aloca NOVA
+            reg_write(&wr);
+            CloseHandle(hp);
+            return 3;
+        } else if (read_ok && alive && rc2 == 999) {
+            printf("COMPLETO: rc=999 (payload rodou ate o fim)\n");
+        }
+    }
     if (!keep && restore) {
         DWORD o2 = 0;
         VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, PAGE_EXECUTE_READWRITE, &o2);
         WriteProcessMemory(hp, (void*)(ULONG_PTR)target, theirs, stolen, &bw);
         VirtualProtectEx(hp, (void*)(ULONG_PTR)target, 16, o2, &o2);
         printf("PATCH removido; imagem mapeada segue no alvo em 0x%llX\n", base);
+    }
+    {   // v1.70: registra a imagem para o proximo load (reuso) — escrito SO' no fim (mapa valido)
+        Reg wr; memset(&wr, 0, sizeof(wr));
+        wr.pid = pid; wr.base = base; wr.page = (unsigned long long)(ULONG_PTR)page;
+        wr.state = (unsigned long long)(ULONG_PTR)state; wr.imgsz = imgsz; wr.run = run;
+        wr.hook = target; wr.nbytes = (unsigned int)stolen;
+        for (int i = 0; i < stolen && i < 24; i++) wr.orig[i] = theirs[i];
+        reg_write(&wr);
+        printf("REG salvo: base=0x%llX page=0x%llX state=0x%llX run=%u hook=0x%llX orig=%u bytes\n",
+               wr.base, wr.page, wr.state, run, wr.hook, wr.nbytes);
     }
     CloseHandle(hp);
     return 0;

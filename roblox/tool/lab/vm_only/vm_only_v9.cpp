@@ -1144,6 +1144,8 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
     p = put(p, "VM-ONLY-v2 stage="); p = puti(p, stage);
     p = put(p, "\r\npid=");  p = puti(p, (long long)GetCurrentProcessId());
     p = put(p, "\r\ntid=");  p = puti(p, (long long)GetCurrentThreadId());
+    {   unsigned long long rid = *(unsigned long long*)(ULONG_PTR)(st + 96);   // v1.70: RUN_ID do load
+        p = put(p, "\r\nrun_id="); p = puti(p, (long long)rid); }
     p = put(p, "\r\nimg_base=0x"); p = puthex(p, img_base);
     void* htp = HeapAlloc(GetProcessHeap(), 0, 16);
     p = put(p, "\r\nheap_test=0x"); p = puthex(p, (unsigned long long)(ULONG_PTR)htp);
@@ -1210,10 +1212,16 @@ extern "C" __declspec(dllexport) long __cdecl HvBoot(unsigned long long st) {
                                 if (t == LUA_TNUMBER) { p = put(p, "lua_num="); p = puti(p, (long long)lua_tonumber(L, -1)); p = put(p, "\r\n"); }
                             }
                         }
+                        // v1.70: libera a VM da injecao (heap do Luau) — sem isso o reuso da imagem
+                        // nao devolveria os ~2 MB/injecao medidos no vazamento da sequencia.
+                        lua_close(L);
+                        p = put(p, "vm_closed=1\r\n");
                     } else { p = put(p, "stop_no_load\r\n"); }
                 } else { p = put(p, "stop_no_L\r\n"); }
             } else { p = put(p, "stop_no_bc\r\n"); }
+            free(bc);   // v1.70: devolve o bytecode
         } else { p = put(p, "stop_no_src\r\n"); }
+        free(src);   // v1.70: devolve a copia do script
     } else { p = put(p, "stop_stage1\r\n"); }
     if (g_pn > 0) { p = put(p, "prints="); p = puti(p, g_pn); p = put(p, "\r\n"); for (int i = 0; i < g_pn && p < e; i++) *p++ = g_pbuf[i]; }
     MARK();
