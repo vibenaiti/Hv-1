@@ -431,6 +431,27 @@ static int l_c3_fromRGB(lua_State* L) {
     push_color3(L, luaL_checknumber(L, 1) / 255.0, luaL_checknumber(L, 2) / 255.0, luaL_checknumber(L, 3) / 255.0);
     return 1;
 }
+static int l_c3_fromhex(lua_State* L) {
+    /* P4/C2 (medido): windui L25777 faz z=Color3.fromHex(z) — parse #RRGGBB -> Color3 */
+    const char* s = (lua_type(L, 1) == LUA_TSTRING) ? lua_tolstring(L, 1, NULL) : NULL;
+    unsigned r = 0, g = 0, b = 0;
+    if (s) {
+        if (s[0] == '#') s++;
+        unsigned v = 0; int n = 0;
+        for (int i = 0; i < 6 && s[i]; i++) {
+            char c = s[i]; unsigned d = 99;
+            if (c >= '0' && c <= '9') d = (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (unsigned)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = (unsigned)(c - 'A' + 10);
+            if (d > 15) break;
+            v = (v << 4) | d; n++;
+        }
+        if (n == 6) { r = (v >> 16) & 0xFFu; g = (v >> 8) & 0xFFu; b = v & 0xFFu; }
+    }
+    gapp2("Color3.fromHex", "parse hex sintetico (P4)");
+    push_color3(L, r / 255.0, g / 255.0, b / 255.0);
+    return 1;
+}
 static int l_c3_new(lua_State* L) {
     push_color3(L, luaL_optnumber(L, 1, 0), luaL_optnumber(L, 2, 0), luaL_optnumber(L, 3, 0));
     return 1;
@@ -438,6 +459,34 @@ static int l_c3_new(lua_State* L) {
 static int l_c3_fromHSV(lua_State* L) {
     double h = luaL_optnumber(L, 1, 0), s = luaL_optnumber(L, 2, 0), v = luaL_optnumber(L, 3, 0);
     push_color3(L, h, s, v);   // guarda H/S/V nos mesmos campos (rotulado sintetico)
+    return 1;
+}
+static int l_csk_new(lua_State* L) {   /* P4/C2 medido: windui ordena keypoints por .Time */
+    gapp2("ColorSequenceKeypoint.new", "campos nomeados (P4)");
+    lua_newtable(L);
+    lua_pushnumber(L, luaL_optnumber(L, 1, 0)); lua_setfield(L, -2, "Time");
+    lua_pushvalue(L, 2); lua_setfield(L, -2, "Value");
+    return 1;
+}
+static int l_nsk_new(lua_State* L) {
+    gapp2("NumberSequenceKeypoint.new", "campos nomeados (P4)");
+    lua_newtable(L);
+    lua_pushnumber(L, luaL_optnumber(L, 1, 0)); lua_setfield(L, -2, "Time");
+    lua_pushnumber(L, luaL_optnumber(L, 2, 0)); lua_setfield(L, -2, "Value");
+    return 1;
+}
+static int l_seq_new(lua_State* L) {   /* ColorSequence.new / NumberSequence.new */
+    gapp2("Sequence.new", "keypoints sinteticos (P4)");
+    lua_newtable(L);
+    if (lua_type(L, 1) == LUA_TTABLE) {
+        lua_pushvalue(L, 1);
+    } else {
+        lua_newtable(L);
+        {   int t1 = lua_type(L, 1), t2 = lua_type(L, 2);
+            if (t1 != LUA_TNIL && t1 != LUA_TNONE) { lua_pushvalue(L, 1); lua_rawseti(L, -2, 1); }
+            if (t2 != LUA_TNIL && t2 != LUA_TNONE) { lua_pushvalue(L, 2); lua_rawseti(L, -2, 2); } }
+    }
+    lua_setfield(L, -2, "Keypoints");
     return 1;
 }
 static int l_ud_new(lua_State* L) {
@@ -1355,6 +1404,7 @@ static int l_svc_index(lua_State* L) {
             if (!strcmp(key, "GetFocusedTextBox")) { lua_pushcfunction(L, l_ret_false, "GetFocusedTextBox"); return 1; }
             if (!strcmp(key, "GetMouseLocation")) { lua_pushcfunction(L, l_uis_mouseloc, "GetMouseLocation"); return 1; }
         }
+        if (!strcmp(nm, "LocalizationService")) { if (!strcmp(key, "SystemLocaleId")) { lua_pushstring(L, "en-us"); return 1; } if (!strcmp(key, "LocaleId")) { lua_pushstring(L, "en-us"); return 1; } }   /* P4/C2 medido: windui L24892 string.match(g.SystemLocaleId,"^[a-z]+") */
         {   char lbl[170]; int m = 0; const char* pre = "svc:"; while (*pre && m < 10) lbl[m++] = *pre++;
             { int i = 0; while (nm[i] && m < 60) lbl[m++] = nm[i++]; }
             lbl[m++] = '.'; { int i = 0; while (key[i] && m < 150) lbl[m++] = key[i++]; }
@@ -1460,7 +1510,20 @@ static void setup_game(lua_State* L) {
     lua_pushcfunction(L, l_c3_fromRGB, "fromRGB"); lua_setfield(L, -2, "fromRGB");
     lua_pushcfunction(L, l_c3_new, "new"); lua_setfield(L, -2, "new");
     lua_pushcfunction(L, l_c3_fromHSV, "fromHSV"); lua_setfield(L, -2, "fromHSV");
+    lua_pushcfunction(L, l_c3_fromhex, "fromHex"); lua_setfield(L, -2, "fromHex");
     lua_setglobal(L, "Color3");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_csk_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "ColorSequenceKeypoint");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_nsk_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "NumberSequenceKeypoint");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_seq_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "ColorSequence");
+    lua_newtable(L);
+    lua_pushcfunction(L, l_seq_new, "new"); lua_setfield(L, -2, "new");
+    lua_setglobal(L, "NumberSequence");
     lua_newtable(L);
     lua_pushcfunction(L, l_ud_new, "new"); lua_setfield(L, -2, "new");
     lua_setglobal(L, "UDim");
