@@ -27,5 +27,5 @@ FLAGS=( /nologo /O2 /GS- /EHs-c- /D_USE_STD_VECTOR_ALGORITHMS=0 /DLUA_USE_LONGJM
   /OUT:"$OUT" /MAP:"C:/hv/vm-only.map" \
   /LIBPATH:"$SDKX64/um/x64" /LIBPATH:"$SDKX64/ucrt/x64" /LIBPATH:"$MSVC/lib/x64" \
   "$BUILD/vm_only_v9.obj" "$BUILD/shims.obj" "$BUILD/hv_jmp.obj" "@$OBJ/objs.rsp" \
-  "$BUILD/ucrt_extra.lib" "$BUILD/ntdll_csh.lib" kernel32.lib user32.lib wininet.lib libcmt.lib || exit 1
+  "$BUILD/ucrt_extra.lib" "$BUILD/ntdll_csh.lib" kernel32.lib user32.lib gdi32.lib wininet.lib libcmt.lib || exit 1
 echo "BUILD-OK $OUT ($(stat -c %s "$OUT" 2>/dev/null) bytes)"

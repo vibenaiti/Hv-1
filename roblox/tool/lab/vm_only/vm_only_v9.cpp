@@ -617,6 +617,341 @@ static void hv2_set_parent(lua_State* L, int obj_idx, int parent_idx) {
     lua_rawset(L, obj_idx);
     lua_settop(L, top0);
 }
+
+/* ---------------- v2.0 (rodada UI in-VM): OVERLAY de desenho in-process (v0) ----------------
+   Instancias GUI criadas por Instance.new (ScreenGui/Frame/TextLabel/TextButton/ImageLabel/
+   ScrollingFrame/TextBox) ganham o campo __hv_ui (indice em g_ui) e as props capturadas em
+   l_inst_newindex sao DESENHADAS por uma thread propria (janela layered popup sobre a janela
+   do Roblox DO PROPRIO PROCESSO; colorkey preto = transparente; WM_TIMER 150ms -> WM_PAINT).
+   v0: sem interacao; sem hierarquia fina (Position de filho e' ABSOLUTA, nao relativa ao pai);
+   sem imagens; Scale usa ref fixa 1920x1080 (a MESMA do AbsoluteSize sintetico de l_inst_index).
+   Nocrt: Win32 + Luau C API + helpers do arquivo (zero manual, textos truncados, limite 128).
+   Log UNICO de ativacao via gapp2("ui-overlay", ...) — nunca por frame. */
+struct UiObj {
+    int used; int type;        /* 0=Frame 1=TextLabel 2=TextButton 3=outro 4=ScreenGui (raiz; nao desenha) */
+    float x, y, w, h;          /* pixels = Offset + Scale*ref (ref 1920x1080 fixo v0) */
+    unsigned bg, fg;           /* COLORREF */
+    int has_bg, has_fg;
+    char text[64];             /* truncado em 63 */
+    int visible;
+    float bgtr;                /* BackgroundTransparency (desvio v0: >=0.99 = fundo invisivel) */
+};
+static UiObj g_ui[128];
+static int g_ui_n = 0;
+static CRITICAL_SECTION g_ui_cs;
+static int g_ui_cs_ok = 0;
+static HWND g_ui_hwnd = NULL;
+static HANDLE g_ui_ev = NULL;
+static volatile int g_ui_thread_tried = 0;
+static volatile int g_ui_thread_state = 0;   /* 0=indefinido 1=janela ativa -1=falha */
+static void hv2_ui_zero(void* p, unsigned long n) {
+    unsigned char* d = (unsigned char*)p;
+    for (unsigned long i = 0; i < n; i++) d[i] = 0;
+}
+static void hv2_ui_init(void) {
+    if (!g_ui_cs_ok) { InitializeCriticalSection(&g_ui_cs); g_ui_cs_ok = 1; }
+}
+static int hv2_ui_type_for(const char* cls) {
+    if (!cls) return -1;
+    if (!strcmp(cls, "ScreenGui"))      return 4;
+    if (!strcmp(cls, "Frame"))          return 0;
+    if (!strcmp(cls, "TextLabel"))      return 1;
+    if (!strcmp(cls, "TextButton"))     return 2;
+    if (!strcmp(cls, "ImageLabel"))     return 3;
+    if (!strcmp(cls, "ScrollingFrame")) return 3;
+    if (!strcmp(cls, "TextBox"))        return 3;
+    return -1;
+}
+static int hv2_ui_num_opt(lua_State* L, int tbl_abs, const char* k1, const char* k2, double* out) {
+    lua_pushstring(L, k1); lua_rawget(L, tbl_abs);
+    if (lua_type(L, -1) != LUA_TNUMBER && k2) { lua_pop(L, 1); lua_pushstring(L, k2); lua_rawget(L, tbl_abs); }
+    int ok = (lua_type(L, -1) == LUA_TNUMBER);
+    if (ok) *out = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return ok;
+}
+/* UDim2 contratual (ver l_udim2_new, campos {X={Scale,Offset}, Y={Scale,Offset}} MAIUSCULOS) */
+static void hv2_ui_udim2_px(lua_State* L, int t_abs, float* px, float* py) {
+    *px = 0; *py = 0;
+    if (lua_type(L, t_abs) != LUA_TTABLE) return;
+    double v = 0;
+    lua_pushstring(L, "X"); lua_rawget(L, t_abs);
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        int t = lua_gettop(L);
+        if (hv2_ui_num_opt(L, t, "Offset", NULL, &v)) *px = (float)v;
+        if (hv2_ui_num_opt(L, t, "Scale", NULL, &v)) *px += (float)(v * 1920.0);
+    }
+    lua_pop(L, 1);
+    lua_pushstring(L, "Y"); lua_rawget(L, t_abs);
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        int t = lua_gettop(L);
+        if (hv2_ui_num_opt(L, t, "Offset", NULL, &v)) *py = (float)v;
+        if (hv2_ui_num_opt(L, t, "Scale", NULL, &v)) *py += (float)(v * 1080.0);
+    }
+    lua_pop(L, 1);
+}
+/* Color3 contratual (ver push_color3, campos {R,G,B} em 0..1; fallback minusculo) */
+static int hv2_ui_color3(lua_State* L, int t_abs, unsigned* out) {
+    if (lua_type(L, t_abs) != LUA_TTABLE) return 0;
+    double r = 0, g = 0, b = 0;
+    if (!hv2_ui_num_opt(L, t_abs, "R", "r", &r)) return 0;
+    if (!hv2_ui_num_opt(L, t_abs, "G", "g", &g)) return 0;
+    if (!hv2_ui_num_opt(L, t_abs, "B", "b", &b)) return 0;
+    int ri = (int)(r * 255.0 + 0.5), gi = (int)(g * 255.0 + 0.5), bi = (int)(b * 255.0 + 0.5);
+    if (ri < 0) ri = 0; if (ri > 255) ri = 255;
+    if (gi < 0) gi = 0; if (gi > 255) gi = 255;
+    if (bi < 0) bi = 0; if (bi > 255) bi = 255;
+    *out = (unsigned)RGB(ri, gi, bi);
+    return 1;
+}
+static int hv2_ui_ensure_overlay(void);
+static void hv2_ui_register(lua_State* L, int obj_abs, const char* cls) {
+    int t = hv2_ui_type_for(cls);
+    int idx = -1;
+    if (t < 0) return;
+    hv2_ui_init();
+    EnterCriticalSection(&g_ui_cs);
+    if (g_ui_n < 128) {
+        idx = g_ui_n++;
+        hv2_ui_zero(&g_ui[idx], (unsigned long)sizeof(UiObj));   /* nocrt: sem memset/ZeroMemory */
+        g_ui[idx].used = 1;
+        g_ui[idx].type = t;
+        g_ui[idx].visible = 1;
+    }
+    LeaveCriticalSection(&g_ui_cs);
+    if (idx < 0) { gapp2("ui-overlay", "g_ui cheio (128) - registro ignorado"); return; }
+    lua_pushstring(L, "__hv_ui");
+    lua_pushinteger(L, idx);
+    lua_rawset(L, obj_abs);
+    if (t == 4) hv2_ui_ensure_overlay();   /* CORRIGIDO: restaura o chamador (o if(0) era o residuo do V1) */
+}
+static void hv2_ui_setprop(lua_State* L, int obj_abs, const char* key, int val_abs) {
+    if (!key) return;
+    lua_pushstring(L, "__hv_ui"); lua_rawget(L, obj_abs);
+    int idx = (int)lua_tointeger(L, -1);
+    int has = (lua_type(L, -1) == LUA_TNUMBER);
+    lua_pop(L, 1);
+    if (!has || idx < 0 || idx > 127) return;
+    {   int is_text = !strcmp(key, "Text");
+        int is_size = !strcmp(key, "Size");
+        int is_pos  = !strcmp(key, "Position");
+        int is_bg   = !strcmp(key, "BackgroundColor3");
+        int is_fg   = !strcmp(key, "TextColor3");
+        int is_vis  = !strcmp(key, "Visible");
+        int is_bgtr = !strcmp(key, "BackgroundTransparency");
+        if (!(is_text || is_size || is_pos || is_bg || is_fg || is_vis || is_bgtr)) return;
+        hv2_ui_init();
+        EnterCriticalSection(&g_ui_cs);
+        UiObj* o = &g_ui[idx];
+        if (o->used) {
+            if (is_text) {
+                size_t len = 0;
+                const char* s = lua_tolstring(L, val_abs, &len);
+                size_t m = 0;
+                if (s) while (m < len && m < 63 && s[m]) { o->text[m] = s[m]; m++; }
+                o->text[m] = 0;
+            } else if (is_size || is_pos) {
+                float a = 0, b2 = 0;
+                hv2_ui_udim2_px(L, val_abs, &a, &b2);
+                if (is_size) { o->w = a; o->h = b2; } else { o->x = a; o->y = b2; }
+            } else if (is_bg) {
+                unsigned c = 0;
+                if (hv2_ui_color3(L, val_abs, &c)) { o->bg = c; o->has_bg = 1; }
+            } else if (is_fg) {
+                unsigned c = 0;
+                if (hv2_ui_color3(L, val_abs, &c)) { o->fg = c; o->has_fg = 1; }
+            } else if (is_vis) {
+                o->visible = lua_toboolean(L, val_abs) ? 1 : 0;
+            } else {
+                o->bgtr = (float)lua_tonumber(L, val_abs);
+            }
+        }
+        LeaveCriticalSection(&g_ui_cs);
+    }
+}
+static void hv2_ui_forget(lua_State* L, int obj_abs) {
+    lua_pushstring(L, "__hv_ui");
+    lua_rawget(L, obj_abs);
+    int idx = (int)lua_tointeger(L, -1);
+    int has = (lua_type(L, -1) == LUA_TNUMBER);
+    lua_pop(L, 1);
+    if (!has || idx < 0 || idx > 127) return;
+    hv2_ui_init();
+    EnterCriticalSection(&g_ui_cs);
+    g_ui[idx].used = 0;
+    g_ui[idx].visible = 0;
+    LeaveCriticalSection(&g_ui_cs);
+}
+/* --- overlay: janela layered + thread propria (criada LAZY no 1o ScreenGui) --- */
+static HWND g_ui_rob = NULL;   /* cache da janela do Roblox (revalidada a cada tick) */
+static HWND g_ui_enum_self = NULL;
+static HWND g_ui_enum_best = NULL;
+static unsigned long long g_ui_enum_area = 0;
+static DWORD g_ui_enum_pid = 0;
+static BOOL CALLBACK hv2_ui_enum_cb(HWND h, LPARAM lp) {
+    (void)lp;
+    if (h == g_ui_enum_self) return 1;
+    {   DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != g_ui_enum_pid) return 1; }
+    if (!IsWindowVisible(h)) return 1;
+    {   WCHAR cn[40];
+        int n = GetClassNameW(h, cn, 40);
+        int eq = 0;
+        if (n > 0) {
+            const WCHAR* a = cn; const WCHAR* b = L"HV2UiOverlayWnd";
+            while (*a && *a == *b) { a++; b++; }
+            eq = (*a == 0 && *b == 0);
+        }
+        if (eq) return 1;   /* nunca escolher o proprio overlay */
+    }
+    {   RECT r;
+        if (!GetWindowRect(h, &r)) return 1;
+        long w = r.right - r.left, hh = r.bottom - r.top;
+        if (w <= 0 || hh <= 0) return 1;
+        {   unsigned long long a2 = (unsigned long long)w * (unsigned long long)hh;
+            if (a2 > g_ui_enum_area) { g_ui_enum_area = a2; g_ui_enum_best = h; } }
+    }
+    return 1;
+}
+static HWND hv2_ui_find_roblox(HWND self) {
+    if (g_ui_rob && g_ui_rob != self && IsWindow(g_ui_rob) && IsWindowVisible(g_ui_rob)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g_ui_rob, &pid);
+        if (pid == GetCurrentProcessId()) return g_ui_rob;
+    }
+    g_ui_enum_self = self;
+    g_ui_enum_best = NULL;
+    g_ui_enum_area = 0;
+    g_ui_enum_pid = GetCurrentProcessId();
+    EnumWindows(hv2_ui_enum_cb, 0);
+    g_ui_rob = g_ui_enum_best;
+    return g_ui_rob;
+}
+static void hv2_ui_sync(HWND hwnd) {
+    HWND rb = hv2_ui_find_roblox(hwnd);
+    if (!rb || IsIconic(rb)) { ShowWindow(hwnd, SW_HIDE); return; }
+    RECT cr;
+    if (!GetClientRect(rb, &cr)) { ShowWindow(hwnd, SW_HIDE); return; }
+    POINT org; org.x = 0; org.y = 0;
+    ClientToScreen(rb, &org);
+    int w = (int)(cr.right - cr.left), h = (int)(cr.bottom - cr.top);
+    if (w <= 0 || h <= 0) { ShowWindow(hwnd, SW_HIDE); return; }
+    SetWindowPos(hwnd, HWND_TOPMOST, org.x, org.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(hwnd, NULL, TRUE);
+}
+static void hv2_ui_paint(HDC dc, HWND hwnd) {
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    {   HBRUSH bk = CreateSolidBrush(RGB(0, 0, 0));   /* preto = colorkey = transparente */
+        if (bk) { FillRect(dc, &cr, bk); DeleteObject(bk); } }
+    if (!g_ui_cs_ok) return;
+    EnterCriticalSection(&g_ui_cs);
+    {   HFONT fnt = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        HGDIOBJ oldf = fnt ? SelectObject(dc, fnt) : NULL;
+        for (int i = 0; i < g_ui_n; i++) {
+            UiObj* o = &g_ui[i];
+            if (!o->used || !o->visible || o->type == 4) continue;
+            if (o->w <= 0 || o->h <= 0) continue;
+            int l = (int)o->x, t = (int)o->y;
+            int r2 = (int)(o->x + o->w), b2 = (int)(o->y + o->h);
+            if (l < 0) l = 0;
+            if (t < 0) t = 0;
+            if (r2 > cr.right) r2 = cr.right;
+            if (b2 > cr.bottom) b2 = cr.bottom;
+            if (r2 <= l || b2 <= t) continue;
+            RECT rc; rc.left = l; rc.top = t; rc.right = r2; rc.bottom = b2;
+            if (o->has_bg && o->bgtr < 0.99f) {
+                HBRUSH br = CreateSolidBrush((COLORREF)o->bg);
+                if (br) { FillRect(dc, &rc, br); DeleteObject(br); }
+            }
+            if (o->has_fg || o->has_bg) {
+                HBRUSH br = CreateSolidBrush((COLORREF)(o->has_fg ? o->fg : o->bg));   /* borda 1px */
+                if (br) { FrameRect(dc, &rc, br); DeleteObject(br); }
+            }
+            if (o->text[0]) {
+                WCHAR wbuf[65]; int m = 0;
+                while (o->text[m] && m < 64) { wbuf[m] = (WCHAR)(unsigned char)o->text[m]; m++; }
+                wbuf[m] = 0;
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, (COLORREF)(o->has_fg ? o->fg : RGB(255, 255, 255)));
+                TextOutW(dc, l + 4, t + 2, wbuf, m);
+            }
+        }
+        if (oldf) SelectObject(dc, oldf);
+    }
+    LeaveCriticalSection(&g_ui_cs);
+}
+static LRESULT CALLBACK hv2_ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TIMER) { hv2_ui_sync(hwnd); return 0; }
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (dc) hv2_ui_paint(dc, hwnd);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;   /* WM_PAINT pinta tudo (evita piscada) */
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static int hv2_ui_make_window(void) {
+    hv2_ui_init();
+    {   WNDCLASSEXW wc;
+        hv2_ui_zero(&wc, (unsigned long)sizeof(wc));
+        wc.cbSize = (UINT)sizeof(WNDCLASSEXW);
+        wc.style = 0;
+        wc.lpfnWndProc = hv2_ui_wndproc;   /* V2d: WndProc proprio de volta, SEM thread (V2c) */
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"HV2UiOverlayWnd";
+        if (!RegisterClassExW(&wc)) {
+            if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {   /* 1410: reuso de imagem - segue */
+                g_ui_thread_state = -1;
+                if (g_ui_ev) SetEvent(g_ui_ev);
+                return 0;
+            }
+        }
+        {   HWND h = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                L"HV2UiOverlayWnd", L"HV2-UI-Overlay", WS_POPUP, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
+            if (!h) { g_ui_thread_state = -1; if (g_ui_ev) SetEvent(g_ui_ev); return 0; }
+            SetLayeredWindowAttributes(h, RGB(0, 0, 0), 0, LWA_COLORKEY);   /* preto = transparente */
+            g_ui_hwnd = h;
+            hv2_ui_sync(h);
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+            SetTimer(h, 1, 150, NULL);
+        }
+    }
+    g_ui_thread_state = 1;
+    if (g_ui_ev) SetEvent(g_ui_ev);
+    return 1;
+}
+static DWORD WINAPI hv2_ui_thread(LPVOID param) {
+    (void)param;
+    hv2_ui_make_window();
+    {   MSG msg;
+        while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    return 0;
+}
+static int hv2_ui_ensure_overlay(void) {
+    if (g_ui_thread_state == 1) return 1;
+    if (g_ui_thread_tried) return 0;   /* ja falhou uma vez: nao retenta (sem spam) */
+    g_ui_thread_tried = 1;
+    hv2_ui_make_window();   /* V2c: janela SINCRONA no thread atual (sem CreateThread/evento/wait) */
+    if (g_ui_thread_state == 1) {
+        char lb[110]; char* q = lb;
+        q = put(q, "ativo (V2c): janela layered no thread do boot 0x");
+        q = puthex(q, (unsigned long long)(ULONG_PTR)g_ui_hwnd);
+        q = put(q, " (log 1x)");
+        *q = 0;
+        gapp2("ui-overlay", lb);
+        return 1;
+    }
+    gapp2("ui-overlay", "V2c: make_window falhou - sem desenho");
+    return 0;
+}
+
 static void ensure_inst_mt(lua_State* L) {
     lua_getglobal(L, "_HVINSTMT");
     if (lua_type(L, -1) == LUA_TTABLE) return;   // deixa o mt NA PILHA (bug v69a: pop deixava push_instance com -2 errado)
@@ -649,6 +984,7 @@ static int l_instance_new(lua_State* L) {
     lbl[n] = 0;
     gapp2(lbl, "objeto virtual (sintetico)");
     push_instance(L, cls);
+    hv2_ui_register(L, lua_gettop(L), cls);   // v2.0: espelha classes GUI no overlay (grava __hv_ui)
     if (nargs >= 2 && lua_type(L, 2) == LUA_TTABLE) hv2_set_parent(L, -1, 2);
     return 1;
 }
@@ -670,6 +1006,7 @@ static int l_inst_newindex(lua_State* L) {
              || !strcmp(key, "AnchorPoint") || !strcmp(key, "ZIndex"))) {
         gapp2("inst-prop", key);
     }
+    hv2_ui_setprop(L, 1, key, 3);   // v2.0: props de UI -> g_ui (se o objeto tem __hv_ui); rawset abaixo preservado
     lua_pushvalue(L, 2);
     lua_pushvalue(L, 3);
     lua_rawset(L, 1);
@@ -850,6 +1187,7 @@ static int l_inst_GetDescendants(lua_State* L) {
 }
 static int l_inst_Destroy(lua_State* L) {
     int top0 = lua_gettop(L);
+    hv2_ui_forget(L, 1);   // v2.0: objeto destruido para de ser desenhado (filhos ficam - limitacao v0)
     // tira a si mesmo da lista do Parent (best effort) e limpa os proprios filhos
     lua_pushstring(L, "Parent"); lua_rawget(L, 1);
     if (lua_type(L, -1) == LUA_TTABLE) {
