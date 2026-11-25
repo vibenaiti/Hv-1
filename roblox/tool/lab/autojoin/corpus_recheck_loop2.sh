@@ -11,8 +11,9 @@ MAX=${1:-12}
 echo "RECHECK-LOOP2 start $(date +%H:%M:%S) MAX=$MAX (join POR SOFTWARE)" | tee -a "$LOG"
 for i in $(seq 1 "$MAX"); do
   echo "==== iteracao $i $(date +%H:%M:%S) ====" | tee -a "$LOG"
-  MSYS2_ARG_CONV_EXCL='*' taskkill.exe /F /IM RobloxPlayerBeta.exe >/dev/null 2>&1
-  sleep 4
+  # matar TUDO do player e ESPERAR a extincao real (o "Roblox Game Client" residual segura 20-30 s;
+  # subir antes dele sair = warning do Fishstrap e falso cliente vivo)
+  "$PY" C:/Users/Administrator/work/hv-1/roblox/tool/lab/autojoin/kill_client.py --timeout 60 2>&1 | tee -a "$LOG"
   # garante UM cliente no gamelib via hv_client start (binario direto --fast; sem 2a sessao Fishstrap)
   C:/hv/hv2ctl.exe client start >/dev/null 2>&1 || true
   sleep 6

@@ -40,6 +40,19 @@ def procs():
         return []
     if isinstance(d, dict):
         d = [d]
+    # descriptions (marca "Roblox Game Client" = o residual de 20-30 s pos-morte)
+    ps2 = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+           "Get-Process | Where-Object { $_.ProcessName -match 'Roblox|Fishstrap' } | "
+           "Select-Object Id,ProcessName,Description,MainWindowTitle | ConvertTo-Json -Compress -Depth 2")
+    try:
+        d2 = json.loads(sh(['powershell', '-NoProfile', '-Command', ps2], tmo=60))
+        if isinstance(d2, dict):
+            d2 = [d2]
+        desc = {int(x['Id']): (x.get('Description') or '') for x in (d2 or [])}
+        for p in (d or []):
+            p['Description'] = desc.get(int(p['ProcessId']), '')
+    except Exception:
+        pass
     return d or []
 
 
@@ -66,6 +79,7 @@ def classify(allp):
         rec = {'name': nm, 'pid': int(p['ProcessId']), 'ppid': ppid, 'parent': pname,
                'kind': kind, 'parent_alive': alive_parent,
                'ws_mb': round(int(p.get('WorkingSetSize') or 0) / 1048576.0, 1),
+               'desc': (p.get('Description') or '')[:40],
                'cmd': (p.get('CommandLine') or '')[:160]}
         rel.append(rec)
     clientes = [r for r in rel if r['kind'] == 'cliente']
@@ -164,7 +178,7 @@ def main():
             print('  BLOQUEADOR: %s' % b)
         print('-- processos Roblox/Fishstrap (%d) --' % len(rel))
         for r in rel:
-            print('  %-24s pid=%-6d ppid=%-6d pai=%-18s %5.1fMB %s' % (r['name'], r['pid'], r['ppid'], r['parent'], r['ws_mb'], r['cmd'][:80]))
+            print('  %-24s pid=%-6d ppid=%-6d pai=%-18s %5.1fMB [%s] %s' % (r['name'], r['pid'], r['ppid'], r['parent'], r['ws_mb'], r.get('desc') or '-', r['cmd'][:70]))
         lg = logs.get('fishstrap')
         if lg:
             print('-- Fishstrap log %s (%d linhas) --' % (os.path.basename(lg['file']), lg['lines']))
