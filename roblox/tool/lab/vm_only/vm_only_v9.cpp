@@ -634,6 +634,7 @@ struct UiObj {
     int has_bg, has_fg;
     char text[64];             /* truncado em 63 */
     int visible;
+    int parent;                /* v0.1: indice do pai em g_ui (-1 = sem pai) — posicao soma a cadeia */
     float bgtr;                /* BackgroundTransparency (desvio v0: >=0.99 = fundo invisivel) */
 };
 static UiObj g_ui[128];
@@ -717,6 +718,7 @@ static void hv2_ui_register(lua_State* L, int obj_abs, const char* cls) {
         g_ui[idx].used = 1;
         g_ui[idx].type = t;
         g_ui[idx].visible = 1;
+        g_ui[idx].parent = -1;   /* v0.1 */
     }
     LeaveCriticalSection(&g_ui_cs);
     if (idx < 0) { gapp2("ui-overlay", "g_ui cheio (128) - registro ignorado"); return; }
@@ -768,6 +770,25 @@ static void hv2_ui_setprop(lua_State* L, int obj_abs, const char* key, int val_a
         }
         LeaveCriticalSection(&g_ui_cs);
     }
+}
+static void hv2_ui_setparent(lua_State* L, int child_abs, int parent_abs) {
+    /* v0.1: grava o indice do pai (__hv_ui de ambos) para somar a posicao no paint */
+    int ci = -1, pi = -1;
+    if (lua_type(L, child_abs) != LUA_TTABLE) return;
+    lua_pushstring(L, "__hv_ui"); lua_rawget(L, child_abs);
+    if (lua_type(L, -1) == LUA_TNUMBER) ci = (int)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    if (ci < 0 || ci > 127) return;
+    if (lua_type(L, parent_abs) == LUA_TTABLE) {
+        lua_pushstring(L, "__hv_ui"); lua_rawget(L, parent_abs);
+        if (lua_type(L, -1) == LUA_TNUMBER) pi = (int)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+    }
+    if (pi < 0 || pi > 127 || pi == ci) pi = -1;
+    hv2_ui_init();
+    EnterCriticalSection(&g_ui_cs);
+    g_ui[ci].parent = pi;
+    LeaveCriticalSection(&g_ui_cs);
 }
 static void hv2_ui_forget(lua_State* L, int obj_abs) {
     lua_pushstring(L, "__hv_ui");
@@ -853,8 +874,15 @@ static void hv2_ui_paint(HDC dc, HWND hwnd) {
             UiObj* o = &g_ui[i];
             if (!o->used || !o->visible || o->type == 4) continue;
             if (o->w <= 0 || o->h <= 0) continue;
-            int l = (int)o->x, t = (int)o->y;
-            int r2 = (int)(o->x + o->w), b2 = (int)(o->y + o->h);
+            float ax = o->x, ay = o->y;
+            {   int p = o->parent, d0 = 0;
+                while (p >= 0 && p < g_ui_n && d0 < 8) {
+                    if (g_ui[p].used) { ax += g_ui[p].x; ay += g_ui[p].y; }
+                    p = g_ui[p].parent; d0++;
+                }
+            }
+            int l = (int)ax, t = (int)ay;
+            int r2 = (int)(ax + o->w), b2 = (int)(ay + o->h);
             if (l < 0) l = 0;
             if (t < 0) t = 0;
             if (r2 > cr.right) r2 = cr.right;
@@ -999,7 +1027,7 @@ static int l_inst_tostring(lua_State* L) {
 }
 static int l_inst_newindex(lua_State* L) {
     const char* key = (lua_type(L, 2) == LUA_TSTRING) ? lua_tolstring(L, 2, NULL) : NULL;
-    if (key && !strcmp(key, "Parent")) { hv2_set_parent(L, 1, 3); return 0; }
+    if (key && !strcmp(key, "Parent")) { hv2_set_parent(L, 1, 3); hv2_ui_setparent(L, 1, 3); return 0; }
     if (key && (!strcmp(key, "Text") || !strcmp(key, "Size") || !strcmp(key, "Position")
              || !strcmp(key, "Visible") || !strcmp(key, "BackgroundColor3") || !strcmp(key, "Image")
              || !strcmp(key, "ImageColor3") || !strcmp(key, "TextColor3") || !strcmp(key, "Transparency")
