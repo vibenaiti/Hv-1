@@ -1,0 +1,44 @@
+EVIDENCIA E2.1 — STATE: o instrumento herdado nao serve nesta build; tabela de typenames nao e' achavel no legivel
+
+[1] findstate.py (instrumento do repo) no cliente pid 11984
+Saida: "tt_names" com TODAS as 14 entradas vazias, "thread_tt": [] e
+"error": "luaT_typenames nao decodificou: sem valor para 'thread'".
+Causa: o script le luaT_typenames por RVA fixa de outra build (doc VM-P1: RVA 0x69919E0 na 0.747).
+E' exatamente o caso "numero herdado" que a ORDEM v1.64 proibe.
+
+[2] Deriva por conteudo (find_typenames.py, read-only 0x0410)
+exe_base 0x7FF766CA0000 · exe_size 154.566.656 B
+bytes varridos nas regioes legiveis: 42.631.168 B  -> 27,6% do modulo (Hyperion esconde o resto)
+ocorrencias de "boolean\0": 6 (0x7ff76d243430, 0x7ff76de8a588, 0x7ff76dee808e, 0x7ff76dee87a3, ...)
+ocorrencias de "thread\0":  6 (0x7ff76d1c266c, 0x7ff76d21f8b3, 0x7ff76d2dbdd7, 0x7ff76de8b525, ...)
+candidatos de array de ponteiros com p[1]->"boolean" e p[9]->"thread": 0
+Leitura: ou o array esta nos 72,4% nao legiveis, ou ele guarda ponteiros para TString (nao para o
+literal C), ou o layout desta build difere. Nao vou herdar o valor 9 de thread de sessao anterior.
+
+[3] Proximo caminho (declarado, nao executado): achar o lua_State SEM typenames
+Tres testes independentes no MESMO ponteiro, todos por conteudo:
+ T1 global-L == 0x90 e *(L+0x60) aponta para dentro de uma regiao legivel;
+ T2 *(global+0x1E0) == L (mainthread back-pointer);
+ T3 *(L+0x78) e' uma LuaTable cujo array/node resolve a chave "game" (ou "workspace") para valor
+    nao-nil — validacao por string, sem depender de tt.
+Sobreviventes por etapa publicados. Se T1..T3 fecharem em um unico ponteiro, o tt value deixa de ser
+pre-requisito e a cadeia segue para o encoder.
+
+[3b] EXECUTADO (findstate3.py, read-only) — e o resultado MUDA o caminho
+bytes varridos (MEM_PRIVATE legivel): 68.632.576 B em 308 regioes, 1,6 s
+T1 candidatos (qword == va+0x90): 557
+T2 sobreviventes (*(global+0x1E0) == L): 0
+calibracao do campo mainthread: para os 200 primeiros candidatos, ZERO qwords apontando de volta
+para L em 0x400 B a partir de L+0x90  -> histograma vazio: os 557 sao falso-positivo, nao ha bloco LG
+no que o RPM alcanca.
+
+Leitura: nesta build o heap do Luau NAO esta visivel por ReadProcessMemory de fora — so' 68,6 MB
+legiveis de um heap privado de varios GB (a doc VM-P1 media 2,65 GiB num cliente sem essa protecao).
+Consequencia: o scan de state tem de rodar DENTRO do processo, com o carrier provado no E1 (payload
+compilado em .data), nao por leitura externa. Esse e' o proximo passo; nenhuma escrita foi feita aqui.
+
+[4] O que ja' esta eliminado
+- ler typenames por RVA herdada (findstate) — reprovado por medicao nesta build;
+- achar o array por ponteiros para o literal C no legivel — 0/6 hits;
+- assumir tt==9 sem calibrar — proibido pela regra-mae.
+Estado do cliente: vivo (pid 11984), zero escrita nesta etapa, dumps 4 (nenhum novo).

@@ -1,0 +1,13 @@
+-- um_probe.lua — sonda do canal user-mode (sem driver). Roda com --attach <pid> --um --run.
+print("== UM PROBE ==")
+print("executor", hv_version())
+local okp, place = pcall(function() return tostring(game.PlaceId) end)
+print("PlaceId    ok=" .. tostring(okp) .. " val=" .. tostring(place))
+print("GameId     " .. tostring(game.GameId))
+print("Workspace  " .. tostring(workspace and workspace.Name))
+local P = game:GetService("Players")
+print("Players    " .. (P and tostring(P.ClassName) or "nil"))
+print("LocalPlayer " .. (P and tostring(P.LocalPlayer) or "nil"))
+local okc, kids = pcall(function() return #workspace:GetChildren() end)
+print("WS children ok=" .. tostring(okc) .. " n=" .. tostring(kids))
+print("== FIM ==")

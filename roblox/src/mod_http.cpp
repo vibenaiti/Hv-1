@@ -62,6 +62,39 @@ static void push_result(lua_State* L, bool ok, int code, const char* msg, const 
     lua_settable(L, -3);
 }
 
+static int l_request(lua_State* L);   // definido abaixo
+
+// httpget(url) -> corpo (estilo syn/wave)
+static int l_httpget(lua_State* L) {
+    const char* url = luaL_checkstring(L, 1);
+    lua_settop(L, 0);
+    lua_newtable(L);
+    lua_pushstring(L, "Url");    lua_pushstring(L, url);     lua_settable(L, -3);
+    lua_pushstring(L, "Method"); lua_pushstring(L, "GET");   lua_settable(L, -3);
+    l_request(L);                       // empilha {Success,StatusCode,...}
+    lua_getfield(L, -1, "Body");
+    lua_remove(L, -2);                  // descarta a tabela, deixa so' o corpo
+    return 1;
+}
+
+// httppost(url, body, content_type) -> tabela no formato request()
+static int l_httppost(lua_State* L) {
+    const char* url = luaL_checkstring(L, 1);
+    size_t blen = 0;
+    const char* body = luaL_optlstring(L, 2, "", &blen);
+    const char* ctype = luaL_optstring(L, 3, "application/json");
+    lua_settop(L, 0);
+    lua_newtable(L);
+    lua_pushstring(L, "Url");    lua_pushstring(L, url);          lua_settable(L, -3);
+    lua_pushstring(L, "Method"); lua_pushstring(L, "POST");       lua_settable(L, -3);
+    lua_pushstring(L, "Body");   lua_pushlstring(L, body, blen);  lua_settable(L, -3);
+    lua_pushstring(L, "Headers");
+    lua_newtable(L);
+    lua_pushstring(L, "Content-Type"); lua_pushstring(L, ctype);  lua_settable(L, -3);
+    lua_settable(L, -3);
+    return l_request(L);
+}
+
 static int l_request(lua_State* L) {
     if (!lua_istable(L, 1)) return RBX_ERR(L, "request: esperava tabela {Url=...}");
 
@@ -207,7 +240,16 @@ void register_http(lua_State* L) {
     lua_pushglobaltable(L);
     RBX_REG(L, "request",      l_request);
     RBX_REG(L, "http_request", l_request);
+    RBX_REG(L, "httpget",      l_httpget);
+    RBX_REG(L, "httppost",     l_httppost);
     lua_pop(L, 1);
+
+    // tabela http.* — o Wave expoe http.Request (mesmo backend, nome qualificado)
+    lua_newtable(L);
+    RBX_REG(L, "Request", l_request);
+    RBX_REG(L, "request", l_request);
+    RBX_REG(L, "Get",     l_httpget);
+    lua_setglobal(L, "http");
 }
 
 } // namespace rbx

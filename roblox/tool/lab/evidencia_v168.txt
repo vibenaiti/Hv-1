@@ -1,0 +1,45 @@
+EVIDENCIA — v1.68 (2026-11-22): contrato de execucao + higiene do hook + surface in-client
+Cliente pid 22128, build pe-4F25C703-154566656, place 70436455086277. Executor (mo-rbx-ui) DESLIGADO.
+
+[A] CONTRATO (harness stdio no servidor deployado; scripts/v168_contract.js)
+  hv_read {va:'dm'}             -> ok:false VA_INVALIDO va_token="dm" exit=5  (antes: 0xD -> ERROR_READ_FISICA)
+  hv_exec offline (bench+ack)   -> ok:false exit=1 verdict:"executor_offline" (antes: verdict "ok", exit 0)
+  hv_status offline             -> ok:false (consistente)
+  hv_batch [hv_client status]   -> code BATCH_TOOL_NAO_PERMITIDA, permitidas=28 proibidas=9 no corpo
+  hv_read dm real               -> ok hex=304BAE46F77F0000 method=cr3_walk
+  CLI: hv2ctl read dm -> VA_INVALIDO; hv_mem read <pid> dm -> VA_INVALIDO rc=5; dm real -> ok
+
+[B] HIGIENE DO HOOK (1.1) — hv_load --prot-after (pin 0x20)
+  cliente: "protect pos-load: entrada RESTAURADA (== original), rc=999; protect anterior=0x40 -> final=0x20 (pin 0x20)"
+  vq_probe independente: 0x7FFEBE90A150 protect=0x20  (antes: 0x40)
+  victim (controle): entrada 0x20 mantida; sem --prot-after a pagina fica 0x40 (medido)
+
+[C] ESTABILIDADE (1.2) — stability_window.py: 5 corridas + janela 300 s, sem painel
+  5/5: rc=0 pid_proof=22128 load_ret=0 pcall_ret=0 lua_num=7 prints=116 (~8.8 s/corrida)
+  janela: alive_final=true; dumps 0->0; entry_final=prologo-original  (C:/hv/hv2out/v168_window.log)
+
+[D] SURFACE IN-CLIENT (2.x) — vm-only.dll d7a57f96 (1 089 536 B; 88 imports/0 faltando no cliente)
+  cliente: [HttpGet] status=200 bytes=13 url=raw.githubusercontent...README -> res="Hello World!"
+  victim (sem wininet): [gap] HttpGet.wininet ausente no alvo (sem LoadLibrary por desenho) -> "" (fail-closed)
+  GetService stub logado: svc=<HV2-stub:svc:Players>
+  corpus final (sweep_corpus.py -> results_nocrt_v168.json): RUNS 14/21 | PCALL_ERR 7 | MORTO 0 | INJECT_FALHOU 0
+    (fix16: RUNS 12/21, PCALL_ERR 9). Flips: Hub.lua, c1_prod.lua.
+    Avanco: 77084002576266/Blow-up/anime-dice/roll-a-gnome/grow-a-chicken/storage-hunters:
+    "linha 1: index nil (HttpGet/GetService)" -> "loadstring:756: index nil 'Parent'" (fronteira instancia/UI).
+
+[E] SELFTEST168 — C:/hv/hv2out/selftest168.json / .log
+  ok=true wall=80868ms neg=79/79 stage1 15/15 stage2 17/17 stage3 19/19 stage4 19/19 stage5 22/22
+  casos novos: va_invalido_nao_coage OK (error=VA_INVALIDO va_token=dm exit=5);
+  exec_offline_fail_closed OK (ok=false exit=1 verdict=executor_offline);
+  batch_allowlist_listada OK (code=BATCH_TOOL_NAO_PERMITIDA permitidas=28);
+  skill_hv2mcp_basics: hit=8493c/40ms miss=0c miss_art_roblox=0c
+
+[F] HOOK — log C:/hv/hv2out/hv1_skill_hook.jsonl
+  v168-art-1 ("...dentro do Roblox Studio...") -> mode=skipped chars=0
+  v168-hv-1  ("hv_dm do cliente vivo...")     -> mode=full chars=8493 strong=[datamodel,hv_dm]
+  instalado == repo (sha 4a67f8a9...)
+
+[HASHES v1.68] vm-only d7a57f96402f962c20bcaee6ea4b6cd77fe4e4e6d23b7e93114abfc1b289662c
+  hv2ctl 6f3f1ec3b417a1ce18319ab43aa8e0af41d7f20ab355d2ece0a05a95c90499df (sidecar hv2ctl-v1.68.sha256)
+  hv_load c13f3f1b449071cf287a0ae9ca3aaac836cfecf2d22e0249ed2381c7ec7253fb
+  hv_mem 6b71089372edfc7fd75f5b148cb9d67bad7153279235f65c6f8924b3f6a94067

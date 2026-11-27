@@ -1,0 +1,64 @@
+EVIDENCIA F1 - MITIGATIONS + DISCRIMINADOR + HIJACK (2026-11-21)
+Cliente: RobloxPlayerBeta pid 15516, base 0x7FF766CA0000, build pe-4F25C703-154566656,
+place 70436455086277, iniciado 12:47:28 local. Studio: pid 8432 (sessao 0.748.0.7481526).
+Ferramentas: C:/hv/lab/mitigate_probe.py, ctx_probe.py, hijack2.py, load_probe.py (ctypes, user-mode).
+Nada de driver, nada de APC, nada de CreateRemoteThread.
+
+[1] GetProcessMitigationPolicy no cliente (12:48)
+{"pid": 15516, "policies": {"ok": true, "policies": {"DEP": {"mask": "0x100000003", "bits": {"enable": true, "atl_thunk_emulation_disabled": true}}, "ASLR": {"mask": "0x5", "bits": {"bottom_up": true, "high_entropy": false, "force_relocate": true}}, "DynamicCode": {"mask": "0x0", "bits": {"prohibit_dynamic_code(ACG)": false, "allow_thread_opt_out": false, "allow_remote_downgrade": false}}, "StrictHandle": {"mask": "0x0", "bits": {"raise_on_invalid": false, "permanent": false}}, "SystemCallDisable": {"mask": "0x0", "bits": {"disable_win32k": false, "audit": false}}, "MitigationOptionsMask": {"mask": "0x3333333333333303", "bits": {}}, "ExtensionPointDisable": {"mask": "0x0", "bits": {"disable_extension_points": false}}, "CFG": {"mask": "0x0", "bits": {"enable": false, "export_suppression": false, "strict": false}}, "Signature": {"mask": "0x0", "bits": {"microsoft_signed_only(CIG)": false, "store_signed_only": false, "audit": false}}, "FontDisable": {"mask": "0x0", "bits": {"disable_non_system_fonts": false}}, "ImageLoad": {"mask": "0x0", "bits": {"no_remote_images": false, "no_low_il_images": false, "prefer_system32": false}}, "RedirectionTrust": {"mask": "0x0", "bits": {"enforce": false, "audit": false}}, "UserShadowStack": {"mask": "0x0", "bits": {"enable": false, "audit": false, "strict": false}}}}}
+
+Controles (mesma sonda, mesma sessao):
+- cmd pid 2024: ACG 0x0, CIG 0x0, CFG 0x1 (enable), ExtensionPoint 0x0, ImageLoad 0x0.
+- Studio pid 1464: ACG 0x0, CIG 0x0, CFG 0x0, ExtensionPoint 0x0, ImageLoad 0x0.
+Conclusao medida: NENHUMA mitigacao documentada explica a supressao no cliente.
+
+[2] Discriminador NtCreateThreadEx (12:49) - start na NOSSA pagina
+{"pid": 15516, "discriminator": {"pid": 15516, "arms": ["page"], "open_all_access": true, "open_err": 0, "alloc_rwx": "0x1D8FFF30000", "alloc_err": null, "write_stub": true, "write_err": null, "kernel32_base_target": "0x7FFEBDD20000", "sleep_rva": "0x1B0E0", "start_image": "0x7FFEBDD3B0E0", "start_page": "0x1D8FFF30000", "thread_page": {"status": "0x00000000", "name": "STATUS_SUCCESS", "exit_code": "0xC000071C"}}}
+
+[3] Discriminador - start em ENDERECO DE IMAGEM (kernel32!Sleep)
+{"pid": 15516, "discriminator": {"pid": 15516, "arms": ["image"], "open_all_access": true, "open_err": 0, "alloc_rwx": "0x1D8FFF40000", "alloc_err": null, "write_stub": true, "write_err": null, "kernel32_base_target": "0x7FFEBDD20000", "sleep_rva": "0x1B0E0", "start_image": "0x7FFEBDD3B0E0", "start_page": "0x1D8FFF40000", "thread_image": {"status": "0x00000000", "name": "STATUS_SUCCESS", "exit_code": "0xC000071C"}}}
+
+Controle Studio (mesma chamada, start em imagem): status 0x0, exit 0x103 (thread viva apos 2 s);
+controle Studio (start na pagina): status 0x0, exit 0x2A (stub executou).
+Controle cmd (CFG ON): start em imagem -> fail-fast 0xC0000409 (CFG), processo morreu.
+
+Conclusao medida: o guarda do cliente mata QUALQUER thread remota, inclusive com start em imagem
+carregada; nao e ACG/CIG/CFG nem validacao de endereco. STATUS_INVALID_THREAD no exit do thread.
+
+[4] Controle de contexto: OpenThread THREAD_ALL_ACCESS + Suspend + Get + Set identico + Resume
+Studio: 105 threads lidas; cliente: 117 threads lidas, 4/4 amostrados abriram com 0x1FFFFF,
+suspend_prev=0, GetThreadContext=true, SetThreadContext identico=true, RIP restaurado.
+
+[5] Hijack de 1 thread (stub: mov rax,marcador; mov edx,0x12345678; mov [rax],edx; jmp $)
+STUDIO (controle): {"pid": 8432, "tentativas": [{"tid": 11248, "mod": "win32u.dll", "rip_antes": "0x7FFEBCFAA124", "suspend_prev": 0, "set": true, "marker": "0x12345678", "ms": 20, "restore": true}], "sucesso": {"tid": 11248, "mod": "win32u.dll", "marker": "0x12345678", "ms": 20, "restore": true}, "processo_vivo": true, "n_candidatas": 105}
+
+CLIENTE (produto): {"pid": 15516, "prioridade": ["robloxplayerbeta.dll", "win32u.dll", "ntdll.dll"],
+ "tentativas": [{"tid": 1288, "mod": "win32u.dll", "rip_antes": "0x7FFEBCFA1104", "suspend_prev": 0,
+ "set": true, "marker": "0x12345678", "ms": 0, "restore": true}],
+ "page": "0x1D8FFF60000", "marker": "0x1D8FFF61000", "stub_bytes": 19,
+ "sucesso": {"tid": 1288, "mod": "win32u.dll", "marker": "0x12345678", "ms": 0, "restore": true},
+ "processo_vivo": true, "n_candidatas": 117}
+(candidatas: lista completa de 117 pares tid/rip/modulo medidos por scan_threads.py; omitida aqui)
+
+[6] LoadLibraryW por hijack (stub de 28 B: sub rsp,0x20; mov rcx,path; mov rax,LoadLibraryW; call rax; jmp $)
+CONTROLE hvlab_busy.exe pid 8992:
+{"pid": 8992, "dll": "C:\\hv\\lab\\hvlab_load.dll", "tentativas": [{"tid": 15552, "mod": "hvlab_busy.exe",
+ "rip_antes": "0x7FF70F0B1015", "suspend_prev": 0, "set": true, "evento": true,
+ "modulo": {"module": "hvlab_load.dll", "base": "0x7FFEA7200000", "size": 122880, "ms": 21},
+ "restore": true}], "carregado": {...mesma...}, "processo_vivo": true}
+DLL: hvlab_load.dll sha256 46765a27bc4f1a520cfd5170a0e8e2126f7e893aec792a342f7c01ff513f0c4e,
+104960 B, 1 dependencia (KERNEL32), 3 exports (HvMarker, HvPing, HvPath).
+
+[7] Bug proprio (registrado, nao escondido)
+Primeira versao do stub usava `sub rsp,0x28` a partir de topo 16-alinhado -> entrada de
+LoadLibraryW com RSP 0 mod 16 (ABI exige 8 mod 16). O Studio caiu; ha dump do Crashpad:
+C:/Users/Administrator/AppData/Local/Roblox/logs/crashes/reports/4a350ab2-5c67-4995-9d35-7d03a65a89cf.dmp
+(attachments de Studio_10654). Corrigido para `sub rsp,0x20` e re-provado no controle ([6]).
+Licao: pilha scratch tem de entrar 16-alinhada e o `call` deixa a entrada em 8 mod 16.
+
+[8] Estado do cliente no fim da janela (12:51) - CAUSA CONFIRMADA PELO OPERADOR
+tasklist 12:51: RobloxPlayerBeta e RobloxStudioBeta ausentes. Log do player termina em heartbeat
+2026-11-21T15:51:00.959Z sem linha de shutdown; CrashHandler registra fim de sessao 12:51:14.
+Nenhum dump de Player em logs/crashes (so o de Studio do item [7]). O operador confirmou que as
+MINHAS ACOES mataram os dois processos. Nao isolado qual das tres acoes (NtCreateThreadEx,
+ctx_probe, hijack2) disparou o kill do cliente; as tres rodaram entre 12:48 e 12:50.

@@ -1,0 +1,55 @@
+EVIDENCIA P1 IMAGE-BACKED (2026-11-21) — hook em win32u, sobrevive 5 min; LoadLibrary de disco mata
+Cliente: RobloxPlayerBeta pid 3976, base 0x7FF766CA0000, build pe-4F25C703-154566656,
+place 70436455086277, sessao iniciada 12:57:51. Studio: pid 9960.
+Ferramentas (repo): roblox/tool/lab/{vq_probe,win32u_map,hook_p1,hook_p1b,hook_p1c}.py
+
+[1] POR QUE A ROTA AUTORIZADA (ntdll) NAO E POSSIVEL — vq_probe no cliente
+{"pid": 3976, "paginas": [
+ {"label": "ntdll_text", "va": "0x7FFEBF7FF000", "region": 921600, "state": "0x1000",
+  "protect": "0x20", "type": "0x40000", "protect_rwx": false, "protect_err": 87},
+ {"label": "win32u_text", "va": "0x7FFEBCFA1000", "region": 45056, "state": "0x1000",
+  "protect": "0x20", "type": "0x20000", "protect_rwx": true, "old": "0x20", "restore": true},
+ {"label": "exe_base", "va": "0x7FF766CA1000", "region": 106496, "state": "0x1000",
+  "protect": "0x20", "type": "0x40000", "protect_rwx": false, "protect_err": 87},
+ {"label": "privada_alocada_rwx", "va": "0x171FE2F0000", "protect": "0x40", "type": "0x20000",
+  "protect_rwx": true, "old": "0x40"}]}
+Controle (hvlab_busy 13856): ntdll_text type 0x1000000 (MEM_IMAGE), protect_rwx=true.
+Leitura: no cliente, ntdll e o EXE sao MEM_MAPPED (0x40000) e recusam VirtualProtectEx (87);
+win32u e MEM_PRIVATE (0x20000) e aceita. Unico alvo image-backed viavel em user-mode: win32u.
+
+[2] MAPA win32u (win32u_map.py)
+.text  va 0x1000 vsize 42242  chars 0x60000020  query protect 0x20 type 0x20000
+.data  va 0x1B000 vsize 1536  chars 0xC0000040  query protect 0x4  type 0x20000
+NtUserPeekMessage 0x7FFEBCFA1050  bytes 4c8bd1b801100000f604250803fe7f0175030f05c3cd2e
+NtUserGetMessage  0x7FFEBCFA10F0  bytes 4c8bd1b806100000f604250803fe7f0175030f05c3cd2e
+caves em .text: 16 B @0x7FFEBCFA1000 e 29 B @0x7FFEBCFA1013 (pequenos); padding de .data zerado
+em 0x7FFEBCFBB600..0x7FFEBCFBBFFF (lido: 32 B de zeros em +0x600 e +0x800) -> stub mora ali.
+
+[3] HOOK QUE SOBREVIVEU (hook_p1b.py, cliente pid 3976, entry NtUserGetMessage 0x7FFEBCFA10F0)
+patch: E9 rel32 (5 B) + 3 NOPs em 0x7FFEBCFA10F0; stub 31 B em 0x7FFEBCFBB800 (dentro de win32u);
+stub = mov r11,marker ; mov edx,0x12345678 ; mov [r11],edx ; <8 B roubados> ; jmp E9 de volta.
+{"pid": 3976, "entry": "0x7FFEBCFA10F0", "stub_va": "0x7FFEBCFBB800", "bytes_antes": "4c8bd1b806100000",
+ "stub_len": 31, "prot": {"entry_ok": true, "stub_ok": true, "old_entry": 32, "old_stub": 4},
+ "patch_hex": "e90ba70100909090", "marker_lido": "0x12345678", "ms_ate_marcador": 10,
+ "restore_write": true, "bytes_depois": "4c8bd1b806100000", "restaurado": true,
+ "processo_vivo": true, "watch": [15,30,...,300 todos vivo=true], "vivo_no_fim": true}
+ACEITE CUMPRIDO: marcador em 10 ms, 20/20 amostras vivas em 300 s, 0 dump novo (4 dumps, o mesmo set).
+Controle notepad 8360: patch+restore limpos (bytes voltaram a 4c8bd1b806100000), processo vivo;
+marcador nao disparou porque o notepad ocioso nao re-entrou em GetMessage na janela (sem poke de janela).
+
+[4] LOADLIBRARYW DE DENTRO DO CLIENTE (hook_p1c.py) — MATOU O CLIENTE
+stub de 73 B: marker + troca de pilha para scratch propria + mov rcx,path + mov rax,LoadLibraryW
+              + call rax + restaura rsp + 8 B roubados + jmp de volta.
+{"pid": 3976, "stub_len": 73, "marker_lido": "0x12345678", "ms_ate_marcador": 12,
+ "modulo": null, "evento": false, "restore_write": false, "bytes_depois": "",
+ "restaurado": false, "processo_vivo": true, "watch": [15,30,45,60 vivo=true], "vivo_no_fim": true}
+Logo apos o run: tasklist sem RobloxPlayerBeta. Log do player termina em heartbeat
+2026-11-21T16:14:15.251Z (13:14:15 local), SEM linha de shutdown, SEM "Blocked DLL: hvlab_load",
+SEM dump novo (crashpad reports segue so com 4a350ab2, do Studio). Assinatura de TerminateProcess.
+Leitura: o LoadLibrary de disco nao chegou a registrar o modulo (module null em 8 s) e mesmo assim
+disparou o kill ~25 s depois; o restore falhou porque o handle foi esvaziado antes (processo saindo).
+Conclusao medida: carregar DLL do disco de dentro do cliente e' classe MORTA.
+
+[5] CONTROLE do mesmo stub de LoadLibrary (hvlab_busy 8992, antes): hvlab_load.dll carregada em
+21 ms, base 0x7FFEA7200000, evento hvlab_load_8992 presente, contexto/processo vivos. Ou seja: o
+stub esta correto; o que mata no cliente e' o LoadLibrary, nao o stub.

@@ -47,11 +47,20 @@ eq(crypt.sha256("abc"),
    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
    "sha256('abc') veto FIPS 180-4")
 eq(crypt.md5("abc"), "900150983cd24fb0d6963f7d28e17f72", "md5('abc') veto RFC 1321")
-eq(#crypt.generatebytes(32), 32, "generatebytes devolve 32 bytes")
+-- Contrato UNC: generatebytes devolve os bytes em BASE64 (44 chars para 32 bytes; decodifica de volta 32)
+local gb = crypt.generatebytes(32)
+eq(#gb, 44, "generatebytes devolve base64 (44 chars para 32 bytes)")
+eq(#crypt.base64decode(gb), 32, "generatebytes decodifica de volta em 32 bytes")
 ok(crypt.generatebytes(16) ~= crypt.generatebytes(16), "generatebytes nao repete")
+eq(#crypt.generatekey(), 44, "generatekey devolve chave base64 de 32 bytes")
 
 -- ---------- environment ----------
-ok(getgenv() == _G, "getgenv == _G no host")
+-- getgenv e' funcao (UNC/Wave) que devolve a tabela global
+eq(type(getgenv), "function", "getgenv e funcao")
+eq(type(getgenv()), "table", "getgenv() devolve tabela")
+getgenv().__hv2_probe = 7
+eq(__hv2_probe, 7, "escrita via getgenv() reflete em _G")
+__hv2_probe = nil
 local name, ver = identifyexecutor()
 eq(name, "HV-2", "identifyexecutor nome")
 ok(ver ~= nil and #ver > 0, "identifyexecutor versao presente")
@@ -86,7 +95,7 @@ ok(r.Error ~= nil, "request reporta Error em falha")
 ok(r.Headers ~= nil, "request devolve tabela Headers mesmo em falha")
 
 -- ---------- misc / console ----------
-ok(hv_version() == "HV-2 2.0.1", "hv_version")
+ok(hv_version() == "HV-2 2.9.0", "hv_version")
 rconsoleinfo("linha de teste do console")
 warn("aviso de teste")
 setclipboard("hv2-selftest")
@@ -129,6 +138,27 @@ ok(fn ~= nil, "loadstring compila")
 if fn then eq(fn(), 42, "loadstring executa") end
 local bad = loadstring("return )")
 ok(bad == nil, "loadstring recusa sintaxe invalida")
+
+-- ---------- superficie Wave (v2.6.0) ----------
+eq(typeof(base64), "table", "base64 e' tabela")
+eq(base64.encode("Man"), "TWFu", "base64.encode (RFC 4648)")
+eq(base64.decode("TWFu"), "Man", "base64.decode")
+eq(crypt.base64.encode("Man"), "TWFu", "crypt.base64.encode")
+eq(crypt.base64.decode("TWFu"), "Man", "crypt.base64.decode")
+eq(typeof(http), "table", "http e' tabela")
+ok(http.Request ~= nil and http.Get ~= nil, "http.Request/http.Get existem")
+local okc, v = executescript("return 3 + 4")
+ok(okc == true and v == 7, "executescript devolve (true, resultado)")
+local okb = executescript("return )")
+eq(okb, false, "executescript sinaliza sintaxe invalida")
+eq(type(isrbxactive), "function", "isrbxactive existe")
+eq(type(iswindowactive), "function", "iswindowactive existe")
+eq(type(mouse2press), "function", "mouse2press existe")
+eq(type(mouse2release), "function", "mouse2release existe")
+eq(type(rconsolecreate), "function", "rconsolecreate existe")
+eq(type(rconsolename), "function", "rconsolename existe")
+eq(type(rconsolesettitle), "function", "rconsolesettitle existe")
+eq(type(write_clipboard), "function", "write_clipboard existe")
 
 -- ---------- canal nulo: falha explicita, sem dado falso ----------
 ok(game == nil or game.PlaceId == nil or game.PlaceId == 0,

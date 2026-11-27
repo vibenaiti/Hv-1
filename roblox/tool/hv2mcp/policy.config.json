@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "version": "1",
+  "_comment": "Modo default do hv2mcp quando nao ha arg mode=, sessao (C:/hv/hv2mcp-session.json) nem HV2_MODE. 'lab' = dry-run padrao para mutacoes. grant so' RE-ADICIONA capability que o modo ja' concede; revoke remove. Nunca inferir modo do comportamento do agente.",
+  "mode": "lab",
+  "revoke": {},
+  "grant": {},
+  "limits": {},
+  "net_allowlist": [
+    "github.com",
+    "raw.githubusercontent.com",
+    "gist.githubusercontent.com",
+    "gitlab.com",
+    "cdn.jsdelivr.net",
+    "unpkg.com",
+    "pastebin.com"
+  ]
+}

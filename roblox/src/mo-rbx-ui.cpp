@@ -13,13 +13,21 @@
 #include "lua.h"
 #include "lualib.h"
 #include "rbx_core.h"
+#include "rbx_instance.h"
+#include "rbx_bridge_api.h"
+#include "rbx_slots_render.h"
+// ---- instancia/game: implementacao unica em mod_instance.cpp (defeito D3) ----
+typedef rbx::RInst RInst;
+static int    pushinst(lua_State* S, uint64_t va)            { return rbx::push_instance(S, va); }
+static RInst* toinst(lua_State* S, int i)                     { return (RInst*)luaL_checkudata(S, i, "RBX.Instance"); }
+static int    rstr(uint64_t a, char* o, int n)                { return rbx::read_msvc_str(a, o, n); }
+static int    name_loose_eq(const char* a, const char* b)     { return rbx::name_loose_eq(a, b); }
+static uint64_t find_child(uint64_t p, const char* n)         { return rbx::find_child(p, n); }
+static uint64_t find_child_by_class(uint64_t p, const char* c){ return rbx::find_child_by_class(p, c); }
+static int    classname_of(uint64_t inst, char* o, int n)     { return rbx::classname_of(inst, o, n); }
 #include "rbx_modules.h"
 #include "rbx_offsets.h"
-// Luau: lua_pushcfunction exige nome; adapta
-#ifdef lua_pushcfunction
-#undef lua_pushcfunction
-#endif
-#define lua_pushcfunction(L, f) lua_pushcclosurek(L, f, #f, 0, NULL)
+#include "ui_theme.h"
 #ifndef lua_register
 #define lua_register(L, n, f) (lua_pushcfunction(L, f), lua_setglobal(L, n))
 #endif
@@ -36,12 +44,15 @@ static int l_debug_setupvalue(lua_State* S);
 static HANDLE g_h = INVALID_HANDLE_VALUE;
 static uint32_t g_pid = 0;
 static uint64_t g_base = 0;
+static int g_um = 0;                       // 1 = canal user-mode (sem driver), 0 = canal HV
+static char g_chan_msg[192] = {0};
 static int mo_open(void) {
     g_h = CreateFileA("\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE,
                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     return g_h != INVALID_HANDLE_VALUE;
 }
 static int mo_read(uint64_t va, void* out, uint32_t size) {
+    if (g_um) { SIZE_T got = 0; return ReadProcessMemory(g_h, (LPCVOID)(uintptr_t)va, out, size, &got) != 0 && got == size; }
     MO_CHEAT_RW_REQUEST* req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(*req) + size);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(*res) + size);
     DWORD ret = 0; BOOL ok;
@@ -54,6 +65,7 @@ static int mo_read(uint64_t va, void* out, uint32_t size) {
     return ok == TRUE;
 }
 static int mo_write(uint64_t va, const void* data, uint32_t size) {
+    if (g_um) { SIZE_T put = 0; return WriteProcessMemory(g_h, (LPVOID)(uintptr_t)va, data, size, &put) != 0 && put == size; }
     MO_CHEAT_RW_REQUEST* req = (MO_CHEAT_RW_REQUEST*)calloc(1, sizeof(*req) + size);
     MO_CHEAT_RW_RESPONSE* res = (MO_CHEAT_RW_RESPONSE*)calloc(1, sizeof(*res));
     DWORD ret = 0; BOOL ok;
@@ -68,35 +80,14 @@ static int mo_write(uint64_t va, const void* data, uint32_t size) {
 static uint64_t r64(uint64_t va){ uint64_t v=0; mo_read(va,&v,8); return v; }
 static float rf(uint64_t va){ float v=0; mo_read(va,&v,4); return v; }
 static int is_ptr(uint64_t v){ return v > 0x10000 && v < 0x7FFFFFFFFFFF; }
-static int rstr(uint64_t addr, char* out, int maxn) {
-    char buf[32] = {0};
-    if (!mo_read(addr, buf, 32)) return 0;
-    uint64_t ptr = *(uint64_t*)buf, len = *(uint64_t*)(buf+16), cap = *(uint64_t*)(buf+24);
-    if (len == 0 || len > 256) return 0;
-    if (cap >= 16) {
-        if (!is_ptr(ptr) || !mo_read(ptr, out, (uint32_t)(len < (uint64_t)(maxn-1) ? len : (uint64_t)(maxn-1)))) return 0;
-    } else memcpy(out, buf, (size_t)(len < 31 ? len : 31));
-    out[len < (uint64_t)(maxn-1) ? len : (maxn-1)] = 0;
-    return 1;
-}
 static int rname(uint64_t inst, char* out, int maxn) {
     uint64_t nc = r64(inst + OFF_INST_NAME);
     return is_ptr(nc) ? rstr(nc, out, maxn) : 0;
 }
-static uint64_t find_child(uint64_t parent, const char* name) {
-    uint64_t arr = r64(parent + OFF_INST_CHILDREN);
-    if (!is_ptr(arr)) return 0;
-    uint64_t s = r64(arr), e = r64(arr + 8);
-    if (!is_ptr(s) || !is_ptr(e) || e <= s) return 0;
-    uint64_t n = (e - s) / 8; if (n > 2000) return 0;
-    for (uint64_t i = 0; i < n; i++) {
-        uint64_t inst = r64(s + i * 8);
-        if (!is_ptr(inst)) continue;
-        char nm[64];
-        if (rname(inst, nm, sizeof(nm)) && !_stricmp(nm, name)) return inst;
-    }
-    return 0;
-}
+// compara nomes ignorando espacos e caixa ("Run Service" == "RunService")
+
+// procura filho por CLASSE (GetService recebe nome de classe, nao nome de instancia)
+
 static uint64_t datamodel(void) {
     uint64_t fdm = r64(g_base + OFF_FDM_PTR);
     return is_ptr(fdm) ? r64(fdm + OFF_FDM_REALDM) : 0;
@@ -139,6 +130,12 @@ static int find_rbx_pid(void) {
 static lua_State* L = NULL;
 static char g_logbuf[16384] = {0};
 static int g_logdirty = 0;
+static void logline(const char* s);
+static int  g_schedLog = 0;   // HV2_SCHED_LOG=1 para depurar o scheduler
+
+// log do core (rbx::log) -> log do painel: erro de thread do scheduler deixa de ser invisivel
+static void ui_log_sink(const char* s) { logline(s); g_logdirty = 1; }
+
 static void logline(const char* s) {
     size_t cur = strlen(g_logbuf), add = strlen(s) + 3;
     if (cur + add > sizeof(g_logbuf) - 1) {
@@ -149,14 +146,29 @@ static void logline(const char* s) {
     g_logdirty = 1;
 }
 static int l_print(lua_State* S) {
+    // lua_tostring devolve NULL para booleano/tabela -> antes saia "nil" no lugar de true/false.
+    // luaL_tolstring respeita __tostring e cobre todos os tipos; buffer cresce sob demanda.
     int n = lua_gettop(S);
-    char line[1024] = {0};
+    size_t cap = 256, len = 0;
+    char* line = (char*)malloc(cap);
+    if (!line) return 0;
+    line[0] = 0;
     for (int i = 1; i <= n; i++) {
-        const char* s = lua_tostring(S, i);
-        strcat(line, s ? s : "nil");
-        if (i < n) strcat(line, "\t");
+        size_t l = 0;
+        const char* s = luaL_tolstring(S, i, &l);
+        if (!s) { s = "nil"; l = 3; }
+        while (len + l + 2 > cap) cap *= 2;
+        char* nb = (char*)realloc(line, cap);
+        if (!nb) { free(line); lua_pop(S, 1); return 0; }
+        line = nb;
+        memcpy(line + len, s, l);
+        len += l;
+        line[len] = 0;
+        lua_pop(S, 1);              // remove a string que luaL_tolstring empilhou
+        if (i < n) { line[len++] = '\t'; line[len] = 0; }
     }
     logline(line);
+    free(line);
     return 0;
 }
 static int l_getlocalplayer(lua_State* S) { char nm[64]={0}; uint64_t lp=localplayer(); if(is_ptr(lp)) rname(lp,nm,sizeof(nm)); lua_pushstring(S,nm); return 1; }
@@ -257,29 +269,16 @@ static BOOL CALLBACK enum_rbx_hwnd(HWND w, LPARAM lp) {
     }
     return TRUE;
 }
-// W2S via ViewMatrix do VisualEngine (metodo externo — game-updated a cada frame)
-static int w2s_project(float wx, float wy, float wz, float* sx, float* sy) {
-    uint64_t ve = r64(g_base + OFF_VE_PTR);
-    if (!is_ptr(ve)) return 0;
-    float m[16];
-    if (!mo_read(ve + OFF_VE_VIEWMATRIX, m, sizeof(m))) return 0;
-    // NDC eh resolucao-independente: projeta no tamanho REAL da tela (overlay)
-    float sw = (float)GetSystemMetrics(SM_CXSCREEN);
-    float sh = (float)GetSystemMetrics(SM_CYSCREEN);
-    float qx = wx * m[0] + wy * m[1] + wz * m[2] + m[3];
-    float qy = wx * m[4] + wy * m[5] + wz * m[6] + m[7];
-    float qw = wx * m[12] + wy * m[13] + wz * m[14] + m[15];
-    if (qw < 0.1f) return 0;
-    float ndx = qx / qw, ndy = qy / qw;
-    *sx = (ndx + 1.0f) * 0.5f * sw;
-    *sy = (1.0f - ndy) * 0.5f * sh;
-    return 1;
-}
+// W2S: implementacao unica no core (rbx::world_to_screen)
+
+// W2S: implementacao unica no core (rbx::world_to_screen) — era uma copia local ate 2026-11-15
 static int l_w2s(lua_State* S) {
     float x = (float)luaL_checknumber(S, 1), y = (float)luaL_checknumber(S, 2), z = (float)luaL_checknumber(S, 3);
     float sx = 0, sy = 0;
-    int ok = w2s_project(x, y, z, &sx, &sy);
-    lua_pushnumber(S, sx); lua_pushnumber(S, sy); lua_pushboolean(S, ok);
+    int ok = rbx::world_to_screen(x, y, z, &sx, &sy, NULL) ? 1 : 0;
+    lua_pushnumber(S, sx);
+    lua_pushnumber(S, sy);
+    lua_pushboolean(S, ok);
     return 3;
 }
 static int l_jiggle(lua_State* S) {
@@ -354,7 +353,7 @@ static int l_getcamerafov(lua_State* S) {
     uint64_t ws = is_ptr(dm) ? r64(dm + 0x148) : 0;
     uint64_t cam = is_ptr(ws) ? r64(ws + 0x4a0) : 0;
     float fov = 70.0f;
-    if (is_ptr(cam)) mo_read(cam + 0x128, &fov, 4);
+    if (is_ptr(cam)) { mo_read(cam + 0x128, &fov, 4); fov *= 57.29577951308232f; }  // rad -> graus (API do Roblox)
     lua_pushnumber(S, fov);
     return 1;
 }
@@ -429,318 +428,21 @@ static void lua_setup(void) {
 
     // modulos do executor (fs, crypt, http, env, task, console, input, misc, debug)
     rbx::register_all(L);
+    // v1.59: o renderer GDI (host-side) e' registrado AQUI — o DLL nativo nao linka GDI.
+    // Sem esta linha, hv1.bridge.slots_render() falha NOMEADA (RENDERER_NAO_LIGADO).
+    rbx::bridge_set_slot_render((int (*)(void*, int, int, void*))&slots_render);
     executor_api(L);
 }
 
 
 // ---------- executor API (game/Instance/Vector3/loadstring/HttpGet) ----------
 
-static int classname_of(uint64_t inst, char* out, int maxn) {
-    uint64_t cd = r64(inst + OFF_INST_CLASSDESC);
-    if (!is_ptr(cd)) return 0;
-    uint64_t cn = r64(cd + OFF_CLASSDESC_NAME);
-    if (!is_ptr(cn)) return 0;
-    return rstr(cn, out, maxn);
-}
 
-// ---- Vector2/3 ----
-typedef struct { float x, y; } V2;
-// ---- Vector3 ----
-typedef struct { float x, y, z; } V3;
-static int v3_new(lua_State* S) {
-    V3* v = (V3*)lua_newuserdata(S, sizeof(V3));
-    v->x = (float)luaL_optnumber(S, 1, 0); v->y = (float)luaL_optnumber(S, 2, 0); v->z = (float)luaL_optnumber(S, 3, 0);
-    luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-    return 1;
-}
-static V3* tov3(lua_State* S, int i) {
-    void* u = luaL_checkudata(S, i, "RBX.Vector3");
-    return (V3*)u;
-}
-static int v3_index(lua_State* S) {
-    V3* v = tov3(S, 1);
-    const char* k = luaL_checkstring(S, 2);
-    if (!strcmp(k, "X") || !strcmp(k, "x")) lua_pushnumber(S, v->x);
-    else if (!strcmp(k, "Y") || !strcmp(k, "y")) lua_pushnumber(S, v->y);
-    else if (!strcmp(k, "Z") || !strcmp(k, "z")) lua_pushnumber(S, v->z);
-    else if (!strcmp(k, "Magnitude") || !strcmp(k, "magnitude")) lua_pushnumber(S, sqrt(v->x*v->x + v->y*v->y + v->z*v->z));
-    else lua_pushnil(S);
-    return 1;
-}
-static int v3_tostring(lua_State* S) { V3* v = tov3(S, 1); lua_pushfstring(S, "%f, %f, %f", v->x, v->y, v->z); return 1; }
-static int v3_add(lua_State* S) { V3* a = tov3(S, 1); V3* b = tov3(S, 2); lua_Number x = a->x+b->x, y = a->y+b->y, z = a->z+b->z; V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); r->x=(float)x; r->y=(float)y; r->z=(float)z; luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
-static int v3_sub(lua_State* S) { V3* a = tov3(S, 1); V3* b = tov3(S, 2); V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); r->x=a->x-b->x; r->y=a->y-b->y; r->z=a->z-b->z; luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
-static int v3_mul(lua_State* S) { V3* r = (V3*)lua_newuserdata(S, sizeof(V3)); if (lua_type(S,1)==LUA_TNUMBER) { lua_Number n=lua_tonumber(S,1); V3* b=tov3(S,2); r->x=(float)(n*b->x); r->y=(float)(n*b->y); r->z=(float)(n*b->z);} else { V3* a=tov3(S,1); lua_Number n=lua_tonumber(S,2); r->x=(float)(a->x*n); r->y=(float)(a->y*n); r->z=(float)(a->z*n);} luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2); return 1; }
-
-// ---- Instance ----
-typedef struct { uint64_t va; } RInst;
-static int pushinst(lua_State* S, uint64_t va) {
-    if (!is_ptr(va)) { lua_pushnil(S); return 1; }
-    RInst* r = (RInst*)lua_newuserdata(S, sizeof(RInst));
-    r->va = va;
-    luaL_getmetatable(S, "RBX.Instance"); lua_setmetatable(S, -2);
-    return 1;
-}
-static RInst* toinst(lua_State* S, int i) { return (RInst*)luaL_checkudata(S, i, "RBX.Instance"); }
-
-static int inst_children_impl(lua_State* S, uint64_t inst) {
-    lua_newtable(S);
-    uint64_t arr = r64(inst + OFF_INST_CHILDREN);
-    if (!is_ptr(arr)) return 1;
-    uint64_t s = r64(arr), e = r64(arr + 8);
-    if (!is_ptr(s) || !is_ptr(e) || e <= s) return 1;
-    uint64_t n = (e - s) / 8; if (n > 2000) n = 2000;
-    int idx = 1;
-    for (uint64_t i = 0; i < n; i++) {
-        uint64_t c = r64(s + i * 8);
-        if (!is_ptr(c)) continue;
-        lua_pushinteger(S, idx++);
-        pushinst(S, c);
-        lua_settable(S, -3);
-    }
-    return 1;
-}
-static int inst_findfirstchildofclass(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* want = luaL_checkstring(S, 2);
-    uint64_t arr = r64(r->va + OFF_INST_CHILDREN);
-    if (is_ptr(arr)) {
-        uint64_t s = r64(arr), e = r64(arr + 8);
-        if (is_ptr(s) && is_ptr(e) && e > s) {
-            uint64_t n = (e - s) / 8; if (n > 500) n = 500;
-            for (uint64_t i = 0; i < n; i++) {
-                uint64_t c = r64(s + i * 8);
-                if (!is_ptr(c)) continue;
-                char cls[64] = {0}; classname_of(c, cls, sizeof(cls));
-                if (!strcmp(cls, want)) return pushinst(S, c);
-            }
-        }
-    }
-    lua_pushnil(S);
-    return 1;
-}
-static int inst_findfirstchild(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* name = luaL_checkstring(S, 2);
-    return pushinst(S, find_child(r->va, name));
-}
-static int inst_waitforchild(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* name = luaL_checkstring(S, 2);
-    double timeout = luaL_optnumber(S, 3, 5.0);
-    DWORD t0 = GetTickCount();
-    for (;;) {
-        uint64_t c = find_child(r->va, name);
-        if (is_ptr(c)) return pushinst(S, c);
-        if ((GetTickCount() - t0) / 1000.0 > timeout) { lua_pushnil(S); return 1; }
-        Sleep(100);
-    }
-}
-static int inst_getchildren(lua_State* S) { RInst* r = toinst(S, 1); return inst_children_impl(S, r->va); }
-static int inst_isa(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* want = luaL_checkstring(S, 2);
-    char cls[64] = {0};
-    classname_of(r->va, cls, sizeof(cls));
-    lua_pushboolean(S, !_stricmp(cls, want));
-    return 1;
-}
-static int inst_tostring(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    char nm[64] = {0}; rname(r->va, nm, sizeof(nm));
-    lua_pushfstring(S, "%s (0x%llX)", nm[0] ? nm : "Instance", r->va);
-    return 1;
-}
-
-// __index: metodos primeiro, depois propriedades
-static int inst_index(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* k = luaL_checkstring(S, 2);
-    if (!strcmp(k, "FindFirstChild")) { lua_pushcfunction(S, inst_findfirstchild); return 1; }
-    if (!strcmp(k, "FindFirstChildOfClass")) { lua_pushcfunction(S, inst_findfirstchildofclass); return 1; }
-    if (!strcmp(k, "WaitForChild")) { lua_pushcfunction(S, inst_waitforchild); return 1; }
-    if (!strcmp(k, "GetChildren")) { lua_pushcfunction(S, inst_getchildren); return 1; }
-    if (!strcmp(k, "IsA")) { lua_pushcfunction(S, inst_isa); return 1; }
-    if (!strcmp(k, "Name")) { char nm[64]={0}; rname(r->va, nm, sizeof(nm)); lua_pushstring(S, nm); return 1; }
-    if (!strcmp(k, "ClassName")) { char c[64]={0}; classname_of(r->va, c, sizeof(c)); lua_pushstring(S, c); return 1; }
-    if (!strcmp(k, "Parent")) { return pushinst(S, r64(r->va + 0x60)); }
-    if (!strcmp(k, "LocalPlayer")) { return pushinst(S, r64(r->va + 0x118)); }
-    char cls[64] = {0};
-    classname_of(r->va, cls, sizeof(cls));
-    if (!_stricmp(cls, "Humanoid")) {
-        if (!strcmp(k, "Health")) { lua_pushnumber(S, rf(r->va + OFF_HUM_HEALTH)); return 1; }
-        if (!strcmp(k, "MaxHealth")) { lua_pushnumber(S, rf(r->va + OFF_HUM_MAXHEALTH)); return 1; }
-        if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(S, rf(r->va + OFF_HUM_WALKSPEED)); return 1; }
-        if (!strcmp(k, "JumpPower")) { lua_pushnumber(S, rf(r->va + OFF_HUM_JUMPPOWER)); return 1; }
-    }
-    if (!_stricmp(cls, "Player")) {
-        if (!strcmp(k, "UserId")) { lua_pushnumber(S, (double)r64(r->va + OFF_PLAYER_USERID)); return 1; }
-        if (!strcmp(k, "DisplayName")) { char d[64]={0}; rstr(r->va + OFF_PLAYER_DISPNAME, d, sizeof(d)); lua_pushstring(S, d); return 1; }
-        if (!strcmp(k, "Character")) { return pushinst(S, r64(r->va + OFF_PLAYER_CHAR)); }
-        if (!strcmp(k, "Team")) { return pushinst(S, r64(r->va + OFF_PLAYER_TEAM)); }
-    }
-    if (!_stricmp(cls, "DataModel")) {
-        if (!strcmp(k, "PlaceId")) { lua_pushnumber(S, (double)r64(r->va + OFF_DM_PLACEID)); return 1; }
-        if (!strcmp(k, "JobId")) { char j[80]={0}; rstr(r->va + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
-        if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { return pushinst(S, r64(r->va + OFF_DM_WORKSPACE)); }
-    }
-    if (!strcmp(k, "Visible")) { uint8_t v = 0; mo_read(r->va + OFF_GUI_VISIBLE, &v, 1); lua_pushboolean(S, v); return 1; }
-    if (!strcmp(k, "Position")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_POS, p, 12);
-        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
-        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "Velocity")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_VEL, p, 12);
-        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
-        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "Size")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        float p[3] = {0}; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_SIZE, p, 12);
-        V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x = p[0]; v->y = p[1]; v->z = p[2];
-        luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "CollisionFlags")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        uint8_t f = 0; if (is_ptr(prim)) mo_read(prim + OFF_PRIM_FLAGS, &f, 1);
-        lua_pushinteger(S, f);
-        return 1;
-    }
-    if (!strcmp(k, "Enabled")) { uint8_t v = 0; mo_read(r->va + OFF_GUI_ENABLED, &v, 1); lua_pushboolean(S, v); return 1; }
-    if (!strcmp(k, "AbsolutePosition")) {
-        float p[2] = {0}; mo_read(r->va + OFF_GUI_ABSPOS, p, 8);
-        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
-        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "AbsoluteSize")) {
-        float p[2] = {0}; mo_read(r->va + OFF_GUI_ABSSIZE, p, 8);
-        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = p[0]; v->y = p[1];
-        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "Text")) {
-        char t[256] = {0};
-        uint64_t tp = r64(r->va + OFF_GUI_TEXT);
-        if (is_ptr(tp)) rstr(tp, t, sizeof(t)); else rstr(r->va + OFF_GUI_TEXT, t, sizeof(t));
-        lua_pushstring(S, t);
-        return 1;
-    }
-    if (!strcmp(k, "Position")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) {
-            float p[3] = {0}; mo_read(prim + OFF_PRIM_POS, p, 12);
-            lua_Number x=p[0], y=p[1], z=p[2];
-            V3* v = (V3*)lua_newuserdata(S, sizeof(V3)); v->x=(float)x; v->y=(float)y; v->z=(float)z;
-            luaL_getmetatable(S, "RBX.Vector3"); lua_setmetatable(S, -2);
-            return 1;
-        }
-        lua_pushnil(S); return 1;
-    }
-    if (!strcmp(k, "CurrentCamera")) {
-        // via workspace pai
-        return pushinst(S, r64(r->va + OFF_WS_CAMERA));
-    }
-    if (!strcmp(k, "ViewportSize")) {
-        float vs[2] = {0};
-        mo_read(r->va + OFF_CAM_VIEWPORT, vs, 8);
-        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = vs[0]; v->y = vs[1];
-        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
-        return 1;
-    }
-    if (!strcmp(k, "FieldOfView")) {
-        float fov = rf(r->va + OFF_CAM_FOV);
-        // build 0.747 expoe o FOV em radianos (1.2217 = 70 graus); API do Roblox usa graus
-        if (fov > 0.0f && fov < 3.5f) fov = (float)(fov * 57.2957795);
-        lua_pushnumber(S, fov); return 1; }
-    lua_pushnil(S);
-    return 1;
-}
-static int inst_newindex(lua_State* S) {
-    RInst* r = toinst(S, 1);
-    const char* k = luaL_checkstring(S, 2);
-    char cls[64] = {0};
-    classname_of(r->va, cls, sizeof(cls));
-    if (!_stricmp(cls, "Humanoid")) {
-        if (!strcmp(k, "WalkSpeed")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_WALKSPEED, &v, 4); mo_write(r->va + OFF_HUM_WSCHECK, &v, 4); return 0; }
-        if (!strcmp(k, "JumpPower")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_JUMPPOWER, &v, 4); return 0; }
-        if (!strcmp(k, "Health")) { float v=(float)luaL_checknumber(S,3); mo_write(r->va + OFF_HUM_HEALTH, &v, 4); return 0; }
-    }
-    if (!strcmp(k, "Position")) {
-        V3* v = tov3(S, 3);
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + OFF_PRIM_POS, p, 12); }
-        return 0;
-    }
-    if (!strcmp(k, "Velocity") || !strcmp(k, "AssemblyLinearVelocity")) {
-        V3* v = tov3(S, 3);
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + 0xe0, p, 12); }
-        return 0;
-    }
-    if (!strcmp(k, "Size")) {
-        V3* v = tov3(S, 3);
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) { float p[3] = {v->x, v->y, v->z}; mo_write(prim + 0x1c4, p, 12); }
-        return 0;
-    }
-    if (!strcmp(k, "CollisionFlags")) {
-        uint64_t prim = r64(r->va + OFF_PART_PRIM);
-        if (is_ptr(prim)) { uint8_t f = (uint8_t)luaL_checkinteger(S, 3); mo_write(prim + 0x1be, &f, 1); }
-        return 0;
-    }
-    return 0;
-}
-
-// ---- game / services ----
-static uint64_t g_dm(void) { return datamodel(); }
-static int game_getservice(lua_State* S) {
-    const char* name = luaL_checkstring(S, 2);
-    uint64_t dm = g_dm();
-    if (!is_ptr(dm)) { lua_pushnil(S); return 1; }
-    uint64_t svc = find_child(dm, name);
-    if (!is_ptr(svc) && !_stricmp(name, "Workspace")) svc = r64(dm + OFF_DM_WORKSPACE);
-    return pushinst(S, svc);
-}
-static int game_index(lua_State* S);
-static int game_httpget(lua_State* S) {
-    const char* url = luaL_checkstring(S, 2);
-    HINTERNET h1 = InternetOpenA("hvrbx/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
-    if (!h1) { lua_pushstring(S, ""); return 1; }
-    DWORD fl = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
-    if (!_strnicmp(url, "https:", 6)) fl |= INTERNET_FLAG_SECURE;
-    HINTERNET h2 = InternetOpenUrlA(h1, url, NULL, 0, fl, 0);
-    static char body[524288];
-    DWORD total = 0, rd = 0;
-    if (h2) {
-        do {
-            if (!InternetReadFile(h2, body + total, sizeof(body) - total - 1, &rd)) break;
-            total += rd;
-        } while (rd > 0 && total < sizeof(body) - 1);
-        InternetCloseHandle(h2);
-    }
-    InternetCloseHandle(h1);
-    body[total] = 0;
-    lua_pushstring(S, body);
-    return 1;
-}
-static int game_index(lua_State* S) {
-    const char* k = luaL_checkstring(S, 2);
-    if (!strcmp(k, "HttpGet") || !strcmp(k, "HttpGetAsync")) { lua_pushcfunction(S, game_httpget); return 1; }
-    if (!strcmp(k, "GetService")) { lua_pushcfunction(S, game_getservice); return 1; }
-    if (!strcmp(k, "PlaceId")) { uint64_t dm = g_dm(); lua_pushnumber(S, is_ptr(dm) ? (double)r64(dm + OFF_DM_PLACEID) : 0); return 1; }
-    if (!strcmp(k, "JobId")) { uint64_t dm = g_dm(); char j[80]={0}; if (is_ptr(dm)) rstr(dm + OFF_DM_JOBID, j, sizeof(j)); lua_pushstring(S, j); return 1; }
-    if (!strcmp(k, "Workspace") || !strcmp(k, "workspace")) { uint64_t dm = g_dm(); return pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0); }
-    lua_pushnil(S);
-    return 1;
-}
-
+// Vector2/3: dono unico em mod_instance.cpp (metatable RBX.Vector3 + construtor)
+typedef rbx::V3 V3;
+typedef rbx::V2 V2;
+static V3* tov3(lua_State* S, int i) { return (V3*)luaL_checkudata(S, i, "RBX.Vector3"); }
+static int v3_new(lua_State* S) { return rbx::push_vector3(S, (float)luaL_optnumber(S,1,0), (float)luaL_optnumber(S,2,0), (float)luaL_optnumber(S,3,0)); }
 // ---- wrappers Luau: texto -> bytecode -> luau_load (compilador do core) ----
 static int x_luaL_loadstring(lua_State* S, const char* code) {
     char* blob = NULL;
@@ -760,6 +462,21 @@ static int x_luaL_dostring(lua_State* S, const char* code) {
 }
 #define luaL_loadstring x_luaL_loadstring
 #define luaL_dostring x_luaL_dostring
+
+// wrapper de exec: leva erro assincrono para o log do painel (o scheduler engole)
+static void ensure_execwrap(lua_State* S) {
+    lua_getglobal(S, "__HV2_WRAP");
+    if (lua_isfunction(S, -1)) { lua_pop(S, 1); return; }
+    lua_pop(S, 1);
+    luaL_dostring(S,
+        "__HV2_WRAP = function(f)\n"
+        "  return function()\n"
+        "    local ok, e = pcall(f)\n"
+        "    if not ok then print('[erro]') print(tostring(e)) end\n"
+        "    return ok\n"
+        "  end\n"
+        "end");
+}
 
 static int l_debug_getupvalues(lua_State* S) {
     luaL_checktype(S, 1, LUA_TFUNCTION);
@@ -800,6 +517,7 @@ COLORREF g_c1 = RGB(255, 80, 80), g_c2 = RGB(200, 200, 200);
 enum { D_TEXT=1, D_SQUARE=2, D_LINE=3 };
 typedef struct {
     int used, type, visible, filled, center, outline;
+    int size_is_vec;                 // 1 = Size foi definido como Vector2 (round-trip fiel)
     float x1, y1, x2, y2;
     float r, g, b, thickness, size, alpha;
     char text[256];
@@ -835,8 +553,9 @@ static int color3_index(lua_State* S) {
 }
 // Vector2
 static int v2_new(lua_State* S) {
+    float x = (float)luaL_optnumber(S, 1, 0), y = (float)luaL_optnumber(S, 2, 0);
     V2* v = (V2*)lua_newuserdata(S, sizeof(V2));
-    v->x = (float)luaL_optnumber(S, 1, 0); v->y = (float)luaL_optnumber(S, 2, 0);
+    v->x = x; v->y = y;
     luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
     return 1;
 }
@@ -875,7 +594,26 @@ static int draw_index(lua_State* S) {
     const char* k = luaL_checkstring(S, 2);
     if (!strcmp(k, "Visible")) lua_pushboolean(S, d->visible);
     else if (!strcmp(k, "Text")) lua_pushstring(S, d->text);
-    else if (!strcmp(k, "Size")) lua_pushnumber(S, d->size);
+    else if (!strcmp(k, "Position") || !strcmp(k, "From")) {
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x1; v->y = d->y1;
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+    }
+    else if (!strcmp(k, "To")) {
+        V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x2; v->y = d->y2;
+        luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+    }
+    else if (!strcmp(k, "Size")) {
+        if (d->size_is_vec) {
+            V2* v = (V2*)lua_newuserdata(S, sizeof(V2)); v->x = d->x2; v->y = d->y2;
+            luaL_getmetatable(S, "RBX.Vector2"); lua_setmetatable(S, -2);
+        } else lua_pushnumber(S, d->size);
+    }
+    else if (!strcmp(k, "Color")) {
+        // Color3 = 3 floats (mesmo layout de mod_instance.cpp); tocolor() ja' trata assim
+        float* c = (float*)lua_newuserdata(S, 3 * sizeof(float));
+        c[0] = d->r; c[1] = d->g; c[2] = d->b;
+        luaL_getmetatable(S, "RBX.Color3"); lua_setmetatable(S, -2);
+    }
     else if (!strcmp(k, "Thickness")) lua_pushnumber(S, d->thickness);
     else if (!strcmp(k, "Filled")) lua_pushboolean(S, d->filled);
     else if (!strcmp(k, "Center")) lua_pushboolean(S, d->center);
@@ -893,7 +631,7 @@ static int draw_newindex(lua_State* S) {
     else if (!strcmp(k, "Text")) { const char* t = luaL_checkstring(S, 3); strncpy(d->text, t, sizeof(d->text) - 1); }
     else if (!strcmp(k, "Size")) {
         if (lua_type(S, 3) == LUA_TNUMBER) d->size = (float)lua_tonumber(S, 3);
-        else { V2* v = tov2(S, 3); d->x2 = v->x; d->y2 = v->y; }
+        else { V2* v = tov2(S, 3); d->x2 = v->x; d->y2 = v->y; d->size_is_vec = 1; }
     }
     else if (!strcmp(k, "Position")) { V2* v = tov2(S, 3); d->x1 = v->x; d->y1 = v->y; }
     else if (!strcmp(k, "From")) { V2* v = tov2(S, 3); d->x1 = v->x; d->y1 = v->y; }
@@ -910,6 +648,32 @@ static int draw_remove(lua_State* S) { DrawObj* d = todraw(S, 1); d->used = 0; r
 
 static void esp_track(void);
 static void esp_debug(void) { }
+// cartao de status desenhado no overlay, com a mesma linguagem do painel
+static void hud_paint(HDC dc, int x, int y) {
+    const int W = 306, H = 110;
+    theme::card(dc, RECT{ x, y, x + W, y + H }, theme::PanelBack, theme::Border, 10);
+    theme::dot(dc, x + 12, y + 12, 7, g_base ? theme::Ok : theme::Warn);
+
+    static HFONT fT = NULL, fL = NULL;
+    if (!fT) fT = CreateFontA(-15, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, "Segoe UI");
+    if (!fL) fL = CreateFontA(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_MODERN, "Consolas");
+    HGDIOBJ of = SelectObject(dc, fT);
+    SetBkMode(dc, TRANSPARENT);
+    theme::text(dc, x + 26, y + 7, "HV-2  M/O", theme::Text);
+    SelectObject(dc, fL);
+    theme::text(dc, 0, y + 11, RBX_VERSION, theme::Muted, true, x + W - 12);
+    theme::fill(dc, RECT{ x + 14, y + 32, x + W - 12, y + 33 }, theme::BorderSoft);
+
+    int yy = y + 38;
+    theme::text(dc, x + 14, yy, g_l1, g_c1); yy += 18;
+    theme::text(dc, x + 14, yy, g_l2, g_c2); yy += 18;
+    theme::text(dc, x + 14, yy, g_l3, theme::Text); yy += 18;
+    theme::text(dc, x + 14, yy, g_l4, theme::Foot);
+    SelectObject(dc, of);
+}
+
 static void esp_render(void) {
     esp_track();
     esp_debug();
@@ -967,23 +731,8 @@ static void esp_render(void) {
             DeleteObject(p);
         }
     }
-    // status block (ex-painel HV-1 RBX) no canto do jogo
-    {
-        HBRUSH bg2 = CreateSolidBrush(RGB(10, 10, 14));
-        RECT sr = { 8, 8, 308, 140 };
-        FillRect(dc, &sr, bg2);
-        DeleteObject(bg2);
-        SetBkMode(dc, TRANSPARENT);
-        HFONT f2 = CreateFontA(17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
-                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_SWISS, "Consolas");
-        SelectObject(dc, f2);
-        SetTextColor(dc, RGB(120, 200, 255)); TextOutA(dc, 16, 14, "HV-2 M/O 2.0.1", 14);
-        SetTextColor(dc, g_c1); TextOutA(dc, 16, 38, g_l1, (int)strlen(g_l1));
-        SetTextColor(dc, g_c2); TextOutA(dc, 16, 60, g_l2, (int)strlen(g_l2));
-        SetTextColor(dc, RGB(200, 200, 200)); TextOutA(dc, 16, 82, g_l3, (int)strlen(g_l3));
-        SetTextColor(dc, RGB(140, 140, 140)); TextOutA(dc, 16, 104, g_l4, (int)strlen(g_l4));
-        DeleteObject(f2);
-    }
+    // HUD in-game no padrao NULL
+    hud_paint(dc, 12, 12);
     ReleaseDC(g_esp, dc);
 }
 static BOOL CALLBACK enum_wnd(HWND w, LPARAM l) {
@@ -1067,45 +816,20 @@ static int l_facepart(lua_State* S) {
 }
 
 static void executor_api(lua_State* S) {
-    // Vector3
-    luaL_newmetatable(S, "RBX.Vector3");
-    lua_pushcfunction(S, v3_index); lua_setfield(S, -2, "__index");
-    lua_pushcfunction(S, v3_tostring); lua_setfield(S, -2, "__tostring");
-    lua_pushcfunction(S, v3_add); lua_setfield(S, -2, "__add");
-    lua_pushcfunction(S, v3_sub); lua_setfield(S, -2, "__sub");
-    lua_pushcfunction(S, v3_mul); lua_setfield(S, -2, "__mul");
-    lua_pop(S, 1);
-    lua_newtable(S);
-    lua_pushcfunction(S, v3_new); lua_setfield(S, -2, "new");
-    lua_setglobal(S, "Vector3");
-    // Instance
-    luaL_newmetatable(S, "RBX.Instance");
-    lua_pushcfunction(S, inst_index); lua_setfield(S, -2, "__index");
-    lua_pushcfunction(S, inst_newindex); lua_setfield(S, -2, "__newindex");
-    lua_pushcfunction(S, inst_tostring); lua_setfield(S, -2, "__tostring");
-    lua_pushstring(S, "Instance"); lua_setfield(S, -2, "__type");
-    lua_pop(S, 1);
-    // game
-    lua_newtable(S);
-    lua_newtable(S);
-    lua_pushcfunction(S, game_index); lua_setfield(S, -2, "__index");
-    lua_setmetatable(S, -2);
-    lua_setglobal(S, "game");
-    // workspace global
-    uint64_t dm = g_dm();
-    pushinst(S, is_ptr(dm) ? r64(dm + OFF_DM_WORKSPACE) : 0);
-    lua_setglobal(S, "workspace");
-    // funcs
-    lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait");
+    // Vector3: registrado em rbx::register_all -> mod_instance.cpp (dono unico)
+    // game/workspace/Instance: registrados em rbx::register_all -> mod_instance.cpp (dono unico)
+    // funcs — wait PRECISA ceder (task.wait); l_wait (Sleep) fica so como fallback
+    lua_getglobal(S, "task");
+    if (lua_istable(S, -1)) {
+        lua_getfield(S, -1, "wait");
+        if (lua_isfunction(S, -1)) { lua_setglobal(S, "wait"); lua_pop(S, 1); }
+        else { lua_pop(S, 2); lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait"); }
+    } else { lua_pop(S, 1); lua_pushcfunction(S, l_wait); lua_setglobal(S, "wait"); }
     lua_pushcfunction(S, l_tick); lua_setglobal(S, "tick");
-    // task lib
-    lua_newtable(S);
-    lua_pushcfunction(S, l_wait); lua_setfield(S, -2, "wait");
-    lua_setglobal(S, "task");
-    // getgenv
-    lua_pushglobaltable(S);
-    lua_setglobal(S, "getgenv");
+    // task: o modulo rbx_task registra spawn/delay/defer/wait/cancel. NAO sobrescrever aqui
+    // (era o defeito: a UI criava task = {wait} e matava spawn/delay/defer).
     drawing_api(S);
+    ensure_execwrap(S);
 }
 
 // ---------- exec assincrono (script roda em worker thread; UI nao congela) ----------
@@ -1137,14 +861,78 @@ static DWORD WINAPI exec_worker(LPVOID p) {
             } else logline("[compat] tamanho ruim");
             CloseHandle(cf);
         }
+        // autoload: scripts em rbx-scripts\autoload\*.lua rodam ANTES do script do usuario
+        {
+            char pattern[MAX_PATH];
+            _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\autoload\\*.lua", RBX_SCRIPTS_ROOT);
+            WIN32_FIND_DATAA fd;
+            HANDLE ah = FindFirstFileA(pattern, &fd);
+            if (ah != INVALID_HANDLE_VALUE) {
+                do {
+                    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    char ap[MAX_PATH];
+                    _snprintf_s(ap, sizeof(ap), _TRUNCATE, "%s\\autoload\\%s", RBX_SCRIPTS_ROOT, fd.cFileName);
+                    HANDLE af = CreateFileA(ap, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                    if (af == INVALID_HANDLE_VALUE) continue;
+                    DWORD asz = GetFileSize(af, NULL);
+                    char* abuf = (char*)malloc(asz + 1);
+                    DWORD ard = 0;
+                    ReadFile(af, abuf, asz, &ard, NULL);
+                    abuf[ard] = 0;
+                    CloseHandle(af);
+                    if (luaL_dostring(L, abuf)) {
+                        const char* ae = lua_tostring(L, -1);
+                        logline("[auto erro]"); logline(ae ? ae : "?");
+                        lua_pop(L, 1);
+                    } else {
+                        char am[96];
+                        _snprintf_s(am, sizeof(am), _TRUNCATE, "[auto] %s ok", fd.cFileName);
+                        logline(am);
+                    }
+                    free(abuf);
+                } while (FindNextFileA(ah, &fd));
+                FindClose(ah);
+            }
+        }
+
         char* bundled = maybe_bundle(code);
         const char* toexec = bundled ? bundled : code;
-        if (luaL_dostring(L, toexec)) {
+        // compila; se ok, roda DENTRO de uma thread do scheduler (task.spawn) —
+        // sem isso wait()/task.wait() bloqueiam o worker e o tick da UI nunca roda.
+        if (luaL_loadstring(L, toexec) != 0) {
             const char* e = lua_tostring(L, -1);
             logline("[erro]"); logline(e ? e : "?");
             lua_pop(L, 1);
         } else {
-            logline("[exec] ok");
+            // envolve em pcall para que erro assincrono chegue no log do painel
+            lua_getglobal(L, "__HV2_WRAP");
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, -2);            // funcao compilada
+                if (lua_pcall(L, 1, 1, 0) == 0) { lua_remove(L, -2); }  // troca fn -> wrapped
+                else { lua_pop(L, 2); logline("[erro wrap]"); }
+            } else lua_pop(L, 1);
+
+            lua_getglobal(L, "task");
+            int spawned = 0;
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "spawn");
+                if (lua_isfunction(L, -1)) {
+                    lua_pushvalue(L, -3);        // wrapped
+                    if (lua_pcall(L, 1, 0, 0) == 0) spawned = 1;
+                    else { const char* e = lua_tostring(L, -1); logline("[erro spawn]"); logline(e ? e : "?"); lua_pop(L, 1); }
+                } else lua_pop(L, 1);
+            }
+            lua_pop(L, 1);                       // task table
+            if (spawned) {
+                lua_settop(L, 0);
+                logline("[exec] ok (scheduler)");
+            } else if (lua_gettop(L) >= 1) {      // fallback sincrono
+                if (lua_pcall(L, 1, 0, 0)) {
+                    const char* e = lua_tostring(L, -1);
+                    logline("[erro]"); logline(e ? e : "?");
+                    lua_pop(L, 1);
+                } else logline("[exec] ok");
+            }
             lua_getglobal(L, "ontick");
             g_hasTick = lua_isfunction(L, -1);
             lua_pop(L, 1);
@@ -1161,14 +949,29 @@ static DWORD WINAPI exec_worker(LPVOID p) {
 // ---------- compilador: bundle de require("./x") via rbxcc ----------
 // Só dispara quando o script realmente usa require de caminho; caso contrario
 // o custo do subprocesso nao existe.
+// caminho do script enfileirado por execfile (vazio p/ exec/execurl): o bundle tem de rodar
+// na PASTA DO SCRIPT, senao require("./x") nao resolve (bug medido 2026-11-15)
+static char g_execSrcPath[MAX_PATH] = {0};
+
 static char* maybe_bundle(const char* code) {
     if (!strstr(code, "require(\"./") && !strstr(code, "require('./") &&
         !strstr(code, "require(\"../") && !strstr(code, "require('../")) return NULL;
 
     // roda DENTRO da pasta de scripts: require("./x") e' resolvido relativo ao arquivo
         char in[MAX_PATH], out[MAX_PATH];
-        _snprintf(in, sizeof(in), "%s\\_ui_exec.luau", RBX_SCRIPTS_ROOT);
-        _snprintf(out, sizeof(out), "%s\\_ui_exec.bundle.lua", RBX_SCRIPTS_ROOT);
+        // Na pasta do PROPRIO script quando veio de arquivo: require("./x") e' relativo a ele.
+        // Sem isso o bundle roda em C:\hv\rbx-scripts e falha (rbxcc rc!=0) — bug medido.
+        char dir[MAX_PATH] = {0};
+        if (g_execSrcPath[0]) {
+            strncpy_s(dir, sizeof(dir), g_execSrcPath, _TRUNCATE);
+            char* bslash = strrchr(dir, '\\');   // caminho do pipe vem com '/' (C:/Users/...)
+            char* fslash = strrchr(dir, '/');
+            char* slash = (fslash && (!bslash || fslash > bslash)) ? fslash : bslash;
+            if (slash) *(slash + 1) = 0; else dir[0] = 0;
+        }
+        if (!dir[0]) strncpy_s(dir, sizeof(dir), RBX_SCRIPTS_ROOT "\\", _TRUNCATE);
+        _snprintf(in, sizeof(in), "%s_hv2_exec.luau", dir);
+        _snprintf(out, sizeof(out), "%s_hv2_exec.bundle.lua", dir);
 
         CreateDirectoryA(RBX_SCRIPTS_ROOT, NULL);
         HANDLE f = CreateFileA(in, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -1215,100 +1018,40 @@ static float g_jpTargets[] = {40.0f, 60.0f, 80.0f, 120.0f};
 static int   g_jpIdx = 0;
 static int   g_jpOn = 0;
 
-// ---------- janelas ----------
+// ---------- painel (globais exigidos por ui_pipe.inc e ui_panel.inc) ----------
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "wininet.lib")
-#define UI_W 300
-#define UI_H 132
 static HWND g_panel = NULL;
-static HWND g_edit = NULL, g_out = NULL, g_btnExec = NULL, g_btnClear = NULL;
+static HWND g_edit = NULL, g_out = NULL, g_list = NULL, g_url = NULL, g_lib = NULL;
+static HWND g_btnRunLib = NULL, g_btnFetch = NULL, g_btnAuto = NULL;
+static HWND g_btnExec = NULL, g_btnClear = NULL, g_btnLoad = NULL, g_btnSave = NULL;
+static HWND g_btnRun = NULL, g_btnRefresh = NULL, g_btnRunUrl = NULL;
 static int  g_panelOpen = 0;
+static int  g_tab = 0;      // 0 = EXECUTOR, 1 = SCRIPTS, 2 = INFO
 
+// painel: funcoes definidas em ui_panel.inc, usadas antes por ui_pipe.inc
+static void panel_layout(void);
 
-static LRESULT CALLBACK WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    return DefWindowProcA(w, m, wp, lp);
-}
-static LRESULT CALLBACK PanelProc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_COMMAND) {
-        if ((HWND)lp == g_btnExec && HIWORD(wp) == BN_CLICKED) {
-            // RE-LE main.lua do disco a cada EXECUTE (deploy externo vive aqui)
-            HANDLE fr = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-            if (fr != INVALID_HANDLE_VALUE) {
-                DWORD fsz = GetFileSize(fr, NULL);
-                if (fsz > 0 && fsz < 200000) {
-                    char* buf = (char*)malloc(fsz + 2);
-                    DWORD rd = 0; ReadFile(fr, buf, fsz, &rd, NULL); buf[rd] = 0;
-                    SetWindowTextA(g_edit, buf);
-                    free(buf);
-                }
-                CloseHandle(fr);
-            }
-            int len = GetWindowTextLengthA(g_edit);
-            char* code = (char*)malloc(len + 2);
-            GetWindowTextA(g_edit, code, len + 1);
-            CreateDirectoryA("C:\\hv\\rbx-scripts", NULL);
-            HANDLE f = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-            DWORD wr; WriteFile(f, code, len, &wr, NULL); CloseHandle(f);
-            g_logbuf[0] = 0;
-            memset(g_draw, 0, sizeof(g_draw));
-            g_hasTick = 0;
-            char msg[64];
-            _snprintf(msg, sizeof(msg), "[exec] %d bytes (async)", len); logline(msg);
-            // enfileira pro worker thread
-            while (g_execCode) Sleep(20);
-            g_execCode = code;
-            g_execReq = 1;
-            g_logdirty = 1;
-            return 0;
-        }
-        if ((HWND)lp == g_btnClear && HIWORD(wp) == BN_CLICKED) {
-            SetWindowTextA(g_edit, "");
-            return 0;
-        }
-    }
-    if (m == WM_CLOSE) { ShowWindow(w, SW_HIDE); g_panelOpen = 0; return 0; }
-    return DefWindowProcA(w, m, wp, lp);
-}
-static void panel_toggle(HINSTANCE hi) {
-    if (!g_panel) {
-        WNDCLASSA wc = {0};
-        wc.lpfnWndProc = PanelProc; wc.hInstance = hi; wc.lpszClassName = "hvrbxpanel";
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        RegisterClassA(&wc);
-        g_panel = CreateWindowExA(WS_EX_TOPMOST, "hvrbxpanel", "HV-1 Executor",
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            340, 24, 720, 500, NULL, NULL, hi, NULL);
-        HFONT mono = CreateFontA(15, 0, 0, 0, 0, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                 CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FF_MODERN, "Consolas");
-        g_edit = CreateWindowExA(0, "EDIT", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-            8, 8, 696, 300, g_panel, NULL, hi, NULL);
-        SendMessageA(g_edit, WM_SETFONT, (WPARAM)mono, 1);
-        g_btnExec = CreateWindowExA(0, "BUTTON", "EXECUTE",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 8, 316, 120, 28, g_panel, NULL, hi, NULL);
-        g_btnClear = CreateWindowExA(0, "BUTTON", "CLEAR",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 136, 316, 90, 28, g_panel, NULL, hi, NULL);
-        g_out = CreateWindowExA(0, "EDIT", "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-            8, 352, 696, 108, g_panel, NULL, hi, NULL);
-        SendMessageA(g_out, WM_SETFONT, (WPARAM)mono, 1);
-        HANDLE f = CreateFileA("C:\\hv\\rbx-scripts\\main.lua", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD sz = GetFileSize(f, NULL);
-            char* buf = (char*)malloc(sz + 1);
-            DWORD rd; ReadFile(f, buf, sz, &rd, NULL); buf[rd] = 0;
-            SetWindowTextA(g_edit, buf);
-            free(buf); CloseHandle(f);
-        }
-    }
-    g_panelOpen = !g_panelOpen;
-    ShowWindow(g_panel, g_panelOpen ? SW_SHOW : SW_HIDE);
-    if (g_panelOpen) SetForegroundWindow(g_panel);
-}
+// canal de controle (MCP/agente): definido em ui_pipe.inc
+#include "ui_pipe.inc"
+#include "ui_panel.inc"
 
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
+    // 0. v1.3: Integrity Verifier. O painel e' tao "o hv-1" quanto o CLI — se ele nao confere com o
+    // baseline da build, nao abre canal, nao le o cliente e nao executa script.
+    {
+        char why[512];
+        if (!rbx::integrity_self_ok(why, sizeof(why))) {
+            char msg[900];
+            _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                        "%s\n\nExecucao recusada pelo Integrity Verifier:\n"
+                        "o binario do hv-1 nao confere com o baseline da build.", why);
+            MessageBoxA(NULL, msg, "HV-1 v1.3 — SECURITY_VIOLATION", MB_OK | MB_ICONERROR);
+            return 9;
+        }
+    }
+
     // 1. canal: sem HV mapeado nao ha o que fazer, e' falha explicita com instrucao
     if (!mo_open()) {
         MessageBoxA(NULL,
@@ -1334,20 +1077,47 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
         }
     }
 
-    // 3. attach no processo
+    // 3. attach no processo: canal HV (driver) e, se indisponivel, canal user-mode (sem driver)
     { MO_CHEAT_ATTACH_REQUEST req; MO_CHEAT_ATTACH_RESPONSE res; DWORD ret = 0;
       memset(&req,0,sizeof(req)); memset(&res,0,sizeof(res));
       req.Magic = MO_REQUEST_MAGIC; req.ProcessId = g_pid;
       if (!DeviceIoControl(g_h, MO_IOCTL_CHEAT_ATTACH, &req, sizeof(req), &res, sizeof(res), &ret, NULL) || res.Status) {
-          char m[256];
-          _snprintf(m, sizeof(m), "attach falhou (status=%lu, pid=%u).\n\nO canal respondeu mas nao aceitou o PID; rode hv-up.bat e reabra o cliente.", res.Status, g_pid);
-          MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
-          return 1;
-      }
-      g_base = res.BaseAddress; }
+          // fallback user-mode: OpenProcess + PEB. Usavel quando o cliente NAO esta protegido.
+          if (g_h != INVALID_HANDLE_VALUE) { CloseHandle(g_h); g_h = INVALID_HANDLE_VALUE; }
+          HANDLE ph = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, g_pid);
+          if (!ph) {
+              char m[256];
+              _snprintf(m, sizeof(m), "attach HV falhou (status=%lu) e OpenProcess falhou (err=%lu, pid=%u).\n\nSem driver o cliente precisa estar sem protecao (Hyperion).", res.Status, GetLastError(), g_pid);
+              MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+              return 1;
+          }
+          struct { void* R1; void* Peb; void* R2[2]; unsigned __int64 U; void* R3; } pbi;
+          memset(&pbi, 0, sizeof(pbi));
+          ULONG rl = 0;
+          typedef LONG (NTAPI *NtQIP_t)(HANDLE, ULONG, void*, ULONG, PULONG);
+          NtQIP_t q = (NtQIP_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+          uint64_t img = 0; SIZE_T got = 0;
+          if (!q || q(ph, 0, &pbi, sizeof(pbi), &rl) < 0 || !pbi.Peb ||
+              !ReadProcessMemory(ph, (LPCVOID)((uint64_t)pbi.Peb + 0x10), &img, 8, &got) || got != 8 || !img) {
+              char m[256];
+              _snprintf(m, sizeof(m), "attach user-mode falhou: PEB.ImageBaseAddress ilegivel (pid=%u).", g_pid);
+              MessageBoxA(NULL, m, "HV-2 M/O " RBX_VERSION, MB_OK | MB_ICONERROR);
+              return 1;
+          }
+          g_h = ph; g_base = img; g_um = 1;
+          rbx::chan_open(rbx::CHAN_UM, g_pid);   // sincroniza o canal do CORE com o do painel
+          _snprintf(g_chan_msg, sizeof(g_chan_msg), "[chan] user-mode ativo (sem driver): pid=%u base=0x%llX", g_pid, (unsigned long long)g_base);
+      } else {
+          g_base = res.BaseAddress;
+          rbx::chan_open(rbx::CHAN_HV, g_pid);   // idem: modulos do core passam a ler o cliente
+      } }
+    { const char* sl = getenv("HV2_SCHED_LOG"); g_schedLog = sl && sl[0] == '1'; }
+    rbx::set_log(ui_log_sink);
+    if (g_chan_msg[0]) rbx::log("%s", g_chan_msg);
     lua_setup();
     InitializeCriticalSection(&g_luaLock);
     CreateThread(NULL, 0, exec_worker, NULL, 0, NULL);
+    ctl_pipe_start();   // canal de controle do agente (named pipe hv2-ctl)
     esp_init(hi);
     MSG msg; DWORD last = 0;
     panel_toggle(hi); // abre por padrao
@@ -1410,11 +1180,16 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
             // um unico estado Lua: compatPump, scheduler e ontick sob o mesmo lock
             EnterCriticalSection(&g_luaLock);
             lua_getglobal(L, "__compatPump");
-            if (lua_isfunction(L, -1)) { lua_pushnumber(L, 0.05); if (lua_pcall(L, 1, 0, 0)) lua_pop(L, 1); }
+            if (lua_isfunction(L, -1)) { lua_pushnumber(L, 0.05); if (lua_pcall(L, 1, 0, 0)) { const char* pe = lua_tostring(L, -1); logline("[erro pump]"); logline(pe ? pe : "?"); lua_pop(L, 1); } }
             else lua_pop(L, 1);
 
             // scheduler (task.spawn/delay/defer/wait) no tick da UI
             rbx::task_step((double)GetTickCount64() / 1000.0);
+            if (g_schedLog) {
+                char m[80];
+                _snprintf_s(m, sizeof(m), _TRUNCATE, "[sched] pend=%d", rbx::task_pending());
+                logline(m);
+            }
 
             if (g_hasTick) {
                 static DWORD t0 = 0;
@@ -1430,11 +1205,17 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE hp, LPSTR cl, int cs) {
             }
             LeaveCriticalSection(&g_luaLock);
             if (g_logdirty && g_out) {
-                SetWindowTextA(g_out, g_logbuf);
+                // log e' UTF-8; o controle e' Unicode
+                { static wchar_t wlog[16384];
+                  MultiByteToWideChar(CP_UTF8, 0, g_logbuf, -1, wlog, 16384);
+                  SetWindowTextW(g_out, wlog); }
                 SendMessageA(g_out, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-                SendMessageA(g_out, EM_SCROLLCARET, 0, 0);
+                                { int n = GetWindowTextLengthW(g_out);
+                                  SendMessageW(g_out, EM_SETSEL, (WPARAM)n, (LPARAM)n);
+                                  SendMessageW(g_out, EM_SCROLLCARET, 0, 0); }
                 g_logdirty = 0;
             }
+            if (g_panel) panel_refresh();   // footer ao vivo + aba INFO
         }
         Sleep(10);
     }

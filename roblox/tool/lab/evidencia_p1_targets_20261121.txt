@@ -1,0 +1,39 @@
+EVIDENCIA P1 - MAPA DE ALVOS IMAGE-BACKED (2026-11-21, READ-ONLY)
+Cliente novo: RobloxPlayerBeta pid 3976, base 0x7FF766CA0000, build pe-4F25C703-154566656,
+place 70436455086277 (mesmo build do pid 15516; a base do EXE repetiu entre restarts).
+Ferramenta: roblox/tool/lab/p1_targets.py — abre com PROCESS_QUERY_INFORMATION|PROCESS_VM_READ
+(0x0410), le cabecalhos PE, EAT e .text. NENHUMA escrita, nenhuma suspensao de thread,
+nenhuma criacao de thread. Cliente vivo depois da medicao.
+
+Saida (uma linha JSON):
+{"pid": 3976, "modulos": [
+ {"base": "0x7FFEBF7D0000", "size": 2064384, "n_exports": 2434,
+  "secoes": [".text","PAGE","RT",".rdata",".data",".pdata",".mrdata",".00cfg",".rsrc",".reloc"],
+  "alvos": {"RtlEnterCriticalSection": "0x7FFEBF7FFAA0", "RtlLeaveCriticalSection": "0x7FFEBF7FF230",
+            "RtlAllocateHeap": "0x7FFEBF7FA9A0", "NtWaitForSingleObject": "0x7FFEBF86D6C0",
+            "NtDelayExecution": "0x7FFEBF86DCC0", "RtlFreeHeap": "0x7FFEBF7F4760",
+            "memcpy": "0x7FFEBF8744C0", "memmove": "0x7FFEBF8744C0"},
+  "caves_text": [{"off": 668800, "len": 64, "byte": "0xCC", "va": "0x7FFEBF874480"}]},
+ {"base": "0x7FFEBDD20000", "size": 794624, "n_exports": 1636,
+  "secoes": [".text",".rdata",".data",".pdata",".didat",".rsrc",".reloc"],
+  "alvos": {}, "caves_text": []},
+ {"base": "0x7FFEBCFA0000", "size": 139264, "n_exports": 1319,
+  "secoes": [".text",".rdata",".data",".pdata",".rsrc",".reloc"],
+  "alvos": {"NtUserPeekMessage": "0x7FFEBCFA1050", "NtUserGetMessage": "0x7FFEBCFA10F0"},
+  "caves_text": []}],
+ "alvos": {...}, "n_modulos": 113}
+
+Leitura:
+- ntdll: 2.434 exports; alvo quente disponivel (RtlEnterCriticalSection/RtlAllocateHeap/memcpy) e
+  UM cave de 64 B em .text (0x7FFEBF874480) — suficiente para stub+trampolim.
+- win32u: NtUserPeekMessage/NtUserGetMessage (pump) mapeados.
+- kernel32: 1.636 exports lidos, mas o parser nao casou nomes da lista CAND (0 alvos) — limpar
+  antes de usar; nao e ausencia de export, e defeito do instrumento.
+- A base do EXE (0x7FF766CA0000) repetiu entre dois processos — ASLR do EXE fixa por boot, logo
+  enderecos medidos valem para a janela atual, nao para o proximo boot.
+
+Por que este mapa importa: a primitiva de contexto (hijack) executa mas NAO sobrevive no cliente
+(12:51). A proxima classe e' image-backed e nao toca thread nem cria thread: patch de 14 B no
+prologo de uma funcao quente apontando para o cave de 64 B, com restauracao dos bytes originais
+dentro do stub. Risco residual medido/declarado: escrita de 14 B nao e atomica (precedente do
+hook SMBIOS: 4 BSODs 0x7E c0000096), e o Hyperion pode ter checksum de .text da ntdll.

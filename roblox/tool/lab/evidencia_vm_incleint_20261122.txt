@@ -1,0 +1,36 @@
+EVIDENCIA — VM Luau nocrt (vm-only) rodando DENTRO do RobloxPlayerBeta, cliente vivo pid 22128
+Data: 2026-11-22 21:49-21:50 local | build pe-4F25C703-154566656 | place 70436455086277 (mmo2)
+Objetivo: script EXTERNO -> VM interna no processo do cliente (runtime-process nativa), efeitos lidos por fora.
+
+Artefatos:
+- vm-only.dll  sha256 704fd35deedec856c1a99d8b044392f92a780eefe09b13e25e2feabb5bc97790 (1 078 272 B)
+- hv_load.exe  sha256 030979b45de24c7650cc2f9933968d018c944351a284d43edd9e8ee27384e0a9 (186 880 B)
+- entrada (hook) user32.dll!PeekMessageW = 0x7FFEBE90A150 (stolen 15 B)
+
+Comando (por corrida):
+  cd C:/hv && ./hv_load.exe 22128 C:/hv/vm-only.dll "user32.dll!PeekMessageW" --stage 3
+
+RUN A — script de prova (345 B externos em C:/hv/vm_in.lua), 21:49:30:
+[load]  imagem no alvo 0x19DF9840000 (delta 0x19C79840000); relocations=2638; imports=79 faltando=0;
+        imagem escrita (1134592 bytes); pdata=0x19DF994A000 entradas=2678; PATCH FF25 -> 0x19C3FD50040;
+        rc=999 em <100 ms; minhook_rc=999 (instalou)
+[vm-proof] pid=22128 tid=14112 img_base=0x19DF9840000 heap_test=0x19DF4E5A4B0 gph=0x19C3FDA0000
+        entry_restored=1 src_bytes=345 bytecode_bytes=470 L=0x19DF9B50040 openlibs=1
+        load_ret=0 pcall_ret=0 lua_type=3 lua_num=4242 prints=73
+        HV1-INC-VM e2e A begin / sum=500500 / concat=hv1-in-process / readfile_stage=6
+
+RUN B — script externo real do corpus (17 451 B, C:/hv/corpus/109123260298300.lua), 21:50:00:
+[load]  imagem no alvo 0x19DF9CB0000; PATCH FF25 -> 0x19DF9C70040; rc=999 em <100 ms
+[vm-proof] pid=22128 tid=14112 img_base=0x19DF9CB0000 heap_test=0x19DF4ED59C0 gph=0x19C3FDA0000
+        entry_restored=1 src_bytes=17451 bytecode_bytes=17472 L=0x19DF9FC0040
+        load_ret=0 pcall_ret=0 lua_type=0 prints=24 -> "on fait un test de plus"
+
+Estado depois (medido por fora):
+- cliente VIVO e in_place: pid 22128, place 70436455086277, session_age_s=15609, auth_403=false
+- entry restaurado ao prologo original: 48895C240848896C2410488974241857 (kind=prologo-original)
+- dumps exc-* antes=0 / depois=0 (sem dump novo); LOAD_RC=0 nas duas corridas
+- provas cruas: C:/hv/vm-proof-A.log, C:/hv/vm-proof-B.log, C:/hv/vm_loadB.log
+
+Ponto fraco declarado: a pagina do hook (user32!PeekMessageW, old=0x20) fica GRAVAVEL apos o load
+(st+64=1, "pagina do hook deixada GRAVAVEL") — a protecao original nao e' restaurada pelo loader;
+candidato a higiene/stealth numa proxima rodada.

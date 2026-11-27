@@ -83,6 +83,41 @@ static int write_impl(lua_State* L, bool append) {
 static int l_writefile(lua_State* L)  { return write_impl(L, false); }
 static int l_appendfile(lua_State* L) { return write_impl(L, true); }
 
+// v1.17: rename/move DENTRO do sandbox — e' o passo que torna o save_settings ATOMICO (o pedido: escrever
+// em .tmp, fechar, e so' entao renomear com substituicao). MoveFileEx com MOVEFILE_REPLACE_EXISTING e'
+// atomico no mesmo volume.
+static int l_fs_move(lua_State* L) {
+    const char* from = luaL_checkstring(L, 1);
+    const char* to   = luaL_checkstring(L, 2);
+    char pfrom[MAX_PATH], pto[MAX_PATH];
+    if (!safe_path(from, pfrom, sizeof(pfrom))) return RBX_ERR(L, "fs_move: origem invalida: %s", from);
+    if (!safe_path(to,   pto,   sizeof(pto)))   return RBX_ERR(L, "fs_move: destino invalido: %s", to);
+
+    // v1.19: ATOMICIDADE TOTAL — (a) fsync do arquivo temporario, (b) lock exclusivo com
+    // LOCKFILE_FAIL_IMMEDIATELY (se outro processo segura o arquivo, falha com erro CLARO em vez de
+    // gravar por cima), (c) rename atomico, (d) fsync do destino.
+    HANDLE h = CreateFileA(pfrom, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return RBX_ERR(L, "fs_move: origem nao abre (err=%lu) %s", GetLastError(), from);
+    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        if (e == ERROR_LOCK_VIOLATION) return RBX_ERR(L, "fs_move: arquivo TRAVADO por outro processo (%s) — save_settings recusado", from);
+        return RBX_ERR(L, "fs_move: lock falhou (err=%lu) %s", e, from);
+    }
+    FlushFileBuffers(h);                                   // (a) dados do .tmp no disco antes do rename
+    UnlockFile(h, 0, 0, 1, 0);
+    CloseHandle(h);
+
+    if (!MoveFileExA(pfrom, pto, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return RBX_ERR(L, "fs_move falhou (err=%lu) %s -> %s", GetLastError(), from, to);
+    }
+    HANDLE hd = CreateFileA(pto, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (hd != INVALID_HANDLE_VALUE) { FlushFileBuffers(hd); CloseHandle(hd); }   // (d) metadados do destino
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int l_isfile(lua_State* L) {
     char path[MAX_PATH];
     if (!safe_path(luaL_checkstring(L, 1), path, sizeof(path))) { lua_pushboolean(L, 0); return 1; }
@@ -122,8 +157,16 @@ static int l_delfolder(lua_State* L) {
 }
 
 static int l_listfiles(lua_State* L) {
+    const char* in = luaL_checkstring(L, 1);
     char dir[MAX_PATH];
-    if (!safe_path(luaL_checkstring(L, 1), dir, sizeof(dir))) return RBX_ERR(L, "caminho invalido");
+    if (!safe_path(in, dir, sizeof(dir))) return RBX_ERR(L, "caminho invalido");
+    // A UNC exige que o retorno sirva em isfile/readfile: o sandbox RECUSA caminho absoluto,
+    // entao devolvemos o caminho na forma logica do chamador ("pasta/arquivo").
+    char logical[MAX_PATH];
+    _snprintf_s(logical, sizeof(logical), _TRUNCATE, "%s", in);
+    size_t ll = strlen(logical);
+    while (ll > 0 && (logical[ll - 1] == '/' || logical[ll - 1] == '\\')) logical[--ll] = 0;
+    for (char* p = logical; *p; p++) if (*p == '\\') *p = '/';
     lua_newtable(L);
     char pattern[MAX_PATH];
     _snprintf_s(pattern, sizeof(pattern), _TRUNCATE, "%s\\*", dir);
@@ -133,8 +176,10 @@ static int l_listfiles(lua_State* L) {
     int i = 1;
     do {
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        char full[MAX_PATH];
+        _snprintf_s(full, sizeof(full), _TRUNCATE, "%s/%s", logical, fd.cFileName);
         lua_pushinteger(L, i++);
-        lua_pushstring(L, fd.cFileName);
+        lua_pushstring(L, full);
         lua_settable(L, -3);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
@@ -153,7 +198,17 @@ static int l_loadfile(lua_State* L) {
     ReadFile(f, buf, sz, &rd, NULL);
     buf[rd] = 0;
     CloseHandle(f);
-    int r = luau_load(L, path, buf, rd, 0);
+    // luau_load consome BYTECODE: fonte crua dava "bytecode version mismatch" em todo arquivo
+    char* blob = NULL;
+    size_t blen = 0;
+    if (compile_source(buf, rd, &blob, &blen) != 0) {
+        free(buf);
+        lua_pushnil(L);
+        lua_pushstring(L, "falha ao compilar");
+        return 2;
+    }
+    int r = luau_load(L, path, blob, blen, 0);
+    free(blob);
     free(buf);
     if (r != 0) { lua_pushnil(L); lua_insert(L, -2); return 2; }
     return 1;
@@ -176,6 +231,12 @@ void register_fs(lua_State* L) {
     RBX_REG(L, "makefolder", l_makefolder);
     RBX_REG(L, "delfile",    l_delfile);
     RBX_REG(L, "delfolder",  l_delfolder);
+    // hv1.fs_move(origem, destino) — rename atomico dentro do sandbox (v1.17)
+    lua_getglobal(L, "hv1");
+    if (!lua_istable(L, -1)) { lua_pop(L, 1); lua_newtable(L); lua_pushvalue(L, -1); lua_setglobal(L, "hv1"); }
+    lua_pushcfunction(L, l_fs_move);
+    lua_setfield(L, -2, "fs_move");
+    lua_pop(L, 1);
     RBX_REG(L, "listfiles",  l_listfiles);
     RBX_REG(L, "loadfile",   l_loadfile);
     RBX_REG(L, "dofile",     l_dofile);

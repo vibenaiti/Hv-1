@@ -74,6 +74,15 @@ scripts\diskspoof\ds-deploy-device.ps1 -InstanceId '<USBSTOR instance id>'
 
 O filtro é aplicado via `UpperFilters` **apenas na instância alvo**; a classe `DiskDrive` e o boot disk nunca são tocados.
 
+## Primitivas forenses (v1.46)
+
+`hv2ctl` expoe varredura em lote (`needle`), cadeia declarativa (`chain`), validadores com controle
+positivo plantado (`valid --plant`), registro de offsets `live|dead` (`offsets`), threads com
+`CONTEXT_FULL` e contraprova, mapa de protecao (`protmap`), bait de tick, `snap`/`diff`/`restore` e
+`canon` detached. O MCP (`roblox/mcp/server.js`) publica as mesmas primitivas como tools e acrescenta
+`hv_batch`, `hv_canon` e `hv_probes`. Detalhes e numeros medidos em `release-notes-v1.46.md` e
+`OPERATIONS.md` secao 11.
+
 ## Disclaimer
 
 Este é um projeto de pesquisa e engenharia de sistemas. O uso em produção, contra sistemas que você não controla, ou para burlar mecanismos de segurança de terceiros é **proibido** e pode violar leis. Todo o código é fornecido sem garantias; o operador é responsável por garantir conformidade com as leis locais e termos de serviço aplicáveis.

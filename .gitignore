@@ -8,9 +8,16 @@
 !/post_reboot_validate_h5.ps1
 !/src/
 !/src/**
+!/scripts/
+!/scripts/**
 !/roblox/
 !/roblox/**
 !/release-notes-*.md
+!/release-notes-*.sha256
+!/version.json
+!/build_signatures.json
+!/OPERATIONS.md
+!/CHANGELOG.md
 
 # Generated outputs and caches inside the canonical tree.
 /src/**/out/
@@ -44,3 +51,14 @@
 *.der
 .env
 .env.*
+
+# Saidas de medicao dos probes (dados, nao codigo).
+/roblox/tool/probes/*.json
+# Blobs e manifestos do canario (regeneraveis por roblox/tool/gen_canary.py).
+/roblox/tool/canary/out/
+
+# Blobs gerados pelo --run (artefato de build, nao fonte).
+/roblox/tool/baits/*.luac
+
+# cache de offset do placeId medido em runtime (artefato do loader, nao fonte).
+/roblox/tool/hvplace_off.json

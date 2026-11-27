@@ -1,0 +1,30 @@
+# evidencia bruta — nosso VM exercitado com chunk de 3 linhas contra o cliente vivo (2026-11-21)
+#
+# chunk C:/hv/lab/chunk3.lua:
+#   local f = Instance.new("Frame")
+#   f.Name = "HvLabProbe159"
+#   print("HVLAB CHUNK OK name=" .. f.Name)
+#
+# comando:  cd /c/hv && ./mo-rbx-host.exe --attach --run C:/hv/lab/chunk3.lua
+# (primeira tentativa com grep escondeu o erro -> repetido com tail cru; medicao anterior descartada)
+#
+# SAIDA CRUA (tail):
+[log] SECURITY_OK: INTEGRITY_VERIFIED (mo-rbx-host.exe sha256=fa5a6d6a572870cefa0c84dfb5a1b272767fd3ec40386dbf7de2adeb975f2294)
+[log] attach-UM pid=20060 peb=0x7AC583C000 base=0x7FF62C4B0000
+canal=UM pid=20060
+[log] SYN_POLYFILL: syn.* registrado no ambiente (protect_gui/addgui/connect/protect_index), tabela=ok
+[log] JSON_POLYFILL: hv1.json encode/decode ok, save/load_settings ok
+[log] [gap] Instance.new(Frame) indisponivel: requer o heap do cliente (in-process)
+[log] SCRIPT_ERROR: line 1: Instance.new indisponivel neste desenho (in-process): Frame
+[log]   chunk=[string "C:/hv/lab/chunk3.lua"] mapped=1
+[log]   fonte: local f = Instance.new("Frame")
+[log]   trace: [string "C:/hv/lab/chunk3.lua"]:1
+FAIL: [string "C:/hv/lab/chunk3.lua"]:1: Instance.new indisponivel neste desenho (in-process): Frame
+# exit: 1 (FAIL nomeado, nao silencioso -> serve de controle negativo do degrau)
+
+# O QUE ISSO MEDE (e por que a bancada nao fecha o degrau):
+# - o VM NOSSO roda e reporta o alvo (attach-UM pid 20060, peb/base corretos): instrumento vivo.
+# - `Instance.new` com heap do cliente NAO existe fora do processo: o proprio instrumento nomeia
+#   "requer o heap do cliente (in-process)". Logo o degrau "1 objeto com round-trip de propriedade"
+#   e' irredutivelmente in-process; qualquer numero de SLOTS medido no host veio do heap do HOST
+#   (hv1.bridge.install_factory), nao do cliente -> nao serve como prova do degrau.

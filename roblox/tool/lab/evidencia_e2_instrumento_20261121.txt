@@ -1,0 +1,38 @@
+EVIDENCIA E2.2/E2.0 — TRES MORTES NO SCAN IN-PROCESS; INSTRUMENTO DE ISOLAMENTO PRONTO
+
+[1] Mortes medidas (todas no primeiro scan, com restore falhando e processo saindo)
+v1 hvscan   (deref direto)                 cliente 11984: scans=1, cursor 0xDE847ED000, restore=false, 0 dump
+v2 hvscan2  (RPM self, buf 4 KB no frame)  cliente  9396: scans=1, bytes_read=4.194.304, ncand=0, restore=false
+v3 hvscan3  (RPM self, buf na pagina ctx)  cliente 21464: scans=1, bytes_read=4.194.304, ncand=0, restore=false
+Em todas: bytes_antes = 4c8bd1b806100000 (prologo intacto antes), bytes_depois = "" (processo saiu antes do restore),
+0 dump de kernel (morte user-mode). A hipotese "stack" foi REFUTADA pelo v3 (mesmo sintoma sem frame grande).
+
+[2] O que isso elimina
+- leitura invalida por deref: eliminada no v2 (RPM devolve erro, nao excecao) e o cliente morreu igual;
+- frame grande / stack: eliminado no v3 (buffer na pagina) e o cliente morreu igual;
+- tamanho do budget: os tres consumiram o budget (1-4 MB) ANTES de morrer -> a morte vem depois do trabalho,
+  nao no primeiro byte.
+Sobra a hipotese: a propria CHAMADA (VirtualQuery e/ou ReadProcessMemory) feita de dentro do carrier e'
+detectada/derrubada (hook de ntdll no cliente, ou callbacks que olham o chamador fora de imagem).
+
+[3] Instrumento de isolamento (construido e validado LOCALMENTE, nao executado no cliente)
+hvprobe.dll com DOIS exports de UMA chamada cada:
+  HvProbeVQ  -> 1 x VirtualQuery, grava result/state/protect/size
+  HvProbeRPM -> 1 x ReadProcessMemory(self) 8 bytes, grava ok/nread/valor
+Validacao local (ctypes, sem Roblox):
+{"vq_ret": 48, "vq_state": "0x1000", "vq_protect": "0x20",
+ "rpm_ok": 1, "rpm_n": 8, "rpm_val": "0xbc834850ec834856"}
+hook_probe.py chama UM export por execucao (which=vq | rpm), com o mesmo carrier do E1.
+
+[4] Proximo passo — bloqueado por cliente fechado (tasklist rc=1, RobloxPlayerBeta ausente)
+Comando exato, quando reabrir:
+  python hook_probe.py <pid> 0x7FFEBCFA10F0 0x7FFEBCFBB000 vq 60
+  python hook_probe.py <pid> 0x7FFEBCFA10F0 0x7FFEBCFBB000 rpm 60
+Aceite declarado: calls=1 no ctx; se VQ sobreviver e RPM morrer, o culpado e' RPM e o scan passa a usar
+leitura por syscall direta ou outra via; se VQ morrer, qualquer API chamada do carrier e' fatal e a
+varredura in-process por API esta morta (resta payload sem API, so' deref com mapa de regioes passado
+por fora, que ja' foi tentado no v1 e matou).
+
+[5] Estado
+RobloxPlayerBeta ausente; Studio 9960 vivo; 4 dumps (nenhum novo); repo limpo.
+Nada foi escrito no cliente nesta rodada: as tres mortes foram das rodadas anteriores desta sessao.

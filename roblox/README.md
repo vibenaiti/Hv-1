@@ -1,4 +1,4 @@
-# HV-2 / M/O 2.0 — executor modular + compilador Luau acoplado
+# HV-2 / M/O 2.3 — executor modular, UI no padrão Null e scripts externos
 
 Executor estilo Wave para Roblox rodando **sobre o hypervisor HV-1**: leitura/escrita de
 memória física pelo canal `\\.\NUL` com CR3-walk no driver. **Zero injeção, zero módulo no
@@ -90,6 +90,18 @@ Luau release/745 + MSVC + SDK + darklua 0.19.0 (pins e ordem em `docs/BUILD.md`)
 build\build-luau.bat && build\build-host.bat && build\build-ui.bat
 build\build-rbx.bat && build\build-rbxcc.bat
 ```
+
+
+## UI e scripts externos (2.3)
+
+- Painel e HUD seguem o padrão visual **NullSignal** (cores medidas no print de referência):
+  fundo `#0b0d12`, cartões `#13171f`, CTA `#7488cf`, ok `#59ba8d`, Segoe UI + Consolas.
+  Sem flicker: buffer duplo + invalidação só sob mudança (ver `docs/UI.md`).
+- Aba SCRIPTS: listas LOCAL (`rbx-scripts`) e LIBRARY (`rbx-scripts\library`), RUN LOCAL,
+  RUN LIB, RUN URL, REFRESH, FETCH (baixa por URL) e AUTOLOAD.
+- `rbx-scriptsutoload\*.lua` roda **antes** de cada script do usuário (autoload estilo
+  Wave; log `[auto] <arquivo> ok`).
+- Tudo isso também por MCP: `hv_library {op: list|fetch|run|autoload|remove}`.
 
 ## Documentação
 

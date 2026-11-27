@@ -16,6 +16,7 @@ struct TaskSlot {
     int    ref;      // referencia no registry da thread
     double due;      // quando retomar
     int    dead;
+    int    nargs;    // args ja empilhados na thread (task.spawn(fn, a, b) -> 2)
 };
 
 static TaskSlot* g_slots = NULL;
@@ -23,10 +24,11 @@ static int       g_count = 0;
 static int       g_cap   = 0;
 static lua_State* g_main = NULL;
 
-static int slot_alloc(lua_State* L, int threadref, double due) {
+static int slot_alloc(lua_State* L, int threadref, double due, int nargs) {
     for (int i = 0; i < g_count; i++) {
         if (g_slots[i].dead) {
             g_slots[i].ref = threadref; g_slots[i].due = due; g_slots[i].dead = 0;
+            g_slots[i].nargs = nargs;
             return i;
         }
     }
@@ -40,6 +42,7 @@ static int slot_alloc(lua_State* L, int threadref, double due) {
     g_slots[g_count].ref = threadref;
     g_slots[g_count].due = due;
     g_slots[g_count].dead = 0;
+    g_slots[g_count].nargs = nargs;
     return g_count++;
 }
 
@@ -79,7 +82,7 @@ static int make_thread(lua_State* L, int fnidx, int nargs) {
 static int l_task_spawn(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     int ref = make_thread(L, 1, lua_gettop(L) - 1);
-    if (slot_alloc(L, ref, -1.0) < 0) luaL_error(L, "task.spawn: sem memoria"); // -1 = proximo step
+    if (slot_alloc(L, ref, -1.0, lua_gettop(L) - 1) < 0) luaL_error(L, "task.spawn: sem memoria"); // -1 = proximo step
     return 0;
 }
 
@@ -87,20 +90,22 @@ static int l_task_delay(lua_State* L) {
     double t = luaL_checknumber(L, 1);
     luaL_checktype(L, 2, LUA_TFUNCTION);
     int ref = make_thread(L, 2, lua_gettop(L) - 2);
-    if (slot_alloc(L, ref, t) < 0) luaL_error(L, "task.delay: sem memoria");
+    if (slot_alloc(L, ref, t, lua_gettop(L) - 2) < 0) luaL_error(L, "task.delay: sem memoria");
     return 0;
 }
 
 static int l_task_defer(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     int ref = make_thread(L, 1, lua_gettop(L) - 1);
-    if (slot_alloc(L, ref, -2.0) < 0) luaL_error(L, "task.defer: sem memoria"); // -2 = fim da fila
+    if (slot_alloc(L, ref, -2.0, lua_gettop(L) - 1) < 0) luaL_error(L, "task.defer: sem memoria"); // -2 = fim da fila
     return 0;
 }
 
 static int l_task_wait(lua_State* L) {
     double t = luaL_optnumber(L, 1, 0.0);
-    if (t <= 0) { lua_pushnumber(L, 0.0); return 1; }
+    // MESMO com t<=0 precisa ceder: senao "while true do wait() end" vira busy loop
+    // e trava o worker (e o tick da UI, que alimenta RunService/compat).
+    if (t < 0.001) t = 0.001;
     lua_pushnumber(L, t);
     return lua_yield(L, 1);
 }
@@ -126,7 +131,23 @@ static int l_step_test(lua_State* L) {
     return 1;
 }
 
+static void (*g_tick_hook)(void) = NULL;
+static void (*g_tick_hook2)(void) = NULL;   // v1.9: 2o hook (bridge_pump). Um slot so' fazia o
+                                            // segundo registro APAGAR o primeiro (o instance_pump
+                                            // morria quando a Ponte subia, e os sinais do cliente
+                                            // emudeceram sem nenhum erro visivel).
+void set_tick_hook(void (*fn)(void)) { g_tick_hook = fn; }
+void add_tick_hook(void (*fn)(void)) { g_tick_hook2 = fn; }
+
+void push_ref_value(lua_State* L, int ref) { push_ref(L, ref); }
+
 int task_step(double now_s) {
+    if (g_tick_hook) {
+        unsigned long long t_tick = prof_now();
+        g_tick_hook();
+        prof_add(PROF_SLOT_TICK, prof_ns_since(t_tick));
+    }
+    if (g_tick_hook2) g_tick_hook2();
     if (!g_main) return 0;
     lua_State* L = g_main;
     int resumed = 0;
@@ -141,7 +162,9 @@ int task_step(double now_s) {
         lua_State* th = lua_tothread(L, -1);
         if (!th) { lua_pop(L, 1); slot_kill(L, i); continue; }
 
-        int nargs = 0;
+        // lua_resume espera a FUNCAO + nargs ja empilhados: sem isso o argumento
+        // passa a ser tratado como a propria funcao ("attempt to call a number value").
+        int nargs = g_slots[i].nargs;
         if (lua_status(th) == LUA_YIELD) {
             // retoma passando o tempo decorrido como resultado do yield
             double elapsed = (now_s > due && due > 0.0) ? now_s - due : 0.0;
@@ -149,6 +172,7 @@ int task_step(double now_s) {
             nargs = 1;
         }
         int r = lua_resume(th, L, nargs);
+        g_slots[i].nargs = 1;                // daqui pra frente: 1 valor (elapsed) na retomada
         resumed++;
 
         if (r == 0) {                       // terminou

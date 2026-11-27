@@ -1,0 +1,42 @@
+EVIDENCIA — v1.69 (2026-11-22/23): grafo de instancias/UI virtual na VM in-client + quarentena hubs
+
+[A] MAPA DOS 7 (dump do corpo HttpGet -> C:/hv/hv_get_body_<script>.txt, 250 329 B = lib RayVoid)
+  linha 242:  local useStudio = RunService:IsStudio() or false          (ghost truthy -> ramo studio)
+  linha 756:  local Rayfield = useStudio and script.Parent:FindFirstChild('Rayfield')
+                            or game:GetObjects("rbxassetid://"..RayfieldAssetId)[1]
+  erros v1.68: "loadstring:756: attempt to index nil with 'Parent'" (script=nil) / storage: "'spawn'"
+  teste2:15: akkiwiCfg.AIMBOT (config do script)  |  c1_prod: resolvido por loadstring/task
+
+[B] SURFACE v1.69 (vm_only_v9.cpp) — sintetica e LOGADA
+  Instance.new/Parent/filhos reais, CoreGui/gethui, FindFirstChild/WaitForChild/GetChildren/GetDescendants,
+  Clone/Destroy/IsA/attrs, GetService com RunService:IsStudio=false e Players:GetPlayers={},
+  game:GetObjects -> {[1]=Folder}, script global (Script em Folder), Enum ghost.
+  BUGS meus corrigidos com medicao: metatable cacheado fora da pilha; Instance.new(1 arg) auto-parenteando
+  (nargs); aritmetica de pilha (top0+settop/replace).
+  SELFTEST INSTANCIA: "INSTANCE SELFTEST 17 PASS / 0 FAIL" (lua_num=17000) no cliente 23908 e 24272.
+
+[C] SWEEP v1.69 (results_nocrt_v169.json): RUNS 14 | PCALL_ERR 1 (test2) | CLIENT_KILLER_QUARENTENA 6
+  regressao 14/14 OK; safe sweep 15 scripts -> 14 RUNS/1 PCALL_ERR (lista list_safe.txt)
+  ctrl regressao (24272): "[HttpGet] status=200 bytes=13 res=Hello World!" + "inst ScreenGui/true/1", lua_num=9
+
+[D] MORTES DO CLIENTE (fase de execucao dos hubs RayVoid; SEM dump)
+  22128 ~23:08 | 23908 ~23:17 | 4184 ~23:22 — CrashHandler so' startup/session-end (sem excecao);
+  ultima linha do player log normal; assinatura de kill/exit duro; causa NAO isolada -> quarentena.
+  Instrumentos: sweep com recuperacao (RIP-relativo -> restaura 48895C240848896C2410488974241857 + retry);
+  hv_load com auto-cura no SEM-HIT (patch devolvido quando o pump nao dispara).
+
+[E] SELFTEST169: ok=true wall=79874ms neg=79/79 stage5=22/22
+  client_status pid=24272 in_place; va_invalido_ok; exec_offline_fail_closed; batch_allowlist=28
+
+[F] HASHES: host 459708b4 | native 4b40edbd | ui dc25710c | dll a46c86d1 | bridge 75e1d539(pin)
+  vm-only 5fc5f57b (1 103 872 B) | hv_load 424a2d40 | hv2ctl 6f3f1ec3 (sidecar v1.68, sem rebuild)
+
+
+[G] ADENDO: ISOLAMENTO DO KILLER + CORPUS 17/21 (cliente 14768, dll 5ed5686b)
+  morte NOMEADA: wait-loop sem scheduler pendura o pump -> cliente se mata ~25s sem dump;
+  fixes: wait-guard 50k, micro-scheduler (spawn/delay fila; wait yield/drain), threads reais,
+  tick/time, __add/__sub/__mul vetores + zero/one, fabricas sinteticas, stub-ops, TextBounds,
+  GetGuiInset fn. Ring: boot da UI (Main/Topbar/LoadingFrame/TabList) no gaps_tail.
+  individually: anime-dice/roll-a-gnome/grow RUNS pcall=0 | 770+Blow-up PCALL_ERR DefaultKey (config wrapper)
+  | storage-hunters CLIENT_KILLER (individual; sweep morre ~#10 sem dump — residual NAO isolado)
+  RESULTS: results_nocrt_v169.json = RUNS 17/21, PCALL_ERR 3, CLIENT_KILLER 1

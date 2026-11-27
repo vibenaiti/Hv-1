@@ -1,0 +1,55 @@
+EVIDENCIA E0/E1 (2026-11-21 tarde) — baseline read-only e o defeito do patch não atômico
+
+Cliente: RobloxPlayerBeta pid 11984, base 0x7FF766CA0000, build pe-4F25C703-154566656,
+place 70436455086277, job 2422015490256. Boot 12:29. kdnet DOWN, HVCI OFF, SecureBoot ON.
+Listener hv2 UP (porta 8765, pid 14980, status 200). Repo HEAD 940fa76, tree limpa.
+
+[E0] READ-ONLY (VirtualQueryEx puro; nenhuma escrita, nenhum VirtualProtectEx, nenhuma thread)
+paginas (via vq_probe q):
+  ntdll_text  base 0x7FFEBF7FF000  region 921600  state 0x1000  protect 0x20  type 0x40000
+  win32u_text base 0x7FFEBCFA1000  region 45056   state 0x1000  protect 0x20  type 0x20000
+  win32u_data base 0x7FFEBCFBB000  region 4096    state 0x1000  protect 0x04  type 0x20000
+  exe_base    base 0x7FF766CA1000  region 110592  state 0x1000  protect 0x20  type 0x40000
+mitigations: DEP 0x100000003 · ASLR 0x5 · ACG 0x0 · CIG 0x0 · CFG 0x0 · ExtensionPoint 0x0 ·
+             ImageLoad 0x0 · SystemCallDisable 0x0 · ShadowStack 0x0
+offsets: 26 vivos na build · 105 refutados · 88 rotas refutadas
+modulos: ntdll base 0x7FFEBF7D0000 2.434 exports · win32u base 0x7FFEBCFA0000 (1319 exports)
+
+[E1] DECISAO DE CARRIER POR MEDICAO
+espaco livre em win32u .data: page 4096 - vsize 0x600 = 0xA00 = 2560 B, medido zero em +0x600/+0x800.
+O stub de 31 B ja' executou dessa pagina e sobreviveu 300 s (RIP dentro do modulo) -> carrier (b)
+(payload em .data) tem perfil de sobrevivencia; (a) mapeamento PE exigiria >=1,5-2 KB de loader e
+imagem em pagina privada, cuja execucao NAO tem sobrevivencia isolada.
+Payload compilado: hvlab_payload.c -> hvlab_payload.dll, export HvPayload RVA 0x1000, 57 B de blob
+(sem calls, sem globais, sem RIP-relativo). Conferido localmente: ret == slot == LCG em Python
+= 0xc29469bf34fb20c8 (seed 0x1122334455667788, 64 passos).
+
+[E1] DOIS BUGS MEUS, ACHADOS PELO CONTROLE
+1) o stub do E1 usava RCX como argumento do payload — RCX e' o 1o argumento de NtUserGetMessage
+   (ponteiro do MSG). Corrigido com push rcx/rdx/r8/r9 antes e pop depois (stub 96 B).
+2) mesmo corrigido, o controle hvlab_msgloop.exe (janela message-only + SetTimer 1 ms + GetMessage)
+   MORREU 2/2 com o patch aplicado, antes de escrever o marcador:
+   {"marker1": ..., "marker_lido": null, "restore_write": false, "bytes_depois": "", "vivo": 0}
+   Causa: o patch de 8 B (E9 rel32 + 3 NOPs) NAO e' atomico. Com a funcao quente (timer 1 ms), a
+   thread executa a entrada durante a escrita e pega instrucao parcial -> processo morto.
+   O hook minimo de 31 B (sem call) tambem morreu no mesmo controle: o defeito e' o patch, nao o stub.
+
+[E1] CONSEQUENCIA MEDIDA
+No cliente o mesmo patch sobreviveu 2/2 (300 s) porque a thread do pump estava bloqueada dentro do
+syscall na janela (pump ~60 Hz). A sobrevivencia e' dependente de frequencia, nao garantida: a
+primitiva atual tem probabilidade de crash por aplicacao. Antes de usar como carrier definitivo:
+ (a) patch com a thread alvo suspensa (uma thread, ~1 ms) — suspensao isolada nunca foi medida no cliente;
+ (b) hook somente em dado (ponteiro), que seria escrita atomica de 8 B alinhados — mas a IAT/.rdata do
+     cliente esta em pagina MEM_MAPPED (VirtualProtectEx -> 87), entao exige pagina MEM_PRIVATE;
+ (c) patch em funcao FRIA (chamada rara) para reduzir a janela a ~0.
+Nenhuma das tres foi executada no cliente. A proxima sessao escolhe por medicao, nao por tentativa.
+
+[E1-b] MITIGACAO TESTADA E REFUTADA NO CONTROLE (medido depois da secao acima)
+- patch com TODAS as threads do alvo suspensas antes da escrita (suspend_all/resume_all):
+  msgloop pid 5096, 4 threads, 3 suspensas, patch escrito, resume -> marcador nao aparece,
+  restore_write=false (0 threads no restore) e processo morre. Nao salvou.
+- mesmo stub SEM o call ao payload (modo nocall, 48 B: marker1 + marker2=0xDEADBEEF + 8 B roubados):
+  msgloop pid 2588, 3 threads suspensas -> tambem morre, marcador nao aparece.
+Conclusao: o que mata e' o patch de codigo na entrada quente, nao o payload nem o call. No controle a
+entrada e' chamada a cada 1 ms; no cliente o pump ~60 Hz estava bloqueado no syscall. A primitiva
+sobreviveu no cliente por timing, nao por construcao.
