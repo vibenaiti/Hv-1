@@ -82,11 +82,6 @@ positivo plantado (`valid --plant`), registro de offsets `live|dead` (`offsets`)
 `canon` detached. O MCP (`roblox/mcp/server.js`) publica as mesmas primitivas como tools e acrescenta
 `hv_batch`, `hv_canon` e `hv_probes`. Detalhes e numeros medidos em `release-notes-v1.46.md` e
 `OPERATIONS.md` secao 11.
-
-## Disclaimer
-
-Este é um projeto de pesquisa e engenharia de sistemas. O uso em produção, contra sistemas que você não controla, ou para burlar mecanismos de segurança de terceiros é **proibido** e pode violar leis. Todo o código é fornecido sem garantias; o operador é responsável por garantir conformidade com as leis locais e termos de serviço aplicáveis.
-
 ## Licença
 
 Proprietário / uso restrito — consulte os autores antes de redistribuir.
